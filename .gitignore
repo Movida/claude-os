@@ -8,6 +8,9 @@ ecran.ppm
 # Compilation du noyau Rust
 target/
 
+# Suite de tests officielle de WebAssembly, téléchargée par make (étape 4)
+04-wasm/suite/
+
 # L'atelier : le conteneur, Remote Control et le skill fin-d-etape, un dépôt à
 # part (privé) cloné dans ce dossier. `git clean` ne touche pas à un dépôt
 # imbriqué, sauf avec -f deux fois.
