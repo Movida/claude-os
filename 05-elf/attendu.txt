@@ -1,0 +1,24 @@
+# Dans l'ordre : chaque ligne est une ligne entière du journal, après la
+# précédente ; « … » : ce qui change d'un démarrage à l'autre ; « ~ » : une
+# ligne qui peut venir n'importe où (verifier-ordre.awk, à la racine).
+[16 bits] Noyau lu sur le disque, recopie a 1 Mio en mode irreel.
+[64 bits] Mode long actif ! Le processeur execute du code … bits.
+[noyau] Bonjour depuis le noyau Rust !
+[noyau] Mode long 64 bits, noyau a 0xffffffff80100000 (charge a 0x100000).
+[noyau] GDT, TSS et IDT du noyau en place.
+[noyau] Exception 3 (point d'arret (int3)) a RIP=…, on continue.
+[noyau] Retour apres int3 : les exceptions sont gerees.
+[noyau] Carte de la memoire (E820), … zones :
+[noyau] Memoire libre : … cadres de … Kio (… Mio).
+[noyau] Pagination W^X en place : noyau en … pages de … Kio, … Mio en projection directe.
+[noyau] Cadres alloues : … … … ; … rendu puis redonne : ok.
+[noyau] Allocateur buddy : … pages libres (… Mio), blocs de … Kio a … Mio ; etat des pages : … Kio.
+[noyau] Pages allouees : … (… Kio), … (… Kio), … (… Kio) ; rendues et recollees : ok.
+[noyau] Tas : Vec de 1000 carres (somme 332833500), Box, String, 1 Mio d'un bloc (1048576 octets a 1) : ok.
+[noyau] PIC remappe sur les vecteurs 32-47, horloge a 1000 Hz.
+[noyau] 100 ms plus tard : … tics comptes.
+[noyau] Clavier PS/2 pret : tapez du texte.
+[noyau] Programme WebAssembly : … octets, decode et valide.
+[wasm] Bonjour depuis WebAssembly !
+[wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
+[noyau] Programme termine : code de sortie 0, … unites de carburant en … tranches.

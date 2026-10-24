@@ -1,0 +1,7 @@
+# Les plans et les relectures
+
+Un dossier par étape, du même nom que celui de son code : `plan.md`, écrit et relu avant de coder, entre dans l'historique avec le premier commit de l'étape ; les relectures (`relecture*.md`), avec le commit qui la clôt. Les étapes 1 à 4 n'ont pas laissé de plan écrit.
+
+Ce sont des documents de travail, gardés tels qu'ils ont servi : un plan se trompe parfois, et la relecture le corrige. Ce qui a été fait, avec ce que le plan avait de faux, est raconté dans `historique/` ; ce que fait le code aujourd'hui est dit par le code et par le `LISEZMOI.md` de l'étape.
+
+Trois choses en ont été retirées, parce qu'elles ne disent rien à qui n'est pas sur la machine où elles ont été écrites : les chemins de travail, les empreintes de commits réécrits depuis (remplacées par le tag ou le sujet du commit) et les traces de `claude`, qui n'entrent jamais dans le dépôt (elles pourraient contenir un jeton). Un plan peut citer une trace, ou des essais, que l'on ne trouvera donc pas ici.

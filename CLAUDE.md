@@ -10,7 +10,7 @@ Architecture hybride :
 
 Le vrai Claude Code plutôt qu'un agent maison, parce que David veut utiliser son abonnement Claude, réservé aux applications officielles. Et il n'existe qu'en binaire natif : d'où la couche Linux à côté de Wasm.
 
-Où trouver le reste : `HISTORIQUE.md` (l'index : la feuille de route, les récits, ce qui reste à faire), `DECISIONS.md` (tous les choix de conception), `<étape>/LISEZMOI.md` (la construire, la tester).
+Où trouver le reste : `HISTORIQUE.md` (l'index : la feuille de route, les récits, ce qui reste à faire), `DECISIONS.md` (tous les choix de conception), `<étape>/LISEZMOI.md` (la construire, la tester), `plans/`.
 
 ## Façon de travailler
 
