@@ -12,6 +12,8 @@
 [noyau] Memoire libre : … cadres de … Kio (… Mio).
 [noyau] Pagination W^X en place : noyau en … pages de … Kio, … Mio en projection directe.
 [noyau] Cadres alloues : … … … ; … rendu puis redonne : ok.
+[noyau] Allocateur buddy : … pages libres (… Mio), blocs de … Kio a … Mio ; etat des pages : … Kio.
+[noyau] Pages allouees : … (… Kio), … (… Kio), … (… Kio) ; rendues et recollees : ok.
 [noyau] PIC remappe sur les vecteurs 32-47, horloge a 1000 Hz.
 [noyau] 100 ms plus tard : … tics comptes.
 [noyau] Clavier PS/2 pret : tapez du texte.
