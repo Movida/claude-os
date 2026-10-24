@@ -18,7 +18,7 @@
 # autre profil, et aucune dépendance (rien de leur chemin n'entre dans l'image).
 [workspace]
 resolver = "3"
-members = ["noyau", "wasm"]
+members = ["formats", "noyau", "wasm"]
 exclude = ["bonjour"]
 
 # panic = "abort" : en cas de panique, pas de « déroulement » de la pile

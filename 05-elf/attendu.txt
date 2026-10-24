@@ -2,6 +2,7 @@
 # précédente ; « … » : ce qui change d'un démarrage à l'autre ; « ~ » : une
 # ligne qui peut venir n'importe où (verifier-ordre.awk, à la racine).
 [16 bits] Noyau lu sur le disque, recopie a 1 Mio en mode irreel.
+[16 bits] Archive de programmes lue, placee apres le noyau.
 [64 bits] Mode long actif ! Le processeur execute du code … bits.
 [noyau] Bonjour depuis le noyau Rust !
 [noyau] Mode long 64 bits, noyau a 0xffffffff80100000 (charge a 0x100000).
@@ -18,7 +19,9 @@
 [noyau] PIC remappe sur les vecteurs 32-47, horloge a 1000 Hz.
 [noyau] 100 ms plus tard : … tics comptes.
 [noyau] Clavier PS/2 pret : tapez du texte.
-[noyau] Programme WebAssembly : … octets, decode et valide.
+[noyau] Archive de programmes : … octets a ….
+        bonjour.wasm                 2943 octets
+[noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
-[noyau] Programme termine : code de sortie 0, … unites de carburant en … tranches.
+[noyau] bonjour.wasm : termine, code de sortie 0, … unites de carburant en … tranches.
