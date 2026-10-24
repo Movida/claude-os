@@ -2,7 +2,13 @@
 
 **Dans le noyau**
 
-- **Page de garde sous la pile du noyau** (étape 4, avec la pagination du noyau). Le chargeur projette le premier Gio en pages de 2 Mio, sans trou : une pile qui déborde descend en silence dans la .bss (IDT, GDT, TSS, pile de secours), puis dans le code, et finit en triple faute (vérifié avec une récursion infinie). Il faut des pages de 4 Kio pour le noyau et une page non projetée sous la pile : le débordement deviendra une faute de page, puis une double faute traitée sur la pile de secours (IST), avec un message clair.
+- **Allocations faillibles.** Une allocation impossible, hors de `try_reserve`, fait paniquer le noyau. Rust pour Linux n'utilise que des allocations qui rendent une erreur : à généraliser avant que des programmes puissent en abuser.
+- **Grandes allocations.** Un bloc du tas ne dépasse pas 4 Mio (l'ordre maximal du buddy) : il faudra projeter des pages éparses d'un seul tenant (`vmalloc`). Pour les mémoires WebAssembly, réserver 4 Gio d'adresses suivies de pages de garde (comme wasmtime), ce qui supprimera aussi le contrôle des bornes une fois le code compilé.
+- **Validation sous carburant.** Valider un module piégé coûte jusqu'à environ 1 s par Mio (le facteur 1000 de l'algorithme de la spécification) ; l'instanciation copie les segments actifs sans carburant (linéaire en la taille du module). À rendre interruptible avec l'ordonnanceur.
+- **Console non bloquante.** Le port série fait attendre activement (87 µs par octet sur du vrai matériel) : un pilote à interruptions et une file d'attente, comme le tty de Linux.
+- **Registres des périphériques** (ACPI, APIC…) : les projeter à la demande, sans cache (`ioremap`) ; la projection directe ne couvre que la mémoire vive.
+- **Pages globales** (CR4.PGE) pour le noyau, quand il y aura un espace d'adressage par programme (étape 6).
+- **Tas :** rendre au buddy les pages vides des classes ; des listes par processeur pour le multiprocesseur.
 
 **Pour le vrai matériel**
 
