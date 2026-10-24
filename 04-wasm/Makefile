@@ -24,7 +24,17 @@
 
 QEMU = qemu-system-x86_64 -drive format=raw,file=boot.bin
 MON  = /tmp/qemu-mon-os.sock
-NOYAU_ELF = noyau/target/x86_64-unknown-none/release/noyau
+# cargo pour le noyau, avec les sources de la bibliothèque standard toujours
+# sous leur nom neutre, /rustc/<commit>/library/... C'est ainsi que rustc les
+# écrit dans les messages de panique, sauf si le composant rust-src de rustup
+# est installé (rust-analyzer le demande) : il met alors leur chemin sur le
+# disque, et le noyau change d'une machine à l'autre. L'option s'ajoute à
+# celles de noyau/.cargo/config.toml ; la variable RUSTFLAGS les remplacerait.
+CARGO_NOYAU = cargo --config "target.x86_64-unknown-none.rustflags=['--remap-path-prefix=$$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$$(rustc -vV | sed -n 's/^commit-hash: //p')']"
+NOYAU_ELF = target/x86_64-unknown-none/noyau/noyau
+# Le programme WebAssembly que le noyau embarque (bonjour/, compilé par
+# rustc pour la cible wasm32-unknown-unknown).
+BONJOUR = bonjour/target/wasm32-unknown-unknown/release/bonjour.wasm
 
 boot.bin: chargeur.bin noyau.bin
 	cat chargeur.bin noyau.bin > boot.bin
@@ -39,7 +49,8 @@ chargeur.bin: boot.asm noyau.bin
 # objcopy -O binary retire les en-têtes ELF et ne garde que les octets à
 # copier en mémoire, à partir de 0x100000 ; truncate complète au secteur.
 noyau.bin: FORCE
-	cd noyau && cargo build --release
+	cd bonjour && cargo build --release
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
 	objcopy -O binary $(NOYAU_ELF) noyau.bin
 	truncate -s %512 noyau.bin
 
@@ -133,14 +144,15 @@ $(WAST2JSON):
 # test-garde (dans son propre dossier de compilation, pour ne pas défaire
 # celle du noyau normal) déborde exprès de sa pile. La page de garde doit
 # l'arrêter net, et le dire.
-NOYAU_GARDE_ELF = noyau/target/garde/x86_64-unknown-none/release/noyau
+NOYAU_GARDE_ELF = target/garde/x86_64-unknown-none/noyau/noyau
 
 tests-qemu: garde.bin
 	-timeout 2 qemu-system-x86_64 -drive format=raw,file=garde.bin -display none -no-reboot -serial file:garde.log
 	grep -F "debordement de la pile du noyau" garde.log
 
 garde.bin: FORCE
-	cd noyau && cargo build --release --features test-garde --target-dir target/garde 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd bonjour && cargo build --release
+	cd noyau && $(CARGO_NOYAU) build --profile noyau --features test-garde --target-dir ../target/garde 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	objcopy -O binary $(NOYAU_GARDE_ELF) noyau-garde.bin
 	truncate -s %512 noyau-garde.bin
 	nasm -f bin -D NOYAU_SECTEURS=$$(( ($$(stat -c %s noyau-garde.bin) + 511) / 512 )) \
@@ -152,6 +164,6 @@ clean:
 	rm -f garde.bin chargeur-garde.bin noyau-garde.bin garde.log
 	rm -rf $(SUITE)
 	cd noyau && cargo clean
-	cd wasm && cargo clean
+	cd bonjour && cargo clean
 
 .PHONY: run texte test debug capture gdb dump tests-hote tests-qemu suite clean FORCE

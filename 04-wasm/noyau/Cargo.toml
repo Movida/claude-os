@@ -6,19 +6,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# L'interpréteur WebAssembly de l'étape 4, notre propre bibliothèque.
+wasm = { path = "../wasm" }
 
 # Les scénarios de panne de `make tests-qemu` : une version du noyau qui
 # provoque exprès une erreur (voir src/main.rs).
 [features]
 test-garde = []
 
-# panic = "abort" : en cas de panique, pas de « déroulement » de la pile
-# (unwinding), qui demanderait une bibliothèque d'exécution qu'on n'a pas.
-# Le noyau affiche le message et arrête le processeur.
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-opt-level = "s"     # Optimise pour la taille : le noyau doit tenir en mémoire basse (voir ../boot.asm).
-debug = false
+# Les profils de compilation sont dans ../Cargo.toml : dans un espace de
+# travail, cargo ne lit que ceux de la racine.

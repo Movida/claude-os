@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "wasm"
+name = "bonjour"
 version = "0.1.0"

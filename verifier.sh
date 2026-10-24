@@ -21,6 +21,31 @@ for etape in [0-9][0-9]-*/; do
         echec=1
         continue
     fi
+    # Rien de cette machine dans le noyau : la même source donnerait sinon une
+    # autre image ailleurs. Les messages de panique gardent le chemin de chaque
+    # source : celui d'une crate de l'étape part de l'étape (« wasm/src/... »),
+    # celui de la bibliothèque standard de /rustc/<commit>/ (CARGO_NOYAU, dans le
+    # Makefile). Un chemin absolu qui mène à un fichier d'ici est donc de trop :
+    # une crate prise hors du dossier de l'étape, ou le composant rust-src.
+    # La question se pose à la machine, pas à la forme du chemin : le noyau met
+    # ses textes bout à bout, sans rien entre eux, et « /task/ » suivi de
+    # « noyau/src/... » a l'air d'un chemin absolu. Écarté : chercher le chemin
+    # de ce dépôt ; une crate prise hors de lui, ou un dépôt atteint par un lien
+    # symbolique, passerait. L'ordre des fonctions en dépend aussi, sans laisser
+    # de trace lisible : construire dans deux dossiers le montre.
+    if [ -f "$etape/Cargo.toml" ]; then
+        sources=$(cat "$etape"/*noyau.bin | LC_ALL=C sed 's/\.rs/&\n/g' | LC_ALL=C tr '\000-\037' '\n' | LC_ALL=C grep -a '/.*\.rs$' | sort -u)
+        ailleurs=$(printf '%s\n' "$sources" | while IFS= read -r source; do
+            while [ "$source" != "${source#*/}" ]; do
+                source=${source#*/}
+                [ ! -f "/$source" ] || { echo "/$source"; break; }
+            done
+        done | sort -u)
+        if [ -z "$sources" ] || [ -n "$ailleurs" ]; then
+            echo "ECHEC  $etape : des sources de cette machine dans le noyau : ${ailleurs:-aucune trouvee, pas meme les siennes}"
+            echec=1
+        fi
+    fi
     rm -f "$etape/serial.log"
     timeout 2 qemu-system-x86_64 -drive format=raw,file="$etape/boot.bin" \
         -display none -no-reboot -serial file:"$etape/serial.log" 2>/dev/null
