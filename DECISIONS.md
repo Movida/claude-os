@@ -8,3 +8,7 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Le but : le vrai Claude Code, par une couche de compatibilité Linux ; écarté : un agent maison, que l'abonnement de David n'autorise pas (décidé par David)
 - Les lignes attendues d'un démarrage, entières et dans l'ordre ; écarté : chercher chacune n'importe où dans le journal
 - Le démarrage par le BIOS (legacy), 512 octets en assembleur ; un chargeur UEFI plus tard
+
+## Étape 02a ([le récit](historique/02.md))
+
+- La GDT en modèle plat, comme Linux ; la protection de la mémoire viendra de la pagination
