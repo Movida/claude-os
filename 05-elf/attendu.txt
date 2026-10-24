@@ -14,6 +14,7 @@
 [noyau] Pagination W^X en place : noyau en … pages de … Kio, … Mio en projection directe.
 [noyau] Cadres alloues : … … … ; … rendu puis redonne : ok.
 [noyau] Protections contre les programmes : SMEP non (absent du processeur), SMAP non (absent du processeur), UMIP non (absent du processeur).
+[noyau] SSE pour les programmes : FXSR, sans XSAVE (pas d'AVX).
 [noyau] Allocateur buddy : … pages libres (… Mio), blocs de … Kio a … Mio ; etat des pages : … Kio.
 [noyau] Pages allouees : … (… Kio), … (… Kio), … (… Kio) ; rendues et recollees : ok.
 [noyau] Tas : Vec de 1000 carres (somme 332833500), Box, String, 1 Mio d'un bloc (1048576 octets a 1) : ok.
@@ -36,3 +37,5 @@
 [linux] argc = 1, argv[0] = pile
 [linux] Pile alignee sur 16, AT_PAGESZ = 4096, AT_ENTRY = _start : ok.
 [noyau] pile : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] SSE2 : racine de 2 x 1000000 = 1414213, (1,2,3,4) + (10,20,30,40) = (11,22,33,44) : ok.
+[noyau] sse : termine, code de sortie 0 ; memoire rendue : ok.
