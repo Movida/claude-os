@@ -13,7 +13,10 @@
 # avec printf), pour maîtriser chaque champ. Ici : la date et les numéros
 # d'utilisateur sont nuls, et les inodes numérotés dans l'ordre. L'archive
 # ne dépend donc que du contenu des fichiers : deux constructions donnent
-# les mêmes octets, sur la VM de David comme dans la CI.
+# les mêmes octets, sur la VM de David comme dans la CI. Et ce contenu ne
+# dépend pas de la machine non plus : les programmes en C et en assembleur
+# viennent de la chaîne figée (../outils/chaine-c.sh), ceux en WebAssembly
+# de la version de Rust de leur rust-toolchain.toml.
 set -eu
 
 sortie=${1:?usage : archive.sh SORTIE FICHIER...}

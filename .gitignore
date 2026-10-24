@@ -15,6 +15,9 @@ target/
 04-wasm/suite/
 05-elf/suite/
 
+# Programmes Linux de test, construits par make (étape 5)
+05-elf/linux/construits/
+
 # L'atelier : le conteneur, Remote Control et le skill fin-d-etape, un dépôt à
 # part (privé) cloné dans ce dossier. `git clean` ne touche pas à un dépôt
 # imbriqué, sauf avec -f deux fois.

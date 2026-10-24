@@ -22,5 +22,27 @@ jobs:
       # version de Rust figée dans rust-toolchain.toml, avec la cible du noyau.
       - name: Installer Rust
         run: cd 03-noyau-rust/noyau && rustup toolchain install
+      # La chaîne C des programmes (24 paquets d'Ubuntu, 50 Mo), gardée d'un
+      # envoi à l'autre, en trois temps (restore, le téléchargement, save) :
+      # actions/cache seul ne garde rien d'une action rouge, et un test qui
+      # échoue ferait tout retélécharger à l'envoi suivant. chaine-c.sh revérifie
+      # chaque fichier à chaque construction : un cache abîmé arrête tout.
+      - uses: actions/cache/restore@v6
+        id: chaine
+        with:
+          path: ~/.cache/claude-os/chaine-c-*
+          key: chaine-c-${{ hashFiles('outils/chaine-c-*.sha256') }}
+      - name: Telecharger la chaine C
+        if: steps.chaine.outputs.cache-hit != 'true'
+        run: |
+          for liste in outils/chaine-c-*.sha256; do
+            nom=${liste#outils/chaine-c-}
+            sh outils/chaine-c.sh "${nom%.sha256}"
+          done
+      - uses: actions/cache/save@v6
+        if: steps.chaine.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/claude-os/chaine-c-*
+          key: chaine-c-${{ hashFiles('outils/chaine-c-*.sha256') }}
       - name: Tester chaque etape
         run: ./verifier.sh

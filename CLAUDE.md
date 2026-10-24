@@ -32,6 +32,10 @@ Le dépôt (github.com/Movida/claude-os) doit se lire étape par étape.
 - Étape vérifiée dans QEMU : tag `etape-NN` (à pousser depuis la VM de David, le proxy de la session cloud refuse les tags).
 - On ne réécrit l'historique que tant que personne d'autre ne l'a récupéré ; ensuite, uniquement de nouveaux commits.
 
+## À ne jamais oublier
+
+- Rien de la machine n'entre dans l'image : ni outil (`outils/chaine-c.sh`), ni chemin.
+
 ## Tester sans écran
 
 Tout ce que l'OS affiche part aussi sur le port série COM1 (port 0x3F8). Pour vérifier une étape :

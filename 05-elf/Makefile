@@ -15,7 +15,9 @@
 #                  de sa pile doit le dire (page de garde, double faute) ;
 #                  un noyau gonflé au-delà de 1 Mio doit être lu en entier
 #   make tests-hote -> les tests sur la machine hôte : ceux de la
-#                  bibliothèque des formats (formats/ : archive cpio) ; puis
+#                  bibliothèque des formats (formats/ : archive cpio,
+#                  exécutables ELF, essayés aussi sur de vrais programmes
+#                  Linux, dont un gcc -static) ; puis
 #                  pour l'interpréteur WebAssembly, télécharge et
 #                  convertit la suite de tests officielle si besoin, puis la
 #                  rejoue contre la bibliothèque (tableau par fichier) ;
@@ -36,6 +38,18 @@ MON  = /tmp/qemu-mon-os.sock
 # disque, et le noyau change d'une machine à l'autre. L'option s'ajoute à
 # celles de noyau/.cargo/config.toml ; la variable RUSTFLAGS les remplacerait.
 CARGO_NOYAU = cargo --config "target.x86_64-unknown-none.rustflags=['--remap-path-prefix=$$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$$(rustc -vV | sed -n 's/^commit-hash: //p')']"
+# La chaîne C de l'étape : gcc, les binutils, nasm et la glibc, à des versions
+# figées, que ../outils/chaine-c.sh installe dans le cache (il dit pourquoi).
+# Appelés par leur chemin complet, et pas par le PATH : une chaîne absente
+# laisserait sinon revenir ceux de la machine sans un mot, et l'image dépendrait
+# de l'Ubuntu du jour.
+CHAINE_C = 20261024
+CHAINE   = $(HOME)/.cache/claude-os/chaine-c-$(CHAINE_C)
+CC       = $(CHAINE)/bin/gcc
+LD       = $(CHAINE)/bin/ld
+NASM     = $(CHAINE)/bin/nasm
+OBJCOPY  = $(CHAINE)/bin/objcopy
+NM       = $(CHAINE)/bin/nm
 NOYAU_ELF = target/x86_64-unknown-none/noyau/noyau
 # Le programme WebAssembly de l'archive (bonjour/, compilé par rustc pour
 # la cible wasm32-unknown-unknown).
@@ -55,13 +69,13 @@ BONJOUR = bonjour/target/wasm32-unknown-unknown/release/bonjour.wasm
 #     symbole renommé, un noyau dépouillé), on s'arrête : bash calculerait
 #     sans broncher 0x - 0xffffffff80100000, près de 2 Gio.
 define image
-	objcopy -O binary $(1) $(3)-noyau.bin
+	$(OBJCOPY) -O binary $(1) $(3)-noyau.bin
 	truncate -s %512 $(3)-noyau.bin
 	cp $(2) $(3)-archive.bin
 	truncate -s %512 $(3)-archive.bin
-	fin=$$(nm -P $(1) | awk '$$1 == "__bss_fin" { print $$3 }'); \
+	fin=$$($(NM) -P $(1) | awk '$$1 == "__bss_fin" { print $$3 }'); \
 	test -n "$$fin" || { echo "__bss_fin introuvable dans $(1)"; exit 1; }; \
-	nasm -f bin \
+	$(NASM) -f bin \
 	  -D NOYAU_SECTEURS=$$(( $$(stat -c %s $(3)-noyau.bin) / 512 )) \
 	  -D NOYAU_MEMOIRE=$$(( 0x$$fin - 0xffffffff80100000 )) \
 	  -D ARCHIVE_OCTETS=$$(stat -c %s $(2)) \
@@ -74,11 +88,68 @@ boot.bin: programmes.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau
 	$(call image,$(NOYAU_ELF),programmes.cpio,boot)
 
+# Les programmes Linux de test (linux/), construits dans linux/construits/.
+# Ils tournent aussi tels quels sous Linux, sur la machine hôte.
+#   - bonjour-asm : nasm puis ld, sans bibliothèque C ;
+#   - bonjour-c : gcc -static, avec la glibc de la chaîne C (libc.a, du
+#     paquet libc6-dev). -O2 et les avertissements, comme un programme
+#     ordinaire.
+# Pour les tests du lecteur ELF sur l'hôte, une variante qu'il doit
+# accepter, bonjour-c-deux-segments (gcc -static -z noseparate-code : code
+# et données dans deux segments seulement, la disposition d'avant binutils
+# 2.31), et des variantes qu'il doit refuser : bonjour-c-pie
+# (gcc -static-pie, un ET_DYN),
+# bonjour-c-dynamique (gcc sans option : ET_DYN, ld-linux et la glibc
+# partagée), bonjour-asm-wx (ld -N, un segment W+X).
+LINUX = linux/construits
+CFLAGS_LINUX = -O2 -Wall -Wextra -Werror
+
+# Le témoin de la chaîne C : son empreinte. chaine-c.sh, lancé à chaque
+# construction (FORCE), installe la chaîne si elle manque et vérifie ses
+# fichiers ; le témoin n'est réécrit que si l'empreinte change. Chaque programme
+# compilé en dépend : une autre chaîne les refait tous. Et les archives
+# l'attendent (« | » : sans être refaites pour lui) : le chargeur, qui
+# s'assemble après elles, a besoin de nasm.
+$(LINUX)/.chaine: FORCE
+	@mkdir -p $(LINUX)
+	@empreinte=$$(sh ../outils/chaine-c.sh $(CHAINE_C)) || exit 1; \
+	test "$$(cat $@ 2>/dev/null)" = "$$empreinte" || echo "$$empreinte" > $@
+
+programmes.cpio: | $(LINUX)/.chaine
+
+$(LINUX)/bonjour-asm.o: linux/bonjour.asm $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(NASM) -f elf64 $< -o $@
+
+$(LINUX)/bonjour-asm: $(LINUX)/bonjour-asm.o
+	$(LD) -o $@ $<
+
+$(LINUX)/bonjour-asm-wx: $(LINUX)/bonjour-asm.o
+	$(LD) -N -o $@ $< 2>/dev/null
+
+$(LINUX)/bonjour-c: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/bonjour-c-deux-segments: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static -Wl,-z,noseparate-code $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/bonjour-c-pie: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static-pie $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/bonjour-c-dynamique: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) $(CFLAGS_LINUX) $< -o $@
+
+PROGRAMMES_HOTE = $(addprefix $(LINUX)/,bonjour-asm bonjour-asm.o bonjour-asm-wx bonjour-c bonjour-c-deux-segments bonjour-c-pie bonjour-c-dynamique)
+
 # L'archive de programmes, que le noyau exécute dans l'ordre (voir
 # archive.sh).
-programmes.cpio: archive.sh FORCE
+programmes.cpio: archive.sh $(LINUX)/bonjour-asm FORCE
 	cd bonjour && cargo build --release
-	sh archive.sh $@ $(BONJOUR)
+	sh archive.sh $@ $(BONJOUR) $(LINUX)/bonjour-asm
 
 FORCE:
 
@@ -145,7 +216,7 @@ SHELL = /bin/bash
 # sources, servirait sinon telle quelle à la construction suivante.
 .DELETE_ON_ERROR:
 
-tests-hote: $(SUITE)/.convertie
+tests-hote: $(SUITE)/.convertie $(PROGRAMMES_HOTE)
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd wasm && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -195,6 +266,7 @@ test-%.bin: programmes.cpio FORCE
 
 clean:
 	rm -f boot*.bin test-*.bin programmes.cpio serial.log qemu.log ecran.png test-*.log
+	rm -rf $(LINUX)
 	rm -rf $(SUITE)
 	cd noyau && cargo clean
 	cd bonjour && cargo clean
