@@ -4,7 +4,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
 
 ## Les étapes
 
-1. Secteur de démarrage 16 bits, démarrage BIOS legacy (fait)
+1. Secteur de démarrage 16 bits, démarrage BIOS legacy (fait) → [le récit](historique/01.md), [`01-boot/`](01-boot/LISEZMOI.md)
 2. Passage en mode protégé 32 bits, puis en mode long 64 bits
 3. Mémoire, interruptions, clavier
 4. Chargement d'un exécutable ELF statique et premiers appels système Linux (`write`, `exit`)
