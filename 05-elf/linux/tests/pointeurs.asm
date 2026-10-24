@@ -6,7 +6,11 @@
 ;     le troisième sont refusés par les bornes ; les deux autres font une
 ;     faute de page pendant la copie, que le noyau rattrape (table
 ;     d'exceptions) ;
-;   - un appel inconnu (numéro 9999) : -ENOSYS (-38).
+;   - un appel inconnu (numéro 9999) : -ENOSYS (-38) ;
+;   - des `int` dont la moitié haute du registre n'est pas nulle : elle ne
+;     compte pas (l'ABI n'en dit rien, et un compilateur peut y laisser ce
+;     qu'il veut). prlimit64 répond, et writev de 2^32 morceaux n'en a aucun
+;     (sans message : le noyau dirait ECHEC).
 %include "commun.inc"
 
 ; ESSAYER numéro, adresse, longueur, attendu, message : l'appel système
@@ -39,6 +43,21 @@ _start:
     sub rbx, 8
     ESSAYER SYS_WRITE, rbx, 16, -14, a_cheval
     ESSAYER 9999, 0, 0, -38, inconnu
+    mov eax, 302                ; prlimit64(0, RLIMIT_NOFILE, NULL, NULL)
+    mov rdi, 1 << 32
+    mov rsi, 7 | 1 << 32
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    test rax, rax
+    jnz echec
+    mov eax, 20                 ; writev(1, NULL, 2^32)
+    mov edi, 1
+    xor esi, esi
+    mov rdx, 1 << 32
+    syscall
+    test rax, rax
+    jnz echec
     SORTIR 0
 echec:
     ECRIRE rate
