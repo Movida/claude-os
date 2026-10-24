@@ -1,0 +1,5 @@
+# Dans l'ordre : chaque ligne est une ligne entière du journal, après la
+# précédente ; « … » : ce qui change d'un démarrage à l'autre ; « ~ » : une
+# ligne qui peut venir n'importe où (verifier-ordre.awk, à la racine).
+[16 bits] Mode reel, A… en cours d'activation...
+[32 bits] Mode protege actif ! Plus de BIOS : ecriture directe en ….
