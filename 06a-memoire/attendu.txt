@@ -16,6 +16,7 @@
 [noyau] Protections contre les programmes : SMEP non (absent du processeur), SMAP non (absent du processeur), UMIP non (absent du processeur).
 [noyau] SSE pour les programmes : FXSR, sans XSAVE (pas d'AVX).
 [noyau] Allocateur buddy : … pages libres (… Mio), blocs de … Kio a … Mio ; etat des pages : … Kio.
+[noyau] Memoire des programmes : surengagement (OVERCOMMIT_GUESS), reserve du noyau de … Kio.
 [noyau] Pages allouees : … (… Kio), … (… Kio), … (… Kio) ; rendues et recollees : ok.
 [noyau] Tas : Vec de 1000 carres (somme 332833500), Box, String, 1 Mio d'un bloc (1048576 octets a 1) : ok.
 [noyau] Espace d'un programme : page 0x400000 ecrite par son adresse (copie protegee), relue par le cadre … ; memoire rendue : ok.
