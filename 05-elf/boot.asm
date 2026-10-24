@@ -1126,8 +1126,8 @@ gdt_code64:
     db 0x00
 
 ; Le segment de données 0x10 sert aussi en 64 bits : seul y compte le bit P.
-; Pas encore de segments utilisateur (DPL=3) ni de TSS : ils arriveront avec
-; les processus.
+; Ni segments utilisateur (DPL=3) ni TSS : la GDT du chargeur n'en aura
+; jamais ; ceux des programmes sont dans la GDT du noyau (noyau/src/gdt.rs).
 
 gdt_end:
 

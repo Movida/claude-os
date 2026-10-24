@@ -6,7 +6,7 @@
 [64 bits] Mode long actif ! Le processeur execute du code … bits.
 [noyau] Bonjour depuis le noyau Rust !
 [noyau] Mode long 64 bits, noyau a 0xffffffff80100000 (charge a 0x100000).
-[noyau] GDT, TSS et IDT du noyau en place.
+[noyau] GDT, TSS et IDT du noyau en place ; syscall pret.
 [noyau] Exception 3 (point d'arret (int3)) a RIP=…, on continue.
 [noyau] Retour apres int3 : les exceptions sont gerees.
 [noyau] Carte de la memoire (E820), … zones :
@@ -30,4 +30,5 @@
 [noyau] bonjour-asm : programme Linux (ELF), … octets, point d'entree …, segments :
         0x00401000-0x00401024 r-x (36 octets du fichier)
         en-tetes de programme a 0x400040 (3 de 56 octets), tas a partir de 0x403000, code en place : ok.
-[noyau] bonjour-asm : charge puis decharge (pas encore d'anneau 3) ; memoire rendue : ok.
+[linux] Bonjour depuis l'anneau 3
+[noyau] bonjour-asm : termine, code de sortie 42 ; memoire rendue : ok.
