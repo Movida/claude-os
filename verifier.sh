@@ -1,0 +1,26 @@
+#!/bin/sh
+# Démarre chaque étape dans QEMU sans écran et compare serial.log avec
+# attendu.txt : ses lignes, entières et dans l'ordre (verifier-ordre.awk).
+# Code de sortie non nul si une étape ne produit pas ce qu'on attend, ou si
+# son journal dit ECHEC ou PANIQUE.
+echec=0
+for etape in [0-9][0-9]-*/; do
+    etape=${etape%/}
+    [ -f "$etape/attendu.txt" ] || continue
+    nasm -f bin "$etape/boot.asm" -o "$etape/boot.bin" || { echec=1; continue; }
+    rm -f "$etape/serial.log"
+    timeout 2 qemu-system-x86_64 -drive format=raw,file="$etape/boot.bin" \
+        -display none -no-reboot -serial file:"$etape/serial.log" 2>/dev/null
+    # Chaque ligne attendue après la précédente, dans l'ordre du journal
+    # (verifier-ordre.awk : le format d'attendu.txt, les lignes qui peuvent
+    # venir n'importe où, les parties qui changent d'un démarrage à l'autre).
+    LC_ALL=C awk -v etape="$etape" -f verifier-ordre.awk "$etape/serial.log" "$etape/attendu.txt" || echec=1
+    # Et aucun échec : ce que l'OS vérifie lui-même au démarrage, il le dit
+    # « ECHEC » quand cela rate, et « PANIQUE » quand il s'arrête. Une ligne
+    # attendue trouvée ne prouve pas qu'aucune autre vérification n'a raté.
+    if grep -nE 'ECHEC|PANIQUE' "$etape/serial.log"; then
+        echo "ECHEC  $etape : un ECHEC ou une PANIQUE dans le journal du demarrage"
+        echec=1
+    fi
+done
+exit $echec

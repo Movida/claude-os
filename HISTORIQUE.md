@@ -15,6 +15,7 @@ Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents san
 ## Les décisions
 
 - [Le début](historique/debut.md) : d'où vient le projet, la façon de travailler.
+- [Tous les choix de conception](DECISIONS.md), étape par étape, une ligne chacun.
 
 ## Questions ouvertes
 
