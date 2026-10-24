@@ -44,9 +44,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 2 (`HISTORIQUE.md`). La suite :
+Fait : 1 à 3 (`HISTORIQUE.md`). La suite :
 
-- 3. Mémoire, interruptions, clavier
 - 4. Interpréteur WebAssembly dans le noyau (d'abord une bibliothèque testée sur l'hôte avec la suite de tests officielle de Wasm), puis WASI minimal (`fd_write`, `proc_exit`)
 - 5. Chargeur ELF et premiers appels système Linux (`write`, `exit`)
 - 6. Processus, système de fichiers, réseau (virtio), TLS… jusqu'à Claude Code

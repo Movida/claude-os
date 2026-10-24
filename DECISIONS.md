@@ -18,3 +18,13 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Le chargeur en deux étages, le second lu en LBA par le BIOS
 - La place d'un BPB naît avec le chargeur en deux étages ; écarté : dès 01, elle disparaîtrait en 02a, qui n'a que 19 octets de libres
 - Les tables du démarrage : le premier Gio à l'identique, en pages de 2 Mio
+
+## Étape 03 ([le récit](historique/03.md))
+
+- L'architecture hybride : WebAssembly, format natif des programmes ; une couche Linux minimale pour le seul binaire claude ; écarté : son JavaScript sur un moteur compilé en Wasm (décidé par David)
+- Le noyau en Rust, plutôt qu'en C ; aucune crate qui fait le travail à notre place (décidé par David)
+- Notre propre chargeur lance le noyau ; écarté : une crate de démarrage
+- Une pile de secours (IST) pour la double faute
+- Un verrou court coupe les interruptions pendant qu'on le tient (le spin_lock_irqsave de Linux)
+- L'horloge : le PIT à 1000 Hz, le PIC remappé sur les vecteurs 32 à 47
+- Les cadres physiques : une carte de bits, en attendant le buddy
