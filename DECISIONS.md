@@ -46,3 +46,16 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Le tas du noyau : des classes de taille, comme SLUB, en plus simple (une seule liste, un seul verrou)
 - WASI minimal pour le premier programme : fd_write et proc_exit
 - Un espace de travail cargo par étape : le noyau ne dépend pas du dossier où il est construit ; écarté : --remap-path-prefix seul
+
+## Étape 05 ([le récit](historique/05.md))
+
+- Une chaîne C figée pour l'image (gcc, les binutils, nasm, la glibc) : des paquets d'Ubuntu, vérifiés par leur empreinte et extraits sans root ; écartés : les outils de la machine, une image Docker, Nix
+- Trois sources pour ces paquets, jugées par la même empreinte ; écartés : une seule source, les paquets dans le dépôt
+- Le noyau lu par morceaux et posé au-dessus de 1 Mio en mode irréel ; écartés : int 0x15 ah=0x87, un aller-retour en mode protégé par morceau
+- Les programmes dans une archive cpio, comme l'initramfs de Linux, faite par notre script, sans date ni numéro d'utilisateur
+- Un espace d'adressage par programme, le noyau visible dans tous ; toute allocation faite pour un programme peut échouer
+- Le chargeur ELF : tout vérifier avant de s'en servir, dans une bibliothèque testée sur l'hôte
+- L'entrée dans le noyau par syscall ; écartés : int 0x80 et sysenter ; le retour par sysretq, ou iretq quand il n'est pas sûr
+- Un programme fautif est arrêté avec le signal que lui enverrait Linux, et le noyau continue
+- La mémoire d'un programme ne se touche que par deux fonctions de copie, avec une table d'exceptions ; SMEP, SMAP et UMIP
+- SSE pour les programmes, sans XSAVE ni AVX : on ne promet que ce qu'on sait sauver

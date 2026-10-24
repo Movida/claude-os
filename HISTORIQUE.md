@@ -8,7 +8,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
 2. Passage en mode protégé 32 bits, puis en mode long 64 bits (fait) → [le récit](historique/02.md), [`02-mode-protege/`](02-mode-protege/LISEZMOI.md), [`02-mode-long/`](02-mode-long/LISEZMOI.md)
 3. Noyau Rust : interruptions, horloge, clavier, mémoire physique (fait) → [le récit](historique/03.md), [`03-noyau-rust/`](03-noyau-rust/LISEZMOI.md)
 4. Interpréteur WebAssembly dans le noyau (d'abord une bibliothèque testée sur l'hôte avec la suite de tests officielle de Wasm), puis WASI minimal (`fd_write`, `proc_exit`) (fait) → [le récit](historique/04.md), [`04-wasm/`](04-wasm/LISEZMOI.md)
-5. Chargeur ELF et premiers appels système Linux (`write`, `exit`) → [le plan](plans/05-elf/)
+5. Chargeur ELF et premiers appels système Linux : un programme C compilé par `gcc -static` tourne dans l'anneau 3 (fait) → [le récit](historique/05.md), [`05-elf/`](05-elf/LISEZMOI.md), [le plan](plans/05-elf/)
 6. Processus, système de fichiers, réseau (virtio), TLS… jusqu'à Claude Code
 
 Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents sans mode Legacy/CSM.
@@ -29,4 +29,4 @@ Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents san
 
 ## Prochaine étape
 
-Étape 5 : un chargeur ELF et les premiers appels système Linux (`write`, `exit`), pour faire tourner un programme Linux statique, compilé normalement, à côté des programmes WebAssembly. Il y faudra le mode utilisateur (anneau 3), l'instruction `syscall`, et un espace d'adressage par programme, dans la moitié basse que le noyau a laissée libre.
+Étape 6 : vers Claude Code. Le plan de l'étape 5 en a reporté la liste : ET_DYN, ld-linux et la glibc partagée (`claude` est dynamique) ; mmap et la pagination à la demande ; l'ordonnanceur, les fils d'exécution, la sauvegarde XSAVE à chaque bascule ; un vrai tty ; un vrai générateur aléatoire ; un système de fichiers en mémoire rempli depuis l'archive, et /proc/self/exe ; KPTI, PCID, pages globales ; ASLR ; vDSO. Puis le réseau (virtio) et TLS.

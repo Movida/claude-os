@@ -49,9 +49,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 4 (`HISTORIQUE.md`). La suite :
+Fait : 1 à 5 (`HISTORIQUE.md`). La suite :
 
-- 5. Chargeur ELF et premiers appels système Linux (`write`, `exit`)
 - 6. Processus, système de fichiers, réseau (virtio), TLS… jusqu'à Claude Code
 
 Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents sans mode Legacy/CSM.
