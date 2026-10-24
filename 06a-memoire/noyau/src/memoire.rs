@@ -286,17 +286,47 @@ impl Memoire {
     /// Donne les droits `droits` à [debut, fin[ (alignés, non vide) :
     /// mprotect. Zone par zone depuis `debut`, comme Linux
     /// (`do_mprotect_pkey`) : au premier trou, NonProjetee (ENOMEM), et les
-    /// zones d'avant gardent leurs nouveaux droits.
+    /// zones d'avant gardent leurs nouveaux droits ; de même pour une zone
+    /// privée qui devient inscriptible, sans MAP_NORESERVE, jamais promise,
+    /// et dont la partie changée ne peut pas l'être comme par mmap
+    /// (PlusDeMemoire : plus grande à elle seule que toute la mémoire). Une
+    /// zone promise le reste (VM_ACCOUNT, `mprotect_fixup`) : elle n'est plus
+    /// recomptée.
     pub fn proteger(&mut self, debut: u64, fin: u64, droits: Droits) -> Result<(), Erreur> {
         let mut ici = debut;
         while ici < fin {
             let z = *self.zones.trouver(ici).ok_or(Erreur::NonProjetee)?;
             let bout = z.fin.min(fin);
-            self.zones.changer(ici, bout, |z| z.droits = droits)?;
+            // À promettre : rendue inscriptible, jamais promise, sans
+            // MAP_NORESERVE ; la partie changée seulement (`nrpages`). Une
+            // zone promise le reste, même jamais écrite. Linux retire
+            // VM_ACCOUNT à une zone anonyme sans `anon_vma` (jamais écrite)
+            // qui perd l'écriture, et la recompte ensuite : un écart voulu,
+            // nos zones ne gardent pas la trace d'une première écriture (la
+            // faute tient la carte en lecture), et ce recompte ne refuse
+            // qu'une zone plus grande que toute la mémoire.
+            let a_promettre = droits.ecriture && !z.droits.ecriture && !z.drapeaux.promise && !z.drapeaux.sans_reserve;
+            if a_promettre && !engagement_possible(bout - ici) {
+                return Err(Erreur::PlusDeMemoire);
+            }
+            self.zones.changer(ici, bout, |z| {
+                z.droits = droits;
+                z.drapeaux.promise |= a_promettre;
+            })?;
             self.espace.proteger_plage(ici, bout, droits);
             ici = bout;
         }
         Ok(())
+    }
+
+    /// Retire les pages de [debut, fin[ sans toucher aux zones
+    /// (MADV_DONTNEED) : elles se reliront à zéro. Les tables restent, la
+    /// zone aussi. Sans effet sur les segments du programme (voir madvise,
+    /// dans linux.rs).
+    pub fn oublier(&mut self, debut: u64, fin: u64) {
+        for z in self.zones.morceaux(debut, fin).filter(|z| z.nature != Nature::Programme) {
+            self.espace.retirer_plage(z.debut, z.fin, false);
+        }
     }
 
     /// La zone qui contient `adresse`, pour un message.
