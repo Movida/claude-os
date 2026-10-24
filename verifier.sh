@@ -1,7 +1,9 @@
 #!/bin/sh
 # Construit chaque étape avec son Makefile, la démarre dans QEMU sans écran
 # et compare serial.log avec attendu.txt : ses lignes, entières et dans
-# l'ordre (verifier-ordre.awk).
+# l'ordre (verifier-ordre.awk). Une étape peut aussi avoir des tests qui
+# tournent sur la machine hôte (la bibliothèque WebAssembly de l'étape 4) :
+# la cible `tests-hote` de son Makefile, qu'on lance aussi.
 # Code de sortie non nul si une étape ne produit pas ce qu'on attend, ou si
 # son journal dit ECHEC ou PANIQUE.
 echec=0
@@ -28,6 +30,17 @@ for etape in [0-9][0-9]-*/; do
     # attendue trouvée ne prouve pas qu'aucune autre vérification n'a raté.
     if grep -nE 'ECHEC|PANIQUE' "$etape/serial.log"; then
         echo "ECHEC  $etape : un ECHEC ou une PANIQUE dans le journal du demarrage"
+        echec=1
+    fi
+done
+for etape in [0-9][0-9]-*/; do
+    etape=${etape%/}
+    grep -q '^tests-hote:' "$etape/Makefile" 2>/dev/null || continue
+    if sortie=$(make -C "$etape" tests-hote 2>&1); then
+        echo "OK     $etape : make tests-hote"
+    else
+        echo "$sortie"
+        echo "ECHEC  $etape : make tests-hote"
         echec=1
     fi
 done
