@@ -37,9 +37,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 (`HISTORIQUE.md`). La suite :
+Fait : 1 à 2 (`HISTORIQUE.md`). La suite :
 
-- 2. Passage en mode protégé 32 bits, puis en mode long 64 bits
 - 3. Mémoire, interruptions, clavier
 - 4. Chargement d'un exécutable ELF statique et premiers appels système Linux (`write`, `exit`)
 - 5. Processus, système de fichiers, réseau (virtio), TLS… jusqu'à Claude Code

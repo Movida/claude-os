@@ -5,7 +5,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
 ## Les étapes
 
 1. Secteur de démarrage 16 bits, démarrage BIOS legacy (fait) → [le récit](historique/01.md), [`01-boot/`](01-boot/LISEZMOI.md)
-2. Passage en mode protégé 32 bits, puis en mode long 64 bits → [le récit](historique/02.md), [`02-mode-protege/`](02-mode-protege/LISEZMOI.md)
+2. Passage en mode protégé 32 bits, puis en mode long 64 bits (fait) → [le récit](historique/02.md), [`02-mode-protege/`](02-mode-protege/LISEZMOI.md), [`02-mode-long/`](02-mode-long/LISEZMOI.md)
 3. Mémoire, interruptions, clavier
 4. Chargement d'un exécutable ELF statique et premiers appels système Linux (`write`, `exit`)
 5. Processus, système de fichiers, réseau (virtio), TLS… jusqu'à Claude Code
@@ -19,10 +19,9 @@ Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents san
 
 ## Questions ouvertes
 
-- Le langage du noyau (C recommandé ; Rust ou Zig possibles), à trancher avant de charger un vrai noyau après le passage en 32 bits.
+- Le langage du noyau (C recommandé ; Rust ou Zig possibles), à trancher maintenant : la suite du travail se fera dans un vrai noyau chargé par notre chargeur.
 - La place de WebAssembly dans l'architecture.
-- Mettre le projet dans un dépôt GitHub (proposé, sans réponse pour l'instant).
 
 ## Prochaine étape
 
-Passer du mode réel 16 bits au **mode protégé 32 bits** (table GDT, bit PE du registre CR0, saut lointain), puis au **mode long 64 bits**, indispensable puisque Claude Code est un binaire x86_64.
+Étape 3 : mémoire, interruptions, clavier. Une table d'interruptions (IDT) pour attraper les exceptions du processeur au lieu de redémarrer, l'horloge, puis le clavier. C'est aussi le moment de charger un vrai noyau, écrit dans le langage retenu.

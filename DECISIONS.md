@@ -12,3 +12,9 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 ## Étape 02a ([le récit](historique/02.md))
 
 - La GDT en modèle plat, comme Linux ; la protection de la mémoire viendra de la pagination
+
+## Étape 02b ([le récit](historique/02.md))
+
+- Le chargeur en deux étages, le second lu en LBA par le BIOS
+- La place d'un BPB naît avec le chargeur en deux étages ; écarté : dès 01, elle disparaîtrait en 02a, qui n'a que 19 octets de libres
+- Les tables du démarrage : le premier Gio à l'identique, en pages de 2 Mio
