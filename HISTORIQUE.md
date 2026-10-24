@@ -15,13 +15,13 @@ Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents san
 
 ## Les décisions
 
-- [Le début](historique/debut.md) : d'où vient le projet, l'architecture hybride, la façon de travailler.
+- [Le début](historique/debut.md) : d'où vient le projet, l'architecture hybride, le choix de Rust, la façon de travailler.
 - [Tous les choix de conception](DECISIONS.md), étape par étape, une ligne chacun.
 
 ## Questions ouvertes
 
-- Le langage du noyau (C recommandé ; Rust ou Zig possibles), à trancher maintenant : la suite du travail se fera dans un vrai noyau chargé par notre chargeur.
+- Aucune pour l'instant.
 
 ## Prochaine étape
 
-Étape 3 : mémoire, interruptions, clavier. Une table d'interruptions (IDT) pour attraper les exceptions du processeur au lieu de redémarrer, l'horloge, puis le clavier. C'est aussi le moment de charger un vrai noyau, écrit dans le langage retenu.
+Étape 3 : mémoire, interruptions, clavier. Une table d'interruptions (IDT) pour attraper les exceptions du processeur au lieu de redémarrer, l'horloge, puis le clavier. C'est aussi le moment de charger un vrai noyau, écrit en Rust, depuis notre chargeur.
