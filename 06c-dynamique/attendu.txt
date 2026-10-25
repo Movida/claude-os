@@ -25,8 +25,8 @@
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [noyau] Archive de programmes : … octets a ….
-[noyau] Archive deballee : dossiers 9, fichiers 23, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 16 commandes.
+[noyau] Archive deballee : dossiers 11, fichiers 29, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 17 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -77,6 +77,9 @@
 [noyau] ld-linux-x86-64 : programme Linux (ELF ET_DYN), … octets, point d'entree …, segments :
 [linux] /bin/bonjour-c-dynamique : AT_BASE nul (sans interpreteur), AT_ENTRY = _start : ok.
 [noyau] ld-linux-x86-64 : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] dynamique : les cinq bibliotheques de claude chargees par ld-linux : ok
+[linux] dynamique : toutes les verifications : ok
+[noyau] dynamique : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] memoire : 8 Gio reserves (MAP_NORESERVE), trois pages ecrites loin l'une de l'autre, rendus : ok
 [linux] memoire : 64 Gio reserves puis rendus d'un seul munmap : ok
 [linux] memoire : toutes les verifications : ok
