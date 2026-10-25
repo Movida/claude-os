@@ -51,9 +51,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 6b (`HISTORIQUE.md`). La suite :
+Fait : 1 à 6c (`HISTORIQUE.md`). La suite :
 
-- 6c. Programmes dynamiques : ld-linux et la glibc partagée
 - 6d. `claude --version`
 - 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`)
 - 6f. Signaux, `epoll`, `eventfd`, tubes

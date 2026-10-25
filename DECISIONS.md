@@ -85,3 +85,9 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - O_TMPFILE : un inode sans entrée, qu'un seul lien peut nommer ; écartés : une entrée cachée, un fichier créé puis effacé
 - Un fichier projeté en privé : sa page même, en lecture seule, copiée à la première écriture ; écarté : la page de zéros pour un trou
 - Le chargeur ELF projette le fichier au lieu de le copier
+
+## Étape 06c ([le récit](historique/06c.md))
+
+- Le lanceur : le noyau lit /etc/demarrage, un sous-ensemble strict de sh ; écartées : une liste dans le noyau, une ligne de commande
+- Le noyau ne charge que le programme et ld-linux, qui fait le reste ; écarté : un éditeur de liens dans le noyau
+- La glibc de l'image est celle de la chaîne C, contre laquelle nos programmes sont liés ; écartées : celle de la machine, une glibc figée à part

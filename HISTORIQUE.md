@@ -12,7 +12,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
 6. Jusqu'à Claude Code, en treize sous-étapes (le découpage et le plan de chacune : `plans/06a-memoire/plan.md`) :
    - 6a. Mémoire virtuelle à la demande : zones, fautes de page servies, page de zéros, pile qui grandit, surengagement et OOM, mmap/munmap/mprotect/madvise anonymes (fait) → [le récit](historique/06a.md), [`06a-memoire/`](06a-memoire/LISEZMOI.md), [le plan](plans/06a-memoire/)
    - 6b. Système de fichiers en mémoire, descripteurs, cache des pages, mmap de fichiers (fait) → [le récit](historique/06b.md), [`06b-fichiers/`](06b-fichiers/LISEZMOI.md), [le plan](plans/06b-fichiers/)
-   - 6c. Programmes dynamiques : ld-linux et la glibc partagée → [le plan](plans/06c-dynamique/)
+   - 6c. Programmes dynamiques : ET_DYN, PT_INTERP, ld-linux et la glibc partagée, un lanceur (`/etc/demarrage`) (fait) → [le récit](historique/06c.md), [`06c-dynamique/`](06c-dynamique/LISEZMOI.md), [le plan](plans/06c-dynamique/)
    - 6d. `claude --version`
    - 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`)
    - 6f. Signaux, `epoll`, `eventfd`, tubes
@@ -42,4 +42,4 @@ Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents san
 
 ## Prochaine étape
 
-Sous-étape 6c : les programmes dynamiques. Le noyau charge l'interpréteur que demande un exécutable (PT_INTERP : ld-linux), qui projette lui-même la glibc partagée depuis le système de fichiers, avec mmap de fichiers et les appels qu'il lui faut. Son plan sera écrit et relu au début de son fil, avec ce que 6b a appris.
+Sous-étape 6d : `claude --version`. Le binaire (jamais dans le dépôt, « All rights reserved ») dans l'archive, 291 Mo lus par le chargeur, `-cpu Nehalem`, `-m 2G` ; `/proc/self/maps`, `statm`, `cgroup`, `/sys/devices/system/cpu/online` ; `rt_sigaction`, `epoll`, `eventfd`, `uname`... ; RLIMIT_CPU infini par défaut, et le budget de temps par ligne de `/etc/demarrage`. **Il faudra l'accord écrit de David** pour qu'une session télécharge et exécute `claude`. Son plan sera écrit et relu au début de son fil, avec ce que 6c a appris.
