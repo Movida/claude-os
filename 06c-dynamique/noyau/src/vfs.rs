@@ -173,9 +173,6 @@ pub struct Bilan {
     pub liens_physiques: usize,
     /// Les entrées refusées (le noyau a dit pourquoi).
     pub refusees: usize,
-    /// Les programmes de /bin, dans l'ordre de l'archive : leur inode (tenu
-    /// une fois, à lâcher après usage) et leur chemin.
-    pub programmes: Vec<(Numero, Vec<u8>)>,
 }
 
 /// Une date de l'archive (en secondes).
@@ -379,13 +376,6 @@ fn deballer_entree(entree: &formats::cpio::Entree, chemin: &[u8], d: &mut Deball
         Ok(Fait::Cree(n))
     })?;
     let (Fait::Cree(n) | Fait::Garde(n) | Fait::Lie(n)) = fait;
-    // Un nom que l'archive répète : s'il désignait un programme, il sort de
-    // la liste, et sa référence est rendue (il y revient plus bas, à sa
-    // nouvelle place dans l'ordre de l'archive, s'il en est encore un).
-    if let Some(i) = bilan.programmes.iter().position(|(_, c)| c.as_slice() == chemin) {
-        let (ancien, _) = bilan.programmes.remove(i);
-        avec(|fs, cadres| fs.lacher(ancien, cadres));
-    }
     match genre {
         S_IFREG => {
             // Le contenu : un fichier gardé est réécrit, vidé d'abord
@@ -411,20 +401,7 @@ fn deballer_entree(entree: &formats::cpio::Entree, chemin: &[u8], d: &mut Deball
                 let morceau = &entree.contenu[ecrit..(ecrit + PAGE as usize).min(entree.contenu.len())];
                 ecrit += avec(|fs, cadres| fs.ecrire(n, ecrit as u64, morceau, maintenant, cadres))?;
             }
-            avec(|fs, _| proprietes(fs, n, entree, true, maintenant))?;
-            // Les programmes : les fichiers ordinaires de /bin, dans l'ordre
-            // de l'archive. La liste tient chaque inode (une poignée tient
-            // une référence, tmpfs.rs) dès qu'il y entre : sinon, un nom
-            // répété effacerait le fichier d'avant, qui disparaîtrait et
-            // laisserait son numéro au suivant (la liste désignerait alors
-            // un autre fichier).
-            if chemin.starts_with(b"/bin/") && !chemin[5..].contains(&b'/') {
-                let nom = copie(chemin)?;
-                bilan.programmes.try_reserve(1).map_err(|_| Erreur::ENOMEM)?;
-                avec(|fs, _| fs.prendre(n));
-                bilan.programmes.push((n, nom));
-            }
-            Ok(())
+            avec(|fs, _| proprietes(fs, n, entree, true, maintenant))
         }
         S_IFDIR => {
             let nom = copie(chemin)?;

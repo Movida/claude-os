@@ -9,7 +9,8 @@ edition = "2024"
 # L'interpréteur WebAssembly de l'étape 4, notre propre bibliothèque.
 wasm = { path = "../wasm" }
 # La lecture des formats : l'archive de programmes (cpio), les exécutables
-# ELF. Notre propre bibliothèque, sans unsafe, testée sur l'hôte.
+# ELF, les lignes de /etc/demarrage. Notre propre bibliothèque, sans
+# unsafe, testée sur l'hôte.
 formats = { path = "../formats" }
 # La carte des zones des programmes, notre propre bibliothèque, sans
 # unsafe, testée sur l'hôte.
