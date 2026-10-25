@@ -59,3 +59,14 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Un programme fautif est arrêté avec le signal que lui enverrait Linux, et le noyau continue
 - La mémoire d'un programme ne se touche que par deux fonctions de copie, avec une table d'exceptions ; SMEP, SMAP et UMIP
 - SSE pour les programmes, sans XSAVE ni AVX : on ne promet que ce qu'on sait sauver
+
+## Étape 06a ([le récit](historique/06a.md))
+
+- L'étape 6 en sous-étapes, chacune son dossier et son tag
+- La carte des zones d'un programme : un tableau trié ; écarté : un arbre (BTreeMap ne sait pas échouer)
+- Les tables de pages se parcourent par plages : le coût suit les pages projetées, pas la taille de la plage
+- La pagination à la demande, comme Linux : la faute donne la page, la page de zéros sert les lectures
+- La mémoire promise sans être comptée, une réserve pour le noyau et un tueur OOM, comme Linux ; écarté : un budget fixe par programme
+- Les tests sur l'hôte sous un Linux figé (6.18.33), dans une machine virtuelle sur le système de fichiers de l'hôte ; écartés : virtiofs, une image d'Ubuntu
+- La borne des adresses de mmap se vérifie en demandant la page ; écarté : lire le drapeau la57 du processeur
+- Les droits d'une zone : des booléens nommés ; écarté : les bits de vm_flags

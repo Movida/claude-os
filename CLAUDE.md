@@ -19,7 +19,7 @@ Où trouver le reste : `HISTORIQUE.md` (l'index : la feuille de route, les réci
 - Le code est commenté en français et explique le *pourquoi*, pas seulement le *quoi*.
 - Au plus bas niveau : aucune crate Rust qui fait le travail à notre place (pas de `bootloader`, `x86_64`, `pic8259`, `uart_16550`…). Le noyau n'utilise que `core` et `alloc` (les collections de Rust : `Vec`, `Box`, `String`…), avec notre propre allocateur ; tout accès au matériel passe par notre code, avec `unsafe` cantonné aux quelques fonctions qui touchent le matériel.
 - Les messages affichés par l'OS n'ont pas d'accents : la police du BIOS utilise la page de code 437, pas l'UTF-8.
-- Une étape = un dossier numéroté (`01-boot/`, `02-…/`), chacun avec son propre Makefile.
+- Une étape = un dossier numéroté (`01-boot/`, `02-…/`), chacun avec son propre Makefile. Une sous-étape porte sa lettre (`06a-memoire/`, `06b-…/`), avec son tag (`etape-06a`) et son propre fil de discussion.
 
 ## Historique git
 
@@ -35,6 +35,7 @@ Le dépôt (github.com/Movida/claude-os) doit se lire étape par étape.
 ## À ne jamais oublier
 
 - Rien de la machine n'entre dans l'image : ni outil (`outils/chaine-c.sh`), ni chemin.
+- Linux 6.18.33 est notre référence : ses sources se lisent dans cette version (`stable/linux.git`, `?h=v6.18.33`), pas v6.18 : la série stable change des comportements.
 
 ## Tester sans écran
 
@@ -49,8 +50,19 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 5 (`HISTORIQUE.md`). La suite :
+Fait : 1 à 6a (`HISTORIQUE.md`). La suite :
 
-- 6. Processus, système de fichiers, réseau (virtio), TLS… jusqu'à Claude Code
+- 6b. Système de fichiers en mémoire, descripteurs, cache des pages, mmap de fichiers
+- 6c. Programmes dynamiques : ld-linux et la glibc partagée
+- 6d. `claude --version`
+- 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`)
+- 6f. Signaux, `epoll`, `eventfd`, tubes
+- 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS
+- 6h. TCP, sockets, générateur aléatoire (ChaCha20)
+- 6i. `claude -p "bonjour"` : la première réponse de Claude
+- 6j. Le port série devient un vrai terminal (termios, `/dev/tty`)
+- 6k. `fork`, `execve`, un shell : l'outil Bash de Claude Code
+- 6l. virtio-blk et un système de fichiers persistant
+- 6m. Durcissement : KPTI, PCID, pages globales, ASLR, vDSO
 
 Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents sans mode Legacy/CSM.
