@@ -25,8 +25,8 @@
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [noyau] Archive de programmes : … octets a ….
-[noyau] Archive deballee : dossiers 11, fichiers 30, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 18 commandes.
+[noyau] Archive deballee : dossiers 11, fichiers 31, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 19 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -103,3 +103,5 @@
 [noyau] segments : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] signaux : toutes les verifications : ok
 [noyau] signaux : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] systeme : toutes les verifications : ok
+[noyau] systeme : termine, code de sortie 0 ; memoire rendue : ok.

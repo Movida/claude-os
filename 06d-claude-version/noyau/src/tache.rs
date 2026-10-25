@@ -254,10 +254,21 @@ pub fn arreter_plus_de_memoire() -> ! {
     )
 }
 
+/// Le nom du programme en cours (PR_GET_NAME).
+pub fn nom() -> NomCourt {
+    *NOM.verrouiller()
+}
+
+/// Change le nom du programme en cours (PR_SET_NAME) : celui des messages
+/// du noyau, comme le `comm` de Linux, que montre aussi son tueur OOM.
+pub fn renommer(nom: NomCourt) {
+    *NOM.verrouiller() = nom;
+}
+
 /// Un tic a été compté depuis la dernière vérification de RLIMIT_CPU.
 static TEMPS_A_VERIFIER: AtomicBool = AtomicBool::new(false);
-/// Le programme dort dans le noyau (`dormir_sans_fin`) : l'horloge ne lui
-/// compte plus de tics.
+/// Le programme dort dans le noyau (`dormir_jusqu_a`, `dormir_sans_fin`) :
+/// l'horloge ne lui compte plus de tics, ce temps-là n'est pas du calcul.
 static ENDORMI: AtomicBool = AtomicBool::new(false);
 
 /// Appelée à chaque tic d'horloge, interruptions coupées : le programme en
@@ -268,6 +279,26 @@ pub fn tic() {
         CALCUL.fetch_add(1, Ordering::Relaxed);
         TEMPS_A_VERIFIER.store(true, Ordering::Relaxed);
     }
+}
+
+/// Le programme en cours dort, dans un appel système, jusqu'à ce que
+/// `fini` le dise (vérifié à chaque interruption) : `sti ; hlt` entre deux,
+/// et ce temps ne compte pas dans son temps de calcul. Sans ordonnanceur
+/// (6e), le processeur n'a rien d'autre à faire : il attend.
+pub fn dormir_jusqu_a(fini: impl Fn() -> bool) {
+    ENDORMI.store(true, Ordering::Relaxed);
+    loop {
+        // Vérifier interruptions coupées, puis dormir : voir pourquoi dans
+        // cpu::attendre_interruption.
+        cpu::couper_interruptions();
+        if fini() {
+            break;
+        }
+        cpu::attendre_interruption();
+    }
+    ENDORMI.store(false, Ordering::Relaxed);
+    // Un appel système s'exécute interruptions actives.
+    cpu::activer_interruptions();
 }
 
 /// Le temps de calcul du programme en cours, en tics
@@ -297,9 +328,8 @@ pub fn tuer_au_retour() {
 /// calcul le temps d'une attente, et ferait mourir de SIGXCPU un programme
 /// qui, sous Linux, attendrait.
 pub fn dormir_sans_fin() -> ! {
-    ENDORMI.store(true, Ordering::Relaxed);
     loop {
-        cpu::attendre_interruption();
+        dormir_jusqu_a(|| false);
     }
 }
 
