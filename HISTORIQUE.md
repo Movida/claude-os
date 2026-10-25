@@ -11,7 +11,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
 5. Chargeur ELF et premiers appels système Linux : un programme C compilé par `gcc -static` tourne dans l'anneau 3 (fait) → [le récit](historique/05.md), [`05-elf/`](05-elf/LISEZMOI.md), [le plan](plans/05-elf/)
 6. Jusqu'à Claude Code, en treize sous-étapes (le découpage et le plan de chacune : `plans/06a-memoire/plan.md`) :
    - 6a. Mémoire virtuelle à la demande : zones, fautes de page servies, page de zéros, pile qui grandit, surengagement et OOM, mmap/munmap/mprotect/madvise anonymes (fait) → [le récit](historique/06a.md), [`06a-memoire/`](06a-memoire/LISEZMOI.md), [le plan](plans/06a-memoire/)
-   - 6b. Système de fichiers en mémoire, descripteurs, cache des pages, mmap de fichiers
+   - 6b. Système de fichiers en mémoire, descripteurs, cache des pages, mmap de fichiers → [le plan](plans/06b-fichiers/)
    - 6c. Programmes dynamiques : ld-linux et la glibc partagée
    - 6d. `claude --version`
    - 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`)
