@@ -25,8 +25,8 @@
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [noyau] Archive de programmes : … octets a ….
-[noyau] Archive deballee : dossiers 5, fichiers 18, liens symboliques 2, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 14 commandes.
+[noyau] Archive deballee : dossiers 9, fichiers 23, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 16 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -35,7 +35,7 @@
 [wasm] lecteur : dossier pre-ouvert 3 : ok
 [wasm] lecteur : /etc/bonjour.txt : Bonjour depuis un fichier de /etc !
 [wasm] lecteur : /etc/lien-bonjour : Bonjour depuis un fichier de /etc !
-[wasm] lecteur : /etc contient : . .. lien-absolu lien-bonjour salut.txt bonjour.txt demarrage
+[wasm] lecteur : /etc contient : . .. lien-absolu lien-bonjour salut.txt bonjour.txt ld.so.cache ld.so.conf demarrage
 [wasm] lecteur : ecrire puis relire /tmp/lecteur.txt : ok
 [wasm] lecteur : ../../etc/bonjour.txt refuse (EPERM) : ok
 [wasm] lecteur : etc/lien-absolu refuse (EPERM) : ok
@@ -68,6 +68,15 @@
 [linux] Bonjour depuis un programme C, argc=1, argv[0]=/bin/bonjour-c-pie
 [linux] /bin/bonjour-c-pie : AT_BASE nul (sans interpreteur), AT_ENTRY = _start : ok.
 [noyau] bonjour-c-pie : termine, code de sortie 0 ; memoire rendue : ok.
+[noyau] bonjour-c-dynam : programme Linux (ELF ET_DYN), … octets, point d'entree …, segments :
+        image a 0x555555554000-… (ELF_ET_DYN_BASE).
+        interpreteur /lib…/ld-linux-x…-….so.… : image a …-…, tout en haut sous la base des projections : ok, point d'entree 0x….
+[linux] Bonjour depuis un programme C, argc=1, argv[0]=/bin/bonjour-c-dynamique
+[linux] /bin/bonjour-c-dynamique : AT_BASE non nul (interpreteur charge par le noyau), AT_ENTRY = _start : ok.
+[noyau] bonjour-c-dynam : termine, code de sortie 0 ; memoire rendue : ok.
+[noyau] ld-linux-x86-64 : programme Linux (ELF ET_DYN), … octets, point d'entree …, segments :
+[linux] /bin/bonjour-c-dynamique : AT_BASE nul (sans interpreteur), AT_ENTRY = _start : ok.
+[noyau] ld-linux-x86-64 : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] memoire : 8 Gio reserves (MAP_NORESERVE), trois pages ecrites loin l'une de l'autre, rendus : ok
 [linux] memoire : 64 Gio reserves puis rendus d'un seul munmap : ok
 [linux] memoire : toutes les verifications : ok
