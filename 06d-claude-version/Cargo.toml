@@ -1,0 +1,38 @@
+# L'espace de travail cargo de l'étape : le noyau et nos bibliothèques, sous
+# une racine commune, avec un seul target/ et un seul Cargo.lock.
+#
+# Pourquoi (choix de conception) : la même source doit donner le même noyau,
+# octet pour octet, où que soit le dépôt. Sans racine commune, `../wasm` est
+# pour cargo un projet étranger, qu'il désigne par son chemin absolu, et ce
+# chemin entre deux fois dans le noyau : tel quel, dans les messages de
+# panique ; et par l'identité de la crate (-C metadata), qui fait partie du nom
+# de chaque fonction : un autre dossier donne d'autres noms, donc un autre
+# ordre des fonctions dans l'image. Dans un espace de travail, cargo ne compte
+# que le chemin depuis cette racine, et les deux disparaissent ensemble.
+# Écartés : --remap-path-prefix, qui n'efface que les messages (l'ordre des
+# fonctions change encore : mesuré) ; trim-paths, pareil, et encore instable ;
+# construire toujours dans le même dossier, qui cache le défaut sans l'ôter.
+# Toute crate du noyau reste donc dans le dossier de l'étape.
+#
+# Les programmes WebAssembly restent hors de l'espace : une autre cible, un
+# autre profil, et aucune dépendance (rien de leur chemin n'entre dans l'image).
+[workspace]
+resolver = "3"
+members = ["fichiers", "formats", "noyau", "wasm", "zones"]
+exclude = ["bonjour", "lecteur"]
+
+# panic = "abort" : en cas de panique, pas de « déroulement » de la pile
+# (unwinding), qui demanderait une bibliothèque d'exécution qu'on n'a pas.
+# Le noyau affiche le message et arrête le processeur.
+[profile.dev]
+panic = "abort"
+
+# Le profil du noyau (make : --profile noyau). À part, plutôt que `release` :
+# un profil vaut pour tout l'espace de travail, et les tests des bibliothèques
+# sur l'hôte (cargo test --release) seraient compilés pour la taille, donc plus
+# lents, sans que le noyau y gagne rien.
+[profile.noyau]
+inherits = "release"
+panic = "abort"
+opt-level = "s"     # Optimise pour la taille : moins de secteurs à lire au démarrage.
+debug = false
