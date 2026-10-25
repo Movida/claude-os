@@ -416,10 +416,11 @@ fn fermer_descripteur(fd: u64) -> Result<(), i64> {
 /// O_PATH, qui ne peut pas en poser (Linux saute aussi FMODE_PATH) ; puis
 /// le fichier est tenu une fois de moins.
 fn lacher_par_le_processus(f: Fichier) {
+    let pid = processus::avec(|p| p.pid);
     vfs::avec_systeme(|s, cadres| {
         let o = s.ouverts.fichier(f);
         if o.sorte != Sorte::Chemin {
-            crate::verrous_de_fichiers::fermeture(crate::linux::PID as u32, o.ouvert.numero);
+            crate::verrous_de_fichiers::fermeture(pid, o.ouvert.numero);
         }
         s.lacher(f, cadres)
     });
@@ -1508,7 +1509,7 @@ fn verrou_posix(fd: u64, adresse: u64, demander: bool, ofd: bool, attendre: bool
         l if l > 0 => (debut as u64, (debut + (l - 1)) as u64),
         l => ((debut + l) as u64, debut as u64 - 1),
     };
-    let proprietaire = if ofd { Proprietaire::Fichier(o.fichier) } else { Proprietaire::Processus(crate::linux::PID as u32) };
+    let proprietaire = if ofd { Proprietaire::Fichier(o.fichier) } else { Proprietaire::Processus(processus::avec(|p| p.pid)) };
     let plage = Plage { objet: o.numero, proprietaire, ecriture: genre == F_WRLCK, debut, fin };
     if !demander {
         let pose = (genre != F_UNLCK).then_some(genre == F_WRLCK);
