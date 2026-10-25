@@ -27,8 +27,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 11, fichiers 33, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 21 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 34, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 22 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -112,3 +112,6 @@
 [noyau] evenements : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] proc : toutes les verifications : ok
 [noyau] proc : termine, code de sortie 0 ; memoire rendue : ok.
+[noyau] claude : programme Linux (ELF ET_EXEC), 291638640 octets, point d'entree 0x1be7900, segments :
+2.1.310 (Claude Code)
+[noyau] claude : termine, code de sortie 0 ; memoire rendue : ok.
