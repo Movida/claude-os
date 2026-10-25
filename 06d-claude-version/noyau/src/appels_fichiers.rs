@@ -155,6 +155,12 @@ fn refus(s: &Systeme, pid: u32, qui: Identite, m: Modification) -> i64 {
     errno(s.avec_vue(pid, |vue| vue.refus(qui, m)))
 }
 
+/// Le chemin canonique de ce que désigne `fin` (pour le fichier ouvert,
+/// `FichierOuvert::chemin`), vide s'il ne peut pas être calculé.
+fn canonique(s: &Systeme, pid: u32, fin: &Fin<Objet>) -> Vec<u8> {
+    s.avec_vue(pid, |vue| vue.chemin_de(fin)).unwrap_or_default()
+}
+
 /// L'objet désigné par `chemin` depuis `dirfd`, qui doit exister (stat,
 /// access...). Avec AT_EMPTY_PATH, un chemin vide désigne `dirfd`
 /// lui-même.
@@ -232,12 +238,13 @@ pub fn ouvrir_pour(qui: fichiers::Identite, chemin: &[u8], lecture: bool, ecritu
         let drapeaux = O_LARGEFILE
             | if ecriture && lecture { 2 } else if ecriture { O_WRONLY } else { O_RDONLY }
             | if dossier { O_DIRECTORY } else { 0 };
+        let complet = canonique(s, 0, &fin);
         let fin = match en_tmpfs(fin) {
             Ok(fin) => fin,
             Err(fin) => {
                 let objet = fin.objet.ok_or(Erreur::ENOENT)?;
                 let sorte = s.avec_vue(0, |vue| sorte_montee(vue, qui, objet, &o))?;
-                let f = FichierOuvert::new(sorte, Tenu::Noyau(objet), lecture, ecriture, drapeaux as u32, chemin);
+                let f = FichierOuvert::new(sorte, Tenu::Noyau(objet), lecture, ecriture, drapeaux as u32, chemin).avec_chemin(complet);
                 return s.ouverts.ajouter(f).map_err(|_| Erreur::ENOMEM);
             }
         };
@@ -247,7 +254,7 @@ pub fn ouvrir_pour(qui: fichiers::Identite, chemin: &[u8], lecture: bool, ecritu
             s.fs.fermer(&ouvert, cadres);
             return Err(Erreur::ENXIO);
         };
-        s.ouverts.ajouter(FichierOuvert::new(sorte, Tenu::Tmpfs(ouvert), lecture, ecriture, drapeaux as u32, chemin))
+        s.ouverts.ajouter(FichierOuvert::new(sorte, Tenu::Tmpfs(ouvert), lecture, ecriture, drapeaux as u32, chemin).avec_chemin(complet))
             .map_err(|f| {
                 if let Tenu::Tmpfs(ouvert) = f.tenu {
                     s.fs.fermer(&ouvert, cadres);
@@ -296,18 +303,24 @@ pub fn sorte_montee(vue: &Vue, qui: Identite, objet: Objet, o: &Ouverture) -> Re
 /// Le fichier que désigne `chemin`, absolu, depuis la racine, résolu comme
 /// `execve` le ferait pour `qui` (liens suivis, droit de traverser chaque
 /// dossier, ENOTDIR pour une barre finale après autre chose qu'un
-/// dossier). L'inode est tenu une fois : à lâcher après usage. Seul un
-/// fichier du tmpfs peut être un programme : ce qu'on trouve dans un
-/// système monté n'est pas exécutable (EACCES, comme `do_open_execat` pour
-/// un fichier sans le droit x).
-pub fn trouver_pour(qui: fichiers::Identite, chemin: &[u8]) -> Result<Numero, Erreur> {
+/// dossier), et son chemin canonique (vide s'il ne peut pas être calculé).
+/// L'inode est tenu une fois : à lâcher après usage. Seul un fichier du
+/// tmpfs peut être un programme : ce qu'on trouve dans un système monté
+/// n'est pas exécutable (EACCES, comme `do_open_execat` pour un fichier
+/// sans le droit x).
+pub fn trouver_pour(qui: fichiers::Identite, chemin: &[u8]) -> Result<(Numero, Vec<u8>), Erreur> {
     vfs::avec_systeme(|s, _| {
         let racine = s.racine();
         let depart = Depart { racine, dossier: racine, qui, sous: false };
-        let o = s.avec_vue(0, |vue| fichiers::chemins::trouver(vue, &depart, chemin, true))?;
+        let fin = s.resoudre(0, &depart, chemin, Suivre::Toujours)?;
+        let o = fin.objet.ok_or(Erreur::ENOENT)?;
+        if fin.barre && !s.avec_vue(0, |vue| fichiers::montages::est_dossier(vue, o)) {
+            return Err(Erreur::ENOTDIR);
+        }
         let n = o.tmpfs().ok_or(Erreur::EACCES)?;
+        let complet = canonique(s, 0, &fin);
         s.fs.prendre(n);
-        Ok(n)
+        Ok((n, complet))
     })
 }
 
@@ -398,6 +411,7 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
             return ouvrir_temporaire(s, cadres, &fin, depart.qui, pid, &o, liable, gardes as u32, &chemin, maintenant)
                 .map(|fichier| (fichier, None));
         }
+        let complet = canonique(s, pid, &fin);
         let fin = match en_tmpfs(fin) {
             Ok(fin) => fin,
             Err(fin) => {
@@ -407,7 +421,7 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
                     return Err(if o.creer { refus(s, pid, depart.qui, Modification::Creer(&fin, Creation::Ouvrir)) } else { errno(Erreur::ENOENT) });
                 };
                 let sorte = s.avec_vue(pid, |vue| sorte_montee(vue, depart.qui, objet, &o)).map_err(errno)?;
-                let f = FichierOuvert::new(sorte, Tenu::Noyau(objet), o.lecture, o.ecriture, gardes as u32, &chemin);
+                let f = FichierOuvert::new(sorte, Tenu::Noyau(objet), o.lecture, o.ecriture, gardes as u32, &chemin).avec_chemin(complet);
                 return Ok((s.ouverts.ajouter(f).map_err(|_| -ENOMEM)?, None));
             }
         };
@@ -420,7 +434,7 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
                 return Err(e);
             }
         };
-        let fichier = s.ouverts.ajouter(FichierOuvert::new(sorte, Tenu::Tmpfs(ouvert), o.lecture, o.ecriture, gardes as u32, &chemin))
+        let fichier = s.ouverts.ajouter(FichierOuvert::new(sorte, Tenu::Tmpfs(ouvert), o.lecture, o.ecriture, gardes as u32, &chemin).avec_chemin(complet))
             .map_err(|f| {
                 if let Tenu::Tmpfs(ouvert) = f.tenu {
                     s.fs.fermer(&ouvert, cadres);
@@ -473,8 +487,10 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
 ///     faire un fichier sans nom : EOPNOTSUPP ;
 ///   - dans le tmpfs : `Tmpfs::creer_temporaire` : le droit d'écrire dans le
 ///     dossier (EACCES) ; un dossier effacé convient.
-/// O_TRUNC n'y fait rien (Linux ne passe pas par `do_open`) ; sans O_EXCL,
-/// linkat pourra lui donner un nom (`liable`), par AT_EMPTY_PATH.
+/// Le fichier n'a pas d'entrée : son chemin est « <dossier>/#<inode> », celui
+/// du dentry de `d_tmpfile`. O_TRUNC n'y fait rien (Linux ne passe pas par
+/// `do_open`) ; sans O_EXCL, linkat pourra lui donner un nom (`liable`), par
+/// AT_EMPTY_PATH.
 #[allow(clippy::too_many_arguments)]
 fn ouvrir_temporaire(s: &mut Systeme, cadres: &mut CadresDuNoyau, fin: &Fin<Objet>, qui: Identite, pid: u32, o: &Ouverture,
                      liable: bool, gardes: u32, chemin: &[u8], maintenant: fichiers::Temps) -> Result<Fichier, i64> {
@@ -486,8 +502,24 @@ fn ouvrir_temporaire(s: &mut Systeme, cadres: &mut CadresDuNoyau, fin: &Fin<Obje
         let e = refus(s, pid, qui, Modification::Temporaire(dossier));
         return Err(if e == 0 { -EOPNOTSUPP } else { e });
     };
+    // Tout ce qui peut échouer avant de créer le fichier : la place de
+    // « /#<inode> » au bout du chemin (dix chiffres au plus). Un chemin qui
+    // n'a pu être calculé reste vide (/proc se rabat alors sur le nom court).
+    let mut complet = canonique(s, pid, fin);
+    if !complet.is_empty() {
+        complet.try_reserve_exact(12).map_err(|_| -ENOMEM)?;
+    }
     let ouvert = s.fs.creer_temporaire(qui, d, o.mode, liable, o.ecriture, maintenant).map_err(errno)?;
-    s.ouverts.ajouter(FichierOuvert::new(Sorte::Fichier, Tenu::Tmpfs(ouvert), o.lecture, o.ecriture, gardes, chemin)).map_err(|f| {
+    if !complet.is_empty() {
+        if complet != b"/" {
+            complet.push(b'/');
+        }
+        complet.push(b'#');
+        let mut texte = [0u8; 10];
+        complet.extend_from_slice(vfs::decimal(ouvert.numero.0, &mut texte));
+    }
+    let f = FichierOuvert::new(Sorte::Fichier, Tenu::Tmpfs(ouvert), o.lecture, o.ecriture, gardes, chemin).avec_chemin(complet);
+    s.ouverts.ajouter(f).map_err(|f| {
         if let Tenu::Tmpfs(ouvert) = f.tenu {
             s.fs.fermer(&ouvert, cadres);
         }
@@ -1895,15 +1927,16 @@ pub fn rmdir(adresse: u64) -> i64 {
     unlinkat(AT_FDCWD as u64, adresse, AT_REMOVEDIR)
 }
 
-/// Ouvre en lecture l'inode `n` (de chemin `chemin`, et de sorte `sorte`),
-/// pour le noyau : le programme à exécuter, que ses zones projetteront (le
-/// `bprm->file` de Linux), ou le dossier pré-ouvert d'un programme WASI.
-/// Rend le fichier ouvert, tenu une fois.
-pub fn ouvrir_inode(n: Numero, chemin: &[u8], sorte: Sorte) -> Result<Fichier, Erreur> {
+/// Ouvre en lecture l'inode `n` (de chemin `chemin`, tel que donné, et
+/// `complet`, canonique, et de sorte `sorte`), pour le noyau : le programme
+/// à exécuter, que ses zones projetteront (le `bprm->file` de Linux), ou
+/// son interpréteur. Rend le fichier ouvert, tenu une fois.
+pub fn ouvrir_inode(n: Numero, chemin: &[u8], complet: Vec<u8>, sorte: Sorte) -> Result<Fichier, Erreur> {
     vfs::avec_systeme(|s, cadres| {
         s.fs.prendre(n);
         let ouvert = fichiers::tmpfs::Ouvert { numero: n, cree: false, tronquer: false, ecrivain: false };
-        let fichier = FichierOuvert::new(sorte, Tenu::Tmpfs(ouvert), true, false, (O_RDONLY | O_LARGEFILE) as u32, chemin);
+        let fichier = FichierOuvert::new(sorte, Tenu::Tmpfs(ouvert), true, false, (O_RDONLY | O_LARGEFILE) as u32, chemin)
+            .avec_chemin(complet);
         s.ouverts.ajouter(fichier).map_err(|_| {
             s.fs.fermer(&ouvert, cadres);
             Erreur::ENOMEM

@@ -138,7 +138,7 @@ impl Systeme {
 }
 
 /// `n` en décimal, dans `texte` (rien pour 0).
-fn decimal(mut n: u32, texte: &mut [u8; 10]) -> &[u8] {
+pub fn decimal(mut n: u32, texte: &mut [u8; 10]) -> &[u8] {
     let mut i = texte.len();
     while n > 0 {
         i -= 1;
