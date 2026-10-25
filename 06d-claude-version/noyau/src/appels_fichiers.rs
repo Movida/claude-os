@@ -28,7 +28,7 @@ use crate::copie_utilisateur::{
 };
 use crate::descripteurs::{Descripteur, Fichier, FichierOuvert, Sorte, Tenu};
 use crate::vfs::{self, CadresDuNoyau, Systeme};
-use crate::{aleatoire, console, pages, processus, signaux, temps};
+use crate::{aleatoire, console, evenements, pages, processus, signaux, temps};
 use fichiers::chemins::{Arbre, Depart, Fin, PATH_MAX, Suivre};
 use fichiers::montages::{Creation, Modification, Objet, Vue, dans_le_tmpfs, en_tmpfs};
 use fichiers::tmpfs::{Attributs, Numero, Ouverture, limite_ecriture, suivre_pour};
@@ -176,7 +176,20 @@ fn objet(dirfd: u64, chemin: &[u8], suivre: bool, vide_permis: bool) -> Result<O
 /// Ce que dit `stat` de l'objet `o`, dans la vue (le processus en cours,
 /// ou le noyau).
 pub fn attributs(o: Objet) -> Attributs {
-    vfs::avec_systeme(|s, _| s.avec_vue(0, |vue| vue.attributs(o)))
+    dater(o, vfs::avec_systeme(|s, _| s.avec_vue(0, |vue| vue.attributs(o))))
+}
+
+/// Les dates de l'inode anonyme, que tient le noyau (vfs.rs), mises dans ses
+/// attributs `a` : la bibliothèque des systèmes de fichiers n'en sait rien.
+/// Celles de sa création : la naissance des systèmes de fichiers. Prend le
+/// verrou des fichiers : à appeler hors de lui.
+pub fn dater(o: Objet, mut a: Attributs) -> Attributs {
+    let date = match o {
+        Objet::Anonyme => vfs::avec_systeme(|s, _| s.naissance),
+        _ => return a,
+    };
+    (a.atime, a.mtime, a.ctime) = (date, date, date);
+    a
 }
 
 /// La sorte d'un fichier qu'on ouvre, d'après son inode : ses opérations.
@@ -189,7 +202,8 @@ fn sorte(mode: u32, rdev: (u32, u32)) -> Result<Sorte, i64> {
             vfs::NULL => Sorte::Null,
             vfs::ZERO => Sorte::Zero,
             vfs::FULL => Sorte::Plein,
-            vfs::RANDOM | vfs::URANDOM => Sorte::Aleatoire,
+            vfs::RANDOM => Sorte::Aleatoire { random: true },
+            vfs::URANDOM => Sorte::Aleatoire { random: false },
             vfs::CONSOLE => Sorte::Console,
             _ => return Err(errno(Erreur::ENXIO)),
         },
@@ -518,6 +532,23 @@ fn lacher_par_le_processus(f: Fichier) {
     });
 }
 
+/// Range un fichier ouvert neuf (eventfd, epoll : sans chemin) au plus petit
+/// numéro libre, avec FD_CLOEXEC si demandé : rend le numéro, EMFILE s'il
+/// n'y en a plus, ENOMEM si une table ne peut pas grandir (rien ne reste).
+pub fn installer_fichier(f: FichierOuvert, fermer_a_l_exec: bool) -> i64 {
+    let Some(fd) = processus::avec(|p| p.descripteurs.libre(0)) else { return -EMFILE };
+    let fichier = match vfs::avec_systeme(|s, _| s.ouverts.ajouter(f)) {
+        Ok(fichier) => fichier,
+        Err(_) => return -ENOMEM,
+    };
+    let d = Descripteur { fichier, fermer_a_l_exec };
+    if processus::avec(|p| p.descripteurs.installer(fd, d)).is_err() {
+        vfs::avec_systeme(|s, cadres| s.lacher(fichier, cadres));
+        return -ENOMEM;
+    }
+    fd as i64
+}
+
 /// close(fd).
 pub fn close(fd: u64) -> i64 {
     match fermer_descripteur(fd) {
@@ -650,11 +681,12 @@ fn lire_pages(n: Numero, position: u64, tampon: u64, longueur: u64) -> Result<u6
 /// Le `file_accessed` de Linux, pour le fichier ouvert `f`, lu : l'heure
 /// d'accès de son objet poussée à maintenant, au réglage de son montage. Un
 /// inode du tmpfs, `relatime` (`Tmpfs::acceder`) ; rien encore pour un
-/// objet d'un système monté (rien n'est monté). Rien non plus s'il est
-/// ouvert O_NOATIME (`file_accessed` le regarde d'abord, dans ses drapeaux
-/// du moment, que F_SETFL change). Sert à read (`lire_ouvert`), que
-/// `shmem_file_read_iter` finit par lui, et à mmap (`shmem_mmap_prepare`,
-/// linux.rs).
+/// objet d'un système monté (rien n'est monté), ni pour l'inode anonyme, à
+/// qui ni read d'un fichier ni mmap n'arrivent (eventfd et epoll ont leurs
+/// sortes). Rien non plus s'il est ouvert O_NOATIME (`file_accessed` le
+/// regarde d'abord, dans ses drapeaux du moment, que F_SETFL change). Sert
+/// à read (`lire_ouvert`), que `shmem_file_read_iter` finit par lui, et à
+/// mmap (`shmem_mmap_prepare`, linux.rs).
 pub fn marquer_lu(f: Fichier) {
     vfs::avec_systeme(|s, _| {
         let o = s.ouverts.fichier(f);
@@ -664,7 +696,7 @@ pub fn marquer_lu(f: Fichier) {
         let maintenant = temps::maintenant();
         match o.objet() {
             Objet::Tmpfs(n) => s.fs.acceder(n, maintenant),
-            Objet::Monte(..) => {}
+            Objet::Monte(..) | Objet::Anonyme => {}
         }
     });
 }
@@ -763,18 +795,23 @@ fn verifier_transfert(tampon: u64, longueur: u64, position: u64) -> Result<u64, 
 
 /// Une position donnée a un sens (FMODE_PREAD et FMODE_PWRITE ; sinon
 /// ESPIPE) : pas pour la console, un terminal chez Linux (`tty_open` passe
-/// par `nonseekable_open`).
+/// par `nonseekable_open`), ni pour un eventfd ou un epoll.
 fn a_des_positions(o: &Ouvert) -> bool {
-    !matches!(o.sorte, Sorte::Console)
+    !matches!(o.sorte, Sorte::Console | Sorte::EventFd | Sorte::Epoll)
 }
 
 /// Lire, selon la sorte du fichier, `longueur` octets à `position` (ou à
 /// la position du fichier, `None`).
 fn lire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64) -> Result<u64, i64> {
-    // Un fichier sans position (la console) : pread rend ESPIPE avant tout,
-    // le tampon compris (FMODE_PREAD n'est pas mis, `ksys_pread64`).
+    // Un fichier sans position (la console, un eventfd, un epoll) : pread
+    // rend ESPIPE avant tout, le tampon compris (FMODE_PREAD n'est pas mis,
+    // `ksys_pread64`) ; un epoll ne se lit pas (pas d'opération read :
+    // EINVAL, avant de regarder le tampon).
     if position.is_some() && !a_des_positions(o) {
         return Err(-ESPIPE);
+    }
+    if o.sorte == Sorte::Epoll {
+        return Err(-EINVAL);
     }
     if !o.lecture {
         return Err(-EBADF);
@@ -799,17 +836,23 @@ fn lire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64) ->
         // La console n'est pas encore un terminal (6j) : rien à lire.
         Sorte::Null | Sorte::Console => Ok(0),
         Sorte::Zero | Sorte::Plein => produire(tampon, longueur, |m| m.fill(0)),
-        Sorte::Aleatoire => produire(tampon, longueur, aleatoire::remplir),
+        Sorte::Aleatoire { .. } => produire(tampon, longueur, aleatoire::remplir),
         Sorte::Chemin => Err(-EBADF),
+        Sorte::EventFd => evenements::lire(o.fichier, o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),
+        Sorte::Epoll => Err(-EINVAL),
     }
 }
 
 /// Écrire, selon la sorte du fichier. `rwf` : les drapeaux RWF_* de
 /// pwritev2, déjà vérifiés (`verifier_rwf`) ; 0 pour les autres appels.
 fn ecrire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64, rwf: u64) -> Result<u64, i64> {
-    // Comme pour lire : ESPIPE avant tout (FMODE_PWRITE, `ksys_pwrite64`).
+    // Comme pour lire : ESPIPE avant tout (FMODE_PWRITE, `ksys_pwrite64`),
+    // puis EINVAL pour un epoll.
     if position.is_some() && !a_des_positions(o) {
         return Err(-ESPIPE);
+    }
+    if o.sorte == Sorte::Epoll {
+        return Err(-EINVAL);
     }
     if !o.ecriture {
         return Err(-EBADF);
@@ -852,9 +895,11 @@ fn ecrire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64, 
         // Dans le vide, sans même lire le tampon (comme le write_null de
         // Linux). L'aléa écrit dans /dev/random ne nourrit rien : notre
         // générateur n'a pas encore de réserve à brasser (6h).
-        Sorte::Null | Sorte::Zero | Sorte::Aleatoire => Ok(longueur),
+        Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } => Ok(longueur),
         Sorte::Plein => Err(-ENOSPC),
         Sorte::Dossier | Sorte::Chemin => Err(-EBADF),
+        Sorte::EventFd => evenements::ecrire(o.fichier, o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),
+        Sorte::Epoll => Err(-EINVAL),
     }
 }
 
@@ -1044,6 +1089,13 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     if let Err(e) = verifier_rwf(&o, operation(&o, ecrire), rwf) {
         return e;
     }
+    // Un eventfd se lit d'un coup, sur tous les morceaux (evenements.rs).
+    if !ecrire && o.sorte == Sorte::EventFd {
+        return match evenements::lire_morceaux(o.fichier, o.drapeaux as u64 & O_NONBLOCK != 0, &morceaux) {
+            Ok(n) => n as i64,
+            Err(e) => e,
+        };
+    }
     // Un fichier ordinaire s'écrit en un seul `write_iter` chez Linux
     // (`do_iter_readv_writev`) : ses limites (`generic_write_checks`) se
     // vérifient une fois, sur le total, à la position de départ (la fin pour
@@ -1184,7 +1236,9 @@ pub fn lseek(fd: u64, decalage: u64, depuis: u64) -> i64 {
     let nouvelle = match (o.sorte, depuis) {
         (Sorte::Chemin, _) => return -EBADF,
         (Sorte::Console, _) => return -ESPIPE,
-        (Sorte::Null | Sorte::Zero | Sorte::Plein | Sorte::Aleatoire, _) => return 0,
+        (Sorte::Null | Sorte::Zero | Sorte::Plein | Sorte::Aleatoire { .. }, _) => return 0,
+        // Ni position ni taille : `noop_llseek`, qui rend la position, nulle.
+        (Sorte::EventFd | Sorte::Epoll, _) => return o.position as i64,
         (_, SEEK_SET) => Some(decalage),
         (_, SEEK_CUR) => (o.position as i64).checked_add(decalage),
         (Sorte::Fichier, SEEK_END) => {
@@ -1718,6 +1772,9 @@ pub fn flock(fd: u64, operation: u64) -> i64 {
 ///     fin, en `int` (négatif si la position est au-delà : Linux ne borne
 ///     pas) ; pour le reste, c'est au pilote d'y répondre, et aucun des
 ///     nôtres ne le fait : ENOTTY (un terminal le fera, 6j) ;
+///   - un epoll répond lui-même à toute autre requête : EINVAL
+///     (`ep_eventpoll_ioctl`, mesuré), et /dev/random et /dev/urandom
+///     aussi, après les leurs (`ioctl_aleatoire`) ;
 ///   - les requêtes des terminaux (TCGETS, la question d'isatty, et les
 ///     autres) : ENOTTY, la console n'en est pas encore un (6j). La glibc
 ///     met alors la sortie standard dans un tampon complet, vidé à la
@@ -1762,7 +1819,41 @@ pub fn ioctl(fd: u64, requete: u64, argument: u64) -> i64 {
                 Err(_) => -EFAULT,
             }
         }
+        _ if o.sorte == Sorte::Epoll => -EINVAL,
+        _ if matches!(o.sorte, Sorte::Aleatoire { .. }) => ioctl_aleatoire(requete as u32 as u64, argument),
         _ => -ENOTTY,
+    }
+}
+
+/// Les requêtes du pilote de /dev/random et /dev/urandom (`random_ioctl`,
+/// drivers/char/random.c), une fois passées celles de tous les fichiers :
+///   - RNDGETENTCNT : le compte d'entropie du générateur, en bits (Linux :
+///     256 une fois le générateur initialisé, mesuré). Le nôtre dit ce que
+///     vaut sa source : 256 avec RDRAND, 0 avec le compteur de cycles
+///     brassé, qui n'est pas cryptographique (aleatoire.rs), jusqu'au
+///     vrai générateur (ChaCha20, 6h) ;
+///   - les requêtes qui changent le générateur (ajouter de l'entropie, la
+///     remettre à zéro, le réensemencer) : réservées à root (EPERM, avant
+///     de rien lire), ce que nos programmes ne sont pas ;
+///   - toute autre, FIONREAD et les requêtes des terminaux comprises :
+///     EINVAL (mesuré ; pas ENOTTY comme les autres périphériques).
+fn ioctl_aleatoire(requete: u64, argument: u64) -> i64 {
+    const RNDGETENTCNT: u64 = 0x8004_5200;
+    const RNDADDTOENTCNT: u64 = 0x4004_5201;
+    const RNDADDENTROPY: u64 = 0x4008_5203;
+    const RNDZAPENTCNT: u64 = 0x5204;
+    const RNDCLEARPOOL: u64 = 0x5206;
+    const RNDRESEEDCRNG: u64 = 0x5207;
+    match requete {
+        RNDGETENTCNT => {
+            let compte: i32 = if crate::aleatoire::cryptographique() { 256 } else { 0 };
+            match copier_vers_utilisateur(argument, &compte.to_le_bytes()) {
+                Ok(()) => 0,
+                Err(_) => -EFAULT,
+            }
+        }
+        RNDADDTOENTCNT | RNDADDENTROPY | RNDZAPENTCNT | RNDCLEARPOOL | RNDRESEEDCRNG => errno(Erreur::EPERM),
+        _ => -EINVAL,
     }
 }
 

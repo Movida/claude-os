@@ -93,6 +93,14 @@ impl Cadres for CadresDuNoyau {
 pub struct Systeme {
     pub fs: Tmpfs,
     pub ouverts: Ouverts,
+    /// La naissance des systèmes de fichiers, au démarrage : celle du tmpfs
+    /// de la racine, et les dates de l'inode anonyme (celui d'un eventfd,
+    /// d'un epoll, de tout fichier sans nom : `Objet::Anonyme`), que Linux
+    /// crée au démarrage (`anon_inode_init`, un `fs_initcall` : mesuré sous
+    /// Linux 6.18.33, 1,3 s après le démarrage).
+    /// Ses dates ne changent plus : son `setattr` refuse tout, et rien
+    /// d'autre ne les touche.
+    pub naissance: Temps,
 }
 
 impl Systeme {
@@ -249,7 +257,8 @@ impl fmt::Display for Chemin<'_> {
 pub fn initialiser(archive: Option<&[u8]>) -> Result<Bilan, Erreur> {
     let total = pages::total() as u64;
     let limites = Limites { inodes: (total / 2).min(u32::MAX as u64) as u32, pages: total / 2 };
-    *RACINE.verrouiller() = Some(Systeme { fs: Tmpfs::new(limites, temps::maintenant())?, ouverts: Ouverts::default() });
+    let naissance = temps::maintenant();
+    *RACINE.verrouiller() = Some(Systeme { fs: Tmpfs::new(limites, naissance)?, ouverts: Ouverts::default(), naissance });
     let mut bilan = Bilan::default();
     if let Some(octets) = archive {
         deballer(octets, &mut bilan)?;
