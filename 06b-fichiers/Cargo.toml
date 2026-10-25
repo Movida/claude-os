@@ -19,7 +19,7 @@
 [workspace]
 resolver = "3"
 members = ["fichiers", "formats", "noyau", "wasm", "zones"]
-exclude = ["bonjour"]
+exclude = ["bonjour", "lecteur"]
 
 # panic = "abort" : en cas de panique, pas de « déroulement » de la pile
 # (unwinding), qui demanderait une bibliothèque d'exécution qu'on n'a pas.
