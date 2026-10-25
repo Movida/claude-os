@@ -37,7 +37,7 @@ use crate::verrou::Verrou;
 use crate::tache;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use fichiers::tmpfs::Numero;
+use fichiers::montages::Objet;
 
 const EAGAIN: i64 = 11;
 const ENOLCK: i64 = 37;
@@ -56,10 +56,11 @@ pub enum Proprietaire {
 }
 
 /// Un verrou de plage, ou une demande : [debut, fin], fin comprise, sur
-/// l'inode `objet`.
+/// `objet`, d'un système de fichiers quelconque (le tmpfs, ou un système
+/// monté : le verrou ne dépend que de l'identité de l'objet).
 #[derive(Clone, Copy, Debug)]
 pub struct Plage {
-    pub objet: Numero,
+    pub objet: Objet,
     pub proprietaire: Proprietaire,
     pub ecriture: bool,
     pub debut: u64,
@@ -81,7 +82,7 @@ impl Plage {
 /// Un verrou de flock : tout l'objet, pour une description de fichier.
 #[derive(Clone, Copy)]
 struct Flock {
-    objet: Numero,
+    objet: Objet,
     fichier: Fichier,
     exclusif: bool,
 }
@@ -233,7 +234,7 @@ pub fn poser(d: &Plage, genre: Option<bool>, attendre_le_verrou: bool) -> Result
 /// (`exclusif` faux), LOCK_EX, ou LOCK_UN (`genre` : None). Une conversion
 /// rend d'abord l'ancien verrou, puis demande le nouveau. Un conflit :
 /// EWOULDBLOCK (EAGAIN) avec LOCK_NB, sinon l'attente.
-pub fn flock(objet: Numero, fichier: Fichier, genre: Option<bool>, attendre_le_verrou: bool) -> Result<(), i64> {
+pub fn flock(objet: Objet, fichier: Fichier, genre: Option<bool>, attendre_le_verrou: bool) -> Result<(), i64> {
     let mut t = TABLE.verrouiller();
     if let Some(i) = t.flocks.iter().position(|f| f.objet == objet && f.fichier == fichier) {
         if genre == Some(t.flocks[i].exclusif) {
@@ -266,7 +267,7 @@ pub fn flock(objet: Numero, fichier: Fichier, genre: Option<bool>, attendre_le_v
 
 /// Le processus `pid` ferme un descripteur de l'objet `objet` : tous ses
 /// verrous POSIX sur lui tombent (`locks_remove_posix`).
-pub fn fermeture(pid: u32, objet: Numero) {
+pub fn fermeture(pid: u32, objet: Objet) {
     retirer(|p| p.proprietaire == Proprietaire::Processus(pid) && p.objet == objet, |_| false);
 }
 
