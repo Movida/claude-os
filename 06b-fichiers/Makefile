@@ -125,7 +125,8 @@ boot.bin: programmes.cpio FORCE
 #   - fichiers : gcc -static, les appels des fichiers contre ce qu'en fait
 #     Linux, comme memoire ; sur l'hôte aussi ;
 #   - verrous : gcc -static, les verrous de fichiers : OFD, POSIX et flock
-#     dans un processus ; sur l'hôte aussi, dans /dev/shm.
+#     dans un processus ; sur l'hôte aussi, dans /dev/shm ;
+#   - arbre : gcc -static, liste /etc, /home et /dev.
 # Pour les tests du lecteur ELF sur l'hôte, une variante qu'il doit
 # accepter, bonjour-c-deux-segments (gcc -static -z noseparate-code : code
 # et données dans deux segments seulement, la disposition d'avant binutils
@@ -202,6 +203,10 @@ $(LINUX)/verrous: linux/verrous.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
+$(LINUX)/arbre: linux/arbre.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
 $(LINUX)/bonjour-c-deux-segments: linux/bonjour.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static -Wl,-z,noseparate-code $(CFLAGS_LINUX) $< -o $@
@@ -272,7 +277,7 @@ PROGRAMMES_HOTE = $(addprefix $(LINUX)/,bonjour-asm bonjour-asm.o bonjour-asm-wx
 
 # L'archive de démarrage, décrite par archive.txt : le noyau la déballe,
 # puis exécute les programmes de /bin dans l'ordre (voir archive.sh).
-programmes.cpio: archive.sh archive.txt racine/etc/bonjour.txt $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous FORCE
+programmes.cpio: archive.sh archive.txt racine/etc/bonjour.txt $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/arbre FORCE
 	cd bonjour && cargo build --release
 	sh archive.sh $@ archive.txt
 
@@ -286,7 +291,7 @@ texte: boot.bin
 
 # Le temps que met l'étape à démarrer et à exécuter toute son archive,
 # sous QEMU sans accélération, avec de la marge (le BIOS lit l'archive
-# secteur par secteur : 1,7 s mesurées ici en 6b). verifier.sh le demande
+# secteur par secteur : 2,3 s mesurées ici en 6b). verifier.sh le demande
 # par `make duree`.
 DUREE = 5
 
