@@ -270,6 +270,15 @@ pub fn charger<'a, 'b>(executable: &Executable<'a>, nom: NomCourt, fichier: Fich
     // Ses données, comme load_elf_binary : `start_data` le plus grand
     // p_vaddr de ses segments, `end_data` le plus grand p_vaddr + p_filesz.
     memoire.donnees = image.segments().fold((0, 0), |(debut, fin), s| (debut.max(s.adresse), fin.max(s.adresse + s.taille_fichier)));
+    // Le code du programme (pas celui de l'interpréteur), comme
+    // load_elf_binary : `start_code` le plus petit p_vaddr d'un segment
+    // exécutable, `end_code` le plus grand p_vaddr + p_filesz.
+    memoire.code = image.segments().filter(|s| s.execution).fold((u64::MAX, 0), |(debut, fin), s| {
+        (debut.min(s.adresse), fin.max(s.adresse + s.taille_fichier))
+    });
+    if memoire.code.0 > memoire.code.1 {
+        memoire.code = (0, 0);
+    }
     let image_interpreteur = match interpreteur {
         Some((x, f)) => {
             let i = placer_interpreteur(&memoire, x, executable.genre())?;

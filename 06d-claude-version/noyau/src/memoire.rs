@@ -258,6 +258,10 @@ pub struct Memoire {
     pub fin_tas: u64,
     /// Le nom du programme, pour les messages.
     pub nom: NomCourt,
+    /// Le début et la fin de son code : du plus petit début au plus grand
+    /// bout du fichier de ses segments exécutables (les `start_code` et
+    /// `end_code` de Linux), pour /proc/<pid>/statm. (0, 0) sans code.
+    pub code: (u64, u64),
     /// Le début et la fin de ses données, comme Linux (load_elf_binary) :
     /// `start_data` le plus grand p_vaddr de ses segments, `end_data` le
     /// plus grand p_vaddr + p_filesz ; RLIMIT_DATA y compte, avec le tas
@@ -279,7 +283,7 @@ impl Memoire {
         // qu'avec le dernier d'entre eux, et la vérification « memoire
         // rendue » de chaque programme se tromperait.
         let zones = Zones::avec_capacite(PAGE as usize / size_of::<Zone>())?;
-        Ok(Memoire { espace: EspaceUtilisateur::creer()?, zones, debut_tas: 0, fin_tas: 0, nom, donnees: (0, 0) })
+        Ok(Memoire { espace: EspaceUtilisateur::creer()?, zones, debut_tas: 0, fin_tas: 0, nom, code: (0, 0), donnees: (0, 0) })
     }
 
     /// Étend la pile jusqu'à la page de `adresse` (le `expand_stack` de

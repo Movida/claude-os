@@ -330,28 +330,38 @@ static void zone_promise(void)
         munmap(a, 2 * t);
 }
 
+/* La taille de la mémoire du programme (/proc/self/statm, en pages). */
+static size_t taille_virtuelle(void)
+{
+    unsigned long pages = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) {
+        if (fscanf(f, "%lu", &pages) != 1)
+            pages = 0;
+        fclose(f);
+    }
+    return pages * PAGE;
+}
+
 /* Les limites de ressources de la mémoire, appliquées comme Linux : RLIMIT_AS à mmap
  * (`may_expand_vm`), RLIMIT_DATA à mmap, mprotect et brk (les zones privées inscriptibles
  * hors de la pile, et le tas avec le segment des données). Chaque limite remise ensuite.
- * Des limites absolues, pas relatives à la taille du programme : /proc/self/statm, qui la
- * dirait, n'existe pas encore ; un programme de ce test tient en moins de 12 Mio, chez nous
- * comme sur l'hôte. RLIMIT_STACK a son propre programme (tests-qemu : limite-pile). */
+ * RLIMIT_STACK a son propre programme (tests-qemu : limite-pile). */
 static void limites(void)
 {
     struct rlimit avant, l;
     getrlimit(RLIMIT_AS, &avant);
-    l = (struct rlimit){ 64 << 20, avant.rlim_max };
+    l = (struct rlimit){ taille_virtuelle() + (64 << 20), avant.rlim_max };
     setrlimit(RLIMIT_AS, &l);
     char *a = mmap(NULL, 128 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     char *b = mmap(NULL, 16 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     verifier(a == MAP_FAILED && errno == ENOMEM && b != MAP_FAILED, "RLIMIT_AS : 128 Mio de plus, ENOMEM ; 16 Mio, accepte");
     /* MAP_FIXED par-dessus ce qui est déjà là : seule la différence compte (la limite
-     * rabaissée à 28 Mio : le programme et les 16 Mio de b y tiennent, 16 Mio de plus non :
-     * sans le retrait de ce qui est remplacé, ils seraient refusés). */
-    l = (struct rlimit){ 28 << 20, avant.rlim_max };
+     * rabaissée à 8 Mio de plus : sans le retrait, 16 Mio seraient refusés). */
+    l = (struct rlimit){ taille_virtuelle() + (8 << 20), avant.rlim_max };
     setrlimit(RLIMIT_AS, &l);
     char *c = mmap(b, 16 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    verifier(c == b, "RLIMIT_AS : MAP_FIXED sur 16 Mio deja projetes, sans marge pour 16 de plus, accepte");
+    verifier(c == b, "RLIMIT_AS : MAP_FIXED sur 16 Mio deja projetes, 8 Mio de marge, accepte");
     munmap(b, 16 << 20);
     setrlimit(RLIMIT_AS, &avant);
 
@@ -384,16 +394,16 @@ static void limites(void)
     verifier(b != MAP_FAILED && c == b, "RLIMIT_DATA : MAP_FIXED inscriptible sur 48 Mio en lecture seule, accepte");
     if (b != MAP_FAILED)
         munmap(b, 48 << 20);
-    /* RLIMIT_AS déjà dépassée (1 Mio : moins que le programme) : `may_expand_vm` refuse les
-     * nouveaux droits ET les anciens, et mprotect passe, même au-delà de RLIMIT_DATA. */
+    /* RLIMIT_AS déjà atteinte : `may_expand_vm` refuse les nouveaux droits ET les anciens,
+     * et mprotect passe, même au-delà de RLIMIT_DATA. */
     b = mmap(NULL, 64 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     struct rlimit espace;
     getrlimit(RLIMIT_AS, &espace);
-    l = (struct rlimit){ 1 << 20, espace.rlim_max };
+    l = (struct rlimit){ taille_virtuelle(), espace.rlim_max };
     setrlimit(RLIMIT_AS, &l);
     int p = b == MAP_FAILED ? -1 : mprotect(b, 64 << 20, PROT_READ | PROT_WRITE);
     setrlimit(RLIMIT_AS, &espace);
-    verifier(b != MAP_FAILED && p == 0, "RLIMIT_AS depassee : mprotect qui fait 64 Mio de donnees, accepte");
+    verifier(b != MAP_FAILED && p == 0, "RLIMIT_AS atteinte : mprotect qui fait 64 Mio de donnees, accepte");
     if (b != MAP_FAILED)
         munmap(b, 64 << 20);
     /* RLIMIT_DATA à 0 : permis jusqu'à la limite maximale (« Workaround for Valgrind »). */
@@ -404,6 +414,23 @@ static void limites(void)
     if (a != MAP_FAILED)
         munmap(a, 1 << 20);
     setrlimit(RLIMIT_DATA, &avant);
+}
+
+/* Les droits de la zone qui contient `a`, lus dans /proc/self/maps (« rw-p »), ou "" si aucune. */
+static const char *droits_dans_maps(const void *a, char droits[8])
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char ligne[512];
+    unsigned long debut, fin;
+    droits[0] = 0;
+    while (f && fgets(ligne, sizeof ligne, f)) {
+        if (sscanf(ligne, "%lx-%lx %7s", &debut, &fin, droits) == 3 && debut <= (uintptr_t)a && (uintptr_t)a < fin)
+            break;
+        droits[0] = 0;
+    }
+    if (f)
+        fclose(f);
+    return droits;
 }
 
 /* Les refus de mprotect et madvise, et les conseils sans effet. */
@@ -420,7 +447,8 @@ static void erreurs_protections(void)
     verifier(mprotect(pile, PAGE, PROT_READ | PROT_WRITE | PROT_GROWSDOWN) == 0, "PROT_GROWSDOWN sur la pile : accepte");
     verifier(erreur_de(mprotect(p, (size_t)-PAGE, PROT_READ)) == ENOMEM, "mprotect qui deborde : ENOMEM");
     munmap(p + PAGE, PAGE);
-    verifier(erreur_de(mprotect(p, 2 * PAGE, PROT_READ)) == ENOMEM && !inscriptible(p),
+    char droits[8];
+    verifier(erreur_de(mprotect(p, 2 * PAGE, PROT_READ)) == ENOMEM && strncmp(droits_dans_maps(p, droits), "r--", 3) == 0,
              "mprotect avec un trou : ENOMEM, et la zone d'avant le trou en lecture seule");
     verifier(erreur_de(madvise(p + 1, PAGE, MADV_DONTNEED)) == EINVAL, "madvise non aligne : EINVAL");
     verifier(erreur_de(madvise(p, PAGE, 9999)) == EINVAL, "madvise, conseil inconnu : EINVAL");

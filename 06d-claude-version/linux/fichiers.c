@@ -1095,6 +1095,21 @@ static void sans_heure_d_acces(void)
                      && (fcntl(nul, F_GETFL) & (O_NOATIME | O_NONBLOCK | O_APPEND)) == 0,
                  "F_SETFL O_NOATIME de /dev/null : EPERM, sans rien changer");
         close(nul);
+        /* Un système monté (/proc) : la même règle, à l'ouverture comme par
+         * F_SETFL ; /proc/<pid> est à son processus (mesuré). */
+        const char *reglage = "/proc/sys/vm/overcommit_memory";
+        int a_root = open(reglage, O_RDONLY), moi = open("/proc/self/maps", O_RDONLY);
+        errno = 0;
+        int ouvert_refuse = ERREUR(open(reglage, O_RDONLY | O_NOATIME), EPERM);
+        errno = 0;
+        int pose_refuse = ERREUR(fcntl(a_root, F_SETFL, O_NOATIME), EPERM);
+        int a_moi = open("/proc/self/maps", O_RDONLY | O_NOATIME);
+        verifier(a_root >= 0 && moi >= 0 && ouvert_refuse && pose_refuse && a_moi >= 0
+                     && fcntl(moi, F_SETFL, O_NOATIME) == 0 && (fcntl(moi, F_GETFL) & O_NOATIME),
+                 "O_NOATIME d'un reglage de /proc/sys (a root), ouvert ou par F_SETFL : EPERM ; de /proc/self/maps (a nous) : permis");
+        close(a_moi);
+        close(moi);
+        close(a_root);
     }
     close(chemin);
     close(fd);
@@ -1327,10 +1342,37 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(v2(plein, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && v2(plein, 0, lu, 1, -1, V_DSYNC) == 1
              && ERREUR(v2(plein, 1, "z", 1, -1, V_HIPRI), ENOSPC) && ERREUR(v2(plein, 1, "z", 1, -1, V_DSYNC), EOPNOTSUPP),
              "/dev/full : lu par read_iter, sans RWF_NOWAIT ; ecrit par write (RWF_DSYNC : EOPNOTSUPP)");
-    int tous[] = {fd, ro, aj, d, nul, plein};
+    /* /proc : par read (/proc/<pid>) ou par read_iter (/proc/sys) ; aucun sans
+     * attendre ; pwrite, ESPIPE pour un seq_file (même en lecture seule),
+     * EBADF pour /proc/sys. */
+    int ma = open("/proc/self/maps", O_RDONLY), oc = open("/proc/sys/vm/overcommit_memory", O_RDONLY);
+    verifier(ERREUR(v2(ma, 0, lu, 1, 0, V_DSYNC), EOPNOTSUPP) && v2(ma, 0, lu, 1, 0, V_HIPRI) == 1 && v2(oc, 0, lu, 1, 0, V_DSYNC) == 1,
+             "/proc/self/maps par read (RWF_HIPRI seul) ; /proc/sys par read_iter");
+    verifier(ERREUR(v2(oc, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP), "/proc : pas de RWF_NOWAIT");
+    verifier(ERREUR(pwrite(ma, "x", 1, 0), ESPIPE) && ERREUR(pwrite(oc, "x", 1, 0), EBADF),
+             "pwrite : /proc/self/maps, ESPIPE ; /proc/sys en lecture seule, EBADF");
+    int tous[] = {fd, ro, aj, d, nul, plein, ma, oc};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0, "preadv : effacer le fichier");
+}
+
+/* `chemin` est-il un point de montage en lecture seule (d'après
+ * /proc/self/mountinfo : le 5e champ, puis ses options) ? Un conteneur monte
+ * ainsi /proc/sys, qui répond alors EROFS avant tout (le `mnt_want_write` de
+ * Linux). Notre noyau n'a pas ce fichier : non. */
+static int monte_en_lecture_seule(const char *chemin)
+{
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    if (!f)
+        return 0;
+    char ligne[1024], point[256], options[256];
+    int oui = 0;
+    while (!oui && fgets(ligne, sizeof ligne, f))
+        if (sscanf(ligne, "%*s %*s %*s %*s %255s %255s", point, options) == 2 && strcmp(point, chemin) == 0)
+            oui = strncmp(options, "ro", 2) == 0 && (options[2] == ',' || options[2] == 0);
+    fclose(f);
+    return oui;
 }
 
 /* Le O_TMPFILE seul, sans le O_DIRECTORY qu'y ajoute la glibc. */
@@ -1339,8 +1381,9 @@ static void vecteurs_a_une_position(void)
 /* O_TMPFILE : un fichier ordinaire sans nom, dans un dossier (le
  * `do_o_tmpfile` de Linux). Mesuré sous Linux 6.18.33 : les drapeaux, le
  * chemin (un dossier, même effacé), le fichier (nlink 0, droits sous
- * l'umask avec les bits spéciaux, F_GETFL), et linkat (une fois, jamais
- * avec O_EXCL). Dans un tmpfs : /dev/shm sur l'hôte. */
+ * l'umask avec les bits spéciaux, F_GETFL), linkat (une fois, jamais avec
+ * O_EXCL), et les systèmes montés, qui ne savent pas en faire. Dans un
+ * tmpfs : /dev/shm sur l'hôte. */
 static void temporaires(void)
 {
     char d[64], x[96];
@@ -1427,13 +1470,21 @@ static void temporaires(void)
     close(t);
     close(s);
 
-    /* Les droits du dossier (sauté en root). */
+    /* Les droits du dossier (sauté en root), puis les systèmes montés. */
     if (geteuid() != 0) {
         chmod(d, 0555);
         errno = 0;
         verifier(ERREUR(open(d, O_TMPFILE | O_RDWR, 0600), EACCES), "O_TMPFILE sans le droit d'ecrire dans le dossier : EACCES");
         chmod(d, 0755);
     }
+    errno = 0;
+    verifier(ERREUR(open("/proc/self", O_TMPFILE | O_RDWR, 0600), EPERM), "O_TMPFILE dans /proc/self (immuable) : EPERM");
+    errno = 0;
+    verifier(ERREUR(open("/proc/sys", O_TMPFILE | O_RDWR, 0600), monte_en_lecture_seule("/proc/sys") ? EROFS : EACCES),
+             "O_TMPFILE dans /proc/sys : EACCES (monte en lecture seule : EROFS)");
+    errno = 0;
+    verifier(ERREUR(open("/proc", O_TMPFILE | O_RDWR, 0600), geteuid() == 0 ? EOPNOTSUPP : EACCES),
+             "O_TMPFILE dans /proc : EACCES (root : EOPNOTSUPP)");
     verifier(rmdir(d) == 0, "O_TMPFILE : le dossier est reste vide");
 }
 
