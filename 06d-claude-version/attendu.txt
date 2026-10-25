@@ -26,6 +26,7 @@
 [noyau] Clavier PS/2 pret : tapez du texte.
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
+[noyau] sysfs monte sur /sys.
 [noyau] Archive deballee : dossiers 11, fichiers 33, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
 [noyau] Lancement : /etc/demarrage, 21 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.

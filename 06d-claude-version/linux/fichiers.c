@@ -1342,16 +1342,19 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(v2(plein, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && v2(plein, 0, lu, 1, -1, V_DSYNC) == 1
              && ERREUR(v2(plein, 1, "z", 1, -1, V_HIPRI), ENOSPC) && ERREUR(v2(plein, 1, "z", 1, -1, V_DSYNC), EOPNOTSUPP),
              "/dev/full : lu par read_iter, sans RWF_NOWAIT ; ecrit par write (RWF_DSYNC : EOPNOTSUPP)");
-    /* /proc : par read (/proc/<pid>) ou par read_iter (/proc/sys) ; aucun sans
+    /* /proc et /sys : par read (/proc/<pid>) ou par read_iter ; aucun sans
      * attendre ; pwrite, ESPIPE pour un seq_file (même en lecture seule),
      * EBADF pour /proc/sys. */
     int ma = open("/proc/self/maps", O_RDONLY), oc = open("/proc/sys/vm/overcommit_memory", O_RDONLY);
-    verifier(ERREUR(v2(ma, 0, lu, 1, 0, V_DSYNC), EOPNOTSUPP) && v2(ma, 0, lu, 1, 0, V_HIPRI) == 1 && v2(oc, 0, lu, 1, 0, V_DSYNC) == 1,
-             "/proc/self/maps par read (RWF_HIPRI seul) ; /proc/sys par read_iter");
-    verifier(ERREUR(v2(oc, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP), "/proc : pas de RWF_NOWAIT");
-    verifier(ERREUR(pwrite(ma, "x", 1, 0), ESPIPE) && ERREUR(pwrite(oc, "x", 1, 0), EBADF),
-             "pwrite : /proc/self/maps, ESPIPE ; /proc/sys en lecture seule, EBADF");
-    int tous[] = {fd, ro, aj, d, nul, plein, ma, oc};
+    int cpu = open("/sys/devices/system/cpu/online", O_RDONLY);
+    verifier(ERREUR(v2(ma, 0, lu, 1, 0, V_DSYNC), EOPNOTSUPP) && v2(ma, 0, lu, 1, 0, V_HIPRI) == 1 && v2(oc, 0, lu, 1, 0, V_DSYNC) == 1
+             && v2(cpu, 0, lu, 1, 0, V_DSYNC) == 1,
+             "/proc/self/maps par read (RWF_HIPRI seul) ; /proc/sys et /sys par read_iter");
+    verifier(ERREUR(v2(oc, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(cpu, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP),
+             "/proc et /sys : pas de RWF_NOWAIT");
+    verifier(ERREUR(pwrite(ma, "x", 1, 0), ESPIPE) && ERREUR(pwrite(cpu, "x", 1, 0), ESPIPE) && ERREUR(pwrite(oc, "x", 1, 0), EBADF),
+             "pwrite : /proc/self/maps et /sys, ESPIPE ; /proc/sys en lecture seule, EBADF");
+    int tous[] = {fd, ro, aj, d, nul, plein, ma, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0, "preadv : effacer le fichier");

@@ -744,15 +744,16 @@ fn lire_pages(n: Numero, position: u64, tampon: u64, longueur: u64) -> Result<u6
 
 /// Le `file_accessed` de Linux, pour le fichier ouvert `f`, lu : l'heure
 /// d'accès de son objet poussée à maintenant, au réglage de son montage. Un
-/// inode du tmpfs, `relatime` (`Tmpfs::acceder`). Rien encore pour /proc :
-/// ses dates sont fabriquées à chaque stat (procfs.rs), sans inode qui
-/// garde une heure d'accès (Linux la pousse, le temps que l'inode reste en
-/// mémoire : la table des inodes de 6f). Rien pour l'inode anonyme, à qui
-/// ni read d'un fichier ni mmap n'arrivent (eventfd et epoll ont leurs
-/// sortes). Rien non plus s'il est ouvert O_NOATIME (`file_accessed` le
-/// regarde d'abord, dans ses drapeaux du moment, que F_SETFL change). Sert
-/// à read (`lire_ouvert`), que `shmem_file_read_iter` finit par lui, et à
-/// mmap (`shmem_mmap_prepare`, linux.rs).
+/// inode du tmpfs, `relatime` (`Tmpfs::acceder`). Rien encore pour /proc
+/// et /sys : leurs dates sont fabriquées à chaque stat (procfs.rs,
+/// sysfs.rs), sans inode qui garde une heure d'accès (Linux la pousse, le
+/// temps que l'inode reste en mémoire : la table des inodes de 6f). Rien
+/// pour l'inode anonyme, à qui ni read d'un fichier ni mmap n'arrivent
+/// (eventfd et epoll ont leurs sortes). Rien non plus s'il est ouvert
+/// O_NOATIME (`file_accessed` le regarde d'abord, dans ses drapeaux du
+/// moment, que F_SETFL change). Sert à read (`lire_ouvert`), que
+/// `shmem_file_read_iter` finit par lui, et à mmap (`shmem_mmap_prepare`,
+/// linux.rs).
 pub fn marquer_lu(f: Fichier) {
     vfs::avec_systeme(|s, _| {
         let o = s.ouverts.fichier(f);
