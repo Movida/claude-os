@@ -12,7 +12,8 @@
 //!      des fichiers (vfs.rs), le fichier ouvert, l'inode, la page ;
 //!   3. rendre les verrous, puis seulement copier entre la page et le
 //!      programme : une copie peut faire une faute de page, qui prend le
-//!      verrou du processus (et bientôt celui des fichiers). La page est
+//!      verrou du processus, et celui des fichiers pour une page projetée
+//!      d'un fichier (memoire.rs). La page est
 //!      tenue (pages::prendre) pendant la copie : elle ne peut pas
 //!      disparaître sous elle, comme dans le `filemap_read` de Linux.
 //! Un seul fil par programme : personne ne peut fermer un descripteur
@@ -195,7 +196,7 @@ pub fn ouvrir_pour_le_noyau(chemin: &[u8], lecture: bool, ecriture: bool) -> Res
             return Err(Erreur::ENXIO);
         };
         let drapeaux = O_LARGEFILE | if ecriture && lecture { 2 } else if ecriture { O_WRONLY } else { O_RDONLY };
-        s.ouverts.ajouter(FichierOuvert::new(sorte, ouvert, lecture, ecriture, drapeaux as u32)).map_err(|f| {
+        s.ouverts.ajouter(FichierOuvert::new(sorte, ouvert, lecture, ecriture, drapeaux as u32, chemin)).map_err(|f| {
             s.fs.fermer(&f.ouvert, cadres);
             Erreur::ENOMEM
         })
@@ -286,7 +287,8 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
     let fichier = avec_fin(dirfd, &chemin, suivre_pour(&o, drapeaux & O_NOFOLLOW != 0), |s, cadres, fin, depart| {
         if temporaire {
             let liable = drapeaux & O_EXCL == 0;
-            return ouvrir_temporaire(s, cadres, &fin, depart.qui, &o, liable, gardes as u32, maintenant);
+            return ouvrir_temporaire(s, cadres, &fin, depart.qui, &o, liable, gardes as u32, &chemin, maintenant)
+                .map(|fichier| (fichier, None));
         }
         let ouvert = s.fs.ouvrir(depart.qui, &fin, &o, maintenant).map_err(errno)?;
         let a = s.fs.attributs(ouvert.numero);
@@ -297,18 +299,25 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
                 return Err(e);
             }
         };
-        if ouvert.tronquer {
-            // Le fichier a été ouvert : vider ne peut plus échouer (une
-            // taille nulle n'est jamais trop grande). Ses bits setuid et
-            // setgid tombent avec la taille (`do_truncate`).
-            let _ = s.fs.tronquer(ouvert.numero, 0, maintenant, cadres);
-            s.fs.retirer_les_privileges(depart.qui, ouvert.numero, maintenant);
-        }
-        s.ouverts.ajouter(FichierOuvert::new(sorte, ouvert, o.lecture, o.ecriture, gardes as u32)).map_err(|f| {
-            s.fs.fermer(&f.ouvert, cadres);
-            -ENOMEM
-        })
+        let fichier = s.ouverts.ajouter(FichierOuvert::new(sorte, ouvert, o.lecture, o.ecriture, gardes as u32, &chemin))
+            .map_err(|f| {
+                s.fs.fermer(&f.ouvert, cadres);
+                -ENOMEM
+            })?;
+        Ok((fichier, Some(ouvert)))
     })?;
+    // Le fichier, et ce qu'a rendu le tmpfs (rien pour O_TMPFILE, qui ne
+    // vide rien).
+    let (fichier, ouvert) = fichier;
+    // O_TRUNC, hors du verrou des fichiers : il faut d'abord retirer les
+    // pages des projections, sous celui du processus (`tronquer`, qui fait
+    // aussi tomber les bits setuid et setgid). Le fichier est ouvert : vider
+    // ne peut plus échouer (une taille nulle n'est jamais trop grande).
+    if let Some(ouvert) = ouvert
+        && ouvert.tronquer
+    {
+        tronquer(ouvert.numero, 0);
+    }
     // Le fichier ouvert, O_DIRECT se vérifie (`do_dentry_open`) ; refusé, il se
     // referme comme un autre (l'autre bout d'un tube nommé le voit).
     if drapeaux & O_DIRECT != 0
@@ -343,13 +352,13 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
 /// linkat pourra lui donner un nom (`liable`), par AT_EMPTY_PATH.
 #[allow(clippy::too_many_arguments)]
 fn ouvrir_temporaire(s: &mut Systeme, cadres: &mut CadresDuNoyau, fin: &Fin<Numero>, qui: Identite, o: &Ouverture,
-                     liable: bool, gardes: u32, maintenant: fichiers::Temps) -> Result<Fichier, i64> {
+                     liable: bool, gardes: u32, chemin: &[u8], maintenant: fichiers::Temps) -> Result<Fichier, i64> {
     let dossier = fin.objet.ok_or(errno(Erreur::ENOENT))?;
     if s.fs.attributs(dossier).mode & S_IFMT != S_IFDIR {
         return Err(errno(Erreur::ENOTDIR));
     }
     let ouvert = s.fs.creer_temporaire(qui, dossier, o.mode, liable, o.ecriture, maintenant).map_err(errno)?;
-    s.ouverts.ajouter(FichierOuvert::new(Sorte::Fichier, ouvert, o.lecture, o.ecriture, gardes)).map_err(|f| {
+    s.ouverts.ajouter(FichierOuvert::new(Sorte::Fichier, ouvert, o.lecture, o.ecriture, gardes, chemin)).map_err(|f| {
         s.fs.fermer(&f.ouvert, cadres);
         -ENOMEM
     })
@@ -516,8 +525,9 @@ fn lire_pages(n: Numero, position: u64, tampon: u64, longueur: u64) -> Result<u6
 /// d'accès de son inode poussée à maintenant, au réglage `relatime`
 /// (`Tmpfs::acceder`). Rien s'il est ouvert O_NOATIME (`file_accessed` le
 /// regarde d'abord, dans ses drapeaux du moment, que F_SETFL change). Sert
-/// à read (`lire_ouvert`), que `shmem_file_read_iter` finit par lui.
-fn marquer_lu(f: Fichier) {
+/// à read (`lire_ouvert`), que `shmem_file_read_iter` finit par lui, et à
+/// mmap (`shmem_mmap_prepare`, linux.rs).
+pub fn marquer_lu(f: Fichier) {
     vfs::avec_systeme(|s, _| {
         let o = s.ouverts.fichier(f);
         if o.drapeaux as u64 & O_NOATIME == 0 {
@@ -575,8 +585,8 @@ fn ecrire_pages(n: Numero, position: u64, tampon: u64, longueur: u64) -> Result<
 
 /// Une écriture du fichier `n` par la tâche courante : ses bits setuid et
 /// setgid tombent s'il le faut (Tmpfs::retirer_les_privileges ; une tâche
-/// du noyau est root). Une troncature fait de même (l'O_TRUNC d'openat,
-/// et `tronquer`).
+/// du noyau est root). Une troncature fait de même (`tronquer`, O_TRUNC
+/// compris).
 fn retirer_les_privileges(n: Numero) {
     let qui = processus::essayer_avec(|p| p.identite).unwrap_or(Identite::ROOT);
     vfs::avec(|fs, _| fs.retirer_les_privileges(qui, n, temps::maintenant()));
@@ -1049,6 +1059,25 @@ pub fn lseek(fd: u64, decalage: u64, depuis: u64) -> i64 {
         }
         _ => -EINVAL,
     }
+}
+
+/// Ce que mmap doit savoir du fichier du descripteur `fd` : le fichier
+/// ouvert, sa sorte, et s'il a été ouvert en lecture et en écriture. Un
+/// descripteur invalide ou O_PATH : EBADF (le `fget` de Linux ne rend pas
+/// les fichiers O_PATH).
+pub struct PourProjeter {
+    pub fichier: Fichier,
+    pub sorte: Sorte,
+    pub lecture: bool,
+    pub ecriture: bool,
+}
+
+pub fn pour_projeter(fd: u64) -> Result<PourProjeter, i64> {
+    let o = ouvert(fd)?;
+    if o.sorte == Sorte::Chemin {
+        return Err(-EBADF);
+    }
+    Ok(PourProjeter { fichier: o.fichier, sorte: o.sorte, lecture: o.lecture, ecriture: o.ecriture })
 }
 
 /// La « struct stat » de Linux sur x86_64 (144 octets), d'après les
@@ -1958,7 +1987,17 @@ pub fn fchdir(fd: u64) -> i64 {
 /// Ramène le fichier `n` à `taille` octets ; puis ses bits setuid et
 /// setgid tombent s'il le faut, sous le même verrou (`do_truncate` : la
 /// taille et ATTR_KILL_SUID dans le même `notify_change`).
+///
+/// Les pages qui disparaissent sont d'abord retirées des projections du
+/// processus, copies privées comprises (mesuré sous Linux : une page
+/// copiée puis le fichier raccourci et rallongé se relit à zéro), comme
+/// `truncate_pagecache` : un accès au-delà de la nouvelle fin fera SIGBUS.
+/// Le tmpfs ne lâche ses pages qu'ensuite. Il faudrait le faire dans
+/// chaque processus qui projette le fichier (la carte inverse `i_mmap` de
+/// Linux) : avec un seul processus à la fois, c'est le processus en cours
+/// (à généraliser avec l'ordonnanceur, 6e).
 fn tronquer(n: Numero, taille: u64) -> i64 {
+    retirer_projections(n, taille.div_ceil(PAGE));
     let qui = processus::essayer_avec(|p| p.identite).unwrap_or(Identite::ROOT);
     let r = vfs::avec(|fs, cadres| {
         let maintenant = temps::maintenant();
@@ -1970,6 +2009,27 @@ fn tronquer(n: Numero, taille: u64) -> i64 {
         Ok(()) => 0,
         Err(e) => errno(e),
     }
+}
+
+/// Retire des projections du processus en cours les pages du fichier `n`
+/// de numéro `premiere` ou plus (le `unmap_mapping_range` de Linux, copies
+/// comprises). Les zones restent : un accès y refera une faute.
+fn retirer_projections(n: Numero, premiere: u64) {
+    processus::essayer_avec(|p| {
+        let m = &mut p.memoire;
+        let mut i = 0;
+        while let Some(z) = m.zones.zones().get(i).copied() {
+            i += 1;
+            let Some(projection) = z.fichier else { continue };
+            let numero = vfs::avec_systeme(|s, _| s.ouverts.fichier(Fichier::de(projection.fichier)).ouvert.numero);
+            let fin = projection.page + z.taille() / PAGE;
+            if numero != n || fin <= premiere {
+                continue;
+            }
+            let debut = z.debut + premiere.saturating_sub(projection.page) * PAGE;
+            m.espace.retirer_plage(debut, z.fin, false);
+        }
+    });
 }
 
 /// truncate(chemin, taille) : une taille négative : EINVAL ; les
