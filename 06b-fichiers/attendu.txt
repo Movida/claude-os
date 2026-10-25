@@ -15,10 +15,10 @@
 [noyau] Cadres alloues : … … … ; … rendu puis redonne : ok.
 [noyau] Protections contre les programmes : SMEP non (absent du processeur), SMAP non (absent du processeur), UMIP non (absent du processeur).
 [noyau] SSE pour les programmes : FXSR, sans XSAVE (pas d'AVX).
-[noyau] Allocateur buddy :
+[noyau] Allocateur buddy : … pages libres (… Mio), blocs de … Kio a … Mio ; descripteurs des cadres : … Kio.
 [noyau] Memoire des programmes : surengagement (OVERCOMMIT_GUESS), reserve du noyau de … Kio.
-rendues et recollees : ok.
-[noyau] Tas : Vec de 1000 carres (somme 332833500), Box, String, 1 Mio d'un bloc (1048576 octets a 1) : ok.
+[noyau] Pages allouees : … (… Kio), … (… Kio), … (… Kio) ; prise deux fois, rendue au second lacher : ok ; rendues et recollees : ok.
+[noyau] Tas : Vec de 1000 carres (somme 332833500), Box, String, 1 Mio d'un bloc (1048576 octets a 1) : ok ; pages vides rendues : ok.
 [noyau] Espace d'un programme : page 0x400000 ecrite par son adresse (copie protegee), relue par le cadre … ; memoire rendue : ok.
 [noyau] PIC remappe sur les vecteurs 32-47, horloge a 1000 Hz.
 [noyau] 100 ms plus tard : … tics comptes.
