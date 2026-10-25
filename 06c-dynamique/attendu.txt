@@ -25,8 +25,8 @@
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [noyau] Archive de programmes : … octets a ….
-[noyau] Archive deballee : dossiers 5, fichiers 17, liens symboliques 2, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 13 commandes.
+[noyau] Archive deballee : dossiers 5, fichiers 18, liens symboliques 2, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 14 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -41,7 +41,7 @@
 [wasm] lecteur : etc/lien-absolu refuse (EPERM) : ok
 [wasm] lecteur : le 3 ferme puis repris n'est plus pre-ouvert : ok
 [noyau] lecteur.wasm : termine, code de sortie 0, … unites de carburant en … tranches.
-[noyau] bonjour-asm : programme Linux (ELF), … octets, point d'entree …, segments :
+[noyau] bonjour-asm : programme Linux (ELF ET_EXEC), … octets, point d'entree …, segments :
         0x00401000-0x00401024 r-x (36 octets du fichier)
         en-tetes de programme a 0x400040 (3 de 56 octets), tas a partir de 0x403000, code en place : ok.
 [linux] Bonjour depuis l'anneau 3
@@ -60,7 +60,14 @@
 [linux] Bonjour depuis un programme C, argc=1, argv[0]=/bin/bonjour-c
 [linux] Somme des 10000 premiers carres (malloc) : 333283335000
 [linux] Taille de page (AT_PAGESZ) : 4096
+[linux] /bin/bonjour-c : AT_BASE nul (sans interpreteur), AT_ENTRY = _start : ok.
 [noyau] bonjour-c : termine, code de sortie 0 ; memoire rendue : ok.
+[noyau] bonjour-c-pie : programme Linux (ELF ET_DYN), … octets, point d'entree …, segments :
+        image a …-…, tout en haut sous la base des projections : ok.
+        en-tetes de programme a … (… de … octets), tas a partir de 0x555555555000, code en place : ok.
+[linux] Bonjour depuis un programme C, argc=1, argv[0]=/bin/bonjour-c-pie
+[linux] /bin/bonjour-c-pie : AT_BASE nul (sans interpreteur), AT_ENTRY = _start : ok.
+[noyau] bonjour-c-pie : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] memoire : 8 Gio reserves (MAP_NORESERVE), trois pages ecrites loin l'une de l'autre, rendus : ok
 [linux] memoire : 64 Gio reserves puis rendus d'un seul munmap : ok
 [linux] memoire : toutes les verifications : ok
