@@ -25,7 +25,7 @@
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [noyau] Archive de programmes : … octets a ….
-[noyau] Archive deballee : dossiers 5, fichiers 13, liens symboliques 1, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Archive deballee : dossiers 5, fichiers 14, liens symboliques 1, liens physiques 1 ; archive rendue (… Kio).
 [noyau] Programmes de /bin :
         bonjour.wasm                 2943 octets
         bonjour-asm                  … octets
@@ -66,3 +66,5 @@
 [linux] arbre : c 0620 1000 1000   5,   1 /dev/console
 [linux] arbre : c 0666    0    0   1,   3 /dev/null
 [noyau] arbre : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] segments : toutes les verifications : ok
+[noyau] segments : termine, code de sortie 0 ; memoire rendue : ok.
