@@ -70,3 +70,18 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Les tests sur l'hôte sous un Linux figé (6.18.33), dans une machine virtuelle sur le système de fichiers de l'hôte ; écartés : virtiofs, une image d'Ubuntu
 - La borne des adresses de mmap se vérifie en demandant la page ; écarté : lire le drapeau la57 du processeur
 - Les droits d'une zone : des booléens nommés ; écarté : les bits de vm_flags
+
+## Étape 06b ([le récit](historique/06b.md))
+
+- Un dossier effacé garde son nom et son parent, comme le dentry de Linux ; écarté : garder son chemin entier
+- Un descripteur de 8 octets par cadre, la struct page de Linux, avec un compte de références
+- Une page vide du tas retourne aussitôt au buddy ; écartées : une liste par page, des pages vides en réserve
+- La racine : un tmpfs déballé de l'archive au démarrage, comme le rootfs de Linux
+- Un fichier à plusieurs liens de l'archive se retrouve par son nom, comme Linux, pas par notre numéro d'inode
+- Une archive cpio malformée est refusée, là où Linux trie en silence (décidé par David)
+- Deux étages comme Linux : le fichier ouvert dans une table du noyau, les descripteurs dans chaque processus
+- Les verrous de fichiers : une seule table pour la machine ; écarté : une liste par inode
+- Les drapeaux RWF_* suivent la requête ; écarté : les poser sur le fichier ouvert le temps de l'appel
+- O_TMPFILE : un inode sans entrée, qu'un seul lien peut nommer ; écartés : une entrée cachée, un fichier créé puis effacé
+- Un fichier projeté en privé : sa page même, en lecture seule, copiée à la première écriture ; écarté : la page de zéros pour un trou
+- Le chargeur ELF projette le fichier au lieu de le copier
