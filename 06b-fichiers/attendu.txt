@@ -25,7 +25,7 @@
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [noyau] Archive de programmes : … octets a ….
-[noyau] Archive deballee : dossiers 5, fichiers 9, liens symboliques 1, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Archive deballee : dossiers 5, fichiers 10, liens symboliques 1, liens physiques 1 ; archive rendue (… Kio).
 [noyau] Programmes de /bin :
         bonjour.wasm                 2943 octets
         bonjour-asm                  … octets
@@ -55,3 +55,5 @@
 [noyau] claude-version : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] temps : toutes les verifications : ok
 [noyau] temps : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] fichiers : toutes les verifications : ok
+[noyau] fichiers : termine, code de sortie 0 ; memoire rendue : ok.
