@@ -452,7 +452,9 @@ etage2:
     ; cli AVANT tout : une interruption maintenant ferait chercher au CPU une
     ; table d'interruptions 32 bits (IDT) qui n'existe pas -> triple faute.
     ; Le NMI aussi, par le port 0x70 (voir mode_irreel), comme Linux : il
-    ; reste masqué, rien ne le démasque ensuite.
+    ; reste masqué jusqu'à ce que le noyau, son IDT en place, lise l'horloge
+    ; CMOS (temps.rs choisit chaque registre avec le bit 7 à 0, ce qui le
+    ; démasque).
     cli
     mov al, 0x80
     out 0x70, al
