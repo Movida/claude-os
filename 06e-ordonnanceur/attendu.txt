@@ -26,7 +26,8 @@
 [noyau] ACPI : RSDP v0 (BOCHS), RSDT : FACP APIC HPET WAET.
 [noyau] ACPI : 1 processeur, APIC local a 0xfee00000, IO-APIC 0 a 0xfec00000 (GSI a partir de 0), 8259 present.
 [noyau] ACPI : IRQ ISA remplacees : 0 -> GSI 2 ; 5 -> GSI 5 en niveau ; 9 -> GSI 9 en niveau ; 10 -> GSI 10 en niveau ; 11 -> GSI 11 en niveau ; NMI sur LINT1.
-[noyau] PIC remappe sur les vecteurs 32-47, horloge a 1000 Hz.
+[noyau] APIC local 0 a 0xfee00000 (xAPIC, version 0x14), IO-APIC 0 a 0xfec00000 (GSI 0-23) ; 8259 masque.
+[noyau] Horloge (PIT) : IRQ 0 sur le GSI 2, vecteur 0x30, a 1000 Hz ; clavier : IRQ 1, GSI 1, vecteur 0x31.
 [noyau] 100 ms plus tard : … tics comptes.
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.

@@ -1453,7 +1453,7 @@ impl Write for Tampon {
 /// Le premier processeur : `early_identify_cpu` (les règles pour tous, la
 /// topologie du système, les défauts), puis `identify_cpu`. Après sse.rs
 /// (XCR0). `apic` : le numéro de son APIC local, s'il sert (sinon celui que
-/// dit CPUID ; 6d n'a pas encore d'APIC local, 6e).
+/// dit CPUID).
 pub fn identifier_le_premier(apic: Option<u32>) {
     let mut communs = COMMUNS.verrouiller();
     let mut c = Contexte { f: Fiche::vide(), communs: &mut communs, premier: true, reference: Fiche::vide() };
