@@ -235,8 +235,11 @@ pub fn appel(numero: u64, a: [u64; 6]) -> i64 {
         EPOLL_WAIT | EPOLL_PWAIT | EPOLL_PWAIT2 => evenements::epoll_wait(),
         UNAME => uname(a[0]),
         SCHED_GETAFFINITY => sched_getaffinity(a[0], a[1], a[2]),
-        // Céder le processeur : il n'y a personne d'autre à qui le donner.
-        SCHED_YIELD => 0,
+        // Céder le processeur (ordonnanceur.rs).
+        SCHED_YIELD => {
+            crate::ordonnanceur::ceder();
+            0
+        }
         PRCTL => prctl(a[0], a[1]),
         RT_SIGACTION => signaux::rt_sigaction(a[0], a[1], a[2], a[3]),
         RT_SIGPROCMASK => signaux::rt_sigprocmask(a[0], a[1], a[2], a[3]),
@@ -1009,16 +1012,19 @@ fn prlimit64(pid: u64, ressource: u64, nouvelle: u64, ancienne: u64) -> i64 {
 /// qui l'a construit, comme le fait WSL (« 6.18.33.2-microsoft-standard-
 /// WSL2 », mesuré) : les programmes testent `sysname` et lisent `release`
 /// pour choisir des fonctions. La construction (`version`, l'UTS_VERSION
-/// de Linux) : « #1 », son numéro. Sans la date que Linux ajoute à la fin :
-/// celle de la construction, la seule chose qui changerait d'une
-/// construction à l'autre des mêmes sources (Linux la fige lui-même par
-/// KBUILD_BUILD_TIMESTAMP pour une construction reproductible ; la nôtre
-/// l'est sans). Le nom de la machine et le domaine :
+/// de Linux) : « #1 », son numéro, puis PREEMPT (le noyau se préempte,
+/// ordonnanceur.rs : « PREEMPT_DYNAMIC » chez WSL, dont le modèle se choisit
+/// au démarrage, « PREEMPT » quand il est fixé à la construction, comme le
+/// nôtre). Sans la date que Linux ajoute à la fin : celle de la
+/// construction, la seule chose qui changerait d'une construction à l'autre
+/// des mêmes sources (Linux la fige lui-même par KBUILD_BUILD_TIMESTAMP
+/// pour une construction reproductible ; la nôtre l'est sans). Le nom de la
+/// machine et le domaine :
 /// « (none) », ceux de Linux tant que personne n'a appelé `sethostname`
 /// (UTS_NODENAME) ; notre lanceur, qui tient le rôle d'init, n'a aucune
 /// raison de le faire.
 fn uname(tampon: u64) -> i64 {
-    const CHAMPS: [&[u8]; 6] = [b"Linux", b"(none)", b"6.18.0-claude-os", b"#1", b"x86_64", b"(none)"];
+    const CHAMPS: [&[u8]; 6] = [b"Linux", b"(none)", b"6.18.0-claude-os", b"#1 PREEMPT", b"x86_64", b"(none)"];
     let mut u = [0u8; 6 * 65];
     for (i, champ) in CHAMPS.iter().enumerate() {
         u[i * 65..i * 65 + champ.len()].copy_from_slice(champ);

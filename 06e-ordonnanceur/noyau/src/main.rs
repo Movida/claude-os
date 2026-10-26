@@ -51,6 +51,7 @@ mod linux;
 mod memoire;
 mod pagination;
 mod pile;
+mod ordonnanceur;
 mod pages;
 mod pic;
 mod port;
@@ -250,8 +251,10 @@ extern "C" fn noyau_main(infos: u64) -> ! {
                 bilan.piles, vmalloc::TAILLE_PILE >> 10, bilan.tables >> 10);
     tester_vmalloc();
     tester_grands_blocs();
-    // Le code en cours devient la tâche inactive (tache.rs).
+    // Le code en cours devient la tâche inactive (tache.rs) ; la file des
+    // tâches prêtes, réservée pour autant de tâches que de piles.
     tache::initialiser();
+    ordonnanceur::initialiser(vmalloc::max_threads());
     tester_espace_utilisateur();
     match acpi::initialiser() {
         Ok(()) => acpi::afficher(),
@@ -366,8 +369,15 @@ extern "C" fn noyau_main(infos: u64) -> ! {
         Some(tsc::Affinage::Abandonne) => afficherln!("[noyau] TSC : pas d'affinage (le PM timer ne bouge pas)."),
         None => {}
     }
-    // init : le lanceur de /etc/demarrage, dans sa tâche.
-    if !tache::executer_noyau(programmes::NomCourt::de(b"init"), programmes::demarrer) {
+    afficherln!("[noyau] Ordonnanceur EEVDF : tranche de {}.{:02} ms, preemption du noyau.",
+                ordonnanceur::TRANCHE / 1_000_000, ordonnanceur::TRANCHE / 10_000 % 100);
+    // init : vérifie l'ordonnanceur, puis lance /etc/demarrage, dans sa
+    // tâche.
+    let init = || {
+        tester_ordonnanceur();
+        programmes::demarrer();
+    };
+    if !tache::executer_noyau(programmes::NomCourt::de(b"init"), init) {
         afficherln!("[noyau] Pas de pile pour la tache init : rien a lancer.");
     }
     if cpu::bogue_sysret_ss() {
@@ -402,6 +412,63 @@ extern "C" fn noyau_main(infos: u64) -> ! {
             afficher!("{}", c);
         }
     }
+}
+
+/// Vérifie l'ordonnanceur et la préemption du noyau : deux tâches du noyau
+/// qui calculent chacune 20 ms au moins, sans jamais céder d'elles-mêmes,
+/// doivent se partager le processeur : chacune voit le compteur de l'autre
+/// avancer pendant son propre calcul, ce qui n'arrive que si le tic l'a
+/// préemptée.
+///
+/// Sans dépendre de l'instant : sous une machine hôte chargée, QEMU perd
+/// le processeur des millisecondes durant, et le tic suivant compte d'un
+/// coup tout ce temps à la tâche courante (comme un noyau qui ne retranche
+/// pas le temps volé, le « steal time » de Linux) :
+/// « 20 ms de calcul » peuvent tenir en un seul tic, avant que l'autre
+/// tâche ait pu passer, sans que la préemption y soit pour rien. Chaque
+/// tâche calcule donc jusqu'à avoir vu l'autre avancer, mille tics au
+/// plus : au-delà, ECHEC, la préemption ne fait pas son travail. Des tics
+/// de l'horloge, et non du temps de calcul : après un retard, si long
+/// soit-il, QEMU ne donne qu'un tic et saute ceux qu'il a manqués (mesuré
+/// en arrêtant QEMU 3 s par SIGSTOP : 288 tics comptés en 3,29 s).
+fn tester_ordonnanceur() {
+    use core::sync::atomic::AtomicU64;
+    static COMPTEURS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static VU: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    let calculer = |moi: usize| {
+        move || {
+            let autre_au_debut = COMPTEURS[1 - moi].load(Ordering::Relaxed);
+            let debut = tache::temps_de_calcul();
+            let tic_du_debut = horloge::tics();
+            // 20 ms au moins, et jusqu'à avoir vu l'autre avancer : 20 ms
+            // comptées d'un coup par un tic en retard ne lui ont laissé
+            // aucune chance de passer.
+            loop {
+                COMPTEURS[moi].fetch_add(1, Ordering::Relaxed);
+                let vu = COMPTEURS[1 - moi].load(Ordering::Relaxed) != autre_au_debut;
+                if (vu && tache::temps_de_calcul() - debut >= 20_000_000) || horloge::tics() - tic_du_debut >= 1000 {
+                    VU[moi].store(vu, Ordering::Relaxed);
+                    break;
+                }
+            }
+            // Un dernier pas, pour l'autre : préemptée entre son pas et son
+            // regard, cette tâche a pu voir l'autre avancer sans avoir fait
+            // un pas depuis que l'autre a lu son compteur au début ; l'autre,
+            // qui calcule jusqu'à nous voir avancer, l'attendrait mille tics.
+            COMPTEURS[moi].fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let bascules = ordonnanceur::bascules();
+    let a = tache::lancer_noyau(programmes::NomCourt::de(b"calcul-a"), calculer(0));
+    let b = tache::lancer_noyau(programmes::NomCourt::de(b"calcul-b"), calculer(1));
+    // Chacune attendue, même seule : elle calcule alors mille tics, que les
+    // tests suivants partageraient avec elle.
+    for t in a.iter().chain(b.iter()) {
+        tache::attendre(t);
+    }
+    let ok = a.is_some() && b.is_some() && VU.iter().all(|v| v.load(Ordering::Relaxed));
+    afficherln!("[noyau] Ordonnanceur : deux taches du noyau qui calculent 20 ms chacune se partagent le processeur : {} ({} bascules).",
+                if ok { "ok" } else { "ECHEC" }, ordonnanceur::bascules() - bascules);
 }
 
 /// Vérifie le compteur d'horloge (compteur.rs). D'abord son arithmétique,

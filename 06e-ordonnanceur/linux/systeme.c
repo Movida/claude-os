@@ -60,9 +60,9 @@ static void systeme(void)
     verifier(uname(&u) == 0 && strcmp(u.sysname, "Linux") == 0 && strcmp(u.machine, "x86_64") == 0
              && u.release[0] >= '0' && u.release[0] <= '9', "uname : Linux, x86_64, une version");
     if (chez_nous)
-        verifier(strcmp(u.release, "6.18.0-claude-os") == 0 && strcmp(u.version, "#1") == 0
+        verifier(strcmp(u.release, "6.18.0-claude-os") == 0 && strcmp(u.version, "#1 PREEMPT") == 0
                  && strcmp(u.nodename, "(none)") == 0 && strcmp(u.domainname, "(none)") == 0,
-                 "uname, chez nous : 6.18.0-claude-os, #1, (none)");
+                 "uname, chez nous : 6.18.0-claude-os, #1 PREEMPT, (none)");
     verifier(erreur(syscall(SYS_uname, (void *)8)) == EFAULT, "uname a une adresse invalide : EFAULT");
     verifier(sched_yield() == 0, "sched_yield : 0");
 }

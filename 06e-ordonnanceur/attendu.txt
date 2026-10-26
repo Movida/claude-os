@@ -36,7 +36,9 @@
 [noyau] Compteur d'horloge : HPET ne recule pas sur 2000 lectures ; 20 ms d'attente : … us comptes, … us au TSC : ok.
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
-[noyau] TSC affine contre le PM timer de l'ACPI : …
+~ [noyau] TSC affine contre le PM timer de l'ACPI : …
+[noyau] Ordonnanceur EEVDF : tranche de 0.70 ms, preemption du noyau.
+[noyau] Ordonnanceur : deux taches du noyau qui calculent 20 ms chacune se partagent le processeur : ok (… bascules).
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.

@@ -62,7 +62,8 @@
 //! la durée exacte d'un tic (horloge.rs, le `tick_nsec` de Linux) : un tic du
 //! PIT ne dure pas exactement une milliseconde (1 193 182 Hz divisés par
 //! 1193, soit 999 847,6 ns), et le compter pour une milliseconde ferait
-//! dériver l'heure de 13 secondes par jour.
+//! dériver l'heure de 13 secondes par jour. Le temps de calcul des tâches
+//! n'utilise pas le compteur de la carte mère (`ns_de_calcul`).
 
 use crate::verrou::Verrou;
 use crate::{horloge, port, tache};
@@ -96,17 +97,38 @@ static CMOS: Verrou<()> = Verrou::new(());
 static DATE_LUE: AtomicI64 = AtomicI64::new(0);
 static INSTANT_DE_LECTURE: AtomicU64 = AtomicU64::new(0);
 
-/// La durée de `tics` tics, en nanosecondes (horloge.rs).
-pub fn nanosecondes(tics: u64) -> u64 {
-    horloge::nanosecondes(tics)
-}
-
 /// Le temps depuis le démarrage, en nanosecondes : le TSC s'il est fiable,
 /// sinon un compteur de la carte mère (HPET, ou PM timer : compteur.rs),
 /// sinon les tics. L'ordre de préférence de Linux (cote de ses `clocksource`
-/// : TSC 300, HPET 250, PM timer 200, `jiffies` 1).
+/// : TSC 300, HPET 250, PM timer 200, `jiffies` 1). Pour toute heure qui se
+/// compare à une autre date (les échéances, le temps d'un aller-retour, les
+/// horodatages) : le temps de CALCUL de l'ordonnanceur a le sien, voir
+/// `ns_de_calcul`.
 pub fn ns_monotone() -> u64 {
-    crate::tsc::nanosecondes().or_else(crate::compteur::nanosecondes).unwrap_or_else(|| horloge::nanosecondes(horloge::tics()))
+    crate::tsc::nanosecondes().or_else(crate::compteur::nanosecondes).unwrap_or_else(ns_au_tic)
+}
+
+/// Le temps des tics.
+fn ns_au_tic() -> u64 {
+    horloge::nanosecondes(horloge::tics())
+}
+
+/// L'heure avec laquelle l'ordonnanceur compte le temps de calcul des
+/// tâches (`update_curr` : à chaque tic et à chaque changement de tâche,
+/// ordonnanceur.rs) : le TSC s'il est fiable, les tics sinon, JAMAIS un
+/// compteur de la carte mère. Lire un compteur sort vers le chipset (une
+/// lecture de 1 µs ou plus, trois accès au port pour le PM timer) : c'est trop
+/// pour un chemin qui passe à chaque changement de tâche. Linux a, lui aussi,
+/// deux horloges : `sched_clock` pour l'ordonnanceur (le TSC, même quand il
+/// n'est pas constant : l'instabilité n'y fait que passer par `sched_clock_cpu`,
+/// recalé à chaque tic sur `ktime_get` ; les `jiffies` seulement sans TSC du
+/// tout) et `ktime_get` (la `clocksource` choisie) pour tout le reste. Nous
+/// n'avons pas ce recalage par tic : un TSC qui ne se dit pas constant ne sert
+/// pas, et le temps de calcul a alors la finesse d'un tic. Le prix : un
+/// programme y voit son temps de calcul avancer par pas d'un tic, alors que
+/// `clock_getres` dit 1 ns, comme Linux (`resolution`).
+pub fn ns_de_calcul() -> u64 {
+    crate::tsc::nanosecondes().unwrap_or_else(ns_au_tic)
 }
 
 /// Une heure plus fine que le tic existe-t-elle (le TSC, ou un compteur de la
@@ -246,9 +268,9 @@ fn grossier(ns: u64) -> u64 {
     ns - ns % duree_tic()
 }
 
-/// Le temps de calcul du programme en cours.
+/// Le temps de calcul de la tâche en cours.
 pub fn temps_du_programme() -> Temps {
-    depuis_nanosecondes(nanosecondes(tache::tics_du_programme()))
+    depuis_nanosecondes(tache::temps_de_calcul())
 }
 
 // Les horloges de Linux (include/uapi/linux/time.h).
