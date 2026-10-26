@@ -30,6 +30,7 @@ mod carte_memoire;
 mod chargeur_elf;
 mod copie_utilisateur;
 mod clavier;
+mod compteur;
 mod cpu;
 mod demarrage;
 mod descripteurs;
@@ -62,6 +63,7 @@ mod sysfs;
 mod sse;
 mod tache;
 mod tas;
+mod tsc;
 mod temps;
 mod verrou;
 mod verrous_de_fichiers;
@@ -272,7 +274,15 @@ extern "C" fn noyau_main(infos: u64) -> ! {
         irq::Bilan::Apic { apic, .. } => Some(apic.id as u32),
         _ => None,
     });
-    horloge::initialiser();
+    // Le TSC, étalonné contre le PIT avant que le PIT ne serve (ou ne soit
+    // arrêté) ; puis le tic : le timer de l'APIC si l'APIC et le TSC le
+    // permettent, le PIT sinon.
+    let tsc = tsc::etalonner();
+    // Puis un compteur de la carte mère (HPET, PM timer), mesuré contre le PIT
+    // de la même façon, qui donne l'heure fine si le TSC ne le peut pas :
+    // avant le tic, qui le fait avancer.
+    let compteur = compteur::initialiser();
+    let source = horloge::initialiser(irq::apic());
     cpu::activer_interruptions();
     match bilan {
         irq::Bilan::Apic { apic, ioapic } => {
@@ -281,14 +291,39 @@ extern "C" fn noyau_main(infos: u64) -> ! {
                 afficher!(", IO-APIC {} a {:#x} (GSI {}-{})", n, adresse, gsi, gsi + entrees - 1);
             }
             afficherln!(" ; 8259 masque.");
-            afficherln!("[noyau] Horloge (PIT) : IRQ {} sur le GSI {}, vecteur {:#x}, a {} Hz ; clavier : IRQ {}, GSI {}, vecteur {:#x}.",
-                        horloge::IRQ, ioapic::gsi(horloge::IRQ).unwrap_or(0), irq::vecteur(horloge::IRQ), horloge::HZ,
+            afficherln!("[noyau] Clavier : IRQ {} sur le GSI {}, vecteur {:#x}.",
                         clavier::IRQ, ioapic::gsi(clavier::IRQ).unwrap_or(0), irq::vecteur(clavier::IRQ));
         }
-        irq::Bilan::Pic(raison) => afficherln!("[noyau] PIC 8259 ({}) remappe sur les vecteurs {}-{}, horloge a {} Hz.",
-                                               raison, pic::VECTEUR_BASE, pic::VECTEUR_BASE + pic::NB_IRQ - 1, horloge::HZ),
-        irq::Bilan::PicSansApic(e) => afficherln!("[noyau] PIC 8259 ({}) remappe sur les vecteurs {}-{}, horloge a {} Hz.",
-                                                  e, pic::VECTEUR_BASE, pic::VECTEUR_BASE + pic::NB_IRQ - 1, horloge::HZ),
+        irq::Bilan::Pic(raison) => afficherln!("[noyau] PIC 8259 ({}) remappe sur les vecteurs {}-{}.",
+                                               raison, pic::VECTEUR_BASE, pic::VECTEUR_BASE + pic::NB_IRQ - 1),
+        irq::Bilan::PicSansApic(e) => afficherln!("[noyau] PIC 8259 ({}) remappe sur les vecteurs {}-{}.",
+                                                  e, pic::VECTEUR_BASE, pic::VECTEUR_BASE + pic::NB_IRQ - 1),
+    }
+    match tsc {
+        tsc::Bilan::Fiable { khz, essais, faits } => afficherln!("[noyau] TSC : {}.{:03} MHz, constant ({} essais sur {} retenus) : l'heure a la nanoseconde.",
+                                                         khz / 1000, khz % 1000, essais, faits),
+        tsc::Bilan::NonConstant => afficherln!("[noyau] TSC non fiable (le processeur ne le dit pas constant) : pas d'heure par lui."),
+        tsc::Bilan::Mesure => afficherln!("[noyau] TSC non fiable (mesures rejetees ou en desaccord) : pas d'heure par lui."),
+    }
+    match compteur {
+        compteur::Bilan::Hpet { khz, bits, ppm } => afficherln!(
+            "[noyau] Compteur d'horloge : HPET a {}.{:03} MHz, compteur de {} bits lu sur 32, mesure contre le PIT a {} ppm ; l'heure a la nanoseconde meme sans TSC.",
+            khz / 1000, khz % 1000, bits, ppm),
+        compteur::Bilan::PmTimer { ppm } => afficherln!(
+            "[noyau] Compteur d'horloge : PM timer a {}.{:03} MHz, 24 bits, mesure contre le PIT a {} ppm ; l'heure a la nanoseconde meme sans TSC.",
+            compteur::PM_HZ / 1_000_000, compteur::PM_HZ / 1000 % 1000, ppm),
+        compteur::Bilan::Aucun { hpet, pm } => afficherln!("[noyau] Pas de compteur d'horloge (HPET : {} ; PM timer : {}) : sans TSC, l'heure au tic.", hpet, pm),
+    }
+    // La fréquence du TSC, affinée contre le PM timer de l'ACPI sur au
+    // moins une seconde : le premier échantillon ici, le second avant le
+    // premier programme (tsc.rs, `finir_affinage`).
+    if let Some(port) = acpi::port_du_timer_pm() {
+        tsc::commencer_affinage(port);
+    }
+    match source {
+        horloge::Source::Apic(hz) => afficherln!("[noyau] Horloge : timer de l'APIC ({}.{:03} MHz apres le diviseur), {} Hz, vecteur {:#x} ; PIT arrete.",
+                                                 hz / 1_000_000, hz / 1000 % 1000, horloge::HZ, apic::VECTEUR_TIMER),
+        horloge::Source::Pit => afficherln!("[noyau] Horloge : PIT, {} Hz, vecteur {:#x}.", horloge::HZ, irq::vecteur(horloge::IRQ)),
     }
     // Le compte affiché est celui depuis le démarrage de l'horloge : 100,
     // plus les tics passés à écrire les messages qui précèdent (sous QEMU,
@@ -296,6 +331,7 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     // un tic tombé entre le réveil et la lecture du compteur.
     horloge::attendre_ms(100);
     afficherln!("[noyau] 100 ms plus tard : {} tics comptes.", horloge::tics());
+    tester_compteur();
     match temps::initialiser() {
         Some((annee, mois, jour, heure, minute, seconde)) => afficherln!(
             "[noyau] Heure (UTC) : {annee:04}-{mois:02}-{jour:02} {heure:02}:{minute:02}:{seconde:02}, de l'horloge CMOS."
@@ -308,6 +344,19 @@ extern "C" fn noyau_main(infos: u64) -> ! {
         Err(()) => afficherln!("[noyau] Pas de controleur clavier 8042 qui reponde."),
     }
 
+    // Retenue ou rejetée, la fréquence affinée se dit par le même début de
+    // ligne, que le démarrage attend (attendu.txt) : sous QEMU sans KVM,
+    // l'issue dépend de l'hôte (tsc.rs, l'en-tête), pas du noyau.
+    match tsc::finir_affinage() {
+        Some(tsc::Affinage::Fait { khz, avant }) => afficherln!(
+            "[noyau] TSC affine contre le PM timer de l'ACPI : {}.{:03} MHz ({} ppm de la premiere mesure).",
+            khz / 1000, khz % 1000, (khz as i64 - avant as i64) * 1_000_000 / avant as i64),
+        Some(tsc::Affinage::Rejete { khz, avant }) => afficherln!(
+            "[noyau] TSC affine contre le PM timer de l'ACPI : {}.{:03} MHz, a plus de 1 % des {}.{:03} mesures : rejete.",
+            khz / 1000, khz % 1000, avant / 1000, avant % 1000),
+        Some(tsc::Affinage::Abandonne) => afficherln!("[noyau] TSC : pas d'affinage (le PM timer ne bouge pas)."),
+        None => {}
+    }
     programmes::demarrer();
 
     // Le scénario des programmes de test de `make tests-qemu` : une fois
@@ -338,6 +387,89 @@ extern "C" fn noyau_main(infos: u64) -> ! {
             afficher!("{}", c);
         }
     }
+}
+
+/// Vérifie le compteur d'horloge (compteur.rs). D'abord son arithmétique,
+/// sans matériel : un compteur de 24 bits qui a fait le tour (5 après
+/// 0xFFFFFB : 10 cycles), un de 32 bits qui avance de 60, de 7/8 de tour
+/// pile (compté : le seuil de Linux) et d'un cycle de plus (un recul, compté pour zéro), et un
+/// compteur qui recule de 10 (zéro aussi) ; une seconde de PM timer, en
+/// nanosecondes, à une près. Puis, s'il y en a un en service : l'heure qu'il
+/// donne ne recule jamais sur 2000 lectures de suite, et avance de ce que
+/// l'attente de 20 ms a duré, de même que le TSC quand il sert aussi (à 2 %
+/// près : la fréquence du TSC n'est pas encore affinée).
+fn tester_compteur() {
+    const M24: u64 = 0xFF_FFFF;
+    const M32: u64 = 0xFFFF_FFFF;
+    const SEPT_HUITIEMES: u64 = (M32 >> 1) + (M32 >> 2) + (M32 >> 3);
+    let arithmetique = compteur::ecart(5, 0xFF_FFFB, M24) == 10
+        && compteur::ecart(100, 40, M32) == 60
+        && compteur::ecart(40 + SEPT_HUITIEMES, 40, M32) == SEPT_HUITIEMES
+        && compteur::ecart(41 + SEPT_HUITIEMES, 40, M32) == 0
+        && compteur::ecart(0xFF_FFFB, 5, M24) == 0
+        && compteur::en_nanosecondes(compteur::PM_HZ, compteur::PM_MULT).abs_diff(1_000_000_000) <= 1
+        // Le jugement de la fin du démarrage (`compteur::accord`) : 32 % d'avance
+        // sur les tics passe, un cinquième de retard non ; contre le témoin, deux
+        // millièmes de trop ou de moins non, neuf dix-millièmes oui.
+        && compteur::accord(1_320_000, 1_000_000, 7, true)
+        && !compteur::accord(800_000, 1_000_000, 7, true)
+        && !compteur::accord(1_002_000, 1_000_000, 1000, false)
+        && !compteur::accord(998_000, 1_000_000, 1000, false)
+        && compteur::accord(999_100, 1_000_000, 1000, false)
+        // Les tours manqués, d'un tour de 800 : aucun à 7/8 de tour, le TSC d'un
+        // quart trop rapide ou trop lent ; un, le TSC d'un quart trop lent (il
+        // compte 1125 d'un tour et 7/8, le compteur 700) ou juste ; trois.
+        && compteur::tours_manques(875, 700, 800) == 0
+        && compteur::tours_manques(525, 700, 800) == 0
+        && compteur::tours_manques(1125, 700, 800) == 1
+        && compteur::tours_manques(810, 10, 800) == 1
+        && compteur::tours_manques(2500, 100, 800) == 3
+        // Une seconde de TSC, s'il sert, à deux nanosecondes près (son `mult`
+        // est arrondi au-dessous).
+        && tsc::khz().is_none_or(|k| tsc::en_nanosecondes(k * 1000).abs_diff(1_000_000_000) <= 2);
+    afficherln!("[noyau] Compteur d'horloge : le tour, les 7/8 de tour et le recul du compteur se comptent juste, une seconde de PM timer vaut 10^9 ns, seul un retard sur les tics est une faute, un millieme d'ecart avec le temoin en est une, un tour manque se voit au TSC : {}.",
+                if arithmetique { "ok" } else { "ECHEC" });
+    let Some(nom) = compteur::nom() else { return };
+    let mut precedent = compteur::nanosecondes().unwrap_or(0);
+    let mut recule = false;
+    for _ in 0..2000 {
+        let t = compteur::nanosecondes().unwrap_or(0);
+        recule |= t < precedent;
+        precedent = t;
+    }
+    // Le compteur et le TSC peuvent être en désaccord sans être faux : 150 ms
+    // séparent l'étalonnage du TSC de cette attente, et sous QEMU sans KVM
+    // l'hôte peut changer entre les deux la vitesse de l'horloge que suit le
+    // compteur (compteur.rs, LE TÉMOIN : 4,4 % d'un coup, sous WSL). Alors on
+    // recommence, trois fois au plus, le TSC mesuré de nouveau : une fréquence
+    // que l'étalonnage mesure mal le reste chaque fois. Écarté : une tolérance
+    // assez large pour l'hôte, un cinquième, qui cacherait cette faute-là.
+    let (mut khz, mut essais) = (tsc::khz(), 1);
+    let (ecoule, au_tsc, ok) = loop {
+        let (c0, t0) = (compteur::nanosecondes().unwrap_or(0), tsc::lire());
+        horloge::attendre_ms(20);
+        let (c1, t1) = (compteur::nanosecondes().unwrap_or(0), tsc::lire());
+        let ecoule = c1.saturating_sub(c0);
+        // Des cycles sur des kHz : des millisecondes ; fois 10^6, des ns.
+        let au_tsc = khz.map(|k| t1.wrapping_sub(t0) * 1_000_000 / k);
+        // L'attente rend la main au premier tic qui atteint les 20 ms : elle en
+        // dure de 19 à 21 environ ; un tic en retard (QEMU chargé) l'allonge,
+        // et un tic étalonné avant que l'hôte ne change de vitesse la raccourcit
+        // (18,5 ms mesurées), d'un cinquième au plus.
+        let ok = (15_000_000..500_000_000).contains(&ecoule)
+            && au_tsc.is_none_or(|t| ecoule.abs_diff(t) * 50 <= t + 50_000);
+        if ok || khz.is_none() || essais == 3 {
+            break (ecoule, au_tsc, ok);
+        }
+        // Une mesure ratée (l'hôte trop chargé) garde la fréquence d'avant.
+        (khz, essais) = (tsc::remesurer().or(khz), essais + 1);
+    };
+    afficher!("[noyau] Compteur d'horloge : {} ne recule pas sur 2000 lectures ; 20 ms d'attente : {} us comptes", nom, ecoule / 1000);
+    match au_tsc {
+        Some(tsc) => afficher!(", {} us au TSC", tsc / 1000),
+        None => afficher!(", pas de TSC pour comparer"),
+    }
+    afficherln!(" : {}.", if !recule && ok { "ok" } else { "ECHEC" });
 }
 
 /// Vérifie l'allocateur de pages : des blocs alignés sur leur taille, qu'on

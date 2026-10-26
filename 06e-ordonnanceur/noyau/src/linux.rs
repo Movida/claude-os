@@ -38,7 +38,7 @@ use crate::interruptions::Cadre;
 use crate::memoire::{self, Acces, ECART_GARDE, Echec, ZoneDuCode, engagement_possible};
 use zones::{Drapeaux, Droits, Nature, Projection, Zone};
 use crate::appels_fichiers as f;
-use crate::{aleatoire, cpu, evenements, futex, horloge, pages, processus, signaux, tache, temps};
+use crate::{aleatoire, cpu, evenements, futex, pages, processus, signaux, tache, temps};
 
 // Les numéros d'erreur de Linux (include/uapi/asm-generic/errno-base.h).
 const EPERM: i64 = 1;
@@ -1124,7 +1124,8 @@ fn sysinfo(info: u64) -> i64 {
         s[position..position + taille].copy_from_slice(&valeur.to_le_bytes()[..taille]);
     };
     // uptime : la seconde entamée compte (`do_sysinfo`).
-    mettre(0, horloge::tics().div_ceil(horloge::HZ as u64), 8);
+    let marche = temps::monotone();
+    mettre(0, marche.secondes as u64 + (marche.nanosecondes != 0) as u64, 8);
     mettre(32, pages::total() as u64 * PAGE, 8); // totalram
     mettre(40, pages::libres() as u64 * PAGE, 8); // freeram
     // sharedram : les pages des fichiers en mémoire (NR_SHMEM).
@@ -1172,16 +1173,15 @@ fn clock_gettime(horloge: u64, adresse: u64) -> i64 {
     }
 }
 
-/// clock_getres(horloge, resolution) : la finesse de l'horloge, la durée
-/// d'un tic d'horloge pour toutes (Linux rend une nanoseconde pour ses
-/// horloges fines, la durée d'un tic pour les _COARSE ; et pour les
-/// horloges de calcul, temps::resolution_du_calcul). Le résultat peut ne
-/// pas être demandé (adresse nulle) : c'est ainsi que clock_getcpuclockid
-/// de la glibc vérifie qu'un pid a une horloge (EINVAL : ESRCH pour le
-/// programme).
+/// clock_getres(horloge, resolution) : la finesse de l'horloge (Linux rend
+/// une nanoseconde pour ses horloges fines, la durée d'un tic pour les
+/// _COARSE ; voir temps::resolution ; et pour les horloges de calcul,
+/// temps::resolution_du_calcul). Le résultat peut ne pas être demandé
+/// (adresse nulle) : c'est ainsi que clock_getcpuclockid de la glibc
+/// vérifie qu'un pid a une horloge (EINVAL : ESRCH pour le programme).
 fn clock_getres(horloge: u64, adresse: u64) -> i64 {
     let resolution = match temps::genre(horloge) {
-        temps::Genre::Nommee(h) => temps::horloge(h).map(|_| temps::resolution()),
+        temps::Genre::Nommee(h) => temps::horloge(h).map(|_| temps::resolution(h)),
         temps::Genre::Calcul(Some(c)) => vise_le_programme(c).then(|| temps::resolution_du_calcul(c.mesure)),
         temps::Genre::Calcul(None) | temps::Genre::Descripteur => None,
     };

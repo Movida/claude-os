@@ -174,6 +174,8 @@ pub fn demarrer() {
             Err(e) => afficherln!("[noyau] {}, ligne {} : refusee : {}", Nom(DEMARRAGE), numero, e),
         }
     }
+    // Le compteur d'horloge a-t-il compté tout ce temps (compteur.rs) ?
+    crate::compteur::verifier_en_fin();
 }
 
 /// Le tampon où découper `ligne` (formats::commande), s'il y a la place.

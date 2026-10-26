@@ -23,7 +23,7 @@
 //!   chaque fiche (`apply_forced_caps`), aux mêmes moments que Linux : une
 //!   règle qui en lit une autre la voit dans le même état que chez lui.
 //!   Écarté : lire CPUID au moment d'écrire /proc/cpuinfo (ce que le noyau
-//!   fait par endroits, aleatoire.rs) : sans les règles de
+//!   fait par endroits, aleatoire.rs, tsc.rs) : sans les règles de
 //!   Linux, les capacités qu'il déduit (constant_tsc, rep_good, nopl...) et
 //!   les défauts manqueraient, et chaque lecture recommencerait le travail.
 //! - Les fabricants qui ont leur code chez Linux et que vise la feuille de
@@ -35,9 +35,9 @@
 //!   de Linux, comme Linux le montre ; les drapeaux qui disent ce que fait
 //!   le noyau seulement quand c'est vrai chez nous : pas de pti (la
 //!   séparation des tables du noyau, 6m), ni user_shstk (les piles
-//!   fantômes des programmes), ni split_lock_detect, ni tsc_known_freq (la
-//!   fréquence du TSC n'est ni lue dans CPUID ni donnée par un hyperviseur :
-//!   6e la mesurera contre le PIT), ni ring3mwait (Linux le met en service sur les Xeon Phi :
+//!   fantômes des programmes), ni split_lock_detect, ni tsc_known_freq (le
+//!   TSC est mesuré contre le PIT, pas lu dans CPUID ni donné par un
+//!   hyperviseur), ni ring3mwait (Linux le met en service sur les Xeon Phi :
 //!   pas nous), ni intel_ppin si le micrologiciel ne l'a pas déjà mis en
 //!   service (Linux le fait, pour ses rapports d'erreurs machine), ni les
 //!   drapeaux de TDX, ni topoext sur les AMD de la famille 0x15 qui le
@@ -52,11 +52,12 @@
 //!   sse.rs ne sauve que l'état x87 et SSE, par FXSAVE (XSAVE et l'état
 //!   AVX viennent en 6e), comme un Linux démarré avec `noxsave` ; un
 //!   programme qui croirait AVX là ferait une faute.
-//! - « cpu MHz » : le `cpu_khz` de Linux, la fréquence mesurée au
-//!   démarrage ; 0 en 6d, dont le TSC n'est pas encore étalonné (6e), ce
-//!   que montre Linux quand son étalonnage échoue. « bogomips » : la boucle
-//!   d'attente de Linux sur le TSC (`lpj = tsc_khz * 1000 / HZ`), d'où
-//!   khz / 500, quel que soit HZ : 0 aussi.
+//! - « cpu MHz » : la fréquence mesurée au démarrage (le `cpu_khz` de Linux,
+//!   tsc.rs), ce que Linux montre faute d'échantillon d'APERF et MPERF
+//!   (`arch_freq_get_on_cpu`, un processeur au repos). L'échantillonnage à
+//!   chaque tic irait avec un pilote de fréquence (cpufreq) ; QEMU n'offre
+//!   pas ces compteurs. « bogomips » : la boucle d'attente de Linux sur le
+//!   TSC (`lpj = tsc_khz * 1000 / HZ`), d'où khz / 500, quel que soit HZ.
 
 use crate::drapeaux_du_processeur::{self as d, intel, vmx};
 use crate::verrou::Verrou;
@@ -1520,8 +1521,7 @@ fn ecrire_le_bloc(t: &mut impl Write, f: &Fiche, freres: usize, coeurs: usize) -
     if f.microcode != 0 {
         writeln!(t, "microcode\t: {:#x}", f.microcode)?;
     }
-    // Le `cpu_khz` de Linux : 0 tant que le TSC n'est pas étalonné (6e).
-    let khz: u64 = 0;
+    let khz = crate::tsc::khz_du_processeur();
     if f.a(d::TSC) {
         writeln!(t, "cpu MHz\t\t: {}.{:03}", khz / 1000, khz % 1000)?;
     }

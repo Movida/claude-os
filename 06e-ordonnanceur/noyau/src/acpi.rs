@@ -1,8 +1,9 @@
 //! Les tables ACPI de la machine : les trouver, les projeter, les lire
 //! (par ../formats/src/acpi.rs, qui vérifie chaque octet), et garder ce
 //! qu'elles disent des processeurs et des contrôleurs d'interruptions
-//! (la MADT, pour apic.rs et ioapic.rs) et de l'horloge CMOS (la FADT,
-//! pour temps.rs).
+//! (la MADT, pour apic.rs et ioapic.rs), de l'horloge CMOS (la FADT, pour
+//! temps.rs) et des compteurs d'horloge (la FADT pour le PM timer, la table
+//! HPET pour le HPET : compteur.rs).
 //!
 //! La RSDP se cherche comme Linux le fait sur un PC sans UEFI
 //! (`acpi_find_root_pointer`) : dans le premier Kio de l'EBDA (la zone de
@@ -38,6 +39,12 @@ pub struct Configuration {
     pub madt: Option<ConfigurationMadt>,
     /// Le registre du siècle de l'horloge CMOS (FADT).
     pub siecle: Option<u8>,
+    /// Le port du PM timer (FADT), pour affiner le TSC (tsc.rs) et comme
+    /// compteur d'horloge (compteur.rs).
+    pub timer_pm: Option<u16>,
+    /// L'adresse physique des registres du HPET (table HPET), un autre
+    /// compteur d'horloge (compteur.rs).
+    pub hpet: Option<u64>,
 }
 
 /// Ce que dit la MADT.
@@ -163,7 +170,7 @@ pub fn initialiser() -> Result<(), Absence> {
     })
     .and_then(|a| a.ok_or(acpi::Erreur::Signature))
     .map_err(|e| Absence::Racine(racine, e))?;
-    let mut c = Configuration { revision: rsdp.revision, oem: rsdp.oem, signatures: Vec::new(), xsdt: larges, madt: None, siecle: None };
+    let mut c = Configuration { revision: rsdp.revision, oem: rsdp.oem, signatures: Vec::new(), xsdt: larges, madt: None, siecle: None, timer_pm: None, hpet: None };
     for a in adresses {
         // Une table illisible est sautée : les autres peuvent servir.
         let _ = avec_table(a, |t| {
@@ -171,7 +178,11 @@ pub fn initialiser() -> Result<(), Absence> {
             match &t.signature {
                 // La première de chaque, comme Linux.
                 b"APIC" if c.madt.is_none() => c.madt = lire_madt(t),
-                b"FACP" if c.siecle.is_none() => c.siecle = acpi::registre_du_siecle(t),
+                b"FACP" if c.siecle.is_none() && c.timer_pm.is_none() => {
+                    c.siecle = acpi::registre_du_siecle(t);
+                    c.timer_pm = acpi::port_du_timer_pm(t);
+                }
+                b"HPET" if c.hpet.is_none() => c.hpet = acpi::adresse_du_hpet(t),
                 _ => {}
             }
         });
@@ -188,6 +199,16 @@ pub fn avec<R>(f: impl FnOnce(&Configuration) -> R) -> Option<R> {
 /// Le registre du siècle de l'horloge CMOS, s'il y en a un.
 pub fn registre_du_siecle() -> Option<u8> {
     avec(|c| c.siecle).flatten()
+}
+
+/// Le port du PM timer, s'il y en a un.
+pub fn port_du_timer_pm() -> Option<u16> {
+    avec(|c| c.timer_pm).flatten()
+}
+
+/// L'adresse des registres du HPET, s'il y en a un.
+pub fn adresse_du_hpet() -> Option<u64> {
+    avec(|c| c.hpet).flatten()
 }
 
 /// Affiche ce que disent les tables (au démarrage).

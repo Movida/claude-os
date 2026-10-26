@@ -694,7 +694,7 @@ static void cpuinfo(void)
             || (v[DRAPEAUX][0] != 0 && v[DRAPEAUX][0] != ' ') || (v[DEFAUTS][0] != 0 && v[DEFAUTS][0] != ' '))
             forme = 0;
         /* Chez nous, la même mesure du TSC pour les deux (khz / 1000 et
-         * khz / 500 ; 0 en 6d, sans TSC étalonné). */
+         * khz / 500). */
         if (chez_nous && f1 && f2 && v[MHZ] != NULL) {
             long long a = (long long)bogo * 100 + bogo_f, b = (long long)mhz * 1000 + mhz_f;
             if (a * 5 < b - 5 || a * 5 > b + 5)

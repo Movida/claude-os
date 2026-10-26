@@ -3,12 +3,13 @@
  * gettimeofday, time. Il tourne dans notre noyau et sur l'hôte (make
  * tests-hote), et n'affiche que des faits vrais des deux côtés : jamais
  * l'heure elle-même, qui change, ni la résolution exacte (une
- * nanoseconde sous Linux, une milliseconde chez nous : on vérifie
- * seulement qu'elle ne dépasse pas une milliseconde).
+ * nanoseconde sous Linux, et chez nous quand le TSC est fiable ; sinon un
+ * tic : on vérifie seulement qu'elle ne dépasse pas une milliseconde).
  */
 #include <errno.h>
 #include <stdio.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -84,6 +85,15 @@ static void horloges_de_calcul(void)
     clock_getres(HORLOGE_FIL(0, VIRT), &res_virt);
     verifier(res_prof.tv_sec == 0 && res_prof.tv_nsec == res_virt.tv_nsec && res_prof.tv_nsec >= 1000000
              && res_prof.tv_nsec <= 10000000, "PROF et VIRT : la finesse d'un tic");
+    /* SCHED (CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID, et leurs formes de pid) : 1 ns,
+     * quelle que soit l'horloge de l'ordonnanceur (`posix_cpu_clock_getres`). */
+    struct timespec res_processus = { 9, 9 }, res_fil_sched = { 9, 9 }, res_sched = { 9, 9 };
+    long r1 = erreur(clock_getres(CLOCK_PROCESS_CPUTIME_ID, &res_processus));
+    long r2 = erreur(clock_getres(CLOCK_THREAD_CPUTIME_ID, &res_fil_sched));
+    long r3 = erreur(clock_getres(HORLOGE_PROCESSUS(0, SCHED), &res_sched));
+    verifier(r1 == 0 && r2 == 0 && r3 == 0 && res_processus.tv_sec == 0 && res_processus.tv_nsec == 1 && res_fil_sched.tv_sec == 0
+             && res_fil_sched.tv_nsec == 1 && res_sched.tv_sec == 0 && res_sched.tv_nsec == 1,
+             "SCHED (calcul du processus et du fil) : 1 ns, la finesse que Linux annonce toujours");
     long long virt = lire(HORLOGE_PROCESSUS(0, VIRT)), prof = lire(HORLOGE_PROCESSUS(0, PROF));
     long long virt_fil = lire(HORLOGE_FIL(0, VIRT)), prof_fil = lire(HORLOGE_FIL(0, PROF));
     calculer(50000000);
@@ -126,6 +136,23 @@ int main(void)
 
     verifier(clock_getres(CLOCK_MONOTONIC, &res) == 0 && res.tv_sec == 0 && res.tv_nsec > 0 && res.tv_nsec <= 1000000,
              "resolution de CLOCK_MONOTONIC d'une milliseconde au plus");
+    /* Une horloge qui se dit fine (une nanoseconde, sous Linux comme chez
+     * nous avec le TSC) doit l'être : sur 1000 paires de lectures de
+     * suite, au moins un écart non nul et de moins de 100 µs. Une
+     * horloge au tic n'en a que de nuls ou d'un tic. */
+    if (res.tv_nsec == 1) {
+        int fin = 0;
+        for (int i = 0; i < 1000 && !fin; i++) {
+            struct timespec a, b;
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            long long d = ns(b) - ns(a);
+            fin = d > 0 && d < 100000;
+        }
+        verifier(fin, "CLOCK_MONOTONIC a la nanoseconde (resolution 1 ns)");
+    } else {
+        printf("[linux] temps : CLOCK_MONOTONIC au tic (resolution %ld ns)\n", res.tv_nsec);
+    }
     verifier(clock_getres(CLOCK_REALTIME, NULL) == 0, "clock_getres sans resultat");
 
     /* gettimeofday et time disent la même date que CLOCK_REALTIME, à une
@@ -149,6 +176,13 @@ int main(void)
              "CLOCK_MONOTONIC_COARSE proche de CLOCK_MONOTONIC");
     clock_gettime(CLOCK_BOOTTIME, &apres);
     verifier(ns(apres) >= ns(mono), "CLOCK_BOOTTIME au moins CLOCK_MONOTONIC");
+    /* sysinfo dit la même durée, en secondes : celle qui est entamée compte. */
+    struct sysinfo machine;
+    int lue = sysinfo(&machine);
+    struct timespec ensuite;
+    clock_gettime(CLOCK_BOOTTIME, &ensuite);
+    verifier(lue == 0 && machine.uptime >= apres.tv_sec + (apres.tv_nsec > 0) && machine.uptime <= ensuite.tv_sec + (ensuite.tv_nsec > 0),
+             "sysinfo : la duree de marche de CLOCK_BOOTTIME, la seconde entamee comptee");
 
     errno = 0;
     verifier(clock_gettime(99, &reel) == -1 && errno == EINVAL, "horloge inconnue : EINVAL");

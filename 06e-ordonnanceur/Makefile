@@ -780,7 +780,22 @@ $(WAST2JSON):
 #     tests-attendu-max.txt).
 #   - sans tables ACPI (-machine pc,acpi=off), le noyau ordinaire sur
 #     l'archive vide (vide.bin) : il doit revenir au 8259 et au PIT, le
-#     dire, et le clavier doit être prêt (depuis 6e) ;
+#     dire, et le clavier doit être prêt (depuis 6e) ; sans HPET ni PM
+#     timer, il dit qu'il n'a pas de compteur d'horloge ;
+#   - sans TSC constant (test-sans-tsc, -cpu EPYC, le noyau ordinaire et
+#     toute son archive : ni EPYC ni max ne disent leur TSC constant sous
+#     QEMU) : l'heure vient du HPET, mesuré contre le PIT, et ce que le tic
+#     de l'horloge ne donnait pas passe (« temps » : une horloge qui se dit
+#     à la nanoseconde l'est), aucun ECHEC ; à la fin du démarrage, le HPET
+#     a compté ce qu'a compté son témoin, le PM timer, à un millième près
+#     (compteur.rs) ;
+#   - sans HPET (test-pm, -machine pc,hpet=off, -cpu Nehalem, le noyau
+#     ordinaire et toute son archive) : le PM timer prend sa place, mesuré
+#     contre le PIT aussi, et à la fin du démarrage il ne lui manque ni un
+#     cycle ni, d'après le TSC, un tour. Son compteur de 24 bits en fait un
+#     toutes les 4,7 s, mais le démarrage n'en dure que 4 ou 5 sous QEMU
+#     sans KVM (mesuré en 6e) : un tour n'y est pas sûr (l'arithmétique du
+#     tour, elle, se vérifie à chaque démarrage, `tester_compteur`) ;
 #   test-garde, test-gros et le démarrage sans ACPI ne s'éteignent pas :
 #   QEMU est arrêté dès que la ligne cherchée est venue (`attendre`), au
 #   lieu d'attendre DUREE.
@@ -788,10 +803,21 @@ QEMU_TEST = qemu-system-x86_64 -display none -no-reboot
 QEMU_PROGRAMMES = timeout 30 qemu-system-x86_64 -display none -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -drive format=raw,file=test-programmes.bin
 
-tests-qemu: test-garde.bin test-gros.bin test-programmes.bin vide.bin
+tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin
 	$(call attendre,$(QEMU_TEST) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile du noyau",:)
+	$(call attendre,$(QEMU_TEST) -cpu EPYC -m 2G -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-sans-tsc.log,test-sans-tsc.log,"[noyau] Compteur d'horloge : HPET et PM timer$(,) ",sleep 1)
+	grep -F "[noyau] TSC non fiable (le processeur ne le dit pas constant) : pas d'heure par lui." test-sans-tsc.log
+	grep -F "[noyau] Compteur d'horloge : HPET a " test-sans-tsc.log
+	grep -F "[noyau] Compteur d'horloge : HPET et PM timer, " test-sans-tsc.log | grep -F " : ok."
+	! grep -E "ECHEC|PANIQUE" test-sans-tsc.log
+	$(call attendre,$(QEMU_TEST) -machine pc$(,)hpet=off -cpu Nehalem -m 2G -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-pm.log,test-pm.log,"[noyau] Compteur d'horloge : PM timer et TSC$(,) ",sleep 1)
+	! grep -F "[noyau] Pas de compteur d'horloge" test-pm.log
+	grep -F "[noyau] Compteur d'horloge : PM timer a 3.579 MHz" test-pm.log
+	grep -F "[noyau] Compteur d'horloge : PM timer et TSC, " test-pm.log | grep -F " : ok."
+	! grep -E "ECHEC|PANIQUE" test-pm.log
 	$(call attendre,$(QEMU_TEST) -machine pc$(,)acpi=off -drive format=raw$(,)file=vide.bin -serial file:test-sans-acpi.log,test-sans-acpi.log,"Clavier PS/2 pret",:)
 	grep -F "PIC 8259 (pas de tables ACPI) remappe sur les vecteurs 32-47" test-sans-acpi.log
+	grep -F "[noyau] Pas de compteur d'horloge (HPET : pas de table HPET ; PM timer : pas de port dans la FADT) : sans TSC, l'heure au tic." test-sans-acpi.log
 	$(call attendre,$(QEMU_TEST) -drive format=raw$(,)file=test-gros.bin -serial file:test-gros.log,test-gros.log,"chaque secteur a sa place : ok",:)
 	for cpu in qemu64 max; do \
 	  $(QEMU_PROGRAMMES) -cpu $$cpu -serial file:test-programmes-$$cpu.log; code=$$?; \
