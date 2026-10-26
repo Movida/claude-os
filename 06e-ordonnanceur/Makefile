@@ -764,8 +764,8 @@ $(WAST2JSON):
 # fonctionnalité test-NOM (dans son propre dossier de compilation, pour ne
 # pas défaire celle du noyau normal), qui provoque exprès une situation à
 # vérifier, et dont on cherche la conclusion dans ce qu'il affiche :
-#   - test-garde : déborder de la pile, que la page de garde doit arrêter
-#     net, et le dire ;
+#   - test-garde : déborder de la pile d'une tâche du noyau, que sa page
+#     de garde (vmalloc) doit arrêter net, et le dire ;
 #   - test-gros : un noyau de plus de 1 Mio, que le chargeur doit lire en
 #     entier, chaque secteur à sa place ;
 #   - test-programmes : l'archive des programmes de test (tests.cpio),
@@ -773,11 +773,15 @@ $(WAST2JSON):
 #     chaque programme fautif et continuer, puis éteindre QEMU (le
 #     périphérique isa-debug-exit : QEMU sort avec le code 2 x valeur + 1).
 #     Chaque ligne de tests-attendu.txt doit être dans ce qu'il affiche.
-#     Deux fois : avec le processeur par défaut (qemu64), puis avec toutes
-#     les fonctions que QEMU sait imiter (-cpu max : SMEP, SMAP, UMIP...),
-#     pour passer aussi par les chemins « si le processeur l'a » ; avec, en
-#     plus, les lignes propres à chacun (tests-attendu-qemu64.txt,
-#     tests-attendu-max.txt).
+#     Trois fois : avec le processeur par défaut (qemu64), avec toutes les
+#     fonctions que QEMU sait imiter (-cpu max : SMEP, SMAP, UMIP...), pour
+#     passer aussi par les chemins « si le processeur l'a », et avec un
+#     processeur AMD (-cpu EPYC) : le contournement de SYSRET (cpu.rs,
+#     `bogue_sysret_ss`) reconnu, et SS rechargé à au moins une bascule (le
+#     noyau compte ces rechargements, et le dit à la fin) ; TCG n'imite pas
+#     le défaut lui-même, le chemin, si. Avec, en plus, les lignes propres
+#     à chacun (tests-attendu-qemu64.txt, tests-attendu-max.txt,
+#     tests-attendu-EPYC.txt).
 #   - sans tables ACPI (-machine pc,acpi=off), le noyau ordinaire sur
 #     l'archive vide (vide.bin) : il doit revenir au 8259 et au PIT, le
 #     dire, et le clavier doit être prêt (depuis 6e) ; sans HPET ni PM
@@ -804,7 +808,7 @@ QEMU_PROGRAMMES = timeout 30 qemu-system-x86_64 -display none -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -drive format=raw,file=test-programmes.bin
 
 tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin
-	$(call attendre,$(QEMU_TEST) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile du noyau",:)
+	$(call attendre,$(QEMU_TEST) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
 	$(call attendre,$(QEMU_TEST) -cpu EPYC -m 2G -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-sans-tsc.log,test-sans-tsc.log,"[noyau] Compteur d'horloge : HPET et PM timer$(,) ",sleep 1)
 	grep -F "[noyau] TSC non fiable (le processeur ne le dit pas constant) : pas d'heure par lui." test-sans-tsc.log
 	grep -F "[noyau] Compteur d'horloge : HPET a " test-sans-tsc.log
@@ -819,7 +823,7 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin
 	grep -F "PIC 8259 (pas de tables ACPI) remappe sur les vecteurs 32-47" test-sans-acpi.log
 	grep -F "[noyau] Pas de compteur d'horloge (HPET : pas de table HPET ; PM timer : pas de port dans la FADT) : sans TSC, l'heure au tic." test-sans-acpi.log
 	$(call attendre,$(QEMU_TEST) -drive format=raw$(,)file=test-gros.bin -serial file:test-gros.log,test-gros.log,"chaque secteur a sa place : ok",:)
-	for cpu in qemu64 max; do \
+	for cpu in qemu64 max EPYC; do \
 	  $(QEMU_PROGRAMMES) -cpu $$cpu -serial file:test-programmes-$$cpu.log; code=$$?; \
 	  [ $$code -eq 1 ] || { echo "-cpu $$cpu : QEMU n'a pas ete eteint par le noyau (code $$code)"; exit 1; }; \
 	  while IFS= read -r ligne; do \
@@ -828,6 +832,8 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin
 	  while IFS= read -r ligne; do \
 	    grep -qF -- "$$ligne" test-programmes-$$cpu.log || { echo "-cpu $$cpu : manque « $$ligne »"; exit 1; }; \
 	  done < tests-attendu-$$cpu.txt; \
+	  [ $$cpu != EPYC ] || grep -qE '^\[noyau\] Processeur AMD : SS recharge a [1-9][0-9]* bascules' test-programmes-$$cpu.log \
+	    || { echo "-cpu EPYC : SS jamais recharge a une bascule"; exit 1; }; \
 	done
 
 # La trace des appels système : le noyau construit avec la fonctionnalité

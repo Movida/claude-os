@@ -188,6 +188,9 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     interruptions::initialiser();
     appel_systeme::initialiser();
     afficherln!("[noyau] GDT, TSS et IDT du noyau en place ; syscall pret.");
+    if cpu::bogue_sysret_ss() {
+        afficherln!("[noyau] Processeur AMD : SS recharge a chaque bascule, pour sysretq (X86_BUG_SYSRET_SS_ATTRS).");
+    }
 
     // Test volontaire : int3 déclenche l'exception 3. Si l'IDT est fausse,
     // c'est une triple faute et QEMU redémarre ; sinon, on revient ici.
@@ -247,19 +250,13 @@ extern "C" fn noyau_main(infos: u64) -> ! {
                 bilan.piles, vmalloc::TAILLE_PILE >> 10, bilan.tables >> 10);
     tester_vmalloc();
     tester_grands_blocs();
+    // Le code en cours devient la tâche inactive (tache.rs).
+    tache::initialiser();
     tester_espace_utilisateur();
     match acpi::initialiser() {
         Ok(()) => acpi::afficher(),
         Err(acpi::Absence::SansRsdp) => afficherln!("[noyau] Pas de tables ACPI (pas de RSDP dans la memoire du BIOS)."),
         Err(acpi::Absence::Racine(a, e)) => afficherln!("[noyau] Tables ACPI illisibles : la table racine a {:#x} : {}.", a, e),
-    }
-
-    // Le scénario de panne de `make tests-qemu` : déborder exprès de la
-    // pile, que la page de garde doit arrêter net.
-    #[cfg(feature = "test-garde")]
-    {
-        afficherln!("[noyau] Test : debordement volontaire de la pile.");
-        deborder(0);
     }
 
     // Les interruptions matérielles : d'abord le contrôleur (l'APIC et
@@ -339,6 +336,18 @@ extern "C" fn noyau_main(infos: u64) -> ! {
         None => afficherln!("[noyau] Pas d'horloge CMOS lisible : la date part du 1er janvier 1970."),
     }
 
+    // Le scénario de panne de `make tests-qemu` : déborder exprès de la
+    // pile, que la page de garde doit arrêter net.
+    // Dans une tâche du noyau, sur sa pile de vmalloc : c'est la page de
+    // garde de chaque tâche qui est vérifiée.
+    #[cfg(feature = "test-garde")]
+    {
+        afficherln!("[noyau] Test : debordement volontaire de la pile d'une tache.");
+        tache::executer_noyau(programmes::NomCourt::de(b"test-garde"), || {
+            deborder(0);
+        });
+    }
+
     match clavier::initialiser() {
         Ok(()) => afficherln!("[noyau] Clavier PS/2 pret : tapez du texte."),
         Err(()) => afficherln!("[noyau] Pas de controleur clavier 8042 qui reponde."),
@@ -357,7 +366,13 @@ extern "C" fn noyau_main(infos: u64) -> ! {
         Some(tsc::Affinage::Abandonne) => afficherln!("[noyau] TSC : pas d'affinage (le PM timer ne bouge pas)."),
         None => {}
     }
-    programmes::demarrer();
+    // init : le lanceur de /etc/demarrage, dans sa tâche.
+    if !tache::executer_noyau(programmes::NomCourt::de(b"init"), programmes::demarrer) {
+        afficherln!("[noyau] Pas de pile pour la tache init : rien a lancer.");
+    }
+    if cpu::bogue_sysret_ss() {
+        afficherln!("[noyau] Processeur AMD : SS recharge a {} bascules, pour sysretq.", cpu::ss_recharges());
+    }
 
     // Le scénario des programmes de test de `make tests-qemu` : une fois
     // l'archive exécutée, éteindre QEMU par son périphérique isa-debug-exit
