@@ -23,6 +23,9 @@
 [noyau] vmalloc : pile ecrite par son adresse, relue par la projection directe : ok ; garde sans projection : ok ; rendue : ok ; memoire video projetee sans cache : ok ; BIOS projete en lecture seule : ok, memoire vive refusee : ok ; au-dela des 40 bits d'adresse physique, refusee : ok.
 [noyau] vmalloc : un Vec de 6 Mio en pages eparses, ecrit et relu : ok ; sa garde : ok ; rendu, toute sa memoire revenue : ok ; 3 pages : ok ; alignement de 8 Kio refuse : ok.
 [noyau] Espace d'un programme : page 0x400000 ecrite par son adresse (copie protegee), relue par le cadre … ; memoire rendue : ok.
+[noyau] ACPI : RSDP v0 (BOCHS), RSDT : FACP APIC HPET WAET.
+[noyau] ACPI : 1 processeur, APIC local a 0xfee00000, IO-APIC 0 a 0xfec00000 (GSI a partir de 0), 8259 present.
+[noyau] ACPI : IRQ ISA remplacees : 0 -> GSI 2 ; 5 -> GSI 5 en niveau ; 9 -> GSI 9 en niveau ; 10 -> GSI 10 en niveau ; 11 -> GSI 11 en niveau ; NMI sur LINT1.
 [noyau] PIC remappe sur les vecteurs 32-47, horloge a 1000 Hz.
 [noyau] 100 ms plus tard : … tics comptes.
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
