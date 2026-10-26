@@ -540,8 +540,7 @@ static void sys(void)
  * Linux 6.18.33 (le Linux de référence en -cpu Nehalem, EPYC et max, quatre
  * processeurs) ; chez nous sans ce qui dit ce que fait Linux et pas notre
  * noyau : pti (la séparation des tables du noyau, 6m), ospke (PKE n'est pas
- * dans CR4), et XSAVE avec ce qui en dépend (sse.rs ne sauve que l'état SSE,
- * par FXSAVE : XSAVE vient en 6e). « ht » et « cmp_legacy » suivent CPUID
+ * dans CR4), mpx (pas dans XCR0). « ht » et « cmp_legacy » suivent CPUID
  * (QEMU ne les met qu'avec plusieurs processeurs). */
 static const struct modele_qemu {
     const char *nom, *drapeaux, *defauts;
@@ -779,7 +778,7 @@ static void cpuinfo(void)
             vu_modele = 1;
             char otes[128] = "";
             if (chez_nous)
-                strcpy(otes, "pti ospke xsave avx avx2 fma xsaveopt xgetbv1 mpx pku vaes");
+                strcpy(otes, "pti ospke mpx");
             if (!(r1[3] & 1 << 28))
                 strcat(otes, " ht");
             cpuid_de(0x80000001, 0, e);

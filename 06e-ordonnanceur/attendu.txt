@@ -14,7 +14,7 @@
 [noyau] Pagination W^X en place : noyau en … pages de … Kio, … Mio en projection directe.
 [noyau] Cadres alloues : … … … ; … rendu puis redonne : ok.
 [noyau] Protections contre les programmes : SMEP non (absent du processeur), SMAP non (absent du processeur), UMIP non (absent du processeur).
-[noyau] SSE pour les programmes : FXSR, sans XSAVE (pas d'AVX).
+[noyau] SSE pour les programmes : FXSAVE (x87, SSE, pas d'AVX), 512 octets par tache.
 [noyau] Allocateur buddy : … pages libres (… Mio), blocs de … Kio a … Mio ; descripteurs des cadres : … Kio.
 [noyau] Memoire des programmes : surengagement (OVERCOMMIT_GUESS), reserve du noyau de … Kio.
 [noyau] Pages allouees : … (… Kio), … (… Kio), … (… Kio) ; prise deux fois, rendue au second lacher : ok ; rendues et recollees : ok.
@@ -137,9 +137,9 @@
 [linux] proc : ses fichiers gardes ouverts, une fois recueilli : ESRCH : ok
 [linux] proc autre : toutes les verifications : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] ajout b : 300 lignes ecrites : ok
+~ [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
+~ [linux] ajout b : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
 [noyau] claude : programme Linux (ELF ET_EXEC), 291638640 octets, point d'entree 0x1be7900, segments :
 2.1.310 (Claude Code)

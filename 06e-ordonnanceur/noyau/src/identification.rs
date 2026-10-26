@@ -47,11 +47,10 @@
 //!   avec celles de 6m (le durcissement), lisant les défauts d'ici. Quand
 //!   Linux efface une capacité parce que lui ne s'en sert pas, la même
 //!   règle avec notre état : la57 (quatre niveaux de tables), VMX
-//!   verrouillé hors service comme le fait un Linux sans KVM ; et, à part,
-//!   XSAVE et tout ce qui en dépend (AVX, AVX-512, AMX, APX, MPX, PKU...) :
-//!   sse.rs ne sauve que l'état x87 et SSE, par FXSAVE (XSAVE et l'état
-//!   AVX viennent en 6e), comme un Linux démarré avec `noxsave` ; un
-//!   programme qui croirait AVX là ferait une faute.
+//!   verrouillé hors service comme le fait un Linux sans KVM ; et, à part, les capacités dont XCR0 ne sauve pas l'état (AVX-512, AMX,
+//!   APX, MPX : sse.rs n'en prend que x87, SSE et AVX) : un programme qui
+//!   les croirait là ferait une faute, Linux les sauve (sauf MPX, qu'il
+//!   montre sans plus le gérer depuis 5.6 : pas nous).
 //! - « cpu MHz » : la fréquence mesurée au démarrage (le `cpu_khz` de Linux,
 //!   tsc.rs), ce que Linux montre faute d'échantillon d'APERF et MPERF
 //!   (`arch_freq_get_on_cpu`, un processeur au repos). L'échantillonnage à
@@ -1288,12 +1287,17 @@ fn numero_d_inventaire(c: &mut Contexte) {
     }
 }
 
-/// XSAVE et ce qui en dépend (AVX, AVX-512, AMX, APX, MPX, PKU...), pour
-/// tous (voir l'en-tête) : sse.rs ne sauve que l'état x87 et SSE, par
-/// FXSAVE, comme un Linux démarré avec `noxsave` (`setup_clear_cpu_cap`,
-/// les dépendances de cpuid-deps.c suivent).
+/// Les capacités AVX-512, AMX, APX et MPX dont XCR0 ne sauve pas l'état
+/// (sse.rs), pour tous (voir l'en-tête).
 fn etats_non_sauves(c: &mut Contexte) {
-    c.effacer_partout(d::XSAVE);
+    let composants = crate::sse::composants();
+    // Les composants des programmes et la capacité qui les demande
+    // (`xsave_cpuid_features`).
+    for (composant, capacite) in [(3, d::MPX), (4, d::MPX), (5, d::AVX512F), (6, d::AVX512F), (7, d::AVX512F), (17, d::AMX_TILE), (18, d::AMX_TILE), (19, d::APX)] {
+        if c.a(capacite) && composants & 1 << composant == 0 {
+            c.effacer_partout(capacite);
+        }
+    }
 }
 
 /// `detect_art` (tsc.c) : l'horloge toujours en marche d'Intel, liée au TSC
