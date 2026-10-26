@@ -171,10 +171,14 @@ const RSEQ: u64 = 334;
 const PAGE: u64 = 4096;
 
 
-/// Le numéro du processus en cours, qui est aussi celui de son seul fil
-/// (processus::numero_neuf).
+/// Le numéro du processus en cours (processus::numero_neuf).
 fn pid() -> i64 {
     processus::avec(|p| p.pid) as i64
+}
+
+/// Le numéro du fil en cours : celui du processus pour son fil principal.
+fn tid() -> i64 {
+    tache::courante().tid() as i64
 }
 
 /// Exécute l'appel système `numero` : un résultat, ou -errno.
@@ -221,7 +225,7 @@ pub fn appel(numero: u64, a: [u64; 6]) -> i64 {
         ARCH_PRCTL => arch_prctl(a[0], a[1]),
         // L'adresse où effacer le numéro du fil quand il se termine (pour
         // pthread_join) : sans fils, rien à faire ; on rend le numéro du fil.
-        SET_TID_ADDRESS => pid(),
+        SET_TID_ADDRESS => tid(),
         // La liste des verrous « robustes » du fil (relâchés s'il meurt en
         // les tenant) : sans fils, rien à faire. La taille de la tête de
         // liste est fixée par l'ABI (24 octets) ; Linux refuse les autres.
@@ -286,10 +290,11 @@ pub fn appel(numero: u64, a: [u64; 6]) -> i64 {
         UTIMENSAT => f::utimensat(a[0], a[1], a[2], a[3]),
         GETRANDOM => getrandom(a[0], a[1], a[2]),
         SYSINFO => sysinfo(a[0]),
-        // Qui est le programme : son numéro, celui de son seul fil ; son
-        // parent, le noyau qui tient le rôle d'init (1) ; l'utilisateur et
-        // le groupe 1000.
-        GETPID | GETTID => pid(),
+        // Qui est le programme : son numéro, et celui du fil ; son parent, le
+        // noyau qui tient le rôle d'init (1) ; l'utilisateur et le groupe
+        // 1000.
+        GETPID => pid(),
+        GETTID => tid(),
         GETPPID => 1,
         GETUID | GETEUID => processus::avec(|p| p.identite.uid) as i64,
         GETGID | GETEGID => processus::avec(|p| p.identite.gid) as i64,
@@ -304,10 +309,16 @@ pub fn appel(numero: u64, a: [u64; 6]) -> i64 {
         // STATUT d'attente, octet du milieu : (code & 0xff) << 8, le
         // `(error_code & 0xff) << 8` de `do_exit` et `do_group_exit`, ce que
         // verra le futur wait. La fin elle-même vient au retour vers
-        // l'anneau 3 (tache.rs).
-        EXIT | EXIT_GROUP => {
+        // l'anneau 3 (tache.rs) : celle du fil (exit), ou de tout le groupe
+        // (exit_group, ce qu'appelle l'exit de la glibc).
+        EXIT => {
             tracer(numero, a, None);
             tache::prevoir_sortie(((a[0] & 0xff) << 8) as i32);
+            return 0;
+        }
+        EXIT_GROUP => {
+            tracer(numero, a, None);
+            tache::prevoir_sortie_du_groupe(((a[0] & 0xff) << 8) as i32);
             return 0;
         }
         _ => {
@@ -955,16 +966,17 @@ fn arch_prctl(code: u64, adresse: u64) -> i64 {
 }
 
 /// prlimit64(processus, ressource, nouvelle, ancienne) : les limites d'un
-/// processus (processus::LIMITES_PAR_DEFAUT), 0 pour soi. Dans l'ordre de
-/// Linux : la nouvelle lue (EFAULT) ; un processus qui n'existe pas : ESRCH
-/// (un zombie existe jusqu'à son recueil) ; celui d'un autre utilisateur,
-/// sans être root : EPERM (`check_prlimit_permission`) ; une ressource
-/// inconnue : EINVAL ; courante au-delà de la dure : EINVAL ; plus de
-/// descripteurs que Linux n'en permet (nr_open, 2^20) : EPERM ; la dure
-/// relevée sans être root (CAP_SYS_RESOURCE) : EPERM. Baisser, ou relever
-/// la courante sous la dure, est permis pour toutes. Puis l'ancienne,
-/// telle qu'elle était avant le changement. Bun relève RLIMIT_NOFILE au
-/// démarrage ; d'autres programmes baissent RLIMIT_CORE.
+/// processus (processus::LIMITES_PAR_DEFAUT), 0 pour soi, ou le numéro d'un
+/// de ses fils (`find_task_by_vpid`). Dans l'ordre de Linux : la nouvelle
+/// lue (EFAULT) ; un processus qui n'existe pas : ESRCH (un zombie existe
+/// jusqu'à son recueil) ; celui d'un autre utilisateur, sans être root :
+/// EPERM (`check_prlimit_permission`) ; une ressource inconnue : EINVAL ;
+/// courante au-delà de la dure : EINVAL ; plus de descripteurs que Linux
+/// n'en permet (nr_open, 2^20) : EPERM ; la dure relevée sans être root
+/// (CAP_SYS_RESOURCE) : EPERM. Baisser, ou relever la courante sous la dure,
+/// est permis pour toutes. Puis l'ancienne, telle qu'elle était avant le
+/// changement. Bun relève RLIMIT_NOFILE au démarrage ; d'autres programmes
+/// baissent RLIMIT_CORE.
 fn prlimit64(pid: u64, ressource: u64, nouvelle: u64, ancienne: u64) -> i64 {
     let mut regle = None;
     if nouvelle != 0 {
@@ -978,7 +990,8 @@ fn prlimit64(pid: u64, ressource: u64, nouvelle: u64, ancienne: u64) -> i64 {
     // Un pid_t et un unsigned int : 32 bits.
     let (soi, qui) = processus::avec(|p| (p.pid, p.identite));
     let pid = if pid as u32 == 0 { soi } else { pid as u32 };
-    let Some(vise) = processus::entree(pid) else { return -ESRCH };
+    let vise = processus::entree(pid).or_else(|| tache::processus_du_fil(pid).and_then(processus::entree));
+    let Some(vise) = vise else { return -ESRCH };
     if vise.identite() != qui && !qui.root() {
         return -EPERM;
     }
@@ -1179,18 +1192,19 @@ fn sysinfo(info: u64) -> i64 {
 ///      machine (CAP_WAKE_ALARM) : EPERM. Pour les autres, les drapeaux
 ///      autres que TIMER_ABSTIME sont ignorés. Une horloge de calcul : celle
 ///      du fil lui-même, EINVAL (il ne calcule plus pendant qu'il dort :
-///      `posix_cpu_nsleep`), et celle qui ne vise pas le programme (celle
-///      d'un autre processus : un écart, nous n'avons pas de table des
-///      processus) ou de mesure inconnue aussi (`pid_for_clock`) ;
+///      `posix_cpu_nsleep`), et celle qui ne vise personne ou dont la mesure
+///      est inconnue aussi (`pid_for_clock`) ;
 ///   4. une échéance déjà passée : 0 aussitôt ; sinon dormir,
 ///      interruptible : un signal rend EINTR, et le temps qui restait est
 ///      écrit à `reste` pour une durée relative (s'il est demandé ; pour
 ///      une échéance absolue, il ne sert à rien : jamais écrit).
 /// L'attente se fait au tic qui suit l'échéance, jamais avant (attente.rs).
-/// Sur une horloge de calcul, on attend que le temps de calcul du
-/// programme atteigne l'échéance (il n'a qu'un compte, que lisent les trois
-/// mesures : `temps::temps_du_calcul`) : un programme d'un seul fil qui dort
-/// ne calcule plus, il attend pour toujours (mesuré sous Linux).
+/// Sur une horloge de calcul, on attend que le temps de calcul de ce
+/// qu'elle vise (un processus, ou un autre fil du processus) atteigne
+/// l'échéance (il n'a qu'un compte, que lisent les trois mesures :
+/// `processus::Cible::temps`) : un programme d'un seul fil qui dort sur
+/// CLOCK_PROCESS_CPUTIME_ID ne calcule plus, il attend pour toujours
+/// (mesuré sous Linux).
 fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
     // Un `int` : ses 32 bits bas, le reste du registre ne compte pas.
     let drapeaux = drapeaux as u32 as u64;
@@ -1202,7 +1216,7 @@ fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
     // L'horloge ; pour une horloge de calcul, la sienne (None : une mesure
     // inconnue, refusée après la durée, comme chez Linux).
     let (h, calcul) = match temps::genre(horloge) {
-        temps::Genre::Nommee(CLOCK_PROCESS_CPUTIME_ID) => (CLOCK_PROCESS_CPUTIME_ID, Some(Some(temps::DeCalcul { pid: 0, mesure: temps::Mesure::Sched }))),
+        temps::Genre::Nommee(CLOCK_PROCESS_CPUTIME_ID) => (CLOCK_PROCESS_CPUTIME_ID, Some(Some(temps::DeCalcul::PROCESSUS))),
         temps::Genre::Nommee(h) => (h, None),
         temps::Genre::Calcul(c) => (0, Some(c)),
         temps::Genre::Descripteur => return -EOPNOTSUPP,
@@ -1228,21 +1242,30 @@ fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
     }
     let demande = (secondes as u128 * 1_000_000_000 + nanosecondes as u128).min(u64::MAX as u128) as u64;
     let absolue = drapeaux & TIMER_ABSTIME != 0;
-    if let Some(c) = calcul {
-        // Celle d'un fil (le bit 2 du numéro) : le fil lui-même, le seul du
-        // programme, ne calcule plus en dormant (`posix_cpu_nsleep`), et
-        // tout autre est absent : EINVAL. Ne vise pas le programme, ou une
-        // mesure inconnue : EINVAL aussi.
-        if horloge & 4 != 0 || !c.is_some_and(vise_le_programme) {
-            return -EINVAL;
+    // Ce que vise une horloge de calcul, trouvé avant de couper les
+    // interruptions (jamais sous un verrou), et lâché à la fin, interruptions
+    // rétablies : sa dernière référence peut rendre un fil ou un processus.
+    let visee = match calcul {
+        None => None,
+        Some(c) => {
+            // Une mesure inconnue : EINVAL.
+            let Some(c) = c else { return -EINVAL };
+            // Le fil lui-même ne calcule plus en dormant : EINVAL.
+            if c.fil && (c.pid == 0 || c.pid == tache::courante().tid()) {
+                return -EINVAL;
+            }
+            // Ne vise personne : EINVAL.
+            let Some(qui) = processus::cible_d_horloge(c, false) else { return -EINVAL };
+            Some((c, qui))
         }
-    }
+    };
     let interruptions = cpu::couper_interruptions();
-    let (reveil, fin_restante) = if calcul.is_some() {
-        let maintenant = tache::temps_de_calcul();
-        let cible = if absolue { demande } else { maintenant.saturating_add(demande) };
-        let r = crate::attente::dormir_calcul(tache::courante_arc(), cible);
-        (r, cible.saturating_sub(tache::temps_de_calcul()))
+    let (reveil, fin_restante) = if let Some((c, qui)) = &visee {
+        // Une échéance relative part du temps de calcul de maintenant
+        // (`posix_cpu_timer_set`).
+        let cible = if absolue { demande } else { qui.temps(c.mesure).saturating_add(demande) };
+        let r = crate::attente::dormir_calcul(qui, c.mesure, cible);
+        (r, cible.saturating_sub(qui.temps(c.mesure)))
     } else {
         // L'échéance en temps monotone : les horloges de dates (REALTIME,
         // TAI) ne diffèrent du temps monotone que d'un écart fixe (la date
@@ -1270,6 +1293,7 @@ fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
     if interruptions {
         cpu::activer_interruptions();
     }
+    drop(visee);
     if reveil != tache::Reveil::Signal {
         return 0;
     }
@@ -1291,23 +1315,18 @@ fn ecrire_timespec(adresse: u64, t: fichiers::Temps) -> Result<(), ()> {
     copier_vers_utilisateur(adresse, &octets).map_err(|_| ())
 }
 
-/// L'horloge de calcul `c` vise-t-elle le programme ? Son pid (ou son tid :
-/// c'est le même, un seul fil), ou 0, le courant, comme `pid_for_clock` ;
-/// tout autre ne vise personne : EINVAL.
-fn vise_le_programme(c: temps::DeCalcul) -> bool {
-    c.pid == 0 || c.pid as i64 == pid()
-}
-
 /// clock_gettime(horloge, temps) : l'heure d'une des horloges de Linux
 /// (temps.rs), ou le temps d'une horloge de calcul (`temps::genre`) : celle
-/// du programme. Une horloge inconnue, ou qui ne vise personne : EINVAL.
-/// Sous Linux, la glibc passe d'ordinaire par le vDSO, une page du noyau
-/// projetée chez le programme qui lit l'heure sans appel système ; sans
-/// vDSO (6m), elle fait l'appel.
+/// d'un fil du processus, ou d'un processus. Une horloge inconnue, ou qui
+/// ne vise personne : EINVAL. Sous Linux, la glibc passe d'ordinaire par
+/// le vDSO, une page du noyau projetée chez le programme qui lit l'heure
+/// sans appel système ; sans vDSO (6m), elle fait l'appel.
 fn clock_gettime(horloge: u64, adresse: u64) -> i64 {
     let t = match temps::genre(horloge) {
         temps::Genre::Nommee(h) => temps::horloge(h),
-        temps::Genre::Calcul(Some(c)) => vise_le_programme(c).then(|| temps::temps_du_calcul(c.mesure)),
+        temps::Genre::Calcul(Some(c)) => {
+            processus::cible_d_horloge(c, true).map(|qui| temps::depuis_nanosecondes(qui.temps(c.mesure)))
+        }
         temps::Genre::Calcul(None) | temps::Genre::Descripteur => None,
     };
     let Some(t) = t else { return -EINVAL };
@@ -1326,7 +1345,9 @@ fn clock_gettime(horloge: u64, adresse: u64) -> i64 {
 fn clock_getres(horloge: u64, adresse: u64) -> i64 {
     let resolution = match temps::genre(horloge) {
         temps::Genre::Nommee(h) => temps::horloge(h).map(|_| temps::resolution(h)),
-        temps::Genre::Calcul(Some(c)) => vise_le_programme(c).then(|| temps::resolution_du_calcul(c.mesure)),
+        temps::Genre::Calcul(Some(c)) => {
+            processus::cible_d_horloge(c, false).map(|_| temps::resolution_du_calcul(c.mesure))
+        }
         temps::Genre::Calcul(None) | temps::Genre::Descripteur => None,
     };
     let Some(resolution) = resolution else { return -EINVAL };

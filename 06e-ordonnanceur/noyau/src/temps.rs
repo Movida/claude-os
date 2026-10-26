@@ -51,10 +51,10 @@
 //!     l'heure du dernier tic (ici, la fine arrondie au tic : jamais en
 //!     avance sur elle), de la finesse d'un tic ;
 //!   - CLOCK_PROCESS_CPUTIME_ID et CLOCK_THREAD_CPUTIME_ID : le temps de
-//!     calcul du programme, compté tic par tic quand il s'exécute (en
-//!     anneau 3 ou dans le noyau pour lui : utime + stime, comme Linux),
-//!     celui de sa limite RLIMIT_CPU (tache.rs). Avec un seul fil, les deux
-//!     sont égaux.
+//!     calcul du processus (tous ses fils : celui de sa limite RLIMIT_CPU,
+//!     tache.rs) et celui du fil, comptés quand il s'exécute (en anneau 3
+//!     ou dans le noyau pour lui : utime + stime, comme Linux). Pour un
+//!     programme d'un seul fil, les deux sont égaux.
 //! Le temps vient du TSC, étalonné (tsc.rs), à la nanoseconde, quand il
 //! est fiable : clock_getres rend alors 1 ns pour les horloges fines,
 //! comme Linux. Sinon, d'un compteur de la carte mère (HPET, puis PM timer :
@@ -243,7 +243,7 @@ pub fn initialiser() -> Option<(i64, i64, i64, i64, i64, i64)> {
     Some((annee, mois, jour, heure, minute, seconde))
 }
 
-fn depuis_nanosecondes(ns: u64) -> Temps {
+pub fn depuis_nanosecondes(ns: u64) -> Temps {
     Temps { secondes: (ns / 1_000_000_000) as i64, nanosecondes: (ns % 1_000_000_000) as u32 }
 }
 
@@ -268,8 +268,14 @@ fn grossier(ns: u64) -> u64 {
     ns - ns % duree_tic()
 }
 
-/// Le temps de calcul de la tâche en cours.
+/// Le temps de calcul du processus en cours, tous ses fils (pour un
+/// programme WebAssembly, celui de sa tâche).
 pub fn temps_du_programme() -> Temps {
+    depuis_nanosecondes(tache::temps_du_processus())
+}
+
+/// Celui du fil en cours.
+pub fn temps_du_fil() -> Temps {
     depuis_nanosecondes(tache::temps_de_calcul())
 }
 
@@ -293,7 +299,8 @@ pub fn horloge(horloge: u64) -> Option<Temps> {
         CLOCK_REALTIME_COARSE => Some(date(grossier(ns_monotone()))),
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => Some(monotone()),
         CLOCK_MONOTONIC_COARSE => Some(depuis_nanosecondes(grossier(ns_monotone()))),
-        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => Some(temps_du_programme()),
+        CLOCK_PROCESS_CPUTIME_ID => Some(temps_du_programme()),
+        CLOCK_THREAD_CPUTIME_ID => Some(temps_du_fil()),
         _ => None,
     }
 }
@@ -321,13 +328,17 @@ pub enum Mesure {
 /// à clock_nanosleep et à timer_create pour CLOCK_PROCESS_CPUTIME_ID et
 /// CLOCK_THREAD_CPUTIME_ID (-6 et -2 : le pid 0, SCHED ; mesuré par strace
 /// avec la glibc 2.39) ; à clock_gettime et clock_getres, elle passe 2 et
-/// 3, deux abréviations des mêmes (`posix_clocks`). Le bit du fil ne
-/// change rien ici : un seul programme, d'un seul fil, dont le tid est le
-/// pid.
+/// 3, deux abréviations des mêmes (`posix_clocks`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DeCalcul {
     pub pid: u32,
+    pub fil: bool,
     pub mesure: Mesure,
+}
+
+impl DeCalcul {
+    /// CLOCK_PROCESS_CPUTIME_ID.
+    pub const PROCESSUS: DeCalcul = DeCalcul { pid: 0, fil: false, mesure: Mesure::Sched };
 }
 
 /// Ce qu'est un numéro d'horloge, trié comme le fait `clockid_to_kclock`.
@@ -360,16 +371,7 @@ pub fn genre(h: u64) -> Genre {
     };
     // Le décalage d'un nombre négatif est arithmétique : son complément va
     // de 0 à 2^28 - 1.
-    Genre::Calcul(Some(DeCalcul { pid: !(h >> 3) as u32, mesure }))
-}
-
-/// Le temps d'une horloge de calcul, celle du programme en cours : un seul
-/// compte de son temps (ses tics, appels système compris), que les trois
-/// mesures lisent. VIRT y compte donc aussi le temps passé dans le noyau,
-/// que Linux en sépare (utime) : un écart, tant que le temps de calcul n'a
-/// qu'un compte.
-pub fn temps_du_calcul(_mesure: Mesure) -> Temps {
-    temps_du_programme()
+    Genre::Calcul(Some(DeCalcul { pid: !(h >> 3) as u32, fil: h & 4 != 0, mesure }))
 }
 
 /// La finesse d'une horloge de calcul (`posix_cpu_clock_getres`) : 1 ns pour
