@@ -91,3 +91,14 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Le lanceur : le noyau lit /etc/demarrage, un sous-ensemble strict de sh ; écartées : une liste dans le noyau, une ligne de commande
 - Le noyau ne charge que le programme et ld-linux, qui fait le reste ; écarté : un éditeur de liens dans le noyau
 - La glibc de l'image est celle de la chaîne C, contre laquelle nos programmes sont liés ; écartées : celle de la machine, une glibc figée à part
+
+## Étape 06d ([le récit](historique/06d.md))
+
+- Le temps de calcul limité par RLIMIT_CPU, comme Linux ; écartés : un budget fixe d'une seconde, une option du lanceur
+- Les tests des limites de mémoire : une erreur rendue se teste dans le programme, une mort dans les scénarios de QEMU
+- Le test de RLIMIT_FSIZE bloque SIGXFSZ et lit sigpending ; écartés : l'ignorer, le laisser tuer
+- /proc et /sys : de vrais systèmes de fichiers montés ; écartés : des inodes spéciaux du tmpfs, intercepter les chemins
+- /proc et /sys se listent dans l'ordre de Linux, fixé à l'ajout de chaque entrée ; écarté : l'ordre des ajouts
+- La machine de l'étape : un disque virtio, un Nehalem et 2 Gio, ce que demande claude
+- /proc/cpuinfo : l'identification du processeur règle par règle, comme Linux ; écarté : relire CPUID à chaque lecture
+- Le binaire de claude : téléchargé du paquet officiel, à une version figée, vérifié, jamais commité ni publié

@@ -37,6 +37,7 @@ Le dépôt (github.com/Movida/claude-os) doit se lire étape par étape.
 - Rien de la machine n'entre dans l'image : ni outil (`outils/chaine-c.sh`), ni chemin.
 - Linux 6.18.33 est notre référence : ses sources se lisent dans cette version (`stable/linux.git`, `?h=v6.18.33`), pas v6.18 : la série stable change des comportements.
 - Un test qui peut s'emballer se lance avec `ulimit -v` et `timeout`.
+- Le binaire `claude` : jamais commité ni publié. Jamais de trace `strace` de `claude` gardée ou montrée (elle pourrait contenir un jeton).
 
 ## Tester sans écran
 
@@ -51,9 +52,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 6c (`HISTORIQUE.md`). La suite :
+Fait : 1 à 6d (`HISTORIQUE.md`). La suite :
 
-- 6d. `claude --version`
 - 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`)
 - 6f. Signaux, `epoll`, `eventfd`, tubes
 - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS
