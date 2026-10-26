@@ -49,6 +49,8 @@ const EFAULT: i64 = 14;
 const EEXIST: i64 = 17;
 const EINVAL: i64 = 22;
 const ENOSYS: i64 = 38;
+const EINTR: i64 = 4;
+const EOPNOTSUPP: i64 = 95;
 const ENODEV: i64 = 19;
 const EOVERFLOW: i64 = 75;
 
@@ -129,6 +131,8 @@ const TIME: u64 = 201;
 const SET_TID_ADDRESS: u64 = 218;
 const CLOCK_GETTIME: u64 = 228;
 const CLOCK_GETRES: u64 = 229;
+const NANOSLEEP: u64 = 35;
+const CLOCK_NANOSLEEP: u64 = 230;
 const EXIT_GROUP: u64 = 231;
 const OPENAT: u64 = 257;
 const NEWFSTATAT: u64 = 262;
@@ -291,6 +295,8 @@ pub fn appel(numero: u64, a: [u64; 6]) -> i64 {
         GETGID | GETEGID => processus::avec(|p| p.identite.gid) as i64,
         CLOCK_GETTIME => clock_gettime(a[0], a[1]),
         CLOCK_GETRES => clock_getres(a[0], a[1]),
+        NANOSLEEP => clock_nanosleep(temps::CLOCK_MONOTONIC, 0, a[0], a[1]),
+        CLOCK_NANOSLEEP => clock_nanosleep(a[0], a[1], a[2], a[3]),
         GETTIMEOFDAY => gettimeofday(a[0], a[1]),
         TIME => time(a[0]),
         // Le code de sortie tient sur 8 bits : Linux ne garde que l'octet
@@ -426,6 +432,8 @@ fn tracer(numero: u64, a: [u64; 6], resultat: Option<i64>) {
         GETEGID => ("getegid", 0),
         CLOCK_GETTIME => ("clock_gettime", 2),
         CLOCK_GETRES => ("clock_getres", 2),
+        NANOSLEEP => ("nanosleep", 2),
+        CLOCK_NANOSLEEP => ("clock_nanosleep", 4),
         GETTIMEOFDAY => ("gettimeofday", 2),
         TIME => ("time", 1),
         EXIT => ("exit", 1),
@@ -1158,6 +1166,126 @@ fn sysinfo(info: u64) -> i64 {
         Ok(()) => 0,
         Err(_) => -EFAULT,
     }
+}
+
+/// clock_nanosleep(horloge, drapeaux, durée, reste) et nanosleep(durée,
+/// reste) (sur CLOCK_MONOTONIC, comme Linux) : dormir une durée, ou
+/// jusqu'à une échéance absolue (TIMER_ABSTIME), dans l'ordre de Linux
+/// (kernel/time/posix-timers.c), mesuré sur 6.18 :
+///   1. l'horloge : REALTIME, MONOTONIC, BOOTTIME, TAI, PROCESS_CPUTIME_ID
+///      et les horloges de calcul encodées (les numéros négatifs,
+///      `temps::genre` : celle que la glibc passe pour
+///      CLOCK_PROCESS_CPUTIME_ID est -6, pas 2) dorment ; THREAD_CPUTIME_ID,
+///      MONOTONIC_RAW, les _COARSE et les horloges des descripteurs n'ont pas
+///      d'attente (EOPNOTSUPP) ; une inconnue, EINVAL ;
+///   2. la durée lue (EFAULT), puis vérifiée (EINVAL : secondes négatives,
+///      nanosecondes hors de [0, 10^9[) ;
+///   3. les horloges des alarmes (REALTIME_ALARM, BOOTTIME_ALARM) : un
+///      drapeau inconnu, EINVAL ; sinon il faudrait pouvoir réveiller la
+///      machine (CAP_WAKE_ALARM) : EPERM. Pour les autres, les drapeaux
+///      autres que TIMER_ABSTIME sont ignorés. Une horloge de calcul : celle
+///      du fil lui-même, EINVAL (il ne calcule plus pendant qu'il dort :
+///      `posix_cpu_nsleep`), et celle qui ne vise pas le programme (celle
+///      d'un autre processus : un écart, nous n'avons pas de table des
+///      processus) ou de mesure inconnue aussi (`pid_for_clock`) ;
+///   4. une échéance déjà passée : 0 aussitôt ; sinon dormir,
+///      interruptible : un signal rend EINTR, et le temps qui restait est
+///      écrit à `reste` pour une durée relative (s'il est demandé ; pour
+///      une échéance absolue, il ne sert à rien : jamais écrit).
+/// L'attente se fait au tic qui suit l'échéance, jamais avant (attente.rs).
+/// Sur une horloge de calcul, on attend que le temps de calcul du
+/// programme atteigne l'échéance (il n'a qu'un compte, que lisent les trois
+/// mesures : `temps::temps_du_calcul`) : un programme d'un seul fil qui dort
+/// ne calcule plus, il attend pour toujours (mesuré sous Linux).
+fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
+    // Un `int` : ses 32 bits bas, le reste du registre ne compte pas.
+    let drapeaux = drapeaux as u32 as u64;
+    const TIMER_ABSTIME: u64 = 1;
+    const CLOCK_REALTIME_ALARM: u64 = 8;
+    const CLOCK_BOOTTIME_ALARM: u64 = 9;
+    use temps::{CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+                CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID};
+    // L'horloge ; pour une horloge de calcul, la sienne (None : une mesure
+    // inconnue, refusée après la durée, comme chez Linux).
+    let (h, calcul) = match temps::genre(horloge) {
+        temps::Genre::Nommee(CLOCK_PROCESS_CPUTIME_ID) => (CLOCK_PROCESS_CPUTIME_ID, Some(Some(temps::DeCalcul { pid: 0, mesure: temps::Mesure::Sched }))),
+        temps::Genre::Nommee(h) => (h, None),
+        temps::Genre::Calcul(c) => (0, Some(c)),
+        temps::Genre::Descripteur => return -EOPNOTSUPP,
+    };
+    let alarme = matches!(h, CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM);
+    match h {
+        _ if calcul.is_some() || alarme => {}
+        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => {}
+        CLOCK_THREAD_CPUTIME_ID | CLOCK_MONOTONIC_RAW | CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => return -EOPNOTSUPP,
+        _ => return -EINVAL,
+    }
+    let mut o = [0u8; 16];
+    if copier_depuis_utilisateur(&mut o, duree).is_err() {
+        return -EFAULT;
+    }
+    let secondes = i64::from_le_bytes(o[..8].try_into().unwrap_or([0; 8]));
+    let nanosecondes = i64::from_le_bytes(o[8..].try_into().unwrap_or([0; 8]));
+    if secondes < 0 || !(0..1_000_000_000).contains(&nanosecondes) {
+        return -EINVAL;
+    }
+    if alarme {
+        return if drapeaux & !TIMER_ABSTIME != 0 { -EINVAL } else { -EPERM };
+    }
+    let demande = (secondes as u128 * 1_000_000_000 + nanosecondes as u128).min(u64::MAX as u128) as u64;
+    let absolue = drapeaux & TIMER_ABSTIME != 0;
+    if let Some(c) = calcul {
+        // Celle d'un fil (le bit 2 du numéro) : le fil lui-même, le seul du
+        // programme, ne calcule plus en dormant (`posix_cpu_nsleep`), et
+        // tout autre est absent : EINVAL. Ne vise pas le programme, ou une
+        // mesure inconnue : EINVAL aussi.
+        if horloge & 4 != 0 || !c.is_some_and(vise_le_programme) {
+            return -EINVAL;
+        }
+    }
+    let interruptions = cpu::couper_interruptions();
+    let (reveil, fin_restante) = if calcul.is_some() {
+        let maintenant = tache::temps_de_calcul();
+        let cible = if absolue { demande } else { maintenant.saturating_add(demande) };
+        let r = crate::attente::dormir_calcul(tache::courante_arc(), cible);
+        (r, cible.saturating_sub(tache::temps_de_calcul()))
+    } else {
+        // L'échéance en temps monotone : les horloges de dates (REALTIME,
+        // TAI) ne diffèrent du temps monotone que d'un écart fixe (la date
+        // ne se règle pas encore).
+        let mono = temps::ns_monotone();
+        let echeance = if !absolue {
+            mono.saturating_add(demande)
+        } else if matches!(h, CLOCK_REALTIME | CLOCK_TAI) {
+            let reel = temps::maintenant();
+            let reel = reel.secondes as i128 * 1_000_000_000 + reel.nanosecondes as i128;
+            (demande as i128 - reel + mono as i128).clamp(0, u64::MAX as i128) as u64
+        } else {
+            demande
+        };
+        let r = loop {
+            // Rien d'autre que l'échéance ou un signal ne la réveille : un
+            // réveil sans raison se rendort.
+            match crate::attente::dormir(Some(echeance), crate::attente::Sommeil::Interruptible) {
+                tache::Reveil::Reveillee => continue,
+                r => break r,
+            }
+        };
+        (r, echeance.saturating_sub(temps::ns_monotone()))
+    };
+    if interruptions {
+        cpu::activer_interruptions();
+    }
+    if reveil != tache::Reveil::Signal {
+        return 0;
+    }
+    if !absolue && reste != 0 {
+        let t = fichiers::Temps { secondes: (fin_restante / 1_000_000_000) as i64, nanosecondes: (fin_restante % 1_000_000_000) as u32 };
+        if ecrire_timespec(reste, t).is_err() {
+            return -EFAULT;
+        }
+    }
+    -EINTR
 }
 
 /// Écrit un `struct timespec` (secondes, nanosecondes : deux entiers de 64

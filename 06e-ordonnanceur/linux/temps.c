@@ -1,6 +1,7 @@
 /*
  * L'heure, vue d'un programme : clock_gettime, clock_getres,
- * gettimeofday, time. Il tourne dans notre noyau et sur l'hôte (make
+ * gettimeofday, time ; et dormir : nanosleep, clock_nanosleep. Il tourne
+ * dans notre noyau et sur l'hôte (make
  * tests-hote), et n'affiche que des faits vrais des deux côtés : jamais
  * l'heure elle-même, qui change, ni la résolution exacte (une
  * nanoseconde sous Linux, et chez nous quand le TSC est fiable ; sinon un
@@ -58,17 +59,29 @@ static void calculer(long long duree)
 }
 
 /* Ce que la glibc fait des horloges de calcul : clock_getcpuclockid les
- * encode, et les vérifie par clock_getres (-6 pour le pid 0, mesuré par
- * strace sous Linux 6.18) ; puis les mêmes par l'appel brut, et les
- * horloges PROF et VIRT. */
+ * encode, et les vérifie par clock_getres (-6 pour le pid 0), et
+ * clock_nanosleep passe -6 pour CLOCK_PROCESS_CPUTIME_ID (mesuré par strace
+ * sous Linux 6.18) ; puis les mêmes par l'appel brut, et les horloges PROF
+ * et VIRT. */
 static void horloges_de_calcul(void)
 {
     clockid_t c = 0;
-    struct timespec res;
+    struct timespec zero = { 0, 0 }, res;
     long long avant = lire(CLOCK_PROCESS_CPUTIME_ID);
     int r = clock_getcpuclockid(0, &c);
     verifier(r == 0 && c == -6 && lire(c) >= avant, "clock_getcpuclockid(0) : -6, lue par clock_gettime");
     verifier(clock_getcpuclockid(0x0fffffff, &c) == ESRCH, "clock_getcpuclockid d'un pid qui n'existe pas : ESRCH");
+    verifier(clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, TIMER_ABSTIME, &zero, NULL) == 0,
+             "clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID) par la glibc (-6) : echeance passee, 0");
+
+    long n1 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_FIL(0, SCHED), TIMER_ABSTIME, &zero, NULL));
+    long n2 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_FIL(syscall(SYS_gettid), SCHED), TIMER_ABSTIME, &zero, NULL));
+    long n3 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_PROCESSUS(0, PROF), TIMER_ABSTIME, &zero, NULL));
+    long n4 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_PROCESSUS(0, 3), TIMER_ABSTIME, &zero, NULL));
+    long n5 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_FIL(0, 3), TIMER_ABSTIME, &zero, NULL));
+    long n6 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_PROCESSUS(0x0fffffff, SCHED), TIMER_ABSTIME, &zero, NULL));
+    verifier(n1 == -EINVAL && n2 == -EINVAL && n3 == 0 && n4 == -EOPNOTSUPP && n5 == -EINVAL && n6 == -EINVAL,
+             "clock_nanosleep : son propre fil EINVAL, PROF 0, descripteur EOPNOTSUPP, mesure 3 et pid absent EINVAL");
     long g1 = erreur(syscall(SYS_clock_getres, HORLOGE_PROCESSUS(0, 3), &res));
     long g2 = erreur(syscall(SYS_clock_getres, HORLOGE_FIL(0, 3), &res));
     long g3 = erreur(syscall(SYS_clock_gettime, HORLOGE_FIL(0, 3), &res));
@@ -188,6 +201,82 @@ int main(void)
     verifier(clock_gettime(99, &reel) == -1 && errno == EINVAL, "horloge inconnue : EINVAL");
 
     horloges_de_calcul();
+
+    /* nanosleep de 50 ms : jamais plus tôt. Le retard n'est qu'affiché :
+     * il dépend de la machine (mesuré sur l'hôte : jusqu'à 2,5 ms au
+     * repos, 17 ms quand elle calcule), et sous QEMU de l'hôte aussi. */
+    struct timespec cinquante = { 0, 50000000 };
+    clock_gettime(CLOCK_MONOTONIC, &avant);
+    int n = nanosleep(&cinquante, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &apres);
+    long long duree = ns(apres) - ns(avant);
+    verifier(n == 0 && duree >= 50000000, "nanosleep de 50 ms : pas avant 50 ms");
+    fprintf(stderr, "[linux] temps : nanosleep de 50 ms : retard de %lld us\n", (duree - 50000000) / 1000);
+
+    /* clock_nanosleep, par l'appel brut (la glibc refuse elle-même
+     * THREAD_CPUTIME_ID, sans appeler le noyau) : ce que rend chaque
+     * horloge pour une échéance absolue déjà passée (0 : elle sait dormir),
+     * mesuré sous Linux 6.18. */
+    struct { int horloge; long attendu; const char *nom; } horloges[] = {
+        { CLOCK_REALTIME, 0, "REALTIME" }, { CLOCK_MONOTONIC, 0, "MONOTONIC" },
+        { CLOCK_PROCESS_CPUTIME_ID, 0, "PROCESS_CPUTIME_ID" }, { CLOCK_THREAD_CPUTIME_ID, -EOPNOTSUPP, "THREAD_CPUTIME_ID" },
+        { CLOCK_MONOTONIC_RAW, -EOPNOTSUPP, "MONOTONIC_RAW" }, { CLOCK_REALTIME_COARSE, -EOPNOTSUPP, "REALTIME_COARSE" },
+        { CLOCK_MONOTONIC_COARSE, -EOPNOTSUPP, "MONOTONIC_COARSE" }, { CLOCK_BOOTTIME, 0, "BOOTTIME" },
+        { CLOCK_REALTIME_ALARM, -EPERM, "REALTIME_ALARM" }, { CLOCK_BOOTTIME_ALARM, -EPERM, "BOOTTIME_ALARM" },
+        { 10, -EINVAL, "10" }, { CLOCK_TAI, 0, "TAI" }, { 99, -EINVAL, "99" },
+    };
+    struct timespec zero = { 0, 0 };
+    int bonnes = 1;
+    for (unsigned i = 0; i < sizeof horloges / sizeof horloges[0]; i++) {
+        long r = syscall(SYS_clock_nanosleep, horloges[i].horloge, TIMER_ABSTIME, &zero, NULL);
+        long e = r == 0 ? 0 : -errno;
+        if (e != horloges[i].attendu) {
+            printf("[linux] temps : clock_nanosleep(%s) : %ld au lieu de %ld\n", horloges[i].nom, e, horloges[i].attendu);
+            bonnes = 0;
+        }
+    }
+    verifier(bonnes, "clock_nanosleep : ce que rend chaque horloge");
+    /* Un `int` : la moitié haute du registre ne compte pas (SYSCALL_DEFINE). */
+    long sale = syscall(SYS_clock_nanosleep, CLOCK_REALTIME_ALARM, TIMER_ABSTIME | 1L << 32, &zero, NULL);
+    verifier(sale == -1 && errno == EPERM, "clock_nanosleep, la moitie haute des drapeaux : ignoree");
+    struct timespec faux = { 0, 1000000000 }, negatif = { -1, 0 };
+    errno = 0;
+    long r1 = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &faux, NULL);
+    int e1 = errno;
+    errno = 0;
+    long r2 = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &negatif, NULL);
+    int e2 = errno;
+    errno = 0;
+    long r3 = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, (void *)8, NULL);
+    int e3 = errno;
+    errno = 0;
+    long r4 = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC_RAW, 0, (void *)8, NULL);
+    int e4 = errno;
+    verifier(r1 == -1 && e1 == EINVAL && r2 == -1 && e2 == EINVAL && r3 == -1 && e3 == EFAULT && r4 == -1 && e4 == EOPNOTSUPP,
+             "clock_nanosleep : duree invalide EINVAL, illisible EFAULT, horloge verifiee avant");
+    /* Une échéance absolue sur MONOTONIC, 20 ms plus loin, avec un drapeau
+     * inconnu (ignoré) ; puis sur REALTIME. */
+    clock_gettime(CLOCK_MONOTONIC, &avant);
+    struct timespec echeance = avant;
+    echeance.tv_nsec += 20000000;
+    if (echeance.tv_nsec >= 1000000000) {
+        echeance.tv_sec++;
+        echeance.tv_nsec -= 1000000000;
+    }
+    long r5 = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME | 2, &echeance, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &apres);
+    clock_gettime(CLOCK_REALTIME, &reel);
+    struct timespec echeance_reelle = reel;
+    echeance_reelle.tv_nsec += 20000000;
+    if (echeance_reelle.tv_nsec >= 1000000000) {
+        echeance_reelle.tv_sec++;
+        echeance_reelle.tv_nsec -= 1000000000;
+    }
+    long r6 = syscall(SYS_clock_nanosleep, CLOCK_REALTIME, TIMER_ABSTIME, &echeance_reelle, NULL);
+    struct timespec reel_apres;
+    clock_gettime(CLOCK_REALTIME, &reel_apres);
+    verifier(r5 == 0 && ns(apres) >= ns(echeance) && r6 == 0 && ns(reel_apres) >= ns(echeance_reelle),
+             "clock_nanosleep : echeances absolues sur MONOTONIC et REALTIME, pas avant");
 
     printf("[linux] temps : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;

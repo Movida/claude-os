@@ -366,6 +366,19 @@ pub fn commencer_affinage(port: u16) {
     }
 }
 
+/// Un sommeil de `ns` nanosecondes, sans file : la tâche dort jusqu'à
+/// l'échéance (`attente::dormir`), au lieu de s'arrêter (hlt) entre deux
+/// tics sans que personne d'autre ne puisse prendre le processeur. Dans une
+/// tâche qui peut dormir (init), jamais la tâche inactive.
+fn dormir(ns: u64) {
+    use crate::attente::{self, Sommeil};
+    let interruptions = crate::cpu::couper_interruptions();
+    attente::dormir(Some(crate::temps::ns_monotone() + ns), Sommeil::Ininterruptible);
+    if interruptions {
+        crate::cpu::activer_interruptions();
+    }
+}
+
 /// Le second échantillon, au moins une seconde après le premier (le sommeil
 /// qui manque, s'il en manque ; interruptions actives), et la fréquence
 /// qu'ils donnent : les cycles du TSC sur les nanosecondes du PM timer
@@ -386,7 +399,7 @@ pub fn finir_affinage() -> Option<Affinage> {
     let mut essais = 0;
     let mut encore = || {
         essais += 1;
-        crate::horloge::attendre_ms(10);
+        dormir(10_000_000);
         essais <= 3
     };
     loop {
@@ -400,9 +413,9 @@ pub fn finir_affinage() -> Option<Affinage> {
                 return Some(Affinage::Abandonne);
             };
             (tsc1, pm1) = r;
-            crate::horloge::attendre_ms(AFFINAGE_MIN_MS);
+            dormir(AFFINAGE_MIN_MS * 1_000_000);
         } else if ecoule < AFFINAGE_MIN_MS {
-            crate::horloge::attendre_ms(AFFINAGE_MIN_MS - ecoule);
+            dormir((AFFINAGE_MIN_MS - ecoule) * 1_000_000);
         }
         let Some((tsc2, pm2)) = references(port, avant) else {
             if !encore() {
