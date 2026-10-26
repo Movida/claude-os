@@ -953,15 +953,17 @@ fn arch_prctl(code: u64, adresse: u64) -> i64 {
     }
 }
 
-/// prlimit64(processus, ressource, nouvelle, ancienne) : les limites du
-/// processus (processus::LIMITES_PAR_DEFAUT). Dans l'ordre de Linux : la
-/// nouvelle lue (EFAULT) ; un processus qui n'existe pas : ESRCH ; une
-/// ressource inconnue : EINVAL ; courante au-delà de la dure : EINVAL ;
-/// plus de descripteurs que Linux n'en permet (nr_open, 2^20) : EPERM ; la
-/// dure relevée sans être root (CAP_SYS_RESOURCE) : EPERM. Baisser, ou
-/// relever la courante sous la dure, est permis pour toutes. Puis
-/// l'ancienne, telle qu'elle était avant le changement. Bun relève
-/// RLIMIT_NOFILE au démarrage ; d'autres programmes baissent RLIMIT_CORE.
+/// prlimit64(processus, ressource, nouvelle, ancienne) : les limites d'un
+/// processus (processus::LIMITES_PAR_DEFAUT), 0 pour soi. Dans l'ordre de
+/// Linux : la nouvelle lue (EFAULT) ; un processus qui n'existe pas : ESRCH
+/// (un zombie existe jusqu'à son recueil) ; celui d'un autre utilisateur,
+/// sans être root : EPERM (`check_prlimit_permission`) ; une ressource
+/// inconnue : EINVAL ; courante au-delà de la dure : EINVAL ; plus de
+/// descripteurs que Linux n'en permet (nr_open, 2^20) : EPERM ; la dure
+/// relevée sans être root (CAP_SYS_RESOURCE) : EPERM. Baisser, ou relever
+/// la courante sous la dure, est permis pour toutes. Puis l'ancienne,
+/// telle qu'elle était avant le changement. Bun relève RLIMIT_NOFILE au
+/// démarrage ; d'autres programmes baissent RLIMIT_CORE.
 fn prlimit64(pid: u64, ressource: u64, nouvelle: u64, ancienne: u64) -> i64 {
     let mut regle = None;
     if nouvelle != 0 {
@@ -973,9 +975,11 @@ fn prlimit64(pid: u64, ressource: u64, nouvelle: u64, ancienne: u64) -> i64 {
                       u64::from_le_bytes(octets[8..].try_into().unwrap_or([0; 8]))));
     }
     // Un pid_t et un unsigned int : 32 bits.
-    let pid = pid as u32;
-    if pid != 0 && pid != self::pid() as u32 {
-        return -ESRCH;
+    let (soi, qui) = processus::avec(|p| (p.pid, p.identite));
+    let pid = if pid as u32 == 0 { soi } else { pid as u32 };
+    let Some(vise) = processus::entree(pid) else { return -ESRCH };
+    if vise.identite() != qui && !qui.root() {
+        return -EPERM;
     }
     let ressource = ressource as u32 as usize;
     if ressource >= processus::LIMITES {
@@ -989,20 +993,7 @@ fn prlimit64(pid: u64, ressource: u64, nouvelle: u64, ancienne: u64) -> i64 {
             return -EPERM;
         }
     }
-    let avant = processus::avec(|p| {
-        let avant = p.limite(ressource);
-        if let Some(limite) = regle {
-            if limite.1 > avant.1 && !p.identite.root() {
-                return Err(-EPERM);
-            }
-            p.changer_limite(ressource, limite);
-        }
-        Ok(avant)
-    });
-    let (courante, maximale) = match avant {
-        Ok(a) => a,
-        Err(e) => return e,
-    };
+    let Ok((courante, maximale)) = vise.regler_limite(ressource, regle, qui.root()) else { return -EPERM };
     if ancienne != 0 {
         let mut octets = [0u8; 16];
         octets[..8].copy_from_slice(&u64::to_le_bytes(courante));
@@ -1061,8 +1052,10 @@ fn sched_getaffinity(pid: u64, longueur: u64, masque: u64) -> i64 {
     if (longueur as u32).wrapping_mul(8) < MASQUE_PROCESSEURS as u32 * 8 || longueur % 8 != 0 {
         return -EINVAL;
     }
+    // Tout processus qui existe : un seul processeur, le même masque pour
+    // tous.
     let pid = pid as u32 as i32;
-    if pid != 0 && pid as i64 != self::pid() {
+    if pid != 0 && (pid < 0 || !processus::existe(pid as u32)) {
         return -ESRCH;
     }
     match copier_vers_utilisateur(masque, &1u64.to_le_bytes()) {

@@ -56,7 +56,7 @@ use crate::{appels_fichiers, console, temps, vfs};
 use crate::descripteurs::Tenu;
 use fichiers::chemins::Depart;
 use fichiers::montages::{Creation, Modification, Objet, en_tmpfs};
-use fichiers::tmpfs::{Numero, Ouverture, suivre_pour};
+use fichiers::tmpfs::{Attributs, Numero, Ouverture, suivre_pour};
 use fichiers::{Erreur, Identite, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, Temps};
 
 /// Le module d'où un programme WASI importe ses appels système.
@@ -456,10 +456,9 @@ fn inode(o: Objet) -> Numero {
     o.tmpfs().expect("un fichier ordinaire hors du tmpfs")
 }
 
-/// Le « filestat » de WASI (64 octets) de l'objet `o`.
-fn filestat(o: Objet) -> [u8; 64] {
-    let a = appels_fichiers::attributs(o);
-    let (dev, _) = appels_fichiers::systeme_de(o);
+/// Le « filestat » de WASI (64 octets), d'après les attributs d'un objet
+/// et le périphérique de son système de fichiers.
+fn filestat(a: &Attributs, dev: (u32, u32)) -> [u8; 64] {
     let mut s = [0u8; 64];
     // dev : celui de son système de fichiers, codé comme st_dev.
     s[0..8].copy_from_slice(&appels_fichiers::encoder_peripherique(dev).to_le_bytes());
@@ -521,13 +520,16 @@ impl Wasi {
         if (0..nombre).any(|i| morceau(m, morceaux, i).is_none()) || plage(m, total, 4).is_none() {
             return EFAULT;
         }
+        const O_APPEND: u32 = 0o2000;
+        // Le verrou d'écriture de l'inode, comme pour un programme Linux
+        // (appels_fichiers.rs) : la fin lue et l'écriture ne se séparent pas.
+        let _ecriture = (ecriture && sorte == Sorte::Fichier).then(|| crate::appels_fichiers::verrou_d_ecriture(n()));
         // Les bits setuid et setgid tombent à une écriture qui écrit quelque
         // chose, comme pour un programme Linux (`file_remove_privs`).
         if ecriture && sorte == Sorte::Fichier && (0..nombre).any(|i| morceau(m, morceaux, i).is_some_and(|(_, l)| l > 0)) {
             let qui = self.identite;
             vfs::avec(|fs, _| fs.retirer_les_privileges(qui, n(), temps::maintenant()));
         }
-        const O_APPEND: u32 = 0o2000;
         let maintenant = temps::maintenant();
         let mut ici = if ecriture && drapeaux & O_APPEND != 0 && sorte == Sorte::Fichier {
             vfs::avec(|fs, _| fs.attributs(n()).taille)
@@ -793,13 +795,15 @@ impl Wasi {
         }
     }
 
-    /// fd_filestat_get.
+    /// fd_filestat_get : l'objet est tenu par son descripteur.
     fn fd_filestat_get(&self, fd: u32, adresse: u32, m: &mut [u8]) -> u32 {
-        match self.ouvert(fd) {
-            Ok((_, _, objet, ..)) => match ecrire(m, adresse, &filestat(objet)) {
-                Ok(()) => SUCCES,
-                Err(e) => e,
-            },
+        let objet = match self.ouvert(fd) {
+            Ok((_, _, objet, ..)) => objet,
+            Err(e) => return e,
+        };
+        let stat = filestat(&appels_fichiers::attributs(objet), appels_fichiers::systeme_de(objet).0);
+        match ecrire(m, adresse, &stat) {
+            Ok(()) => SUCCES,
             Err(e) => e,
         }
     }
@@ -819,12 +823,19 @@ impl Wasi {
             Err(e) => return e,
         };
         let qui = self.identite;
-        let o = vfs::avec_systeme(|s, _| {
+        // Les attributs, lus dans la même section du verrou des fichiers que
+        // la résolution : l'objet trouvé n'est pas tenu, et un autre
+        // programme pourrait l'effacer juste après (son inode n'existerait
+        // plus).
+        let stat = vfs::avec_systeme(|s, _| {
             let depart = Depart { racine: s.racine(), dossier: base, qui, sous: true };
-            s.avec_vue(0, |vue| fichiers::chemins::trouver(vue, &depart, &chemin, suivre & 1 != 0))
+            s.avec_vue(0, |vue| {
+                let o = fichiers::chemins::trouver(vue, &depart, &chemin, suivre & 1 != 0)?;
+                Ok(filestat(&vue.attributs(o), vue.peripherique(o).map_or(appels_fichiers::DEV_RACINE, |(dev, _)| dev)))
+            })
         });
-        match o {
-            Ok(o) => match ecrire(m, sortie, &filestat(o)) {
+        match stat {
+            Ok(stat) => match ecrire(m, sortie, &stat) {
                 Ok(()) => SUCCES,
                 Err(e) => e,
             },

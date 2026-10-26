@@ -25,10 +25,12 @@
 //!     programme ne sont prises que s'il reste plus que min_free_kbytes
 //!     (pages.rs) ;
 //!   - quand une page manque vraiment à la faute, TUER le programme qui
-//!     occupe le plus de mémoire, comme Linux (`oom_badness`) : ses pages
-//!     en place, anonymes et de fichiers, et ses tables de pages. Avec un
-//!     seul programme à la fois, c'est celui qui faute (SIGKILL au retour,
-//!     le tueur OOM, tache::arreter_plus_de_memoire).
+//!     faute (SIGKILL au retour, le tueur OOM,
+//!     tache::arreter_plus_de_memoire). Linux choisit celui qui occupe le
+//!     plus de mémoire (`oom_badness`). Avec un seul programme à la fois,
+//!     c'était le même ; depuis que plusieurs tournent ensemble (`&`, 6e),
+//!     un petit peut payer pour un gros : un écart, noté dans « Reste à
+//!     faire ».
 //! Options écartées :
 //!   - un budget fixe par programme (celui de l'étape 5 : 256 Mio, ou la
 //!     moitié de la mémoire libre) : `claude` occupe 169 Mo à l'accueil et
