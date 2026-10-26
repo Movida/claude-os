@@ -1,0 +1,302 @@
+//! L'heure : la date et l'heure du jour (pour les horodatages des
+//! fichiers, et l'horloge CLOCK_REALTIME des programmes), et les horloges
+//! de Linux (clock_gettime).
+//!
+//! La date vient de l'horloge CMOS, le MC146818 du PC d'IBM (1984) : une
+//! petite horloge à pile, qui compte même machine éteinte, derrière les
+//! ports 0x70 (le numéro du registre) et 0x71 (sa valeur). On la lit une
+//! seule fois, au démarrage, comme Linux (`read_persistent_clock64`, puis
+//! `mc146818_get_time`) ; ensuite, l'heure avance avec les tics de
+//! l'horloge du noyau (horloge.rs). L'horloge CMOS ne donne que des
+//! secondes, et sa lecture est lente (plusieurs microsecondes par
+//! registre) : on ne la relit pas.
+//!
+//! Les pièges de sa lecture, que Linux connaît tous :
+//!   - pendant qu'elle avance d'une seconde (environ 2 ms par seconde, le
+//!     bit UIP du registre A le dit), ses registres sont incohérents : on
+//!     lit quand UIP est à 0, et on le relit après (voir `lire_date`) ;
+//!   - elle peut manquer (une machine sans horloge compatible, un port qui
+//!     ne répond rien : UIP paraît toujours levé), ou dire n'importe quoi
+//!     (une pile vide) : on attend au plus 10 ms, on vérifie la date lue,
+//!     et sinon on démarre au 1er janvier 1970, comme Linux quand il n'a
+//!     pas d'horloge ;
+//!   - les valeurs sont en décimal codé binaire (0x59 pour 59) ou en
+//!     binaire, et l'heure sur 12 heures (bit 7 : l'après-midi) ou 24,
+//!     selon le registre B ;
+//!   - l'année n'a que deux chiffres. Le siècle est dans un registre que
+//!     désigne la table ACPI FADT (on la lira en 6e) ; sans lui, Linux
+//!     décide qu'une année avant 70 est dans les années 2000 ;
+//!   - le bit 7 du port 0x70 coupe les interruptions non masquables (NMI)
+//!     : on le laisse à 0 ;
+//!   - le choix d'un registre puis sa lecture forment une paire qu'il ne
+//!     faut pas couper : sous un verrou (le `rtc_lock` de Linux).
+//! L'horloge CMOS donne l'heure UTC, comme le veut Linux (QEMU fait de
+//! même par défaut) ; le fuseau horaire est l'affaire des programmes
+//! (/etc/localtime).
+//!
+//! Les horloges des programmes, comptées en tics d'horloge depuis le
+//! démarrage, à la milliseconde :
+//!   - CLOCK_REALTIME : la date, celle de l'horloge CMOS plus le temps
+//!     écoulé depuis ;
+//!   - CLOCK_MONOTONIC et CLOCK_BOOTTIME : le temps depuis le démarrage (pas
+//!     de mise en veille, elles sont donc égales) ; MONOTONIC_RAW aussi ;
+//!   - CLOCK_TAI : le temps atomique, égal à REALTIME tant que personne ne
+//!     règle l'écart (comme Linux, où il vaut 0 au démarrage) ;
+//!   - leurs versions _COARSE, « grossières » mais plus rapides sous Linux :
+//!     ici les mêmes, tout est déjà à la milliseconde ;
+//!   - CLOCK_PROCESS_CPUTIME_ID et CLOCK_THREAD_CPUTIME_ID : le temps de
+//!     calcul du programme, compté tic par tic quand il s'exécute (en
+//!     anneau 3 ou dans le noyau pour lui : utime + stime, comme Linux),
+//!     celui de sa limite RLIMIT_CPU (tache.rs). Avec un seul fil, les deux
+//!     sont égaux.
+//! Un tic ne dure pas exactement une milliseconde : le PIT divise
+//! 1 193 182 Hz par 1193, soit 999 847,6 ns par tic. Le temps est compté
+//! avec cette durée exacte (le `tick_nsec` de Linux), sinon il dériverait
+//! de 13 secondes par jour. Le TSC du processeur, étalonné, donnera la
+//! nanoseconde en 6e.
+
+use crate::verrou::Verrou;
+use crate::{horloge, port, tache};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use fichiers::Temps;
+
+const CMOS_INDEX: u16 = 0x70;
+const CMOS_DONNEE: u16 = 0x71;
+
+// Les registres de l'horloge CMOS.
+const SECONDES: u8 = 0x00;
+const MINUTES: u8 = 0x02;
+const HEURES: u8 = 0x04;
+const JOUR: u8 = 0x07;
+const MOIS: u8 = 0x08;
+const ANNEE: u8 = 0x09;
+const ETAT_A: u8 = 0x0a;
+const ETAT_B: u8 = 0x0b;
+/// Registre A : une mise à jour est en cours.
+const UIP: u8 = 0x80;
+/// Registre B : les valeurs sont en binaire (sinon en BCD).
+const BINAIRE: u8 = 0x04;
+/// Registre B : l'heure est sur 24 heures (sinon 12, et le bit 7 dit PM).
+const H24: u8 = 0x02;
+
+/// Le couple index et donnée ne se coupe pas.
+static CMOS: Verrou<()> = Verrou::new(());
+
+/// La date au démarrage (secondes depuis 1970, UTC), et le tic où on l'a
+/// lue.
+static DATE_LUE: AtomicI64 = AtomicI64::new(0);
+static TIC_DE_LECTURE: AtomicU64 = AtomicU64::new(0);
+
+/// La durée de `tics` tics, en nanosecondes, en fraction exacte : DIVISEUR
+/// / la fréquence du quartz, en secondes, par tic.
+pub fn nanosecondes(tics: u64) -> u64 {
+    (tics as u128 * horloge::DIVISEUR as u128 * 1_000_000_000 / horloge::FREQUENCE_PIT as u128) as u64
+}
+
+/// La durée d'un tic, arrondie à la nanoseconde (clock_getres).
+pub fn resolution() -> Temps {
+    Temps { secondes: 0, nanosecondes: nanosecondes(1_000_000).div_ceil(1_000_000) as u32 }
+}
+
+fn lire_registre(r: u8) -> u8 {
+    // SAFETY : les ports de l'horloge CMOS ; le bit 7 de l'index à 0 laisse
+    // les NMI actifs. Sous le verrou CMOS, que tient l'appelant.
+    unsafe {
+        port::ecrire(CMOS_INDEX, r);
+        port::lire(CMOS_DONNEE)
+    }
+}
+
+/// Les six registres de la date et le registre B, lus hors d'une mise à
+/// jour, comme `mc146818_avoid_UIP` de Linux : UIP passe à 1 au moins
+/// 244 µs avant que la mise à jour ne commence, donc une lecture faite
+/// juste après l'avoir vu à 0 est cohérente ; UIP est relu après, et si une
+/// mise à jour a commencé quand même, on recommence. Tant qu'UIP est levé,
+/// on réessaie, le verrou rendu entre deux essais (les interruptions
+/// passent : l'horloge du noyau compte, et rien n'est perdu), pendant 10 ms
+/// au plus ; une vraie horloge ne garde UIP qu'environ 2 ms. Rien après
+/// 10 ms : pas d'horloge, ou une horloge en panne. (Appelée interruptions
+/// actives, une fois l'horloge du noyau en marche ; un plafond d'essais
+/// arrête aussi la boucle si elle ne comptait pas.)
+fn lire_date() -> Option<([u8; 6], u8)> {
+    let limite = horloge::tics() + 10 * horloge::HZ as u64 / 1000;
+    for _ in 0..1_000_000 {
+        {
+            let _cmos = CMOS.verrouiller();
+            if lire_registre(ETAT_A) & UIP == 0 {
+                let date = [SECONDES, MINUTES, HEURES, JOUR, MOIS, ANNEE].map(lire_registre);
+                let b = lire_registre(ETAT_B);
+                if lire_registre(ETAT_A) & UIP == 0 {
+                    return Some((date, b));
+                }
+            }
+        }
+        if horloge::tics() > limite {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Le nombre de jours du 1er janvier 1970 au jour donné (le calendrier
+/// grégorien, l'algorithme de `mktime64` dans Linux, dit « de Gauss » : on
+/// fait commencer l'année en mars pour que février, le mois irrégulier,
+/// vienne en dernier).
+fn jours_depuis_1970(annee: i64, mois: i64, jour: i64) -> i64 {
+    let (a, m) = if mois <= 2 { (annee - 1, mois + 9) } else { (annee, mois - 3) };
+    a * 365 + a / 4 - a / 100 + a / 400 + (m * 306 + 5) / 10 + jour - 1 - 719_468
+}
+
+/// Lit l'horloge CMOS : la date au démarrage. Rend (année, mois, jour,
+/// heure, minute, seconde) pour l'afficher ; rien si elle ne répond pas,
+/// ou donne une date impossible : la date part alors de 1970 (0).
+pub fn initialiser() -> Option<(i64, i64, i64, i64, i64, i64)> {
+    let lue = lire_date();
+    TIC_DE_LECTURE.store(horloge::tics(), Ordering::Relaxed);
+    let (brut, b) = lue?;
+    let valeur = |v: u8| if b & BINAIRE != 0 { v as i64 } else { (v >> 4) as i64 * 10 + (v & 0x0f) as i64 };
+    let [s, mi, h, j, mo, a] = brut;
+    let heure = if b & H24 != 0 {
+        valeur(h)
+    } else {
+        // Sur 12 heures : 12 h est minuit (AM) ou midi (PM).
+        valeur(h & 0x7f) % 12 + if h & 0x80 != 0 { 12 } else { 0 }
+    };
+    let annee = valeur(a) + if valeur(a) < 70 { 2000 } else { 1900 };
+    let (mois, jour, minute, seconde) = (valeur(mo), valeur(j), valeur(mi), valeur(s));
+    if !(1..=12).contains(&mois) || !(1..=31).contains(&jour) || heure >= 24 || minute >= 60 || seconde >= 60 {
+        return None;
+    }
+    let date = jours_depuis_1970(annee, mois, jour) * 86_400 + heure * 3600 + minute * 60 + seconde;
+    DATE_LUE.store(date, Ordering::Relaxed);
+    Some((annee, mois, jour, heure, minute, seconde))
+}
+
+fn depuis_nanosecondes(ns: u64) -> Temps {
+    Temps { secondes: (ns / 1_000_000_000) as i64, nanosecondes: (ns % 1_000_000_000) as u32 }
+}
+
+/// Le temps depuis le démarrage (CLOCK_MONOTONIC).
+pub fn monotone() -> Temps {
+    depuis_nanosecondes(nanosecondes(horloge::tics()))
+}
+
+/// La date et l'heure (CLOCK_REALTIME), en temps UTC.
+pub fn maintenant() -> Temps {
+    let ecoule = depuis_nanosecondes(nanosecondes(horloge::tics() - TIC_DE_LECTURE.load(Ordering::Relaxed)));
+    Temps { secondes: DATE_LUE.load(Ordering::Relaxed) + ecoule.secondes, ..ecoule }
+}
+
+/// Le temps de calcul du programme en cours.
+pub fn temps_du_programme() -> Temps {
+    depuis_nanosecondes(nanosecondes(tache::tics_du_programme()))
+}
+
+// Les horloges de Linux (include/uapi/linux/time.h).
+pub const CLOCK_REALTIME: u64 = 0;
+pub const CLOCK_MONOTONIC: u64 = 1;
+pub const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+pub const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
+pub const CLOCK_MONOTONIC_RAW: u64 = 4;
+pub const CLOCK_REALTIME_COARSE: u64 = 5;
+pub const CLOCK_MONOTONIC_COARSE: u64 = 6;
+pub const CLOCK_BOOTTIME: u64 = 7;
+pub const CLOCK_TAI: u64 = 11;
+
+/// L'horloge `horloge` de Linux, si on la connaît. Les horloges des alarmes
+/// (CLOCK_*_ALARM, qui réveillent une machine en veille) : non ; les
+/// numéros négatifs non plus (les horloges de calcul encodées : `genre`).
+pub fn horloge(horloge: u64) -> Option<Temps> {
+    match horloge {
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI => Some(maintenant()),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => Some(monotone()),
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => Some(temps_du_programme()),
+        _ => None,
+    }
+}
+
+/// Ce que compte une horloge de calcul (le CPUCLOCK_WHICH de Linux : les
+/// deux bits du bas de son numéro).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mesure {
+    /// CPUCLOCK_PROF : le temps en anneau 3 et dans le noyau, compté au tic
+    /// (utime + stime : celui d'ITIMER_PROF).
+    Prof,
+    /// CPUCLOCK_VIRT : le temps en anneau 3, au tic (utime : celui
+    /// d'ITIMER_VIRTUAL).
+    Virt,
+    /// CPUCLOCK_SCHED : le temps de calcul exact (le `sum_exec_runtime` :
+    /// celui de CLOCK_PROCESS_CPUTIME_ID et de CLOCK_THREAD_CPUTIME_ID).
+    Sched,
+}
+
+/// Une horloge de calcul (le posix-cpu-timers.c de Linux). Son numéro,
+/// négatif, porte le pid ou le tid visé (complémenté, décalé de trois
+/// bits : le CPUCLOCK_PID ; 0, le processus ou le fil courant), s'il vise
+/// un fil (le bit 2) et la mesure (les bits 0 et 1). C'est ce que rendent
+/// clock_getcpuclockid et pthread_getcpuclockid, et ce que la glibc passe
+/// à clock_nanosleep et à timer_create pour CLOCK_PROCESS_CPUTIME_ID et
+/// CLOCK_THREAD_CPUTIME_ID (-6 et -2 : le pid 0, SCHED ; mesuré par strace
+/// avec la glibc 2.39) ; à clock_gettime et clock_getres, elle passe 2 et
+/// 3, deux abréviations des mêmes (`posix_clocks`). Le bit du fil ne
+/// change rien ici : un seul programme, d'un seul fil, dont le tid est le
+/// pid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DeCalcul {
+    pub pid: u32,
+    pub mesure: Mesure,
+}
+
+/// Ce qu'est un numéro d'horloge, trié comme le fait `clockid_to_kclock`.
+pub enum Genre {
+    /// Positif : une horloge nommée (CLOCK_*, `horloge`), connue ou non.
+    Nommee(u64),
+    /// Négatif : une horloge de calcul ; None pour une mesure inconnue (3,
+    /// avec le bit du fil), que `pid_for_clock` refuse (EINVAL).
+    Calcul(Option<DeCalcul>),
+    /// Négatif, les trois bits du bas à 3 (CLOCKFD) : l'horloge d'un
+    /// descripteur ouvert, une horloge PTP (/dev/ptp*). Nous n'en avons pas
+    /// (aucun descripteur n'est une horloge : `get_clock_desc` rend EINVAL).
+    Descripteur,
+}
+
+/// Le genre du numéro d'horloge `h` (un clockid_t : un int).
+pub fn genre(h: u64) -> Genre {
+    let h = h as u32 as i32;
+    if h >= 0 {
+        return Genre::Nommee(h as u64);
+    }
+    if h & 7 == 3 {
+        return Genre::Descripteur;
+    }
+    let mesure = match h & 3 {
+        0 => Mesure::Prof,
+        1 => Mesure::Virt,
+        2 => Mesure::Sched,
+        _ => return Genre::Calcul(None),
+    };
+    // Le décalage d'un nombre négatif est arithmétique : son complément va
+    // de 0 à 2^28 - 1.
+    Genre::Calcul(Some(DeCalcul { pid: !(h >> 3) as u32, mesure }))
+}
+
+/// Le temps d'une horloge de calcul, celle du programme en cours : un seul
+/// compte de son temps (ses tics, appels système compris), que les trois
+/// mesures lisent. VIRT y compte donc aussi le temps passé dans le noyau,
+/// que Linux en sépare (utime) : un écart, tant que le temps de calcul n'a
+/// qu'un compte.
+pub fn temps_du_calcul(_mesure: Mesure) -> Temps {
+    temps_du_programme()
+}
+
+/// La finesse d'une horloge de calcul (`posix_cpu_clock_getres`) : celle
+/// du temps de calcul exact pour SCHED (`resolution`), un tic pour PROF et
+/// VIRT (Linux : `(NSEC_PER_SEC + HZ - 1) / HZ`, une milliseconde juste,
+/// quand le tic du PIT dure un peu moins).
+pub fn resolution_du_calcul(mesure: Mesure) -> Temps {
+    match mesure {
+        Mesure::Sched => resolution(),
+        _ => Temps { secondes: 0, nanosecondes: 1_000_000_000u32.div_ceil(horloge::HZ) },
+    }
+}
