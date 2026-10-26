@@ -294,10 +294,12 @@ pub fn appel(numero: u64, a: [u64; 6]) -> i64 {
         // bas (exit(256) rend 0, exit(-1) rend 255), et le range dans le
         // STATUT d'attente, octet du milieu : (code & 0xff) << 8, le
         // `(error_code & 0xff) << 8` de `do_exit` et `do_group_exit`, ce que
-        // verra le futur wait.
+        // verra le futur wait. La fin elle-même vient au retour vers
+        // l'anneau 3 (tache.rs).
         EXIT | EXIT_GROUP => {
             tracer(numero, a, None);
-            tache::terminer(((a[0] & 0xff) << 8) as i32)
+            tache::prevoir_sortie(((a[0] & 0xff) << 8) as i32);
+            return 0;
         }
         _ => {
             afficherln!("[noyau] appel systeme inconnu : {}", numero);
