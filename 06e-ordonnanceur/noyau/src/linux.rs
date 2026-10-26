@@ -572,7 +572,8 @@ fn mmap(adresse: u64, longueur: u64, prot: u64, drapeaux: u64, fd: u64, decalage
     if decalage % PAGE != 0 {
         return -EINVAL;
     }
-    // Le fichier projeté, s'il y en a un (fget, avant même la longueur).
+    // Le fichier projeté, s'il y en a un (fget, avant même la longueur),
+    // tenu jusqu'à la fin de l'appel : la zone prend sa propre référence.
     let fichier = if drapeaux & MAP_ANONYMOUS == 0 {
         match f::pour_projeter(fd) {
             Ok(p) => Some(p),
@@ -631,7 +632,7 @@ fn mmap(adresse: u64, longueur: u64, prot: u64, drapeaux: u64, fd: u64, decalage
             }
             match p.sorte {
                 Sorte::Fichier if partagee => None,
-                Sorte::Fichier => Some(Projection { fichier: p.fichier.numero(), page }),
+                Sorte::Fichier => Some(Projection { fichier: p.fichier().numero(), page }),
                 Sorte::Zero => None,
                 _ => return -ENODEV,
             }
@@ -676,7 +677,7 @@ fn mmap(adresse: u64, longueur: u64, prot: u64, drapeaux: u64, fd: u64, decalage
         Ok(debut)
     });
     if lu && let Some(p) = &fichier {
-        f::marquer_lu(p.fichier);
+        f::marquer_lu(p);
     }
     let debut = match resultat {
         Ok(debut) => debut,

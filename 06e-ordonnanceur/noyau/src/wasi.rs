@@ -51,7 +51,7 @@ use wasm::module::{DescriptionImport, TypeFonction, TypeValeur};
 use wasm::validateur::ModuleValide;
 use wasm::{Externe, Hote, Magasin, Piege, Valeur};
 
-use crate::descripteurs::{Descripteur, Descripteurs, FichierOuvert, Sorte};
+use crate::descripteurs::{Descripteur, Descripteurs, FichierOuvert, Refus, Sorte};
 use crate::{appels_fichiers, console, temps, vfs};
 use crate::descripteurs::Tenu;
 use fichiers::chemins::Depart;
@@ -213,7 +213,7 @@ impl Wasi {
             // `wasi` est rendu en cas d'erreur : son Drop ferme ce qui est
             // déjà ouvert.
             let f = appels_fichiers::ouvrir_pour(identite, dossier, true, false, true).map_err(|e| (e, Some(dossier)))?;
-            if wasi.descripteurs.installer(fd, Descripteur { fichier: f, fermer_a_l_exec: false }).is_err() {
+            if wasi.descripteurs.remplacer(fd, Descripteur { fichier: f, fermer_a_l_exec: false }).is_err() {
                 vfs::avec_systeme(|s, cadres| s.lacher(f, cadres));
                 return Err((Erreur::ENOMEM, None));
             }
@@ -489,7 +489,10 @@ fn clock_time_get(horloge: u32, adresse: u32, m: &mut [u8]) -> u32 {
 }
 
 impl Wasi {
-    /// Le fichier ouvert du descripteur `fd`, et ce qu'il faut en savoir.
+    /// Le fichier ouvert du descripteur `fd`, et ce qu'il faut en savoir. Sans
+    /// le tenir (`appels_fichiers::FichierTenu`) : les descripteurs d'un
+    /// programme WebAssembly ne sont qu'à lui, une seule tâche (WASI preview
+    /// 1 n'a pas de fils), personne ne peut les fermer pendant un appel.
     fn ouvert(&self, fd: u32) -> Result<(Descripteur, Sorte, Objet, bool, bool, u32, u64), u32> {
         let d = self.descripteurs.get(fd as u64).ok_or(EBADF)?;
         Ok(vfs::avec_systeme(|s, _| {
@@ -691,7 +694,13 @@ impl Wasi {
             Ok(c) => c,
             Err(e) => return e,
         };
-        let Some(fd) = self.descripteurs.libre(0) else { return EMFILE };
+        // Réservé d'abord, comme pour un programme Linux : EMFILE avant de
+        // regarder le chemin.
+        let fd = match self.descripteurs.reserver(0) {
+            Ok(fd) => fd,
+            Err(Refus::PlusDeMemoire) => return ENOMEM,
+            Err(_) => return EMFILE,
+        };
         let ecriture = droits & ECRIRE != 0;
         let o = Ouverture {
             lecture: droits & (LIRE | LIRE_DOSSIER) != 0 || !ecriture,
@@ -728,7 +737,8 @@ impl Wasi {
                         return Err(errno(if o.creer { refus.err().unwrap_or(Erreur::ENOENT) } else { Erreur::ENOENT }));
                     };
                     let f = s.avec_vue(0, |vue| appels_fichiers::ouvrir_monte(vue, qui, objet, &o, drapeaux, &chemin)).map_err(errno)?;
-                    return s.ouverts.ajouter(f.avec_chemin(complet)).map_err(|_| ENOMEM);
+                    let fichier = s.ouverts.ajouter(f.avec_chemin(complet)).map_err(|_| ENOMEM)?;
+                    return Ok((fichier, None));
                 }
             };
             let ouvert = s.fs.ouvrir(qui, &fin, &o, maintenant).map_err(errno)?;
@@ -747,27 +757,33 @@ impl Wasi {
                     return Err(EIO);
                 }
             };
-            // O_TRUNC : vidé, et ses bits setuid et setgid tombent
-            // (`do_truncate`).
-            if ouvert.tronquer {
-                let _ = s.fs.tronquer(ouvert.numero, 0, maintenant, cadres);
-                s.fs.retirer_les_privileges(qui, ouvert.numero, maintenant);
-            }
-            s.ouverts
+            let fichier = s.ouverts
                 .ajouter(FichierOuvert::new(sorte, Tenu::Tmpfs(ouvert), o.lecture, o.ecriture, drapeaux, &chemin).avec_chemin(complet))
                 .map_err(|_| {
                     s.fs.fermer(&ouvert, cadres);
                     ENOMEM
-                })
+                })?;
+            Ok((fichier, ouvert.tronquer.then_some(ouvert.numero)))
+        });
+        // O_TRUNC, hors du verrou des fichiers et sous le verrou d'écriture de
+        // l'inode, comme pour un programme Linux (appels_fichiers::tronquer :
+        // vidé, ses bits setuid et setgid tombent) : un programme qui écrit
+        // dans le même fichier en même temps ne voit pas son écriture coupée
+        // au milieu. Le fichier est ouvert : vider ne peut plus échouer.
+        let ouvert = ouvert.map(|(f, tronquer)| {
+            if let Some(n) = tronquer {
+                appels_fichiers::tronquer_par(n, 0, qui);
+            }
+            f
         });
         let fichier = match ouvert {
             Ok(f) => f,
-            Err(e) => return e,
+            Err(e) => {
+                self.descripteurs.liberer(fd);
+                return e;
+            }
         };
-        if self.descripteurs.installer(fd, Descripteur { fichier, fermer_a_l_exec: false }).is_err() {
-            vfs::avec_systeme(|s, cadres| s.lacher(fichier, cadres));
-            return ENOMEM;
-        }
+        self.descripteurs.installer(fd, Descripteur { fichier, fermer_a_l_exec: false });
         match ecrire(m, sortie, &(fd as u32).to_le_bytes()) {
             Ok(()) => SUCCES,
             Err(e) => e,
