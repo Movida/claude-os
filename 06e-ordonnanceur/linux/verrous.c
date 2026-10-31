@@ -7,14 +7,16 @@
  *       -1) ; un verrou rendu au milieu se coupe en deux, deux verrous du
  *       même genre qui se touchent se fondent, l'écriture rétrogradée en
  *       lecture laisse lire ; la dernière fermeture de la description les
- *       rend ;
+ *       rend ; F_OFD_SETLKW attend qu'un autre fil rende le sien ;
  *     - un verrou POSIX gêne un OFD du même processus (deux propriétaires),
  *       et tombe dès que le processus ferme un AUTRE descripteur du fichier,
  *       sauf un descripteur O_PATH ;
  *     - flock : exclusif et partagé, LOCK_NB (EWOULDBLOCK), la conversion
  *       qui rend d'abord l'ancien verrou, l'indépendance d'avec fcntl, la
  *       description partagée par dup (le verrou reste jusqu'à la dernière
- *       fermeture).
+ *       fermeture), l'attente d'un autre fil ; et des fils en même temps :
+ *       quatre qui posent le même, dont LOCK_UN ne laisse rien, et une
+ *       conversion en partage, jamais refusée quand rien ne la gêne.
  *   verrous DOSSIER a &  puis  verrous DOSSIER b : deux processus, qui se
  *     parlent par des fichiers témoins : a verrouille l'octet 0, b l'octet 1 ;
  *     b voit l'octet 0 pris (EAGAIN, F_GETLK donne le pid de a) ; a attend
@@ -26,6 +28,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +89,129 @@ static int plage_depuis(int fd, int commande, short genre, short depuis, off_t d
 static int ouvrir(void)
 {
     return open(chemin, O_RDWR | O_CREAT, 0644);
+}
+
+/* Le fil qui attend un verrou : F_OFD_SETLKW, ou flock. Sa durée part de
+ * `debut`, que pose celui qui le lance AVANT pthread_create : pris dans le
+ * fil, l'instant de départ arrivait après un démarrage tardif du fil (une
+ * machine chargée), et la durée mesurée tombait sous le seuil alors que
+ * l'attente était juste. */
+struct attente {
+    int fd;
+    int par_flock;
+    double debut;
+    double duree;
+    int resultat;
+};
+
+static void *attendre(void *p)
+{
+    struct attente *a = p;
+    if (a->par_flock)
+        a->resultat = flock(a->fd, LOCK_EX) == 0 ? 0 : errno;
+    else
+        a->resultat = plage(a->fd, F_OFD_SETLKW, F_WRLCK, 0, 1);
+    a->duree = maintenant() - a->debut;
+    return NULL;
+}
+
+/* Lance un fil qui attend sur `fd`, rend le verrou qui le gêne après
+ * 100 ms (`rendre`), et vérifie qu'il l'a obtenu, après au moins 90 ms. */
+static int attendu_apres_100_ms(int fd, int par_flock, void (*rendre)(void))
+{
+    struct attente a = { .fd = fd, .par_flock = par_flock, .debut = maintenant() };
+    pthread_t f;
+    pthread_create(&f, NULL, attendre, &a);
+    dormir_ms(100);
+    rendre();
+    pthread_join(f, NULL);
+    return a.resultat == 0 && a.duree >= 0.09 && a.duree < 5;
+}
+
+static int gene_ofd, gene_flock;
+static void rendre_ofd(void)
+{
+    plage(gene_ofd, F_OFD_SETLK, F_UNLCK, 0, 0);
+}
+static void rendre_flock(void)
+{
+    flock(gene_flock, LOCK_UN);
+}
+
+/* flock par plusieurs fils à la fois (la recherche de l'ancien verrou et la
+ * pose du nouveau sont un seul geste, le `flock_lock_inode` de Linux). Le
+ * rendez-vous des fils tourne en cédant le processeur : ils doivent partir
+ * ensemble, à une fraction de microseconde. */
+enum { FILS_FLOCK = 4, TOURS_FLOCK = 500 };
+static int flock_a, flock_b;
+static atomic_int tour, prets, finis, arret;
+
+static void *poser_ensemble(void *p)
+{
+    (void)p;
+    for (int i = 1; i <= TOURS_FLOCK; i++) {
+        while (atomic_load(&tour) < i)
+            sched_yield();
+        atomic_fetch_add(&prets, 1);
+        while (atomic_load(&prets) < FILS_FLOCK * i)
+            sched_yield();
+        flock(flock_a, LOCK_EX);
+        atomic_fetch_add(&finis, 1);
+    }
+    return NULL;
+}
+
+/* Quatre fils posent LOCK_EX par la MÊME description : c'est un seul verrou,
+ * que LOCK_UN rend. Rend combien de fois il en est resté un. */
+static int poses_ensemble(void)
+{
+    pthread_t f[FILS_FLOCK];
+    int restes = 0;
+    for (int j = 0; j < FILS_FLOCK; j++)
+        pthread_create(&f[j], NULL, poser_ensemble, NULL);
+    for (int i = 1; i <= TOURS_FLOCK; i++) {
+        atomic_store(&tour, i);
+        while (atomic_load(&finis) < FILS_FLOCK * i)
+            sched_yield();
+        flock(flock_a, LOCK_UN);
+        if (flock(flock_b, LOCK_EX | LOCK_NB) != 0) {
+            restes++;
+            for (int j = 0; j < FILS_FLOCK; j++)
+                flock(flock_a, LOCK_UN);
+        }
+        flock(flock_b, LOCK_UN);
+    }
+    for (int j = 0; j < FILS_FLOCK; j++)
+        pthread_join(f[j], NULL);
+    return restes;
+}
+
+static void *prendre_et_rendre(void *p)
+{
+    (void)p;
+    while (!atomic_load(&arret)) {
+        flock(flock_b, LOCK_EX);
+        flock(flock_b, LOCK_UN);
+    }
+    return NULL;
+}
+
+/* D'exclusif en partage, pendant qu'un autre attend l'exclusif : la
+ * conversion passe toujours. Rend combien de fois elle a été refusée. */
+static int conversions_refusees(void)
+{
+    pthread_t f;
+    int refusees = 0;
+    pthread_create(&f, NULL, prendre_et_rendre, NULL);
+    for (int i = 0; i < TOURS_FLOCK; i++) {
+        flock(flock_a, LOCK_EX);
+        sched_yield();
+        refusees += flock(flock_a, LOCK_SH | LOCK_NB) != 0;
+        flock(flock_a, LOCK_UN);
+    }
+    atomic_store(&arret, 1);
+    pthread_join(f, NULL);
+    return refusees;
 }
 
 static void un_processus(void)
@@ -150,6 +278,11 @@ static void un_processus(void)
                  "les plages : longueur nulle, negative, depuis SEEK_CUR et SEEK_END");
         close(a);
     }
+    plage(f2, F_OFD_SETLK, F_WRLCK, 0, 10);
+    int f3 = ouvrir();
+    gene_ofd = f2;
+    verifier(attendu_apres_100_ms(f3, 0, rendre_ofd), "F_OFD_SETLKW attend que l'autre description rende le sien");
+    close(f3);
     /* POSIX : tombe quand le processus ferme un AUTRE descripteur. */
     int f4 = ouvrir();
     plage(f4, F_SETLK, F_WRLCK, 50, 10);
@@ -185,6 +318,15 @@ static void un_processus(void)
     int garde = flock(a, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK;
     close(c);
     verifier(garde && flock(a, LOCK_EX | LOCK_NB) == 0, "flock : dup partage la description, le verrou tient jusqu'a sa derniere fermeture");
+    int d = ouvrir();
+    gene_flock = a;
+    verifier(attendu_apres_100_ms(d, 1, rendre_flock), "flock attend que l'autre description rende le sien");
+    flock(d, LOCK_UN);
+    flock_a = a;
+    flock_b = d;
+    verifier(poses_ensemble() == 0, "flock par quatre fils sur une description : un seul verrou, que LOCK_UN rend");
+    verifier(conversions_refusees() == 0, "flock : d'exclusif en partage, jamais refuse a cause de celui qui attend");
+    close(d);
     close(a);
     unlink(chemin);
 }
@@ -225,8 +367,10 @@ static void processus_a(const char *dossier)
     verifier(plage(fd, F_SETLK, F_WRLCK, 0, 1) == 0, "l'octet 0 en ecriture");
     temoin(dossier, "a0", getpid());
     attendre_temoin(dossier, "b1");
-    temoin(dossier, "a-attend", 1);
+    /* L'instant AVANT le témoin : b dort 300 ms dès qu'il le voit ; pris
+     * après, un a retardé entre les deux aurait mesuré moins. */
     double t = maintenant();
+    temoin(dossier, "a-attend", 1);
     int r = plage(fd, F_SETLKW, F_WRLCK, 1, 1);
     verifier(r == 0 && maintenant() - t >= 0.2, "F_SETLKW sur l'octet 1 : attend que b le rende, puis l'obtient");
     temoin(dossier, "a-fini", 1);

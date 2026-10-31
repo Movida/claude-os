@@ -8,6 +8,8 @@
  * tic : on vérifie seulement qu'elle ne dépasse pas une milliseconde).
  */
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -58,24 +60,42 @@ static void calculer(long long duree)
             somme += i;
 }
 
-/* Ce que la glibc fait des horloges de calcul : clock_getcpuclockid les
- * encode, et les vérifie par clock_getres (-6 pour le pid 0), et
- * clock_nanosleep passe -6 pour CLOCK_PROCESS_CPUTIME_ID (mesuré par strace
- * sous Linux 6.18) ; puis les mêmes par l'appel brut, et les horloges PROF
- * et VIRT. */
+static atomic_int arreter;
+
+static void *calculateur(void *rien)
+{
+    volatile unsigned long somme = 0;
+    while (!atomic_load(&arreter))
+        for (int i = 0; i < 10000; i++)
+            somme += i;
+    return rien;
+}
+
+/* Ce que la glibc fait des horloges de calcul : clock_getcpuclockid et
+ * pthread_getcpuclockid les encodent (le premier les vérifie par
+ * clock_getres), et clock_nanosleep passe -6 pour CLOCK_PROCESS_CPUTIME_ID
+ * (mesuré par strace sous Linux 6.18) ; puis les mêmes par l'appel brut,
+ * les horloges PROF et VIRT, celle d'un autre fil. */
 static void horloges_de_calcul(void)
 {
-    clockid_t c = 0;
-    struct timespec zero = { 0, 0 }, res;
+    clockid_t c = 0, c_pid = 0, c_fil = 0;
     long long avant = lire(CLOCK_PROCESS_CPUTIME_ID);
     int r = clock_getcpuclockid(0, &c);
     verifier(r == 0 && c == -6 && lire(c) >= avant, "clock_getcpuclockid(0) : -6, lue par clock_gettime");
+    r = clock_getcpuclockid(getpid(), &c_pid);
+    verifier(r == 0 && c_pid == HORLOGE_PROCESSUS(getpid(), SCHED) && lire(c_pid) >= avant,
+             "clock_getcpuclockid(getpid()) : l'horloge du pid, lue");
     verifier(clock_getcpuclockid(0x0fffffff, &c) == ESRCH, "clock_getcpuclockid d'un pid qui n'existe pas : ESRCH");
+    long long fil = lire(CLOCK_THREAD_CPUTIME_ID);
+    r = pthread_getcpuclockid(pthread_self(), &c_fil);
+    verifier(r == 0 && c_fil == HORLOGE_FIL(syscall(SYS_gettid), SCHED) && lire(c_fil) >= fil,
+             "pthread_getcpuclockid : l'horloge du fil, lue");
+    struct timespec zero = { 0, 0 }, res;
     verifier(clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, TIMER_ABSTIME, &zero, NULL) == 0,
              "clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID) par la glibc (-6) : echeance passee, 0");
 
     long n1 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_FIL(0, SCHED), TIMER_ABSTIME, &zero, NULL));
-    long n2 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_FIL(syscall(SYS_gettid), SCHED), TIMER_ABSTIME, &zero, NULL));
+    long n2 = erreur(syscall(SYS_clock_nanosleep, c_fil, TIMER_ABSTIME, &zero, NULL));
     long n3 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_PROCESSUS(0, PROF), TIMER_ABSTIME, &zero, NULL));
     long n4 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_PROCESSUS(0, 3), TIMER_ABSTIME, &zero, NULL));
     long n5 = erreur(syscall(SYS_clock_nanosleep, HORLOGE_FIL(0, 3), TIMER_ABSTIME, &zero, NULL));
@@ -113,6 +133,40 @@ static void horloges_de_calcul(void)
     long long prof_apres = lire(HORLOGE_PROCESSUS(0, PROF)), prof_fil_apres = lire(HORLOGE_FIL(0, PROF));
     verifier(virt >= 0 && prof >= virt && virt_fil >= 0 && prof_fil >= virt_fil && prof_apres > prof && prof_fil_apres > prof_fil,
              "PROF au moins VIRT, et PROF avance avec le calcul, du processus et du fil");
+
+    /* Un autre fil, qui calcule : son horloge se lit, et on dort sur elle
+     * (relatif, 20 ms de son calcul), puis sur celle du processus par la
+     * glibc (10 ms), puis sur PROF du fil ; finie, elle n'est plus. */
+    pthread_t autre;
+    pthread_create(&autre, NULL, calculateur, NULL);
+    clockid_t c_autre;
+    pthread_getcpuclockid(autre, &c_autre);
+    struct timespec vingt = { 0, 20000000 }, dix = { 0, 10000000 };
+    long long a0 = lire(c_autre);
+    long s1 = erreur(syscall(SYS_clock_nanosleep, c_autre, 0, &vingt, NULL));
+    long long a1 = lire(c_autre);
+    long long p0 = lire(CLOCK_PROCESS_CPUTIME_ID);
+    int s2 = clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, 0, &dix, NULL);
+    long long p1 = lire(CLOCK_PROCESS_CPUTIME_ID);
+    clockid_t c_autre_prof = (c_autre & ~3) | PROF;
+    long long q0 = lire(c_autre_prof);
+    long s3 = erreur(syscall(SYS_clock_nanosleep, c_autre_prof, 0, &dix, NULL));
+    long long q1 = lire(c_autre_prof);
+    verifier(a0 >= 0 && s1 == 0 && a1 - a0 >= 20000000 && s2 == 0 && p1 - p0 >= 10000000 && s3 == 0 && q1 - q0 >= 10000000,
+             "dormir sur l'horloge d'un autre fil (SCHED, PROF) et sur celle du processus");
+    atomic_store(&arreter, 1);
+    pthread_join(autre, NULL);
+    /* Fini, son horloge n'est plus ; sous Linux, pas tout de suite.
+     * pthread_join revient dès que le fil a effacé son tid et réveillé
+     * qui l'attend (CLONE_CHILD_CLEARTID : mm_release, au début de
+     * do_exit), et le fil ne quitte la table des pid qu'à la fin
+     * (release_task, depuis exit_notify) : entre les deux, son horloge se
+     * lit encore (vu une fois sous le Linux de référence, la machine
+     * chargée). On la relit donc jusqu'à EINVAL, une seconde au plus. */
+    int fini = 0;
+    for (int i = 0; i < 1000 && !(fini = lire(c_autre) == -EINVAL); i++)
+        usleep(1000);
+    verifier(fini, "l'horloge d'un fil fini : EINVAL");
 }
 
 int main(void)
@@ -200,8 +254,6 @@ int main(void)
     errno = 0;
     verifier(clock_gettime(99, &reel) == -1 && errno == EINVAL, "horloge inconnue : EINVAL");
 
-    horloges_de_calcul();
-
     /* nanosleep de 50 ms : jamais plus tôt. Le retard n'est qu'affiché :
      * il dépend de la machine (mesuré sur l'hôte : jusqu'à 2,5 ms au
      * repos, 17 ms quand elle calcule), et sous QEMU de l'hôte aussi. */
@@ -277,6 +329,8 @@ int main(void)
     clock_gettime(CLOCK_REALTIME, &reel_apres);
     verifier(r5 == 0 && ns(apres) >= ns(echeance) && r6 == 0 && ns(reel_apres) >= ns(echeance_reelle),
              "clock_nanosleep : echeances absolues sur MONOTONIC et REALTIME, pas avant");
+
+    horloges_de_calcul();
 
     printf("[linux] temps : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;

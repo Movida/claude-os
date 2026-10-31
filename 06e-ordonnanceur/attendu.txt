@@ -42,8 +42,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 37, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 35 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 39, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 38 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -136,13 +136,19 @@
 [linux] proc : maps et statm d'un autre processus, vivant : lus : ok
 [linux] proc : ses fichiers gardes ouverts, une fois recueilli : ESRCH : ok
 [linux] proc autre : toutes les verifications : ok
-[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
+~ [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
 [linux] clone : toutes les verifications : ok
 [noyau] clone : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] fils : toutes les verifications : ok
+[noyau] fils : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] fils : exit(7) dans un fil, le principal attend
+[noyau] fils : termine, code de sortie 7 ; memoire rendue : ok.
+[linux] courses : ok
+[noyau] courses : termine, code de sortie 0 ; memoire rendue : ok.
 [noyau] claude : programme Linux (ELF ET_EXEC), 291638640 octets, point d'entree 0x1be7900, segments :
 2.1.310 (Claude Code)
 [noyau] claude : termine, code de sortie 0 ; memoire rendue : ok.
