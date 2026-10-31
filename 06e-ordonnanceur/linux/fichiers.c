@@ -1354,6 +1354,11 @@ static void vecteurs_a_une_position(void)
              "/proc et /sys : pas de RWF_NOWAIT");
     verifier(ERREUR(pwrite(ma, "x", 1, 0), ESPIPE) && ERREUR(pwrite(cpu, "x", 1, 0), ESPIPE) && ERREUR(pwrite(oc, "x", 1, 0), EBADF),
              "pwrite : /proc/self/maps et /sys, ESPIPE ; /proc/sys en lecture seule, EBADF");
+    int co = open("/proc/self/comm", O_RDWR);
+    struct iovec nouveau = {"x", 1};
+    verifier(ERREUR(pwrite(co, "x", 1, 0), ESPIPE) && ERREUR(syscall(SYS_pwritev, co, &nouveau, 1, 0L, 0L), ESPIPE),
+             "/proc/self/comm ouvert en ecriture : pwrite et pwritev, ESPIPE");
+    close(co);
     int tous[] = {fd, ro, aj, d, nul, plein, ma, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
