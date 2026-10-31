@@ -19,8 +19,8 @@
 //!      disparaître sous elle, comme dans le `filemap_read` de Linux.
 //!
 //! Pourquoi tenir : depuis 6e, une autre tâche peut s'exécuter entre deux
-//! sections (la préemption), et bientôt un autre fil du même programme,
-//! qui partage ses descripteurs et son dossier courant. Ce qu'un appel
+//! sections (la préemption), et un autre fil du même programme (clone,
+//! fil.rs), qui partage ses descripteurs et son dossier courant. Ce qu'un appel
 //! trouve sous un verrou et dont il se sert sous un autre doit donc être
 //! tenu entre les deux : sinon un `close`, un `chdir` ou un `rmdir` de
 //! l'autre fil le fait disparaître (le noyau s'arrête sur un fichier ouvert
@@ -870,13 +870,20 @@ pub fn close(fd: u64) -> i64 {
 /// close_range(premier, dernier, drapeaux) : ferme (ou marque « fermer à
 /// l'exec », CLOSE_RANGE_CLOEXEC) les descripteurs de [premier, dernier].
 /// Premier après dernier, ou un drapeau inconnu : EINVAL.
-/// CLOSE_RANGE_UNSHARE (ne plus partager la table, après un clone) : sans
-/// objet avec un seul fil.
+/// CLOSE_RANGE_UNSHARE (ne plus partager la table avec les autres fils,
+/// puis fermer dans sa copie : ce que fait un programme avant execve) : sans
+/// objet pour un processus d'un seul fil ; avec plusieurs, la table est au
+/// processus (processus.rs), un fil ne peut pas en avoir une à lui : EINVAL,
+/// avec un message (un écart, jusqu'à execve, 6k).
 pub fn close_range(premier: u64, dernier: u64, drapeaux: u64) -> i64 {
     const CLOSE_RANGE_UNSHARE: u64 = 1 << 1;
     const CLOSE_RANGE_CLOEXEC: u64 = 1 << 2;
     let (premier, dernier, drapeaux) = (premier as u32 as u64, dernier as u32 as u64, drapeaux as u32 as u64);
     if drapeaux & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || premier > dernier {
+        return -EINVAL;
+    }
+    if drapeaux & CLOSE_RANGE_UNSHARE != 0 && processus::avec(|p| p.fils.len() > 1) {
+        afficherln!("[noyau] close_range : CLOSE_RANGE_UNSHARE avec plusieurs fils pas pris en charge");
         return -EINVAL;
     }
     let ouverts: Vec<u64> = match processus::avec(|p| {
@@ -2036,10 +2043,19 @@ fn verrou_posix(fd: u64, adresse: u64, demander: bool, ofd: bool, attendre: bool
     let plage = Plage { objet: o.objet, proprietaire, ecriture: genre == F_WRLCK, debut, fin };
     if !demander {
         let pose = (genre != F_UNLCK).then_some(genre == F_WRLCK);
-        return match verrous::poser(&plage, pose, attendre) {
-            Ok(()) => 0,
-            Err(e) => e,
-        };
+        if let Err(e) = verrous::poser(&plage, pose, attendre) {
+            return e;
+        }
+        // La course close/fcntl (`fcntl_setlk`) : un autre fil a fermé le
+        // descripteur pendant qu'on posait un verrou POSIX ; sa fermeture
+        // a pu passer avant : le verrou, que plus rien ne rendrait, est
+        // rendu, et EBADF. Pas pour F_UNLCK, ni pour un OFD (sa description
+        // les rend à sa fin).
+        if pose.is_some() && !ofd && processus::avec(|p| p.descripteurs.get(fd).map(|d| d.fichier)) != Some(o.fichier()) {
+            let _ = verrous::poser(&plage, None, false);
+            return -EBADF;
+        }
+        return 0;
     }
     let reponse = match verrous::tester(&plage, genre == F_UNLCK) {
         None => copier_vers_utilisateur(adresse, &F_UNLCK.to_le_bytes()),

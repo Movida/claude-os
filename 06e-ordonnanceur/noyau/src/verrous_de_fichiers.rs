@@ -4,9 +4,10 @@
 //!   - les verrous de PLAGES d'octets de fcntl (F_SETLK, F_SETLKW,
 //!     F_GETLK), de lecture (partagés) ou d'écriture (exclusifs). Leur
 //!     PROPRIÉTAIRE est le processus (les verrous « POSIX », le
-//!     `files_struct` de Linux), ou la description de fichier ouverte (les
-//!     verrous « OFD », F_OFD_*, Linux 3.15). Un propriétaire n'est jamais
-//!     en conflit avec lui-même : il remplace ses propres verrous, les
+//!     `files_struct` de Linux : nos fils partagent la table des
+//!     descripteurs, comme les siens), ou la description de fichier ouverte
+//!     (les verrous « OFD », F_OFD_*, Linux 3.15). Un propriétaire n'est
+//!     jamais en conflit avec lui-même : il remplace ses propres verrous, les
 //!     fusionne quand ils se touchent et sont du même genre, les coupe
 //!     quand une nouvelle demande d'un autre genre (ou F_UNLCK) en recouvre
 //!     une partie (`posix_lock_inode`). Les POSIX d'un processus tombent
