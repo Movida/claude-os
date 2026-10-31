@@ -1,6 +1,6 @@
 # Les plans et les relectures
 
-Un dossier par étape, du même nom que celui de son code : `plan.md`, écrit et relu avant de coder, entre dans l'historique avec le premier commit de l'étape ; les relectures (`relecture*.md`), avec le commit qui la clôt. Les étapes 1 à 4 n'ont pas laissé de plan écrit.
+Un dossier par étape, du même nom que celui de son code : `plan.md`, écrit et relu avant de coder, entre dans l'historique avec le premier commit de l'étape ; les relectures (`relecture*.md`), avec le commit qui la clôt. Depuis 6e, `relecture.md` est la synthèse de la relecture finale : les constats, et ce qu'on fait de chacun ; les rapports des relecteurs, qu'elle résume, ne sont pas ici. Les étapes 1 à 4 n'ont pas laissé de plan écrit.
 
 Ce sont des documents de travail, gardés tels qu'ils ont servi : un plan se trompe parfois, et la relecture le corrige. Ce qui a été fait, avec ce que le plan avait de faux, est raconté dans `historique/` ; ce que fait le code aujourd'hui est dit par le code et par le `LISEZMOI.md` de l'étape.
 

@@ -102,3 +102,23 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - La machine de l'étape : un disque virtio, un Nehalem et 2 Gio, ce que demande claude
 - /proc/cpuinfo : l'identification du processeur règle par règle, comme Linux ; écarté : relire CPUID à chaque lecture
 - Le binaire de claude : téléchargé du paquet officiel, à une version figée, vérifié, jamais commité ni publié
+
+## Étape 06e ([le récit](historique/06e.md))
+
+- La licence du dépôt : Apache 2.0, plutôt que MIT (décidé par David)
+- Un grand bloc du tas en pages éparses quand les pages contiguës manquent (le kvmalloc de Linux)
+- Les cadres d'un bloc rendus après l'oubli de ses traductions ; écarté : les rendre aussitôt, comme le vfree de Linux
+- L'APIC local et l'IO-APIC, d'après l'ACPI ; le 8259 en repli
+- Le TSC affiné contre le PM timer sur une seconde de démarrage ; écartés : une tâche du noyau qui dort, le HPET
+- L'heure fine sans TSC constant : le HPET, puis le PM timer, étendus à 64 bits à chaque tic
+- Un programme ne meurt qu'au retour vers l'anneau 3, sans verrou ni rien en cours, comme Linux
+- Une pile noyau de 16 Kio par tâche, sous une page de garde ; écarté : une pile unique
+- L'ordonnanceur EEVDF de Linux ; écarté : le tourniquet, sans équité
+- Deux horloges, comme Linux : l'une pour dater, l'autre pour le temps de calcul
+- Une tâche s'inscrit et vérifie sa condition sous le verrou de l'objet, puis dort : aucun réveil perdu
+- Deux programmes à la fois par « & » et « wait », avec leur sens exact de sh
+- Une seule file d'attente pour tous les verrous de fichiers ; écartées : les demandes bloquées de chaque verrou
+- XSAVE au format standard à chaque bascule ; écartés : XSAVEOPT, le format compacté, AVX-512
+- Un fichier, un dossier ou un inode est tenu par une référence le temps de l'appel qui s'en sert, comme le fdget de Linux
+- Les fils rangés dans leur processus, sous un seul verrou (le siglock de Linux) ; écarté : l'état des signaux dans la tâche
+- /proc/stat : le calcul compté au tic, le repos mesuré ; écarté : tout mesurer à chaque entrée du noyau
