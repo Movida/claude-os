@@ -148,3 +148,46 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Les inodes de /proc et de /sys : une table bornée d'instances, avec une génération ; écartées : les dates dans l'entrée du processus
 - Un pidfd tient l'entrée du processus ; une file d'attente par processus, pas par fil
 - Yama à 1, comme Ubuntu ; écartés : 0, ou pas de Yama
+
+## Étape 06g ([le récit](historique/06g.md))
+
+- La configuration PCI par les ports 0xCF8 et 0xCFC ; ECAM viendra avec le vrai matériel
+- Les vecteurs MSI-X donnés à la demande, un gestionnaire et un argument lus sans verrou ; écartée : une fermeture allouée
+- Virtio par le transport PCI moderne ; écartés : l'interface d'avant 1.0, le transport MMIO
+- Les files virtio « split », avec EVENT_IDX ; écartées : les files « packed »
+- La configuration du réseau par un DHCP dans le noyau, comme le ip=dhcp de Linux ; écartés : un client en programme, une adresse en dur
+- Les règles du réseau dans une bibliothèque testée sur l'hôte (inet) ; écarté : tout dans le noyau
+- La socket et son protocole en deux étages, comme Linux ; écarté : un objet par protocole
+- Un verrou court pour ce que touche la réception, un Mutex pour les appels du programme
+- Ce que tient un envoi se compte dans un objet à part ; écarté : un paquet qui tiendrait sa socket
+- Un paquet est rendu dès que la carte l'a recopié ; écarté : attendre la fin d'émission
+- Un seul bloc de compteurs du réseau pour la machine ; un par processeur viendra avec les files de réception par processeur
+- La somme d'UDP se vérifie à l'arrivée, le datagramme se compte à la lecture
+- Le datagramme bouché : un seul tampon qui grandit ; écartés : une liste de paquets, 64 Kio d'emblée
+- Le bouchon se pose et se remplit sous le Mutex de la socket ; écarté : le lâcher pendant l'attente
+- Le dernier close ne pousse pas le bouchon : il est rendu avec la socket
+- La plage de ports d'une socket voyage avec sa liaison dans la table des ports
+- L'en-tête IP reçu se garde dans une copie à part ; écarté : ne garder que ce que la socket demande à l'arrivée
+- Les options IP d'une socket : une copie de 56 octets par envoi ; écarté : un Arc partagé
+- Un datagramme bouché à route source part vers sa première étape, là où Linux se trompe (décidé par David)
+- Un paquet par lo porte sa route de sortie ; écarté : refaire le tri à l'arrivée
+- La liaison à une interface est copiée dans la table des ports ; écarté : un atomique de la socket
+- La multidiffusion dans une bibliothèque, la socket et l'interface ensemble ; écartés : des changements appliqués ensuite par le noyau
+- Une allocation qui échoue fait échouer toute l'adhésion ; Linux en ignore deux
+- Des tableaux qui rendent leur place ; écartés : shrink_to_fit, une liste chaînée
+- Qu'une adresse de groupe soit à nous se décide après la route, dans le chemin ; écarté : à l'émission
+- Une seule fonction pour la route d'un envoi qui demande une source ; écarté : ces règles chez chaque appelant
+- Les rapports IGMP faits par la bibliothèque, envoyés une fois son verrou lâché ; écarté : un rappel du noyau par rapport
+- Les minuteurs d'IGMP : des échéances dans la bibliothèque, une seule pour le noyau ; écartés : des minuteurs du noyau
+- Les tombes d'IGMP rendent toute leur place une fois vides
+- La liste des adresses de la carte vit avec les groupes ; écartés : un drapeau par adhésion, une liste tenue par le pilote
+- La commande à la carte part de la tâche du réseau, sans limite de temps ; écarté : l'appel système qui adhère
+- Une page de commande prise au démarrage ; au-delà de 680 adresses, toute la multidiffusion
+- Le BPF classique interprété ; écarté : le traduire en eBPF, que nous n'avons pas
+- Les en-têtes d'un paquet reçu restent dans son tampon, pour les filtres ; écarté : les recopier
+- Les groupes SO_REUSEPORT dans la table des ports ; écartés : un pointeur dans chaque socket, un numéro dans chaque entrée
+- La taille vraie d'un datagramme se calcule comme l'assemblage de Linux, nos paquets restant d'un seul tenant
+- Notre carte n'a ni somme ni SG dans ce calcul, comme celle de QEMU
+- Une seule file de réception par socket, dont le début est celle du lecteur ; la mémoire d'UDP comptée exactement
+- UDP_SEGMENT : un mode de plus de l'assemblage existant ; écarté : une taille calculée à part
+- La découpe d'UDP_SEGMENT au départ de l'interface, comme validate_xmit_skb ; écartées : dans UDP, à l'émission d'IP
