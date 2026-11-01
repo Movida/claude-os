@@ -24,6 +24,7 @@
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1455,9 +1456,9 @@ static void fdinfo(void)
     lseek(f, 3, SEEK_SET);
     struct stat st;
     fstat(f, &st);
-    /* Les drapeaux : O_LARGEFILE (0100000) à l'open, pas pour pipe2, eventfd ; O_CLOEXEC d'après
-     * le descripteur. Nos montages, chez nous : 21 la racine, 22 /proc, 16 pipefs, 17
-     * anon_inodefs, 4 pidfs (ceux de Linux pour ces trois-là). */
+    /* Les drapeaux : O_LARGEFILE (0100000) à l'open, pas pour pipe2, socket, eventfd ; O_CLOEXEC
+     * d'après le descripteur. Nos montages, chez nous : 21 la racine, 22 /proc, 16 pipefs, 10
+     * sockfs, 17 anon_inodefs, 4 pidfs (ceux de Linux pour ces quatre-là). */
     verifier(fdinfo_est(f, 0102002, 21, ""), "fdinfo d'un fichier O_RDWR|O_APPEND a la position 3 : pos, flags 0102002, mnt_id, ino");
     int g = open(nom, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     verifier(fdinfo_est(g, 02104000, 21, ""), "O_RDONLY|O_CLOEXEC|O_NONBLOCK : flags 02104000");
@@ -1507,17 +1508,18 @@ static void fdinfo(void)
     verifier(fdinfo_est(d, 0300000, 21, ""), "un dossier lu jusqu'au bout : pos de lseek, flags 0300000");
     int p = open(nom, O_PATH);
     verifier(fdinfo_est(p, 010000000, 21, ""), "O_PATH : flags 010000000, sans verrou");
-    /* Un tube, /dev/null, /proc/self/stat : rien après l'en-tête. */
+    /* Un tube, une socket inet, /dev/null, /proc/self/stat : rien après l'en-tête. */
     int tube[2];
     if (pipe2(tube, O_NONBLOCK) != 0)
         verifier(0, "pipe2");
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
     int nul = open("/dev/null", O_WRONLY);
     int pr = open("/proc/self/stat", O_RDONLY);
     if (read(pr, t, 10) != 10)
         verifier(0, "lire /proc/self/stat");
-    verifier(fdinfo_est(tube[0], 04000, 16, "") && fdinfo_est(tube[1], 04001, 16, "")
+    verifier(fdinfo_est(tube[0], 04000, 16, "") && fdinfo_est(tube[1], 04001, 16, "") && fdinfo_est(udp, 02, 10, "")
              && fdinfo_est(nul, 0100001, 0, "") && fdinfo_est(pr, 0100000, 22, ""),
-             "un tube, /dev/null, /proc/self/stat lu de 10 : l'en-tete seul");
+             "un tube, une socket UDP, /dev/null, /proc/self/stat lu de 10 : l'en-tete seul");
     /* eventfd : le compteur sur 16 colonnes, son numéro, sémaphore ou non. */
     int e1 = eventfd(5, EFD_SEMAPHORE | EFD_NONBLOCK), e2 = eventfd(0, 0);
     uint64_t max = 0xfffffffffffffffeULL;
@@ -1640,7 +1642,7 @@ static void fdinfo(void)
         /* Chez nous, aucun processus 1 et une seule identité : rien à comparer ; sur l'hôte, en root ou
          * avec un processus 1 du même utilisateur (un conteneur). Le dire, plutôt que de passer sans rien. */
         printf("[linux] proc : fdinfo d'un processus d'un autre utilisateur : saute (aucun processus d'une autre identite)\n");
-    int fermer[] = { f, g, d, p, tube[1], nul, pr, e2, e3, ep, sf, tf, tf2, tf3, pidfd };
+    int fermer[] = { f, g, d, p, tube[1], udp, nul, pr, e2, e3, ep, sf, tf, tf2, tf3, pidfd };
     for (size_t k = 0; k < sizeof fermer / sizeof *fermer; k++)
         close(fermer[k]);
     unlink(nom);

@@ -58,7 +58,7 @@ use fichiers::chemins::{Arbre, Depart, Fin, PATH_MAX, Suivre};
 use fichiers::montages::{Creation, Modification, Objet, Vue, dans_le_tmpfs, en_tmpfs};
 use crate::vfs::Montage;
 use fichiers::tmpfs::{Attributs, Numero, Ouverture, limite_ecriture, suivre_pour};
-use fichiers::{Erreur, Identite, PAGE, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, permis};
+use fichiers::{Erreur, Identite, PAGE, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, permis};
 use crate::attente::{GardeMutex, Mutex};
 
 // Les numéros d'erreur de Linux qui ne viennent pas du tmpfs.
@@ -245,6 +245,14 @@ impl FichierTenu {
         match &self.prive {
             Prive::Tube(t, _) => t,
             _ => unreachable!("un tube sans objet"),
+        }
+    }
+
+    /// La socket d'un fichier de sorte Socket.
+    pub fn socket(&self) -> &alloc::sync::Arc<crate::reseau::socket::Socket> {
+        match &self.prive {
+            Prive::Socket(s) => s,
+            _ => unreachable!("une socket sans objet"),
         }
     }
 
@@ -546,6 +554,9 @@ fn sorte(mode: u32, rdev: (u32, u32)) -> Result<Sorte, i64> {
         // Un tube nommé, ou l'inode d'un tube rouvert par /proc/<pid>/fd (le
         // `fifo_open` de Linux) : son tube (tube::ouvrir).
         S_IFIFO => Sorte::Tube,
+        // Une socket ne se rouvre pas par son inode (`sock_no_open` : ENXIO,
+        // mesuré) ; O_PATH, oui (il ne passe pas par ici).
+        S_IFSOCK => return Err(errno(Erreur::ENXIO)),
         S_IFCHR => match rdev {
             vfs::NULL => Sorte::Null,
             vfs::ZERO => Sorte::Zero,
@@ -999,6 +1010,12 @@ fn lacher_par_le_processus(f: Fichier) {
 pub struct NumeroReserve(u64);
 
 impl NumeroReserve {
+    /// Le numéro, pour le donner au programme avant que le fichier n'existe
+    /// (`socketpair`).
+    pub fn numero(&self) -> u64 {
+        self.0
+    }
+
     /// Installe `fichier` (tenu une fois, pour le descripteur) au numéro
     /// réservé, et rend ce numéro.
     fn installer(self, fichier: Fichier, fermer_a_l_exec: bool) -> u64 {
@@ -1089,16 +1106,29 @@ pub fn installer_paire(a: FichierOuvert, b: FichierOuvert, fermer_a_l_exec: bool
 /// est dans la table, avant que son descripteur n'existe (personne ne peut
 /// encore s'en servir) : un epoll y apprend sa case.
 pub fn installer_fichier_puis(f: FichierOuvert, fermer_a_l_exec: bool, range: impl FnOnce(Fichier)) -> i64 {
+    // Refusé, le fichier rend son inode s'il en tient un du tmpfs (celui
+    // d'une socket : 6g).
+    let rendre = |f: FichierOuvert| {
+        if let Tenu::Tmpfs(o) = f.tenu {
+            vfs::avec(|fs, cadres| fs.fermer(&o, cadres));
+        }
+    };
     let fd = match reserver() {
         Ok(fd) => fd,
-        Err(e) => return e,
+        Err(e) => {
+            rendre(f);
+            return e;
+        }
     };
     match vfs::avec_systeme(|s, _| s.ouverts.ajouter(f)) {
         Ok(fichier) => {
             range(fichier);
             fd.installer(fichier, fermer_a_l_exec) as i64
         }
-        Err(_) => -ENOMEM,
+        Err(f) => {
+            rendre(f);
+            -ENOMEM
+        }
     }
 }
 
@@ -1389,11 +1419,11 @@ fn verifier_transfert(tampon: u64, longueur: u64, position: u64) -> Result<u64, 
 }
 
 /// Une position donnée a un sens (FMODE_PREAD et FMODE_PWRITE ; sinon
-/// ESPIPE) : pas pour un tube (`stream_open`), la console, un terminal chez
-/// Linux (`tty_open` passe par `nonseekable_open`), ni pour un eventfd, un
-/// epoll, un timerfd ou un signalfd.
+/// ESPIPE) : pas pour un tube (`stream_open`), une socket, la console, un
+/// terminal chez Linux (`tty_open` passe par `nonseekable_open`), ni pour un
+/// eventfd, un epoll, un timerfd ou un signalfd.
 fn a_des_positions(o: &FichierTenu) -> bool {
-    !matches!(o.sorte, Sorte::Tube | Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd)
+    !matches!(o.sorte, Sorte::Tube | Sorte::Socket | Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd)
 }
 
 /// Une position donnée a un sens pour écrire (FMODE_PWRITE ; sinon ESPIPE) :
@@ -1410,12 +1440,12 @@ fn ecrit_a_une_position(o: &FichierTenu) -> bool {
 /// son verrou, voir `verrous`). `rwf` : les drapeaux RWF_* de preadv2, déjà
 /// vérifiés (`verifier_rwf`) ; 0 pour les autres appels.
 fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u64, rwf: u64) -> Result<u64, i64> {
-    // Un fichier sans position (un tube, la console, un eventfd, un epoll,
-    // un timerfd, un signalfd) : pread rend ESPIPE avant tout, le tampon
-    // compris (FMODE_PREAD n'est pas mis, `ksys_pread64`) ; un epoll et un
-    // pidfd ne se lisent pas (pas d'opération read : EINVAL, avant de
-    // regarder le tampon ; un pidfd garde FMODE_PREAD, pread y rend EINVAL
-    // aussi).
+    // Un fichier sans position (un tube, une socket, la console, un
+    // eventfd, un epoll, un timerfd, un signalfd) : pread rend ESPIPE avant
+    // tout, le tampon compris (FMODE_PREAD n'est pas mis, `ksys_pread64`) ;
+    // un epoll et un pidfd ne se lisent pas (pas d'opération read : EINVAL,
+    // avant de regarder le tampon ; un pidfd garde FMODE_PREAD, pread y rend
+    // EINVAL aussi).
     if position.is_some() && !a_des_positions(o) {
         return Err(-ESPIPE);
     }
@@ -1453,6 +1483,7 @@ fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u6
         Sorte::TimerFd => crate::timerfd::lire_morceaux(o, &[(tampon, longueur)], non_bloquant),
         Sorte::SignalFd => crate::signalfd::lire_morceaux(o, &[(tampon, longueur)], non_bloquant),
         Sorte::Tube => en_resultat(o.tube().lire(&[(tampon, longueur)], non_bloquant)),
+        Sorte::Socket => en_resultat(crate::appels_reseau::lire(o, &[(tampon, longueur)], rwf & RWF_NOWAIT != 0)),
         Sorte::Epoll | Sorte::PidFd => Err(-EINVAL),
         Sorte::Noyau { .. } => {
             let contenu = procfs::lire(o.fichier(), ici, longueur)?;
@@ -1549,6 +1580,8 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
         Sorte::EventFd => evenements::ecrire(o.eventfd(), non_bloquant, tampon, longueur),
         Sorte::Tube => en_resultat(o.tube().ecrire(&[(tampon, longueur)], non_bloquant, o.drapeaux as u64 & O_DIRECT != 0,
                                                rwf & RWF_NOSIGNAL != 0)),
+        Sorte::Socket => en_resultat(crate::appels_reseau::ecrire(o, &[(tampon, longueur)], rwf & RWF_NOWAIT != 0,
+                                                                  rwf & RWF_NOSIGNAL != 0)),
         Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd => Err(-EINVAL),
         // Un fichier du noyau qui s'écrit (procfs::ecrivable : comm) :
         // seuls ses 15 premiers octets comptent, copiés d'abord, sans rien
@@ -1627,7 +1660,7 @@ pub fn pwrite64(fd: u64, tampon: u64, longueur: u64, position: u64) -> i64 {
 /// dépasse pas RW_MAX : au-delà, le transfert est partiel, comme pour un
 /// read. (Un point de « Reste à faire » de l'étape 5 : writev écrivait les
 /// premiers morceaux avant de découvrir une erreur dans un suivant.)
-fn morceaux(adresse: u64, nombre: u64) -> Result<Vec<(u64, u64)>, i64> {
+pub fn morceaux(adresse: u64, nombre: u64) -> Result<Vec<(u64, u64)>, i64> {
     let nombre = nombre as u32 as u64; // `import_iovec` prend un unsigned
     if nombre > 1024 {
         return Err(-EINVAL);
@@ -1788,7 +1821,7 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
         return 0;
     }
     let non_bloquant = non_bloquant(&o, rwf);
-    let flux = matches!(o.sorte, Sorte::Tube | Sorte::TimerFd | Sorte::SignalFd) || (o.sorte == Sorte::EventFd && !ecrire);
+    let flux = matches!(o.sorte, Sorte::Tube | Sorte::Socket | Sorte::TimerFd | Sorte::SignalFd) || (o.sorte == Sorte::EventFd && !ecrire);
     if flux {
         if let Err(e) = verifier_rwf(&o, operation, rwf) {
             return e;
@@ -1801,6 +1834,13 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
                 return o.tube().ecrire(&morceaux, non_bloquant, o.drapeaux as u64 & O_DIRECT != 0, rwf & RWF_NOSIGNAL != 0);
             }
             Sorte::Tube => return o.tube().lire(&morceaux, non_bloquant),
+            // Une socket aussi : un seul datagramme, de tous les morceaux, ou
+            // dans tous les morceaux (le `sock_read_iter` et le
+            // `sock_write_iter`).
+            Sorte::Socket if ecrire => {
+                return crate::appels_reseau::ecrire(&o, &morceaux, rwf & RWF_NOWAIT != 0, rwf & RWF_NOSIGNAL != 0);
+            }
+            Sorte::Socket => return crate::appels_reseau::lire(&o, &morceaux, rwf & RWF_NOWAIT != 0),
             // Un timerfd, un signalfd et un eventfd se lisent d'un coup, sur
             // tous les morceaux (timerfd.rs, signalfd.rs, evenements.rs) ;
             // les deux premiers ne s'écrivent pas (`operation` : EINVAL, plus
@@ -1962,7 +2002,7 @@ pub fn lseek(fd: u64, decalage: u64, depuis: u64) -> i64 {
     let position = o.position();
     let nouvelle = match (o.sorte, depuis) {
         (Sorte::Chemin, _) => return -EBADF,
-        (Sorte::Console | Sorte::Tube | Sorte::PidFd, _) => return -ESPIPE,
+        (Sorte::Console | Sorte::Tube | Sorte::Socket | Sorte::PidFd, _) => return -ESPIPE,
         (Sorte::Null | Sorte::Zero | Sorte::Plein | Sorte::Aleatoire { .. }, _) => return 0,
         // Ni position ni taille : `noop_llseek`, qui rend la position, nulle.
         (Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd, _) => return position as i64,
@@ -2600,6 +2640,7 @@ pub fn ioctl(fd: u64, requete: u64, argument: u64) -> i64 {
             Err(_) => -EFAULT,
         },
         _ if o.sorte == Sorte::Epoll => -EINVAL,
+        _ if o.sorte == Sorte::Socket => crate::appels_reseau::ioctl(&o, requete as u32 as u64, argument),
         _ if o.sorte == Sorte::TimerFd => crate::timerfd::ioctl(&o, requete as u32 as u64, argument),
         _ if o.sorte == Sorte::PidFd => crate::pidfd::ioctl(&o, requete as u32 as u64, argument),
         _ if matches!(o.sorte, Sorte::Aleatoire { .. }) => ioctl_aleatoire(requete as u32 as u64, argument),

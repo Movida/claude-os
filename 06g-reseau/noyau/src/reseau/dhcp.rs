@@ -134,7 +134,7 @@ fn appliquer(i: &Interface, b: &Bail) {
         i.changer_mtu(m as u32);
     }
     super::ipv4::avec_table(|t| {
-        let _ = t.ajouter_adresse(Adresse { interface: i.index, adresse: b.adresse, prefixe: b.prefixe });
+        let _ = t.ajouter_adresse(Adresse { interface: i.index, adresse: b.adresse, prefixe: b.prefixe, boucle: false });
         if let Some(passerelle) = b.passerelle {
             let _ = t.ajouter_route(Route { reseau: ipv4::AUCUNE, prefixe: 0, passerelle: Some(passerelle), interface: i.index, source: b.adresse });
         }
@@ -200,7 +200,7 @@ fn attendre_la_porteuse(i: &Interface) {
 /// d'abord, puis le DHCP, qu'elle soit venue ou non (Linux aussi : ses essais
 /// resteront alors sans réponse).
 pub fn configurer() {
-    let Some(i) = interface::par_index(1) else { return };
+    let Some(i) = interface::premiere_carte() else { return };
     attendre_la_porteuse(i);
     let mut hasard = [0u8; 12];
     aleatoire::remplir(&mut hasard);

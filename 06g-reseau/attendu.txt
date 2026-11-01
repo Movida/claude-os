@@ -41,6 +41,7 @@
 [noyau] MSI-X de 00:03.0 : 4 entrees, entree 1 programmee et relue : ok.
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
+[reseau] lo : boucle locale, 127.0.0.1/8, mtu 65536.
 [virtio] 00:03.0 : reseau, fonctionnalites VERSION_1 MAC STATUS EVENT_IDX, 3 files.
 [reseau] eth0 : virtio-net 52:54:00:12:34:56, mtu 1500, lien actif.
 [noyau] Ordonnanceur EEVDF : tranche de 0.70 ms, preemption du noyau.
@@ -53,8 +54,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 49, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 51 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 50, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 52 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -176,7 +177,7 @@
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
+[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
@@ -188,11 +189,15 @@
 [noyau] fils : termine, code de sortie 7 ; memoire rendue : ok.
 [linux] courses : ok
 [noyau] courses : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] reseau : toutes les verifications : ok
+[noyau] reseau : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] passerelle : /proc/net/route comme Linux : ok
 [linux] passerelle : /proc/net/route lu par morceaux : ok
 [linux] passerelle : /etc/resolv.conf -> /proc/net/pnp : ok
 [linux] passerelle : /etc/resolv.conf : le DNS de slirp : ok
-[linux] passerelle : /proc/net/dev : en-tete et eth0 : ok
+[linux] passerelle : /proc/net/dev : en-tete, lo puis eth0 : ok
+[linux] passerelle : un datagramme vers 10.0.2.2:9 part par eth0 : ok
+[linux] passerelle : a 10.0.2.15 par lo : IP_PKTINFO dit eth0 (2) : ok
 [linux] passerelle : /proc/net/arp : la passerelle et le DNS, comme Linux : ok
 [linux] passerelle : toutes les verifications : ok
 [noyau] passerelle : termine, code de sortie 0 ; memoire rendue : ok.

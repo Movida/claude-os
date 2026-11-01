@@ -679,9 +679,10 @@ impl Monte for ProcVue<'_> {
             (LIEN_FD, n, fd) => {
                 let Some(f) = self.ouvert(n, fd) else { return Texte::Emprunte(&[]) };
                 let chemin = if f.chemin.is_empty() { f.nom.octets() } else { &f.chemin[..] };
-                // Un tube sans nom n'est jamais « effacé » ; un tube nommé,
-                // oui.
-                let efface = f.numero().filter(|&i| !self.fs.est_tube(i)).is_some_and(|i| self.fs.attributs(i).nlink == 0);
+                // Un tube ou une socket sans nom n'est jamais « effacé » ;
+                // un tube nommé, oui.
+                let efface = f.numero().filter(|&i| !self.fs.est_tube(i) && !self.fs.est_socket(i))
+                    .is_some_and(|i| self.fs.attributs(i).nlink == 0);
                 (Texte::Emprunte(chemin), efface)
             }
             _ => return Texte::Emprunte(&[]),
@@ -1414,7 +1415,7 @@ fn status(n: u32) -> Result<Vec<u8>, Erreur> {
 ///   - ses verrous (`show_fd_locks` : verrous_de_fichiers::fdinfo) ;
 ///   - ce que sa sorte a à dire (`show_fdinfo`) : un eventfd, un epoll,
 ///     un signalfd, un timerfd, un pidfd ; rien pour le reste (un fichier,
-///     un tube, /dev/null, /proc).
+///     un tube, une socket inet, /dev/null, /proc).
 fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
     const O_CLOEXEC: u32 = 0o2000000;
     let (n, fd) = ((argument >> 32) as u32, argument & 0xff_ffff);
@@ -1435,7 +1436,7 @@ fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
             Prive::SignalFd(x) => x.fdinfo(&mut e),
             Prive::TimerFd(x) => x.fdinfo(&mut e),
             Prive::PidFd(x) => x.fdinfo(&mut e),
-            Prive::Aucun | Prive::Tube(..) => Ok(()),
+            Prive::Aucun | Prive::Tube(..) | Prive::Socket(..) => Ok(()),
         }
     })();
     r.map_err(|_| Erreur::ENOMEM)?;

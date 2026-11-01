@@ -33,19 +33,35 @@ fn pseudo(source: [u8; 4], destination: [u8; 4], longueur: u16) -> u32 {
 /// `destination`), et rend sa charge. Dans l'ordre d'`__udp4_lib_rcv` :
 /// l'en-tête présent, une longueur qui tient dans le paquet et couvre
 /// l'en-tête (le reste du paquet est ôté), puis la somme, si elle n'est pas
-/// nulle.
-pub fn lire(o: &[u8], source: [u8; 4], destination: [u8; 4]) -> Result<(Udp, &[u8]), Erreur> {
+/// nulle et si `verifier` : pas pour ce qu'envoie `lo`, dont la somme n'est
+/// que partielle (`ecrire_partielle`) et que Linux dit déjà juste
+/// (CHECKSUM_PARTIAL vaut `skb_csum_unnecessary`).
+pub fn lire(o: &[u8], source: [u8; 4], destination: [u8; 4], verifier: bool) -> Result<(Udp, &[u8]), Erreur> {
     let e = o.get(..ENTETE).ok_or(Erreur::Tronque)?;
     let longueur = mot16(e, 4).ok_or(Erreur::Tronque)? as usize;
     if longueur > o.len() || longueur < ENTETE {
         return Err(Erreur::Tronque);
     }
     let d = &o[..longueur];
-    if mot16(e, 6) != Some(0) && plier(somme(d, pseudo(source, destination, longueur as u16))) != 0 {
+    if verifier && mot16(e, 6) != Some(0) && plier(somme(d, pseudo(source, destination, longueur as u16))) != 0 {
         return Err(Erreur::Somme);
     }
     let u = Udp { source: mot16(e, 0).ok_or(Erreur::Tronque)?, destination: mot16(e, 2).ok_or(Erreur::Tronque)? };
     Ok((u, &d[ENTETE..]))
+}
+
+/// Écrit l'en-tête d'UDP au début de `o`, comme `ecrire`, avec la somme que
+/// Linux laisse à une carte qui la finira (CHECKSUM_PARTIAL, `udp4_hwcsum` :
+/// `~csum_tcpudp_magic(saddr, daddr, len, IPPROTO_UDP, 0)`, le seul
+/// pseudo-en-tête, plié, sans complément) : celle de ce qui part par `lo`
+/// (mesuré, Linux 6.18 : 0xFE25 pour 18 octets de 127.0.0.1 à lui-même).
+pub fn ecrire_partielle(o: &mut [u8], u: &Udp, source: [u8; 4], destination: [u8; 4]) {
+    let longueur = o.len() as u16;
+    o[0..2].copy_from_slice(&u.source.to_be_bytes());
+    o[2..4].copy_from_slice(&u.destination.to_be_bytes());
+    o[4..6].copy_from_slice(&longueur.to_be_bytes());
+    let s = !plier(pseudo(source, destination, longueur));
+    o[6..8].copy_from_slice(&s.to_be_bytes());
 }
 
 /// Écrit l'en-tête d'UDP au début de `o` (l'en-tête puis la charge, déjà

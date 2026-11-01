@@ -43,17 +43,24 @@
 //! l'interpréteur du noyau : sans préemption du noyau, il ne céderait
 //! jamais le processeur. Sur un seul processeur, avec des verrous qui
 //! coupent tous les interruptions, « les interruptions étaient actives »
-//! garantit qu'aucun verrou n'était tenu. La règle qui reste, vérifiée :
-//! ne jamais céder le processeur verrou tenu (`ordonnancer` panique,
-//! comme le « scheduling while atomic » de Linux). Écart avec Linux : il
-//! préempte aussi en rendant un verrou ; chez nous, un réveil fait dans le
-//! noyau ne prend effet qu'au retour vers l'anneau 3 ou au tic suivant.
+//! garantit qu'aucun verrou n'était tenu. Une SECTION SANS PRÉEMPTION
+//! (`sans_preemption`, le `preempt_disable` de Linux) garde le processeur
+//! à la tâche courante, interruptions actives : un tic qui y tombe ne fait
+//! que lever « besoin de céder », et la tâche cède en sortant de la section
+//! (le `preempt_enable` de Linux). Elle sert au vidage de la file de `lo`
+//! (reseau/boucle.rs), qui ne se préempte pas plus que le softirq de Linux.
+//! La règle qui reste, vérifiée : ne jamais céder le processeur verrou tenu
+//! ni dans une section sans préemption (`ordonnancer` panique, comme le
+//! « scheduling while atomic » de Linux). Écart avec Linux : il préempte
+//! aussi en rendant un verrou ; chez nous, un réveil fait dans le noyau ne
+//! prend effet qu'au retour vers l'anneau 3, au tic suivant, ou à la fin
+//! d'une section sans préemption.
 
 use crate::tache::{self, Tache};
 use crate::verrou::{self, Verrou};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// La tranche de base, en nanosecondes de calcul (Linux 6.18, un
 /// processeur : 0,70 ms).
@@ -89,6 +96,11 @@ static FILE: Verrou<File> = Verrou::new(File { entites: Vec::new(), depuis: 0, z
 /// La tâche courante a fini sa tranche, ou une tâche réveillée devrait
 /// passer avant elle (le TIF_NEED_RESCHED de Linux).
 static BESOIN_DE_CEDER: AtomicBool = AtomicBool::new(false);
+/// Les sections sans préemption ouvertes (`sans_preemption`) : la part du
+/// `preempt_count` de Linux qu'écrit `preempt_disable` (celle des verrous
+/// est `verrou::tenus`). Un compte pour le processeur, comme celui des
+/// verrous : la tâche qui l'a monté le garde jusqu'à l'avoir redescendu.
+static SANS_PREEMPTION: AtomicU32 = AtomicU32::new(0);
 /// Le nombre de bascules d'une tâche à une autre (le `nr_switches` de
 /// Linux) : pour les tests, et la ligne « ctxt » de /proc/stat
 /// (statistiques.rs).
@@ -258,10 +270,12 @@ pub fn besoin_de_ceder() -> bool {
 /// si la file est vide), et revient quand la courante le retrouve (jamais,
 /// si elle est morte). Jamais verrou tenu : une tâche qui céderait le
 /// processeur en tenant un verrou (qui coupe les interruptions) bloquerait
-/// tout le monde.
+/// tout le monde. Ni dans une section sans préemption : elle a promis de
+/// garder le processeur.
 pub fn ordonnancer() {
     let tenus = verrou::tenus();
     assert!(tenus == 0, "ordonnancer avec {} verrou(s) tenu(s)", tenus);
+    assert!(!preemption_coupee(), "ordonnancer preemption coupee");
     let interruptions = crate::cpu::couper_interruptions();
     BESOIN_DE_CEDER.store(false, Ordering::Relaxed);
     let suivante = {
@@ -297,12 +311,38 @@ pub fn ordonnancer() {
 }
 
 /// Préempte la tâche courante si elle doit céder : à la fin d'une
-/// interruption qui a interrompu le noyau, interruptions actives (voir
-/// l'en-tête).
+/// interruption qui a interrompu le noyau, interruptions actives, ou d'une
+/// section sans préemption ; pas dans une section (voir l'en-tête).
 pub fn preempter() {
-    if besoin_de_ceder() {
+    if besoin_de_ceder() && !preemption_coupee() {
         ordonnancer();
     }
+}
+
+/// Exécute `f` sans préemption (le `preempt_disable` … `preempt_enable` de
+/// Linux) : interruptions actives ou non, la tâche courante garde le
+/// processeur jusqu'à la fin de `f`, qui ne doit ni dormir ni céder. Puis,
+/// si elle doit céder (un tic tombé pendant `f` a fini sa tranche, un
+/// réveil a mis une tâche devant elle) et que les interruptions sont
+/// actives (donc aucun verrou tenu, et pas dans un gestionnaire
+/// d'interruption), elle cède tout de suite : le point de préemption de
+/// `preempt_enable` (`preempt_schedule`), sans lequel elle garderait le
+/// processeur jusqu'au tic suivant. AcqRel : rien de `f` ne passe avant la
+/// montée du compte ni après sa descente, même déplacé par le compilateur
+/// (une interruption de ce processeur le lit).
+pub fn sans_preemption<R>(f: impl FnOnce() -> R) -> R {
+    SANS_PREEMPTION.fetch_add(1, Ordering::AcqRel);
+    let r = f();
+    SANS_PREEMPTION.fetch_sub(1, Ordering::AcqRel);
+    if crate::cpu::interruptions_actives() {
+        preempter();
+    }
+    r
+}
+
+/// Une section sans préemption est-elle ouverte ?
+pub fn preemption_coupee() -> bool {
+    SANS_PREEMPTION.load(Ordering::Acquire) != 0
 }
 
 /// sched_yield : la tâche courante cède le processeur ; comme Linux

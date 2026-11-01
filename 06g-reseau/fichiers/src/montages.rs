@@ -92,6 +92,10 @@ pub const PIDFS_PERIPHERIQUE: ((u32, u32), u64) = ((0, 5), 4096);
 /// tubes chez Linux (mesuré : 0:15, 4096), et chez nous dans le tmpfs
 /// (`Tmpfs::creer_tube`).
 pub const TUBES_PERIPHERIQUE: ((u32, u32), u64) = ((0, 15), 4096);
+/// Le périphérique et la taille de bloc de sockfs, où vivent les inodes des
+/// sockets chez Linux (mesuré sous WSL : 0:9, 4096), et chez nous dans le
+/// tmpfs (`Tmpfs::creer_socket`).
+pub const SOCKETS_PERIPHERIQUE: ((u32, u32), u64) = ((0, 9), 4096);
 
 // Les numéros de nos montages (le `mnt_id` de Linux, que montre
 // /proc/<pid>/fdinfo). Linux les donne dans l'ordre où il monte, à partir
@@ -109,6 +113,8 @@ pub const TUBES_PERIPHERIQUE: ((u32, u32), u64) = ((0, 15), 4096);
 // jamais à ces systèmes surprendraient qui compare.
 /// pidfs (mesuré : 4, avant le numéro de son périphérique).
 pub const PIDFS_MONTAGE: u32 = 4;
+/// sockfs (mesuré : 10).
+pub const SOCKETS_MONTAGE: u32 = 10;
 /// pipefs (mesuré : 16).
 pub const TUBES_MONTAGE: u32 = 16;
 /// anon_inodefs (mesuré : 17).
@@ -305,6 +311,7 @@ impl<'a, M: Monte> Vue<'a, M> {
     pub fn peripherique(&self, o: Objet) -> Option<((u32, u32), u64)> {
         match o {
             Objet::Tmpfs(n) if self.fs.est_tube(n) => Some(TUBES_PERIPHERIQUE),
+            Objet::Tmpfs(n) if self.fs.est_socket(n) => Some(SOCKETS_PERIPHERIQUE),
             Objet::Tmpfs(_) => None,
             Objet::Monte(s, _) => Some((self.monte(s).peripherique(), self.monte(s).taille_de_bloc())),
             Objet::Anonyme => Some(ANONYME_PERIPHERIQUE),
@@ -313,11 +320,12 @@ impl<'a, M: Monte> Vue<'a, M> {
     }
 
     /// Le numéro du montage de l'objet (le `mnt_id` de Linux) : celui de
-    /// pipefs pour un tube (son inode est au tmpfs chez nous, comme son
-    /// périphérique : `peripherique`).
+    /// pipefs pour un tube, de sockfs pour une socket (leurs inodes sont
+    /// au tmpfs chez nous, comme leur périphérique : `peripherique`).
     pub fn montage(&self, o: Objet) -> u32 {
         match o {
             Objet::Tmpfs(n) if self.fs.est_tube(n) => TUBES_MONTAGE,
+            Objet::Tmpfs(n) if self.fs.est_socket(n) => SOCKETS_MONTAGE,
             Objet::Tmpfs(_) => RACINE_MONTAGE,
             Objet::Monte(s, _) => self.monte(s).montage(),
             Objet::Anonyme => ANONYME_MONTAGE,

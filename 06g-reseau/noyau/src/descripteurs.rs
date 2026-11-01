@@ -26,9 +26,8 @@
 //!   - des `Rc` pour les fichiers ouverts : leur allocation ne sait pas
 //!     échouer, et une allocation demandée par un programme doit pouvoir
 //!     rendre ENOMEM. Une table à index, avec un compteur explicite.
-//! Les sortes à venir : les sockets (6h). Une sorte de
-//! plus, ce sera une ligne de plus dans chaque `match` des appels
-//! (appels_fichiers.rs). Certaines ont des données à elles, de deux
+//! Une sorte de plus (les sockets, 6g), c'est une ligne de plus dans chaque
+//! `match` des appels (appels_fichiers.rs). Certaines ont des données à elles, de deux
 //! façons : sous le verrou des fichiers (la source d'un fichier de /proc :
 //! `Donnees`), ou dans un objet du noyau qui a son propre verrou, et dont se
 //! servent sans celui des fichiers les appels qui tiennent le fichier (un
@@ -76,6 +75,9 @@ pub enum Sorte {
     /// Un bout de tube (6f) : son objet dans `Prive::Tube`, son inode dans
     /// le tmpfs (sans nom ; ou celui d'un tube nommé).
     Tube,
+    /// Une socket (6g) : son objet dans `Prive::Socket`, son inode dans le
+    /// tmpfs (sans nom, celui de sockfs chez Linux).
+    Socket,
     /// Un minuteur (timerfd, 6f) : son objet dans `Prive::TimerFd`.
     TimerFd,
     /// Des signaux lus comme un fichier (signalfd, 6f) : son masque dans
@@ -117,7 +119,8 @@ impl Sorte {
     /// /dev/random et les terminaux acceptés.
     pub fn sait_attendre(self) -> bool {
         matches!(self, Sorte::Aleatoire { random: true } | Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::Tube
-                       | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd | Sorte::Noyau { lecture: Lecture::Valeur | Lecture::Attribut })
+                       | Sorte::Socket | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd
+                       | Sorte::Noyau { lecture: Lecture::Valeur | Lecture::Attribut })
     }
 }
 
@@ -146,6 +149,7 @@ pub enum Prive {
     /// Un bout de tube, et ce qu'il retient du compte des ouvertures en
     /// écriture (le `f_pipe` de Linux, voir `Tube::sonder`).
     Tube(Arc<crate::tube::Tube>, u32),
+    Socket(Arc<crate::reseau::socket::Socket>),
     TimerFd(Arc<crate::timerfd::TimerFd>),
     SignalFd(Arc<crate::signalfd::SignalFd>),
     PidFd(Arc<crate::pidfd::PidFd>),
@@ -204,14 +208,15 @@ impl FichierOuvert {
         // FMODE_NOWAIT, là où Linux 6.18 le met à l'ouverture (mesuré par
         // `linux/fichiers.c`) : /dev/null, /dev/zero, /dev/random et
         // /dev/urandom (la table `devlist` de drivers/char/mem.c ; pas
-        // /dev/full), un eventfd, un timerfd et un signalfd
-        // (`anon_inode_getfile_fmode`). Un tube seulement s'il vient de
-        // pipe2 (`create_pipe_files`) : pas un tube nommé, ni un tube rouvert
-        // par /proc/<pid>/fd, qui passent par `fifo_open` (tube.rs : `pipe2`
-        // le met lui-même). Ni un fichier du tmpfs (shmem ne le met pas), ni
-        // un dossier, ni la console (un terminal).
-        let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::EventFd | Sorte::TimerFd
-                                           | Sorte::SignalFd);
+        // /dev/full), toute socket (`sock_alloc_file`), un eventfd, un
+        // timerfd et un signalfd (`anon_inode_getfile_fmode`). Un tube
+        // seulement s'il vient de pipe2 (`create_pipe_files`) : pas un tube
+        // nommé, ni un tube rouvert par /proc/<pid>/fd, qui passent par
+        // `fifo_open` (tube.rs : `pipe2` le met lui-même). Ni un fichier du
+        // tmpfs (shmem ne le met pas), ni un dossier, ni la console (un
+        // terminal).
+        let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::Socket | Sorte::EventFd
+                                           | Sorte::TimerFd | Sorte::SignalFd);
         FichierOuvert { sorte, tenu, lecture, ecriture, drapeaux, sans_attente, position: 0, donnees: Donnees::Aucune, prive: Prive::Aucun,
                        surveillants: Vec::new(), nom, chemin: Vec::new(), references: 1 }
     }
@@ -374,6 +379,7 @@ impl Ouverts {
             if let Tenu::Noyau(objet @ Objet::Monte(..)) = o.tenu {
                 crate::inodes_du_noyau::lacher(objet);
             }
+            crate::reseau::socket::fichier_ferme(o);
             if let Some(n) = inode_de_pidfs(o) {
                 crate::pidfd::lacher_inode(n);
             }

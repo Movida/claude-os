@@ -33,7 +33,7 @@ fn dhcp_de(nom: &str) -> (ethernet::Ethernet, ipv4::Ipv4, udp::Udp, Vec<u8>) {
     let t = trame(nom);
     let (e, reste) = ethernet::lire(&t).unwrap();
     let (h, charge) = ipv4::lire(reste).unwrap();
-    let (u, message) = udp::lire(charge, h.source, h.destination).unwrap();
+    let (u, message) = udp::lire(charge, h.source, h.destination, true).unwrap();
     (e, h, u, message.to_vec())
 }
 
@@ -163,27 +163,36 @@ fn udp_abime() {
     let t = trame("dhcp-offer");
     let (h, charge) = ipv4::lire(&t[14..]).unwrap();
     let (s, d) = (h.source, h.destination);
-    assert_eq!(udp::lire(&charge[..7], s, d), Err(Erreur::Tronque));
+    assert_eq!(udp::lire(&charge[..7], s, d, true), Err(Erreur::Tronque));
     // Une longueur au-delà du paquet, ou plus courte que l'en-tête.
     for longueur in [557u16, 7] {
         let mut o = charge.to_vec();
         o[4..6].copy_from_slice(&longueur.to_be_bytes());
-        assert_eq!(udp::lire(&o, s, d), Err(Erreur::Tronque));
+        assert_eq!(udp::lire(&o, s, d, true), Err(Erreur::Tronque));
     }
     // Un octet changé : la somme ne va plus ; arrivé à une autre adresse
     // (le pseudo-en-tête) non plus ; une somme nulle : pas de somme.
     let mut o = charge.to_vec();
     o[100] ^= 0x10;
-    assert_eq!(udp::lire(&o, s, d), Err(Erreur::Somme));
-    assert_eq!(udp::lire(charge, s, [10, 0, 2, 15]), Err(Erreur::Somme));
+    assert_eq!(udp::lire(&o, s, d, true), Err(Erreur::Somme));
+    assert_eq!(udp::lire(charge, s, [10, 0, 2, 15], true), Err(Erreur::Somme));
     o[6..8].fill(0);
-    assert!(udp::lire(&o, s, d).is_ok());
+    assert!(udp::lire(&o, s, d, true).is_ok());
     // Une longueur plus courte que le paquet : le reste est ôté (et la
     // somme ne couvre que la longueur).
     let mut o = vec![0u8; 20];
     o[8..12].copy_from_slice(b"abcd");
     udp::ecrire(&mut o[..12], &udp::Udp { source: 1, destination: 2 }, [1, 2, 3, 4], [5, 6, 7, 8]);
-    assert_eq!(udp::lire(&o, [1, 2, 3, 4], [5, 6, 7, 8]).unwrap().1, b"abcd");
+    assert_eq!(udp::lire(&o, [1, 2, 3, 4], [5, 6, 7, 8], true).unwrap().1, b"abcd");
+    // La somme partielle de lo (CHECKSUM_PARTIAL) : le pseudo-en-tête seul, ce
+    // qu'en dit Linux 6.18 (mesuré : 0xFE25 pour 10 octets de 127.0.0.1 à
+    // lui-même) ; fausse pour qui la vérifie, lue sans vérifier.
+    let lo = [127, 0, 0, 1];
+    let mut o = vec![0u8; 18];
+    udp::ecrire_partielle(&mut o, &udp::Udp { source: 0xa24c, destination: 0xed2c }, lo, lo);
+    assert_eq!(o[6..8], [0xfe, 0x25]);
+    assert_eq!(udp::lire(&o, lo, lo, true), Err(Erreur::Somme));
+    assert_eq!(udp::lire(&o, lo, lo, false).unwrap().1, &[0u8; 10][..]);
 }
 
 #[test]
@@ -331,7 +340,7 @@ fn mutations() {
         }
         let Ok((entete, charge)) = ipv4::lire(&ip) else { continue };
         assert!(entete.longueur_entete >= 20 && entete.longueur as usize <= ip.len() && charge.len() == entete.longueur as usize - entete.longueur_entete);
-        if let Ok((_, message)) = udp::lire(charge, entete.source, entete.destination) {
+        if let Ok((_, message)) = udp::lire(charge, entete.source, entete.destination, true) {
             assert!(message.len() + udp::ENTETE <= charge.len());
         }
     }

@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <signal.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1391,6 +1392,10 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(v2(fi, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(fi, 1, "z", 1, -1, V_NOWAIT), EOPNOTSUPP)
              && v2(fi, 1, "z", 1, -1, V_DSYNC | V_NOSIGNAL) == 1 && v2(fi, 0, lu, 1, -1, V_DSYNC) == 1,
              "tube nomme : pas de RWF_NOWAIT, les autres permis");
+    int so = socket(AF_INET, SOCK_DGRAM, 0);
+    verifier(ERREUR(syscall(SYS_preadv, so, &un, 1, 0L, 0L), ESPIPE) && ERREUR(v2(so, 0, lu, 1, -1, V_NOWAIT), EAGAIN)
+             && ERREUR(v2(so, 1, "z", 1, -1, V_NOWAIT | V_NOSIGNAL), EDESTADDRREQ),
+             "socket UDP : preadv, ESPIPE ; RWF_NOWAIT, EAGAIN ; RWF_NOSIGNAL permis (sans destination : EDESTADDRREQ)");
     uint64_t compte = 1;
     int ev = eventfd(0, 0);
     verifier(ERREUR(v2(ev, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(ev, 1, &compte, 8, -1, V_DSYNC), EOPNOTSUPP)
@@ -1446,7 +1451,7 @@ static void vecteurs_a_une_position(void)
              "tube sans lecteur : RWF_NOSIGNAL, EPIPE sans SIGPIPE");
     sigaction(SIGPIPE, &ancien, NULL);
     sigprocmask(SIG_SETMASK, &avant, NULL);
-    int tous[] = {fd, ro, aj, d, nul, plein, p[1], fi, ev, tf, sf, ep, ma, ve, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, p[1], fi, so, ev, tf, sf, ep, ma, ve, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0 && unlink(f) == 0, "preadv : effacer le fichier et le tube nomme");

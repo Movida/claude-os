@@ -42,12 +42,15 @@ pub fn preparer_panique() {
 static ECRITURES: Mutex<()> = Mutex::new(());
 
 /// Le verrou des écritures, quand on a le droit de dormir pour l'attendre :
-/// les tâches existent, et les interruptions sont actives (donc aucun
-/// Verrou n'est tenu, et on n'est pas dans un gestionnaire d'interruption).
-/// Sinon (le démarrage, un gestionnaire, une panique), on écrit sans lui :
-/// un message du noyau ne doit jamais attendre (comme printk).
+/// les tâches existent, les interruptions sont actives (donc aucun Verrou
+/// n'est tenu, et on n'est pas dans un gestionnaire d'interruption), et pas
+/// dans une section sans préemption (ordonnanceur.rs : elle ne dort pas).
+/// Sinon (le démarrage, un gestionnaire, une section sans préemption, une
+/// panique), on écrit sans lui : un message du noyau ne doit jamais
+/// attendre (comme printk).
 fn verrou_des_ecritures() -> Option<GardeMutex<'static, ()>> {
-    (crate::tache::en_service() && crate::cpu::interruptions_actives()).then(|| ECRITURES.verrouiller())
+    (crate::tache::en_service() && crate::cpu::interruptions_actives() && !crate::ordonnanceur::preemption_coupee())
+        .then(|| ECRITURES.verrouiller())
 }
 
 /// Appelée par les macros afficher! et afficherln!.

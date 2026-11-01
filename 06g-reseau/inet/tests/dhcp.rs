@@ -17,7 +17,7 @@ fn message(nom: &str) -> Vec<u8> {
     let t = std::fs::read(&chemin).unwrap();
     let (_, reste) = ethernet::lire(&t).unwrap();
     let (h, charge) = ipv4::lire(reste).unwrap();
-    udp::lire(charge, h.source, h.destination).unwrap().1.to_vec()
+    udp::lire(charge, h.source, h.destination, true).unwrap().1.to_vec()
 }
 
 fn xid_capture() -> u32 {
