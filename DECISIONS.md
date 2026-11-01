@@ -122,3 +122,29 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Un fichier, un dossier ou un inode est tenu par une référence le temps de l'appel qui s'en sert, comme le fdget de Linux
 - Les fils rangés dans leur processus, sous un seul verrou (le siglock de Linux) ; écarté : l'état des signaux dans la tâche
 - /proc/stat : le calcul compté au tic, le repos mesuré ; écarté : tout mesurer à chaque entrée du noyau
+
+## Étape 06f ([le récit](historique/06f.md))
+
+- Un fil qui finit verse ses comptes à son processus avant de quitter la liste, sous le même verrou
+- Un signal du processus va à un fil choisi, comme complete_signal ; écarté : le premier fil qui revient vers l'anneau 3
+- Les sélecteurs de segments de Linux, valeur pour valeur
+- Le cadre de signal de Linux, octet pour octet
+- DR6 se lit en tête de l'exception, avant tout ce qui peut céder le processeur
+- Un appel interrompu rend l'un des quatre codes de reprise de Linux, et le retour vers l'anneau 3 tranche
+- Les files d'attente sont des listes d'entrées sous leur propre verrou, comme Linux ; écartée : la file sous le verrou de son objet
+- Epoll comme fs/eventpoll.c, pas à pas : epoll_wait ne regarde que les prêts
+- Les minuteurs du noyau : une table triée par échéance, la place prise d'avance ; écartés : un arbre rouge-noir, une roue
+- Un timerfd périodique se réarme à la lecture, pas dans le tic
+- L'alarme d'un processus est réservée à sa création, et se réarme quand SIGALRM est pris ; écarté : la créer au premier setitimer
+- Les minuteurs POSIX : le signal alloué d'avance, le réarmement quand il est pris ; écarté : réarmer dans le tic
+- Signalfd attend dans une file du processus qui lit ; écartées : une file par signalfd, une file sans référence
+- Les tubes comme fs/pipe.c : un anneau de seize pages
+- /proc fabriqué à la demande ; écarté : des entrées gardées, ajoutées et retirées à chaque processus
+- Le tube d'un tube nommé vit dans la table des tubes, pas dans l'inode ; son ouverture attend hors du verrou des fichiers
+- Le processus garde la tâche de son fil principal jusqu'au recueil ; écarté : en recopier l'état à sa fin
+- Les numéros de montage de Linux ; écarté : les compter de 1
+- Les permissions de /proc demandées partout où les droits le sont, par une seule fonction
+- Eventfd-id : le plus petit numéro libre, comme Linux ; écarté : un compteur qui ne fait que croître
+- Les inodes de /proc et de /sys : une table bornée d'instances, avec une génération ; écartées : les dates dans l'entrée du processus
+- Un pidfd tient l'entrée du processus ; une file d'attente par processus, pas par fil
+- Yama à 1, comme Ubuntu ; écartés : 0, ou pas de Yama

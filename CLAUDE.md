@@ -52,9 +52,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 6e (`HISTORIQUE.md`). La suite :
+Fait : 1 à 6f (`HISTORIQUE.md`). La suite :
 
-- 6f. Signaux, `epoll`, `eventfd`, tubes
 - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS
 - 6h. TCP, sockets, générateur aléatoire (ChaCha20)
 - 6i. `claude -p "bonjour"` : la première réponse de Claude

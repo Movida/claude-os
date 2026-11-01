@@ -15,7 +15,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
    - 6c. Programmes dynamiques : ET_DYN, PT_INTERP, ld-linux et la glibc partagée, un lanceur (`/etc/demarrage`) (fait) → [le récit](historique/06c.md), [`06c-dynamique/`](06c-dynamique/LISEZMOI.md), [le plan](plans/06c-dynamique/)
    - 6d. `claude --version` (fait) → [le récit](historique/06d.md), [`06d-claude-version/`](06d-claude-version/LISEZMOI.md), [le plan](plans/06d-claude-version/)
    - 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`) (fait) → [le récit](historique/06e.md), [`06e-ordonnanceur/`](06e-ordonnanceur/LISEZMOI.md), [le plan](plans/06e-ordonnanceur/)
-   - 6f. Signaux, `epoll`, `eventfd`, tubes → [le plan](plans/06f-signaux/)
+   - 6f. Signaux, `epoll`, `eventfd`, tubes (fait) → [le récit](historique/06f.md), [`06f-signaux/`](06f-signaux/LISEZMOI.md), [le plan](plans/06f-signaux/)
    - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS
    - 6h. TCP, sockets, générateur aléatoire (ChaCha20)
    - 6i. `claude -p "bonjour"` : la première réponse de Claude
@@ -34,7 +34,7 @@ Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents san
 
 ## Ce qui reste à faire
 
-[La liste](historique/reste-a-faire.md), mise à jour à chaque clôture.
+[La liste](historique/reste-a-faire.md), mise à jour à chaque clôture : ce qui manque encore, et les écarts voulus avec Linux.
 
 ## Questions ouvertes
 
@@ -42,4 +42,4 @@ Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents san
 
 ## Prochaine étape
 
-Sous-étape 6f : les signaux livrés à leurs gestionnaires (le cadre de signal, `rt_sigreturn`, SA_RESTART), `epoll_wait` qui attend vraiment, `eventfd`, les tubes. Son plan sera écrit et relu au début de son fil, avec ce que 6e a appris (`plans/06a-memoire/plan.md` pour le découpage).
+Sous-étape 6g : le bus PCI, la carte réseau virtio-net, Ethernet, IPv4, UDP et le DNS : `claude -p` trouvera l'adresse de l'API, puis bloquera sur TCP (6h). Son plan sera écrit et relu au début de son fil, avec ce que 6f a appris (`plans/06a-memoire/plan.md` pour le découpage).
