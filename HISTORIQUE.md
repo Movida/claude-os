@@ -16,7 +16,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
    - 6d. `claude --version` (fait) → [le récit](historique/06d.md), [`06d-claude-version/`](06d-claude-version/LISEZMOI.md), [le plan](plans/06d-claude-version/)
    - 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`) (fait) → [le récit](historique/06e.md), [`06e-ordonnanceur/`](06e-ordonnanceur/LISEZMOI.md), [le plan](plans/06e-ordonnanceur/)
    - 6f. Signaux, `epoll`, `eventfd`, tubes (fait) → [le récit](historique/06f.md), [`06f-signaux/`](06f-signaux/LISEZMOI.md), [le plan](plans/06f-signaux/)
-   - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS
+   - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS → [le plan](plans/06g-reseau/)
    - 6h. TCP, sockets, générateur aléatoire (ChaCha20)
    - 6i. `claude -p "bonjour"` : la première réponse de Claude
    - 6j. Le port série devient un vrai terminal (termios, `/dev/tty`)

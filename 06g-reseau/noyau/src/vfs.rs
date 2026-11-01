@@ -1,0 +1,794 @@
+//! Les fichiers, côté noyau : le système de fichiers de démarrage (un
+//! tmpfs, ../fichiers), ses pages, et le déballage de l'archive.
+//!
+//! C'est le rootfs de Linux : au démarrage, avant tout pilote de disque,
+//! Linux monte un tmpfs à la racine et y déballe l'initramfs, l'archive
+//! cpio que lui a laissée le chargeur (init/initramfs.c,
+//! `populate_rootfs`) ; puis il rend la mémoire de l'archive
+//! (`free_initrd_mem`). On fait de même :
+//!   - chaque entrée de l'archive devient un dossier, un fichier, un lien
+//!     symbolique ou un nœud de périphérique, avec ses droits, son
+//!     propriétaire et sa date ; les liens physiques (le même numéro
+//!     d'inode, plusieurs liens, le contenu dans la dernière entrée) sont
+//!     reliés, comme le `maybe_link` de Linux ;
+//!   - le contenu d'un fichier est copié dans ses pages, une à une : le
+//!     cpio aligne les contenus sur 4 octets, pas sur 4 Kio, une page de
+//!     fichier ne peut donc pas être une page de l'archive. Le pic de
+//!     mémoire est le double de l'archive, le temps du déballage ;
+//!   - puis /dev, que Linux remplit avec son devtmpfs : null, zero, full,
+//!     random, urandom, console ;
+//!   - enfin l'archive retourne à l'allocateur de pages.
+//!
+//! Les pages des fichiers viennent de l'allocateur de pages, au-dessus de
+//! la réserve du noyau (comme celles des programmes) : un programme qui
+//! remplit /tmp ne prive pas le noyau. Le tmpfs a les limites de Linux par
+//! défaut : la moitié de la mémoire, et autant d'inodes que la moitié des
+//! pages (ENOSPC au-delà).
+//!
+//! Le système de fichiers est sous un verrou. Règles :
+//!   - l'ordre : le verrou d'un processus, puis celui des fichiers (une
+//!     faute de page dans une projection de fichier tient le premier et
+//!     prend le second) ; mais une vue de /proc, sous celui des fichiers,
+//!     prend la table des processus puis un processus (procfs.rs). Ce qui
+//!     se fait sous le verrou d'un processus ne résout donc jamais de
+//!     chemin. Sur un seul processeur (un `Verrou` coupe les
+//!     interruptions), ces deux ordres ne s'interbloquent pas ; avec
+//!     plusieurs, il faudra un ordre total : lire les descripteurs d'un
+//!     processus sans son verrou (le RCU de `fget_task` chez Linux) ;
+//!   - jamais de copie depuis ou vers un programme sous ce verrou : une
+//!     copie peut faire une faute de page.
+//! D'autres systèmes de fichiers se montent sur des dossiers du tmpfs
+//! (../fichiers/src/montages.rs, 6d) : la résolution des chemins parcourt
+//! une `Vue` de tous (`Systeme::avec_vue`), qui traverse les points de
+//! montage.
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::descripteurs::{Fichier, Ouverts, Tenu};
+use crate::memoire::Echec;
+use crate::verrou::Verrou;
+use crate::{copie_utilisateur, espace, pages, pile, temps};
+use fichiers::chemins::{Depart, Fin, Suivre, Texte, resoudre};
+use fichiers::montages::{Interne, Monte, Objet, Vue};
+use fichiers::noyaufs::NoyauFs;
+use fichiers::tmpfs::Attributs;
+use fichiers::tmpfs::{Cadres, Horodatage, Limites, Numero, Tmpfs};
+use fichiers::{Erreur, Identite, PAGE, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Temps};
+
+/// Les pages des fichiers : des cadres de la mémoire, pris au-dessus de la
+/// réserve du noyau, lus et écrits par la projection directe.
+pub struct CadresDuNoyau;
+
+impl Cadres for CadresDuNoyau {
+    fn allouer(&mut self) -> Option<u64> {
+        let cadre = pages::allouer_pour_programme()?;
+        // SAFETY : le cadre vient d'être alloué, personne d'autre ne le
+        // voit ; il contenait ce qu'y avait laissé son précédent occupant.
+        unsafe { core::ptr::write_bytes(espace::virtuelle(cadre) as *mut u8, 0, PAGE as usize) };
+        // Une page de fichier : jamais inscriptible dans une projection
+        // privée (espace_utilisateur.rs, entree_finale).
+        pages::marquer(cadre, pages::FICHIER);
+        Some(cadre)
+    }
+
+    fn lacher(&mut self, page: u64) {
+        pages::lacher(page);
+    }
+
+    fn ecrire(&mut self, page: u64, decalage: usize, octets: &[u8]) {
+        assert!(decalage + octets.len() <= PAGE as usize);
+        // SAFETY : `page` est une page d'un fichier, tenue par le système de
+        // fichiers (dont on tient le verrou) ; on reste dans la page.
+        unsafe {
+            let destination = (espace::virtuelle(page) as *mut u8).add(decalage);
+            core::ptr::copy_nonoverlapping(octets.as_ptr(), destination, octets.len());
+        }
+    }
+
+    fn lire(&self, page: u64, decalage: usize, tampon: &mut [u8]) {
+        assert!(decalage + tampon.len() <= PAGE as usize);
+        // SAFETY : comme `ecrire`, en lecture.
+        unsafe {
+            let source = (espace::virtuelle(page) as *const u8).add(decalage);
+            core::ptr::copy_nonoverlapping(source, tampon.as_mut_ptr(), tampon.len());
+        }
+    }
+}
+
+/// Ce que garde le verrou des fichiers : le système de fichiers de la
+/// racine, la table des fichiers ouverts (descripteurs.rs), et les systèmes
+/// montés, chacun avec son point de montage (un dossier du tmpfs, tenu) :
+/// procfs sur /proc (le premier, `PROC`), sysfs sur /sys.
+pub struct Systeme {
+    pub fs: Tmpfs,
+    pub ouverts: Ouverts,
+    pub montes: Vec<(Numero, NoyauFs)>,
+    /// La naissance des systèmes de fichiers, au démarrage : celle du tmpfs
+    /// de la racine, et les dates de l'inode anonyme (celui d'un eventfd,
+    /// d'un epoll, de tout fichier sans nom : `Objet::Anonyme`), que Linux
+    /// crée au démarrage (`anon_inode_init`, un `fs_initcall` : mesuré sous
+    /// Linux 6.18.33, 1,3 s après le démarrage).
+    /// Ses dates ne changent plus : son `setattr` refuse tout, et rien
+    /// d'autre ne les touche.
+    pub naissance: Temps,
+}
+
+/// La place de procfs dans la table des montages (sysfs est la suivante).
+pub const PROC: usize = 0;
+/// Celle de sysfs.
+pub const SYS: usize = 1;
+
+/// L'objet `o` est tenu une fois de plus, pour un dossier courant, un appel
+/// en cours (le `path_get` de Linux) ou un fichier ouvert : un inode du
+/// tmpfs par sa référence (`Tmpfs::prendre`), un inode de /proc ou de /sys
+/// par son instance (inodes_du_noyau.rs : elle garde ses dates, même
+/// invalide) ; rien pour l'inode anonyme ni pour pidfs. Sous le verrou des
+/// fichiers.
+pub fn prendre_objet(fs: &mut Tmpfs, o: Objet) {
+    match o.tmpfs() {
+        Some(n) => fs.prendre(n),
+        None => crate::inodes_du_noyau::tenir(o),
+    }
+}
+
+/// L'objet `o` est tenu une fois de moins : un inode du tmpfs disparaît s'il
+/// n'a plus de nom ni de référence, une instance invalide de /proc ou de
+/// /sys, si plus rien ne la tient. Sous le verrou des fichiers.
+pub fn lacher_objet(fs: &mut Tmpfs, o: Objet, cadres: &mut CadresDuNoyau) {
+    match o.tmpfs() {
+        Some(n) => fs.lacher(n, cadres),
+        None => crate::inodes_du_noyau::lacher(o),
+    }
+}
+
+/// Un système monté, vu le temps d'un appel (le `Monte` de la `Vue`) : /proc,
+/// dont une partie est fabriquée d'après les processus (procfs.rs), ou un
+/// système du noyau tout fait (/sys), dont chaque inode est fait à sa
+/// première recherche (`chercher`, `attributs` : inodes_du_noyau.rs). Option écartée : un `dyn Monte` dans
+/// la table des montages ; mais /proc a besoin, pour ce qu'il fabrique,
+/// d'autres morceaux du système (la table des fichiers ouverts, le
+/// tmpfs, pour fd/), qu'il emprunte le temps de l'appel.
+pub enum Montage<'a> {
+    Proc(crate::procfs::ProcVue<'a>),
+    Fixe(&'a NoyauFs),
+}
+
+impl Monte for Montage<'_> {
+    fn racine(&self) -> u64 {
+        match self {
+            Montage::Proc(p) => p.racine(),
+            Montage::Fixe(f) => Monte::racine(*f),
+        }
+    }
+
+    fn peripherique(&self) -> (u32, u32) {
+        match self {
+            Montage::Proc(p) => p.peripherique(),
+            Montage::Fixe(f) => f.peripherique(),
+        }
+    }
+
+    fn montage(&self) -> u32 {
+        match self {
+            Montage::Proc(p) => p.montage(),
+            Montage::Fixe(f) => f.montage(),
+        }
+    }
+
+    fn taille_de_bloc(&self) -> u64 {
+        match self {
+            Montage::Proc(p) => p.taille_de_bloc(),
+            Montage::Fixe(f) => f.taille_de_bloc(),
+        }
+    }
+
+    fn attributs(&self, n: u64) -> Attributs {
+        match self {
+            Montage::Proc(p) => p.attributs(n),
+            // Les dates de son inode (sans instance, plus de mémoire : celles
+            // du moment) ; son numéro reste celui du nœud (`kernfs_ino`).
+            Montage::Fixe(f) => {
+                let mut a = f.attributs(n);
+                let date = crate::inodes_du_noyau::inode(SYS, n)
+                    .unwrap_or_else(|| crate::inodes_du_noyau::Inode::neuf(0, 0, 0, crate::temps::maintenant()));
+                (a.atime, a.mtime, a.ctime) = (date.atime, date.mtime, date.ctime);
+                a
+            }
+        }
+    }
+
+    fn chercher(&self, dossier: u64, nom: &[u8]) -> Option<u64> {
+        match self {
+            Montage::Proc(p) => p.chercher(dossier, nom),
+            // L'inode de ce qu'elle trouve : fait à la première recherche,
+            // gardé (`kernfs_get_inode` ; mesuré sous le Linux de référence :
+            // une date, de la première recherche, que la suivante garde).
+            // Une seule instance par nœud : rien ne l'invalide, son numéro
+            // est le sien (pas de génération).
+            Montage::Fixe(f) => f.chercher(dossier, nom).and_then(|b| {
+                use crate::inodes_du_noyau::{Generation, Inode, Recherche, chercher};
+                let a = f.attributs(b);
+                chercher(Recherche {
+                    systeme: SYS,
+                    base: b,
+                    generation: Generation { decalage: 0, bits: 0 },
+                    parent: dossier,
+                    inode: Inode::neuf(a.uid, a.gid, a.mode, crate::temps::maintenant()),
+                    mettre_a_jour: false,
+                })
+            }),
+        }
+    }
+
+    fn parent(&self, n: u64) -> u64 {
+        match self {
+            Montage::Proc(p) => p.parent(n),
+            Montage::Fixe(f) => f.parent(n),
+        }
+    }
+
+    fn nom(&self, n: u64) -> Texte<'_> {
+        match self {
+            Montage::Proc(p) => p.nom(n),
+            Montage::Fixe(f) => f.nom(n),
+        }
+    }
+
+    fn cible<'b>(&'b self, lien: u64, lecteur: &'b [u8], fil: &'b [u8]) -> Texte<'b> {
+        match self {
+            Montage::Proc(p) => p.cible(lien, lecteur, fil),
+            Montage::Fixe(f) => f.cible(lien, lecteur, fil),
+        }
+    }
+
+    fn saut(&self, lien: u64) -> Option<Objet> {
+        match self {
+            Montage::Proc(p) => p.saut(lien),
+            Montage::Fixe(f) => f.saut(lien),
+        }
+    }
+
+    fn permission(&self, n: u64, masque: u32, qui: Identite) -> Result<(), Erreur> {
+        match self {
+            Montage::Proc(p) => p.permission(n, masque, qui),
+            Montage::Fixe(f) => f.permission(n, masque, qui),
+        }
+    }
+
+    fn permis_en_plus(&self, n: u64, masque: u32) -> bool {
+        match self {
+            Montage::Proc(p) => p.permis_en_plus(n, masque),
+            Montage::Fixe(f) => f.permis_en_plus(n, masque),
+        }
+    }
+
+    fn chemin_du_saut(&self, lien: u64) -> Option<Texte<'_>> {
+        match self {
+            Montage::Proc(p) => p.chemin_du_saut(lien),
+            Montage::Fixe(f) => f.chemin_du_saut(lien),
+        }
+    }
+
+    fn lire_dossier(&self, dossier: u64, position: u64, entree: &mut dyn FnMut(&[u8], u64, u8, u64) -> bool)
+        -> Result<(), Erreur> {
+        match self {
+            Montage::Proc(p) => p.lire_dossier(dossier, position, entree),
+            Montage::Fixe(f) => f.lire_dossier(dossier, position, entree),
+        }
+    }
+
+    fn contenu(&self, n: u64) -> Option<(u32, u64)> {
+        match self {
+            Montage::Proc(p) => p.contenu(n),
+            Montage::Fixe(f) => f.contenu(n),
+        }
+    }
+
+    fn refuser(&self, qui: Identite, m: Interne) -> Result<(), Erreur> {
+        match self {
+            Montage::Proc(p) => p.refuser(qui, m),
+            Montage::Fixe(f) => f.refuser(qui, m),
+        }
+    }
+}
+
+impl Systeme {
+    /// Le fichier ouvert `f` est tenu une fois de moins ; au dernier, il est
+    /// fermé : le tmpfs rend son inode (et ses pages, si plus rien ne le
+    /// tient).
+    pub fn lacher(&mut self, f: Fichier, cadres: &mut CadresDuNoyau) {
+        self.lacher_en(f, cadres, true);
+    }
+
+    /// Lâche le fichier `f` d'une ouverture qui n'a pas abouti (un tube
+    /// nommé dont l'attente de l'autre bout a été interrompue) : comme
+    /// `lacher`, mais son bout de tube défait sans être fermé
+    /// (`Ouverts::abandonner`).
+    pub fn abandonner(&mut self, f: Fichier, cadres: &mut CadresDuNoyau) {
+        self.lacher_en(f, cadres, false);
+    }
+
+    fn lacher_en(&mut self, f: Fichier, cadres: &mut CadresDuNoyau, ouvert: bool) {
+        let ferme = if ouvert { self.ouverts.lacher(f) } else { self.ouverts.abandonner(f) };
+        if let Some(ferme) = ferme
+            && let Tenu::Tmpfs(ouvert) = ferme.tenu
+        {
+            self.fs.fermer(&ouvert, cadres);
+        }
+    }
+
+    /// Appelle `f` avec la vue de tous les systèmes de fichiers, telle que
+    /// la voit le processus `pid`, par la tâche courante (pour /proc/self et
+    /// /proc/thread-self ; 0 : le noyau, ou un programme WebAssembly, qui
+    /// n'est pas un processus Linux).
+    pub fn avec_vue<R>(&self, pid: u32, f: impl FnOnce(&Vue<Montage>) -> R) -> R {
+        let mut texte = [0u8; 10];
+        let lecteur = decimal(pid, &mut texte);
+        // « <pid>/task/<tid> » : 10 + 6 + 10 octets au plus.
+        let mut chemin_du_fil = [0u8; 26];
+        let mut longueur = 0;
+        if pid != 0 {
+            let mut tid = [0u8; 10];
+            for morceau in [lecteur, b"/task/", decimal(crate::tache::courante().tid(), &mut tid)] {
+                chemin_du_fil[longueur..longueur + morceau.len()].copy_from_slice(morceau);
+                longueur += morceau.len();
+            }
+        }
+        // Les systèmes montés, vus le temps de l'appel : /proc avec ce qu'il
+        // fabrique des processus (procfs.rs), /sys tel qu'il est ; eux deux
+        // seuls, montés au démarrage (un système de plus, le disque de 6l,
+        // devra prendre place ici).
+        let montes: [(Numero, Montage); 2] = core::array::from_fn(|i| {
+            let (point, fs) = &self.montes[i];
+            (*point, if i == PROC { Montage::Proc(crate::procfs::ProcVue::new(fs, &self.ouverts, &self.fs)) } else { Montage::Fixe(fs) })
+        });
+        f(&Vue { fs: &self.fs, montes: &montes, lecteur, fil: &chemin_du_fil[..longueur] })
+    }
+
+    /// Résout `chemin` depuis `depart`, pour le processus `pid`, à travers
+    /// les montages (fichiers::montages).
+    pub fn resoudre(&self, pid: u32, depart: &Depart<Objet>, chemin: &[u8], suivre: Suivre) -> Result<Fin<Objet>, Erreur> {
+        self.avec_vue(pid, |vue| resoudre(vue, depart, chemin, suivre))
+    }
+
+    /// La racine de l'arborescence (celle du tmpfs).
+    pub fn racine(&self) -> Objet {
+        Objet::Tmpfs(self.fs.racine())
+    }
+}
+
+/// `n` en décimal, dans `texte` (rien pour 0).
+pub fn decimal(mut n: u32, texte: &mut [u8; 10]) -> &[u8] {
+    let mut i = texte.len();
+    while n > 0 {
+        i -= 1;
+        texte[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &texte[i..]
+}
+
+static RACINE: Verrou<Option<Systeme>> = Verrou::new(None);
+
+/// Exécute `f` sur le système de fichiers, verrou tenu : court, et sans
+/// copie depuis ou vers un programme.
+pub fn avec<R>(f: impl FnOnce(&mut Tmpfs, &mut CadresDuNoyau) -> R) -> R {
+    avec_systeme(|s, cadres| f(&mut s.fs, cadres))
+}
+
+/// Comme `avec`, avec aussi la table des fichiers ouverts.
+pub fn avec_systeme<R>(f: impl FnOnce(&mut Systeme, &mut CadresDuNoyau) -> R) -> R {
+    let mut racine = RACINE.verrouiller();
+    f(racine.as_mut().expect("systeme de fichiers pas encore monte"), &mut CadresDuNoyau)
+}
+
+/// Copie `n` octets de la page `cadre` d'un fichier, que l'appelant tient
+/// (pages::prendre), à partir de `decalage`, vers l'adresse `destination`
+/// du programme : rend le nombre d'octets copiés (moins à une faute, voir
+/// copie_utilisateur).
+///
+/// Par un pointeur brut, jamais une tranche (`&[u8]`) : une tranche
+/// promettrait au compilateur que personne n'écrit la page tant qu'elle
+/// existe, et c'est faux depuis 6e : une autre tâche peut écrire le même
+/// fichier pendant la copie (une lecture n'attend pas les écritures, comme
+/// sous Linux : elle peut en voir une à moitié faite). La copie elle-même
+/// est `rep movsb`, qui ne suppose rien de ce qu'elle lit. Option écartée,
+/// celle de 6b à 6d : la tranche, juste avec un seul programme à la fois
+/// (personne ne pouvait écrire la page pendant la copie).
+pub fn copier_vers_programme(cadre: u64, decalage: usize, n: usize, destination: u64) -> usize {
+    assert!(decalage + n <= PAGE as usize);
+    let source = (espace::virtuelle(cadre) as *const u8).wrapping_add(decalage);
+    // SAFETY : le cadre est une page allouée, vue par la projection directe,
+    // et tenue par l'appelant : elle ne sera pas rendue pendant la copie ; on
+    // reste dans la page (vérifié).
+    unsafe { copie_utilisateur::copier_vers_utilisateur_brut(destination, source, n) }
+}
+
+/// Copie `n` octets depuis l'adresse `source` du programme dans la page
+/// `cadre` d'un fichier, que l'appelant tient, à `decalage` (write) : rend
+/// le nombre d'octets copiés. La page est à un fichier, jamais projetée en
+/// écriture chez un programme (une projection privée la voit en lecture
+/// seule, et MAP_SHARED n'existe pas encore).
+/// Par un pointeur brut, comme `copier_vers_programme` : une lecture du même
+/// fichier peut la lire en même temps.
+pub fn copier_depuis_programme(cadre: u64, decalage: usize, n: usize, source: u64) -> usize {
+    assert!(decalage + n <= PAGE as usize);
+    let destination = (espace::virtuelle(cadre) as *mut u8).wrapping_add(decalage);
+    // SAFETY : comme `copier_vers_programme`, en écriture.
+    unsafe { copie_utilisateur::copier_depuis_utilisateur_brut(destination, source, n) }
+}
+
+/// La page numéro `index` du fichier ouvert `f`, pour une faute de page
+/// dans une zone qui le projette : créée si c'est un trou (comme le
+/// `shmem_fault` de Linux, pour qu'une page privée pas encore copiée soit
+/// toujours la page du fichier). Au-delà de la fin du fichier (à la page
+/// près) : `HorsDuFichier` (SIGBUS) ; le tmpfs plein : `PlusDePlace`
+/// (SIGBUS aussi, comme Linux) ; plus de mémoire : `PlusDeMemoire` (le
+/// tueur OOM).
+pub fn page_projetee(f: Fichier, index: u64) -> Result<u64, Echec> {
+    avec_systeme(|s, cadres| {
+        let n = s.ouverts.fichier(f).inode();
+        if index >= s.fs.attributs(n).taille.div_ceil(PAGE) {
+            return Err(Echec::HorsDuFichier);
+        }
+        s.fs.page_pour_ecrire(n, index, cadres).map_err(|e| match e {
+            Erreur::ENOSPC => Echec::PlusDePlace,
+            Erreur::ENOMEM => Echec::PlusDeMemoire,
+            _ => Echec::HorsDuFichier,
+        })
+    })
+}
+
+/// Lit le fichier `n` à partir de `position` dans `tampon` (pour le
+/// noyau : un programme à exécuter). Rend le nombre d'octets lus, moins que
+/// demandé à la fin du fichier.
+pub fn lire(n: Numero, position: u64, tampon: &mut [u8]) -> usize {
+    avec(|fs, cadres| fs.lire(n, position, tampon, cadres))
+}
+
+/// Ce que le déballage a fait, pour l'afficher.
+#[derive(Default)]
+pub struct Bilan {
+    pub dossiers: usize,
+    pub fichiers: usize,
+    pub liens_symboliques: usize,
+    pub liens_physiques: usize,
+    /// Les entrées refusées (le noyau a dit pourquoi).
+    pub refusees: usize,
+}
+
+/// Une date de l'archive (en secondes).
+fn date(secondes: u32) -> Horodatage {
+    Horodatage::Valeur(Temps { secondes: secondes as i64, nanosecondes: 0 })
+}
+
+/// Le chemin absolu d'une entrée de l'archive (« bin/x » : « /bin/x »).
+fn absolu(nom: &[u8]) -> Result<Vec<u8>, Erreur> {
+    let mut chemin = Vec::new();
+    chemin.try_reserve_exact(nom.len() + 1).map_err(|_| Erreur::ENOMEM)?;
+    chemin.push(b'/');
+    chemin.extend_from_slice(nom);
+    Ok(chemin)
+}
+
+/// Une copie d'un chemin, gardée d'une entrée à l'autre (sans mémoire :
+/// ENOMEM, pas de panique).
+fn copie(chemin: &[u8]) -> Result<Vec<u8>, Erreur> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(chemin.len()).map_err(|_| Erreur::ENOMEM)?;
+    v.extend_from_slice(chemin);
+    Ok(v)
+}
+
+/// Le nom d'une entrée, pour un message (sans accents : tel quel, l'ASCII
+/// imprimable seulement).
+struct Chemin<'a>(&'a [u8]);
+
+impl fmt::Display for Chemin<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", crate::programmes::Nom(self.0))
+    }
+}
+
+/// Monte le système de fichiers de la racine, y déballe `archive` (si le
+/// chargeur en a laissé une), puis crée /dev.
+pub fn initialiser(archive: Option<&[u8]>) -> Result<Bilan, Erreur> {
+    let total = pages::total() as u64;
+    let limites = Limites { inodes: (total / 2).min(u32::MAX as u64) as u32, pages: total / 2 };
+    let naissance = temps::maintenant();
+    *RACINE.verrouiller() = Some(Systeme {
+        fs: Tmpfs::new(limites, naissance)?,
+        ouverts: Ouverts::default(),
+        montes: Vec::new(),
+        naissance,
+    });
+    let mut bilan = Bilan::default();
+    if let Some(octets) = archive {
+        deballer(octets, &mut bilan)?;
+    }
+    creer_dev()?;
+    monter("procfs", b"/proc", crate::procfs::creer)?;
+    monter("sysfs", b"/sys", crate::sysfs::creer)?;
+    Ok(bilan)
+}
+
+/// Monte le système que fabrique `creer` sur le dossier `chemin` du tmpfs,
+/// créé s'il n'existe pas (0555, à root, comme /proc et /sys dans une
+/// distribution), comme le fait un init (« mount -t proc proc /proc ») :
+/// ici, le noyau en tient le rôle. Le dossier est tenu tant que le système
+/// y est monté.
+fn monter(nom: &str, chemin: &[u8], creer: fn(Temps) -> Result<NoyauFs, Erreur>) -> Result<(), Erreur> {
+    let maintenant = temps::maintenant();
+    let systeme = creer(maintenant)?;
+    avec_systeme(|s, _| {
+        s.montes.try_reserve(1).map_err(|_| Erreur::ENOMEM)?;
+        let racine = s.fs.racine();
+        let depart = Depart { racine, dossier: racine, qui: Identite::ROOT, sous: false };
+        let fin = resoudre(&s.fs, &depart, chemin, Suivre::Jamais)?;
+        let point = match fin.objet {
+            Some(n) if s.fs.mode(n) & S_IFMT == S_IFDIR => n,
+            Some(_) => return Err(Erreur::ENOTDIR),
+            None => s.fs.creer(Identite::ROOT, &fin, S_IFDIR | 0o555, (0, 0), &[], maintenant)?,
+        };
+        s.fs.prendre(point);
+        s.montes.push((point, systeme));
+        Ok(())
+    })?;
+    afficherln!("[noyau] {} monte sur {}.", nom, Chemin(chemin));
+    Ok(())
+}
+
+/// Ce que le déballage garde d'une entrée à l'autre (les variables
+/// globales de l'init/initramfs.c de Linux).
+struct Deballage {
+    /// Le rang de l'archive en cours, dans une suite d'archives.
+    archive: usize,
+    /// Les fichiers de l'archive en cours qui ont des liens physiques : leur
+    /// clé (périphérique d'origine, inode et type, comme le `find_link` de
+    /// Linux) et leur premier nom. Le nom plutôt que notre inode : une
+    /// entrée suivante peut effacer ce nom, et l'inode avec, dont le numéro
+    /// servirait ensuite à un autre ; un nom effacé, lui, ne se trouve plus
+    /// (le lien est alors refusé, comme chez Linux).
+    liens: Vec<(((u32, u32), u32, u32), Vec<u8>)>,
+    /// Les dossiers à dater à la fin, avec leur date (le `dir_add` de
+    /// Linux) : créer ce qu'ils contiennent change leur date de
+    /// modification, qui ne garderait pas celle de l'archive.
+    dossiers: Vec<(Vec<u8>, u32)>,
+}
+
+/// Le déballage, entrée par entrée (le `unpack_to_rootfs` de Linux). Une
+/// entrée refusée (un dossier parent qui manque, plus de place) est
+/// signalée, et la suite continue, comme Linux. L'archive a été vérifiée
+/// d'avance, en entier.
+fn deballer(octets: &[u8], bilan: &mut Bilan) -> Result<(), Erreur> {
+    let mut d = Deballage { archive: 0, liens: Vec::new(), dossiers: Vec::new() };
+    for entree in formats::cpio::lire(octets).flatten() {
+        // Une archive de plus, mise au bout : les liens physiques de la
+        // précédente sont oubliés (Linux, à chaque entrée de fin :
+        // `free_hash`). Deux archives faites à part numérotent leurs inodes
+        // chacune de son côté.
+        if entree.archive != d.archive {
+            d.liens.clear();
+            d.archive = entree.archive;
+        }
+        if entree.nom.is_empty() || entree.nom == b"." {
+            continue;
+        }
+        let chemin = absolu(entree.nom)?;
+        let resultat = deballer_entree(&entree, &chemin, &mut d, bilan);
+        if let Err(e) = resultat {
+            afficherln!("[noyau] archive : {} refuse (errno {})", Chemin(&chemin), e.errno());
+            bilan.refusees += 1;
+        }
+    }
+    // Les dates des dossiers, en dernier (`dir_utime`), dans l'ordre de
+    // l'archive : un dossier que l'archive répète prend la date de sa
+    // dernière entrée, comme ses droits et son propriétaire. (Linux les pose
+    // dans l'ordre inverse, par sa liste chaînée : la première date gagne,
+    // quand les droits sont ceux de la dernière entrée ; un accident, pas un
+    // choix.) Un nom qui n'est plus un dossier (une entrée suivante l'a
+    // remplacé) est passé : Linux daterait ce qui l'a remplacé, qui a déjà
+    // la date de sa propre entrée.
+    let maintenant = temps::maintenant();
+    for (chemin, secondes) in &d.dossiers {
+        let resultat = avec(|fs, _| {
+            let racine = fs.racine();
+            let depart = Depart { racine, dossier: racine, qui: Identite::ROOT, sous: false };
+            match resoudre(fs, &depart, chemin, Suivre::Jamais)?.objet {
+                Some(n) if fs.mode(n) & S_IFMT == S_IFDIR => fs.changer_temps(Identite::ROOT, n, date(*secondes), date(*secondes), maintenant),
+                _ => Ok(()),
+            }
+        });
+        if let Err(e) = resultat {
+            afficherln!("[noyau] archive : {} non date (errno {})", Chemin(chemin), e.errno());
+        }
+    }
+    Ok(())
+}
+
+/// Ce qu'une entrée a fait de son nom.
+#[derive(Clone, Copy)]
+enum Fait {
+    /// Un inode neuf.
+    Cree(Numero),
+    /// L'inode qui avait déjà ce nom, et le même type : un dossier, un
+    /// fichier ordinaire (qu'on réécrit), un nœud de périphérique.
+    Garde(Numero),
+    /// Un lien physique vers le fichier d'un nom précédent (ou ce fichier
+    /// lui-même, si le nom le désigne déjà).
+    Lie(Numero),
+}
+
+fn deballer_entree(entree: &formats::cpio::Entree, chemin: &[u8], d: &mut Deballage, bilan: &mut Bilan)
+    -> Result<(), Erreur> {
+    let root = Identite::ROOT;
+    let maintenant = temps::maintenant();
+    let genre = entree.mode & S_IFMT;
+    // Les types que notre tmpfs sait créer : un fichier, un dossier, un lien
+    // symbolique, un périphérique (caractères ou blocs), un tube nommé.
+    // Linux crée aussi les sockets (`do_name`), qui n'ont pas d'inode chez
+    // nous : leur entrée est refusée, dite, et la suite continue. Les types
+    // que Linux ne crée pas, le lecteur de l'archive les a déjà refusés
+    // (cpio.rs, avant de rien déballer) : ceci ne garde que d'une entrée
+    // faite ailleurs.
+    if !matches!(genre, S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO) {
+        return Err(Erreur::EINVAL);
+    }
+    // Les liens physiques (`maybe_link`) : tout ce qui n'est ni un dossier
+    // ni un lien symbolique, avec au moins deux liens. Le premier nom d'une
+    // clé s'inscrit, les suivants se lient à lui.
+    let premier_nom = if genre != S_IFDIR && genre != S_IFLNK && entree.liens >= 2 {
+        let cle = (entree.dev, entree.inode, genre);
+        match d.liens.iter().position(|(c, _)| *c == cle) {
+            Some(i) => Some(i),
+            None => {
+                let nom = copie(chemin)?;
+                d.liens.try_reserve(1).map_err(|_| Erreur::ENOMEM)?;
+                d.liens.push((cle, nom));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let fait = avec(|fs, cadres| -> Result<Fait, Erreur> {
+        let racine = fs.racine();
+        let depart = Depart { racine, dossier: racine, qui: root, sous: false };
+        let fin = resoudre(fs, &depart, chemin, Suivre::Jamais)?;
+        // Ce qui est déjà là sous ce nom (`clean_path`) : effacé si son type
+        // change, pour un lien symbolique, ou pour un lien physique vers un
+        // autre fichier ; gardé sinon (un nœud de périphérique aussi : Linux
+        // n'en refait pas, son mknod échoue).
+        let premier = match premier_nom {
+            Some(i) => Some(resoudre(fs, &depart, &d.liens[i].1, Suivre::Jamais)?.objet.ok_or(Erreur::ENOENT)?),
+            None => None,
+        };
+        let fin = match fin.objet {
+            Some(n) if premier == Some(n) => return Ok(Fait::Lie(n)),
+            Some(n) if fs.mode(n) & S_IFMT != genre || genre == S_IFLNK || premier.is_some() => {
+                fs.effacer(root, &fin, fs.mode(n) & S_IFMT == S_IFDIR, maintenant, cadres)?;
+                resoudre(fs, &depart, chemin, Suivre::Jamais)?
+            }
+            Some(n) => return Ok(Fait::Garde(n)),
+            None => fin,
+        };
+        if let Some(premier) = premier {
+            fs.lier(root, premier, &fin, maintenant)?;
+            bilan.liens_physiques += 1;
+            return Ok(Fait::Lie(premier));
+        }
+        // Un lien symbolique a toujours les droits 0777 (ceux de l'archive
+        // ne comptent pas : Linux crée le lien par symlink).
+        let (mode, cible) = match genre {
+            S_IFLNK => (S_IFLNK | 0o777, entree.contenu),
+            _ => (genre | entree.mode & 0o7777, &[][..]),
+        };
+        let n = fs.creer(root, &fin, mode, entree.rdev, cible, maintenant)?;
+        match genre {
+            S_IFDIR => bilan.dossiers += 1,
+            S_IFLNK => bilan.liens_symboliques += 1,
+            _ => {}
+        }
+        Ok(Fait::Cree(n))
+    })?;
+    let (Fait::Cree(n) | Fait::Garde(n) | Fait::Lie(n)) = fait;
+    match genre {
+        S_IFREG => {
+            // Le contenu : un fichier gardé est réécrit, vidé d'abord
+            // (O_TRUNC) ; un lien physique n'est vidé que si son entrée a un
+            // contenu (celui du fichier, dans la dernière de ses entrées),
+            // sinon il garderait la fin d'un contenu plus long.
+            let vider = match fait {
+                Fait::Cree(_) => false,
+                Fait::Garde(_) => true,
+                Fait::Lie(_) => !entree.contenu.is_empty(),
+            };
+            if vider {
+                avec(|fs, cadres| fs.tronquer(n, 0, maintenant, cadres))?;
+            }
+            if !matches!(fait, Fait::Lie(_)) {
+                bilan.fichiers += 1;
+            }
+            // Page à page, en rendant le verrou entre deux : copier des
+            // centaines de Mio d'un coup, interruptions coupées, ferait
+            // perdre ses tics à l'horloge (et l'heure retarderait).
+            let mut ecrit = 0;
+            while ecrit < entree.contenu.len() {
+                let morceau = &entree.contenu[ecrit..(ecrit + PAGE as usize).min(entree.contenu.len())];
+                ecrit += avec(|fs, cadres| fs.ecrire(n, ecrit as u64, morceau, maintenant, cadres))?;
+            }
+            avec(|fs, _| proprietes(fs, n, entree, true, maintenant))
+        }
+        S_IFDIR => {
+            let nom = copie(chemin)?;
+            d.dossiers.try_reserve(1).map_err(|_| Erreur::ENOMEM)?;
+            d.dossiers.push((nom, entree.date));
+            avec(|fs, _| proprietes(fs, n, entree, false, maintenant))
+        }
+        // Un nœud lié à un nom précédent est laissé tel quel (Linux ne
+        // règle que ce qu'il crée par mknod).
+        _ if matches!(fait, Fait::Lie(_)) => Ok(()),
+        _ => avec(|fs, _| proprietes(fs, n, entree, true, maintenant)),
+    }
+}
+
+/// Le propriétaire, les droits (sauf pour un lien symbolique) et, avec
+/// `dater`, la date de l'archive (dans cet ordre : changer de propriétaire
+/// fait tomber les bits setuid et setgid).
+fn proprietes(fs: &mut Tmpfs, n: Numero, entree: &formats::cpio::Entree, dater: bool, maintenant: Temps)
+    -> Result<(), Erreur> {
+    let root = Identite::ROOT;
+    fs.changer_proprietaire(root, n, Some(entree.uid), Some(entree.gid), maintenant)?;
+    if entree.mode & S_IFMT != S_IFLNK {
+        fs.changer_mode(root, n, entree.mode, maintenant)?;
+    }
+    if dater {
+        fs.changer_temps(root, n, date(entree.date), date(entree.date), maintenant)?;
+    }
+    Ok(())
+}
+
+// Les périphériques de /dev : majeur, mineur (Documentation/admin-guide/
+// devices.txt), nom, droits.
+pub const NULL: (u32, u32) = (1, 3);
+pub const ZERO: (u32, u32) = (1, 5);
+pub const FULL: (u32, u32) = (1, 7);
+pub const RANDOM: (u32, u32) = (1, 8);
+pub const URANDOM: (u32, u32) = (1, 9);
+pub const CONSOLE: (u32, u32) = (5, 1);
+
+/// Crée /dev et ses périphériques, comme le devtmpfs de Linux : à root, en
+/// 0666, sauf la console, qui est au terminal de l'utilisateur (0620, à
+/// lui), comme celle d'une session ouverte (et comme fstat la décrivait
+/// déjà, à l'étape 5).
+fn creer_dev() -> Result<(), Erreur> {
+    let maintenant = temps::maintenant();
+    avec(|fs, _| {
+        let racine = fs.racine();
+        let depart = Depart { racine, dossier: racine, qui: Identite::ROOT, sous: false };
+        let fin = resoudre(fs, &depart, b"/dev", Suivre::Jamais)?;
+        if fin.objet.is_none() {
+            fs.creer(Identite::ROOT, &fin, S_IFDIR | 0o755, (0, 0), &[], maintenant)?;
+        }
+        let peripheriques: [(&[u8], (u32, u32), u32); 6] = [
+            (b"/dev/null", NULL, 0o666),
+            (b"/dev/zero", ZERO, 0o666),
+            (b"/dev/full", FULL, 0o666),
+            (b"/dev/random", RANDOM, 0o666),
+            (b"/dev/urandom", URANDOM, 0o666),
+            (b"/dev/console", CONSOLE, 0o620),
+        ];
+        for (chemin, rdev, droits) in peripheriques {
+            let fin = resoudre(fs, &depart, chemin, Suivre::Jamais)?;
+            if fin.objet.is_some() {
+                continue;
+            }
+            let n = fs.creer(Identite::ROOT, &fin, S_IFCHR | droits, rdev, &[], maintenant)?;
+            if rdev == CONSOLE {
+                fs.changer_proprietaire(Identite::ROOT, n, Some(pile::UTILISATEUR as u32), Some(pile::GROUPE as u32), maintenant)?;
+            }
+        }
+        Ok(())
+    })
+}
