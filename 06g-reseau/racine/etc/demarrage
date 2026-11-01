@@ -87,8 +87,10 @@ wait
 /bin/fils
 /bin/fils groupe
 /bin/courses
-# Les sockets UDP (6g), sur lo.
+# Les sockets UDP et ICMP (6g), sur lo ; et le DNS de la glibc, par un
+# serveur du programme.
 /bin/reseau
+/bin/dns
 # Les compteurs de /proc/net/snmp (6g), sur lo.
 /bin/snmp
 # UDP_SEGMENT et UDP_GRO (6g) : un envoi de plusieurs segments, découpé par lo
