@@ -46,8 +46,10 @@
 [noyau] Ordonnanceur EEVDF : tranche de 0.70 ms, preemption du noyau.
 [noyau] Ordonnanceur : deux taches du noyau qui calculent 20 ms chacune se partagent le processeur : ok (… bascules).
 [noyau] TSC affine contre le PM timer de l'ACPI : …
-[reseau] eth0 : deux sondes ARP (qui a 10.0.2.2 ?) emises, reponses de la passerelle de QEMU recues : ok.
 [reseau] eth0 : 10.0.2.15/24, passerelle 10.0.2.2, DNS 10.0.2.3 (DHCP de 10.0.2.2, … ms).
+[reseau] eth0 : voisin 10.0.2.2 : 52:55:0a:00:02:02, joignable (ARP).
+[reseau] eth0 : voisin 10.0.2.3 : 52:55:0a:00:02:03, joignable (ARP).
+[reseau] eth0 : la passerelle et le DNS resolus par ARP : ok.
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
@@ -191,6 +193,7 @@
 [linux] passerelle : /etc/resolv.conf -> /proc/net/pnp : ok
 [linux] passerelle : /etc/resolv.conf : le DNS de slirp : ok
 [linux] passerelle : /proc/net/dev : en-tete et eth0 : ok
+[linux] passerelle : /proc/net/arp : la passerelle et le DNS, comme Linux : ok
 [linux] passerelle : toutes les verifications : ok
 [noyau] passerelle : termine, code de sortie 0 ; memoire rendue : ok.
 [noyau] claude : programme Linux (ELF ET_EXEC), 291638640 octets, point d'entree 0x1be7900, segments :
