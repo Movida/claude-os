@@ -27,7 +27,8 @@
 //! Une demande qui en gêne une autre : EAGAIN, ou l'attente pour F_SETLKW,
 //! F_OFD_SETLKW et flock sans LOCK_NB : la tâche dort (`attendre`) jusqu'à
 //! ce qu'un verrou soit rendu ou réduit, revoit alors sa demande, et se
-//! rendort si elle gêne encore. Un signal l'interrompt : EINTR.
+//! rendort si elle gêne encore. Un signal l'interrompt : ERESTARTSYS
+//! (F_SETLKW, F_OFD_SETLKW et flock sont repris avec SA_RESTART, signal(7)).
 //!
 //! Une seule table pour toute la machine, sous un verrou court, plutôt
 //! qu'une liste par inode (le `file_lock_context` de Linux) : il y a peu de
@@ -49,7 +50,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use fichiers::montages::Objet;
 
-const EINTR: i64 = 4;
 const EAGAIN: i64 = 11;
 const EDEADLK: i64 = 35;
 const ENOLCK: i64 = 37;
@@ -233,7 +233,7 @@ impl Table {
 /// Attend que la table change (un verrou rendu ou réduit) depuis la
 /// génération `vue`, lue sous le verrou de la table avec la demande qui
 /// gêne : comme un futex, s'inscrire sous le verrou, interruptions
-/// coupées, puis dormir, interruptible (un signal : EINTR). Une tâche
+/// coupées, puis dormir, interruptible (un signal : ERESTARTSYS). Une tâche
 /// réveillée par la file n'y est plus : elle revoit sa demande ; sinon
 /// (un réveil sans raison), elle se rendort.
 fn attendre(vue: u64) -> Result<(), i64> {
@@ -255,7 +255,7 @@ fn attendre(vue: u64) -> Result<(), i64> {
             break Ok(());
         }
         if reveil == Reveil::Signal {
-            break Err(-EINTR);
+            break Err(-crate::reprise::ERESTARTSYS);
         }
     };
     if interruptions {

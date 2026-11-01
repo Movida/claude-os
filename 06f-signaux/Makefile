@@ -174,9 +174,11 @@ boot.bin: programmes.cpio FORCE
 #     rt_sigqueueinfo, rt_sigtimedwait) contre ce qu'en fait Linux ; sur
 #     l'hôte aussi ;
 #   - gestionnaires : gcc -static, les gestionnaires de signaux (le cadre de
-#     signal, rt_sigreturn, la pile de secours, les drapeaux, l'ordre) ; sur
-#     l'hôte aussi, et dans l'archive des tests (qemu64 et -cpu max : avec
-#     et sans XSAVE) ;
+#     signal, rt_sigreturn, la pile de secours, les drapeaux, l'ordre, les
+#     fautes) ; sur l'hôte aussi, et dans l'archive des tests (qemu64 et
+#     -cpu max : avec et sans XSAVE) ;
+#   - reprise : gcc -static, les appels interrompus par un gestionnaire
+#     (EINTR, ou repris : SA_RESTART, restart_syscall) ; sur l'hôte aussi ;
 #   - systeme : gcc -static, les petits appels de claude (uname,
 #     sched_getaffinity, futex, prctl) ; sur l'hôte aussi ;
 #   - evenements : gcc -static, eventfd et epoll ; sur l'hôte aussi ;
@@ -289,6 +291,10 @@ $(LINUX)/signaux: linux/signaux.c $(LINUX)/.chaine
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/gestionnaires: linux/gestionnaires.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/reprise: linux/reprise.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
@@ -686,7 +692,7 @@ $(CLAUDE):
 # programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
 # remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
 # de bonjour-c le rendrait trop grand pour être lu).
-programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses FORCE
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses FORCE
 	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
 	cd bonjour && cargo build --release
 	cd lecteur && cargo build --release
@@ -802,7 +808,7 @@ SHELL = /bin/bash
 .DELETE_ON_ERROR:
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/dynamique $(LINUX)/libessai.so \
-            $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
+            $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
             $(LINUX)/fils $(LINUX)/courses
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -825,6 +831,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	LD_LIBRARY_PATH=$(LINUX) ./$(LINUX)/dynamique | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/signaux | tee /dev/stderr | (! grep -q ECHEC)
 	timeout 60 ./$(LINUX)/gestionnaires | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/reprise | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	./$(LINUX)/systeme | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/evenements | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/proc | tee /dev/stderr | (! grep -q ECHEC)

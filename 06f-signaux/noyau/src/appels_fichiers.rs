@@ -53,7 +53,7 @@ use crate::copie_utilisateur::{
 use crate::descripteurs::{Descripteur, Fichier, FichierOuvert, Lecture, Refus, Sorte, Tenu};
 use crate::processus::Processus;
 use crate::vfs::{self, CadresDuNoyau, Systeme};
-use crate::{aleatoire, console, evenements, pages, processus, procfs, signaux, temps};
+use crate::{aleatoire, console, evenements, pages, processus, procfs, signaux, tache, temps};
 use fichiers::chemins::{Arbre, Depart, Fin, PATH_MAX, Suivre};
 use fichiers::montages::{Creation, Modification, Objet, Vue, dans_le_tmpfs, en_tmpfs};
 use fichiers::noyaufs::NoyauFs;
@@ -1030,9 +1030,30 @@ fn retirer_les_privileges(n: Numero) {
     vfs::avec(|fs, _| fs.retirer_les_privileges(qui, n, temps::maintenant()));
 }
 
+/// Des zéros vers le programme, à `tampon` (`read_zero`) : par pages,
+/// copiées de la page de zéros du noyau, un signal regardé après chacune
+/// (il fait rendre ce qui l'est : un read d'un Gio de /dev/zero ne fait
+/// pas attendre un SIGINT). Une faute : ce qui a été copié, ou EFAULT si
+/// rien.
+fn zeros_vers_programme(tampon: u64, longueur: u64) -> Result<u64, i64> {
+    let mut fait = 0;
+    while fait < longueur {
+        let n = (longueur - fait).min(PAGE) as usize;
+        let copies = vfs::copier_vers_programme(crate::espace_utilisateur::page_de_zeros(), 0, n, tampon + fait);
+        fait += copies as u64;
+        if copies < n {
+            return if fait == 0 { Err(-EFAULT) } else { Ok(fait) };
+        }
+        if tache::signal_en_attente() {
+            break;
+        }
+    }
+    Ok(fait)
+}
+
 /// Remplit `longueur` octets du programme à `tampon` avec `remplir`, par
-/// morceaux de 256 octets (des zéros, de l'aléa). Une faute : ce qui a été
-/// copié, ou EFAULT si rien.
+/// morceaux de 256 octets (de l'aléa). Une faute : ce qui a été copié, ou
+/// EFAULT si rien.
 fn produire(tampon: u64, longueur: u64, mut remplir: impl FnMut(&mut [u8])) -> Result<u64, i64> {
     let mut fait = 0;
     let mut morceau = [0u8; 256];
@@ -1120,7 +1141,7 @@ fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u6
         Sorte::Dossier => Err(errno(Erreur::EISDIR)),
         // La console n'est pas encore un terminal (6j) : rien à lire.
         Sorte::Null | Sorte::Console => Ok(0),
-        Sorte::Zero | Sorte::Plein => produire(tampon, longueur, |m| m.fill(0)),
+        Sorte::Zero | Sorte::Plein => zeros_vers_programme(tampon, longueur),
         Sorte::Aleatoire { .. } => produire(tampon, longueur, aleatoire::remplir),
         Sorte::Chemin => Err(-EBADF),
         Sorte::EventFd => evenements::lire(o.fichier(), o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),

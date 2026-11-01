@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -214,6 +215,38 @@ static int conversions_refusees(void)
     return refusees;
 }
 
+static void rien(int s)
+{
+    (void)s;
+}
+
+/* Un fil attend un verrou que tient `tenu` ; un signal (sans SA_RESTART)
+ * l'interrompt : EINTR. Avec SA_RESTART, l'appel est repris : le fil
+ * attend encore, et obtient le verrou quand il est rendu. */
+static int signal_pendant_l_attente(int tenu)
+{
+    plage(tenu, F_OFD_SETLK, F_WRLCK, 0, 1);
+    int ok = 1;
+    for (int k = 0; k < 2; k++) {
+        struct sigaction sa = { .sa_handler = rien, .sa_flags = k ? SA_RESTART : 0 };
+        sigaction(SIGUSR1, &sa, NULL);
+        int fd = ouvrir();
+        struct attente a = { .fd = fd, .debut = maintenant() };
+        pthread_t f;
+        pthread_create(&f, NULL, attendre, &a);
+        dormir_ms(100);
+        pthread_kill(f, SIGUSR1);
+        dormir_ms(100);
+        if (k == 1)
+            plage(tenu, F_OFD_SETLK, F_UNLCK, 0, 1);
+        pthread_join(f, NULL);
+        ok &= k == 0 ? a.resultat == EINTR : a.resultat == 0 && a.duree >= 0.15;
+        close(fd);
+    }
+    signal(SIGUSR1, SIG_DFL);
+    return ok;
+}
+
 static void un_processus(void)
 {
     int f1 = ouvrir(), f2 = ouvrir();
@@ -283,6 +316,7 @@ static void un_processus(void)
     gene_ofd = f2;
     verifier(attendu_apres_100_ms(f3, 0, rendre_ofd), "F_OFD_SETLKW attend que l'autre description rende le sien");
     close(f3);
+    verifier(signal_pendant_l_attente(f2), "un signal pendant F_OFD_SETLKW : EINTR sans SA_RESTART, repris avec");
     /* POSIX : tombe quand le processus ferme un AUTRE descripteur. */
     int f4 = ouvrir();
     plage(f4, F_SETLK, F_WRLCK, 50, 10);
