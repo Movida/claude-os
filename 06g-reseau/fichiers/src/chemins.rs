@@ -213,8 +213,8 @@ pub struct Fin<O> {
     /// (/proc/<pid>/fd/N) : `objet` est ce qu'il désigne. Gardé de la
     /// résolution, comme Linux garde son dentry (`nd->last`), pour qui veut
     /// savoir d'où vient l'objet (le chemin d'un fichier rouvert) sans
-    /// chercher le nom une deuxième fois : dans /proc, une recherche n'est
-    /// pas neutre (elle fait un inode, ou met à jour celui qu'elle trouve).
+    /// chercher le nom une deuxième fois : dans /proc, une recherche fait un
+    /// inode (sous /proc/net, un neuf à chaque fois).
     pub lien: Option<O>,
 }
 

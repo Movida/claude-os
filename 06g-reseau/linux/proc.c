@@ -410,7 +410,7 @@ static void arborescence(void)
     struct dirent *e;
     char moi[32];
     snprintf(moi, sizeof moi, "%d", getpid());
-    int vu_self = 0, vu_fil = 0, vu_moi = 0, vu_sys = 0, vu_version = 0, vu_stat = 0, vu_uptime = 0;
+    int vu_self = 0, vu_fil = 0, vu_moi = 0, vu_sys = 0, vu_net = 0, vu_version = 0, vu_stat = 0, vu_uptime = 0;
     int vu_cpuinfo = 0;
     int autres = 0, numeros = 0;
     while ((e = readdir(d))) {
@@ -423,6 +423,9 @@ static void arborescence(void)
             vu_moi = e->d_type == DT_DIR;
         else if (!strcmp(e->d_name, "sys"))
             vu_sys = e->d_type == DT_DIR;
+        else if (!strcmp(e->d_name, "net"))
+            /* Un lien vers self/net chez Linux, un dossier chez nous (6g). */
+            vu_net = e->d_type == DT_DIR || e->d_type == DT_LNK;
         else if (!strcmp(e->d_name, "version"))
             vu_version = e->d_type == DT_REG;
         else if (!strcmp(e->d_name, "stat"))
@@ -435,8 +438,8 @@ static void arborescence(void)
             autres++;
     }
     closedir(d);
-    verifier(vu_self && vu_fil && vu_moi && vu_sys && vu_version && vu_stat && vu_uptime && vu_cpuinfo,
-             "/proc contient self, thread-self, sys, stat, uptime, cpuinfo, version et le dossier du processus");
+    verifier(vu_self && vu_fil && vu_moi && vu_sys && vu_net && vu_version && vu_stat && vu_uptime && vu_cpuinfo,
+             "/proc contient self, thread-self, sys, net, stat, uptime, cpuinfo, version et le dossier du processus");
     /* Les liens de /proc : deux, un par sous-dossier fixe, et un par
      * processus (`proc_root_getattr`) ; sur l'hôte, bien plus de dossiers
      * fixes, et tous les processus de la machine. */
@@ -444,12 +447,12 @@ static void arborescence(void)
     verifier(p.st_nlink >= 3 + (nlink_t)numeros, "/proc : un lien de plus par processus");
     if (chez_nous)
         verifier(autres == 0, "chez nous, rien d'autre");
-    /* L'ordre des listes : dans /proc, par la longueur du nom puis ses
-     * octets (`proc_match`), self et thread-self après, puis les
-     * processus ; dans le
-     * dossier d'un processus, celui du tableau de Linux (`tgid_base_stuff`) ;
-     * dans /proc/sys, par les octets (`namecmp`). */
-    verifier(DANS_L_ORDRE("/proc", "sys", "stat", "uptime", "cpuinfo", "version", "self", "thread-self", moi)
+    /* L'ordre des listes : dans /proc et /proc/net, par la longueur du nom
+     * puis ses octets (`proc_match`), self et thread-self après, puis les
+     * processus ; dans le dossier d'un processus, celui du tableau de Linux
+     * (`tgid_base_stuff`) ; dans /proc/sys, par les octets (`namecmp`). */
+    verifier(DANS_L_ORDRE("/proc", "net", "sys", "stat", "uptime", "cpuinfo", "version", "self", "thread-self", moi)
+             && DANS_L_ORDRE("/proc/net", "dev", "pnp", "route")
              && DANS_L_ORDRE("/proc/self", "task", "fd", "fdinfo", "status", "comm", "stat", "statm", "maps", "exe")
              && DANS_L_ORDRE("/proc/sys", "fs", "kernel", "vm")
              && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
@@ -1259,7 +1262,8 @@ static void acces_du_noyau(int base, const void *arg)
 /* Les inodes de /proc (6f), mesurés sous Linux 6.18 : faits à leur première
  * recherche ou au readdir de leur dossier, datés de cet instant, et gardés ; fd/N
  * fermé, la recherche qui ne le trouve plus rend son inode invalide, et le suivant
- * est neuf (une autre date, un autre numéro) ; l'heure d'accès poussée par readlink,
+ * est neuf (une autre date, un autre numéro) ; sous /proc/net (6g), un inode neuf à
+ * chaque recherche, sous le même numéro ; l'heure d'accès poussée par readlink,
  * pas par read ni getdents. Chaque groupe est un essai
  * (`avec_essais`) sur des descripteurs neufs, à des numéros que le groupe d'avant n'a
  * pas cherchés : un lecteur étranger de /proc/<pid>/fd peut les trouver avant nous. */
@@ -1331,9 +1335,34 @@ static void inodes_des_descripteurs(int base, const void *arg)
     close(nul);
 }
 
+static void inodes_de_net(int base, const void *arg)
+{
+    (void)base;
+    (void)arg;
+    struct stat s1, s2;
+    double t0 = heure_grossiere();
+    int r = stat("/proc/net/dev", &s1);
+    double t1 = heure();
+    un_dixieme();
+    double t2 = heure_grossiere();
+    int r2 = stat("/proc/net/dev", &s2);
+    double t3 = heure();
+    verifier(r == 0 && r2 == 0 && entre(s1.st_mtim, t0, t1) && entre(s2.st_mtim, t2, t3) && s1.st_ino == s2.st_ino,
+             "/proc/net/dev : un inode neuf a chaque recherche, sous le meme numero");
+    int net = open("/proc/net/dev", O_RDONLY);
+    fstat(net, &s1);
+    un_dixieme();
+    stat("/proc/net/dev", &s2);
+    struct stat ouvert;
+    verifier(fstat(net, &ouvert) == 0 && meme_date(ouvert.st_mtim, s1.st_mtim) && en_secondes(s2.st_mtim) >= en_secondes(s1.st_mtim) + 0.05,
+             "/proc/net/dev ouvert garde son inode ; une recherche en fait un autre");
+    close(net);
+}
+
 static void inodes(void)
 {
     avec_essais(inodes_des_descripteurs, NULL);
+    avec_essais(inodes_de_net, NULL);
     avec_essais(acces_du_noyau, "/sys/devices/system/cpu");
 }
 

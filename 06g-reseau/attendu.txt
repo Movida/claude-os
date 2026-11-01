@@ -47,11 +47,12 @@
 [noyau] Ordonnanceur : deux taches du noyau qui calculent 20 ms chacune se partagent le processeur : ok (… bascules).
 [noyau] TSC affine contre le PM timer de l'ACPI : …
 [reseau] eth0 : deux sondes ARP (qui a 10.0.2.2 ?) emises, reponses de la passerelle de QEMU recues : ok.
+[reseau] eth0 : 10.0.2.15/24, passerelle 10.0.2.2, DNS 10.0.2.3 (DHCP de 10.0.2.2, … ms).
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 46, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 50 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 49, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 51 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -60,7 +61,7 @@
 [wasm] lecteur : dossier pre-ouvert 3 : ok
 [wasm] lecteur : /etc/bonjour.txt : Bonjour depuis un fichier de /etc !
 [wasm] lecteur : /etc/lien-bonjour : Bonjour depuis un fichier de /etc !
-[wasm] lecteur : /etc contient : . .. lien-absolu lien-bonjour salut.txt bonjour.txt ld.so.cache ld.so.conf demarrage
+[wasm] lecteur : /etc contient : . .. lien-absolu lien-bonjour salut.txt bonjour.txt resolv.conf hosts nsswitch.conf ld.so.cache ld.so.conf demarrage
 [wasm] lecteur : ecrire puis relire /tmp/lecteur.txt : ok
 [wasm] lecteur : ../../etc/bonjour.txt refuse (EPERM) : ok
 [wasm] lecteur : etc/lien-absolu refuse (EPERM) : ok
@@ -185,6 +186,13 @@
 [noyau] fils : termine, code de sortie 7 ; memoire rendue : ok.
 [linux] courses : ok
 [noyau] courses : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] passerelle : /proc/net/route comme Linux : ok
+[linux] passerelle : /proc/net/route lu par morceaux : ok
+[linux] passerelle : /etc/resolv.conf -> /proc/net/pnp : ok
+[linux] passerelle : /etc/resolv.conf : le DNS de slirp : ok
+[linux] passerelle : /proc/net/dev : en-tete et eth0 : ok
+[linux] passerelle : toutes les verifications : ok
+[noyau] passerelle : termine, code de sortie 0 ; memoire rendue : ok.
 [noyau] claude : programme Linux (ELF ET_EXEC), 291638640 octets, point d'entree 0x1be7900, segments :
 2.1.310 (Claude Code)
 [noyau] claude : termine, code de sortie 0 ; memoire rendue : ok.

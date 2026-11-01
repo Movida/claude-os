@@ -7,9 +7,10 @@
 //! readdir de son dossier qui le remplit (`proc_fill_cache`,
 //! `proc_sys_fill_cache`), daté de cet instant (`simple_inode_init_ts`), et
 //! gardé en mémoire avec son dentry tant que rien ne le rend invalide : la
-//! fin de sa tâche (`proc_flush_pid`), ou une recherche qui ne trouve plus
-//! son descripteur (`tid_fd_revalidate`). Chaque recherche qui le trouve
-//! met à jour son propriétaire (`pid_update_inode`).
+//! fin de sa tâche (`proc_flush_pid`), une recherche qui ne trouve plus son
+//! descripteur (`tid_fd_revalidate`), ou, sous /proc/net, chaque recherche
+//! (`proc_net_d_revalidate` rend 0 : un inode neuf à chaque fois). Chaque
+//! recherche qui le trouve met à jour son propriétaire (`pid_update_inode`).
 //! Un inode TENU (un fichier ouvert, un dossier courant, un appel en cours :
 //! le `path_get`) reste même invalide, avec ses dates et le propriétaire de
 //! sa dernière mise à jour, et un dentry tient son dossier parent. Sous la
@@ -38,8 +39,8 @@
 //!     recueilli. Rien ne poussait l'heure d'accès, et un /proc/<pid>/fd
 //!     tenu changeait de propriétaire au recueil (EACCES pour l'ancien) ;
 //!   - les dates dans l'entrée du processus : elle part au recueil, alors
-//!     qu'un inode tenu lui survit ; et les entrées de la partie fixe et de
-//!     /sys n'ont pas de processus ;
+//!     qu'un inode tenu lui survit ; et les entrées de la partie fixe, de
+//!     /proc/net et de /sys n'ont pas de processus ;
 //!   - le numéro de l'entrée seule, sans génération : deux instances d'une
 //!     entrée ne se distinguent plus, et fd/3 rouvert garderait son numéro
 //!     d'inode.
@@ -161,6 +162,8 @@ pub struct Recherche {
     /// readdir non (`proc_fill_cache` ne revalide pas le dentry qu'il
     /// trouve), ni /sys et la partie fixe (rien n'y change).
     pub mettre_a_jour: bool,
+    /// Toujours une instance neuve, l'ancienne invalide (/proc/net).
+    pub neuve: bool,
 }
 
 impl Table {
@@ -227,12 +230,15 @@ pub fn chercher(r: Recherche) -> Option<u64> {
     t.recherches += 1;
     let vue = t.recherches;
     if let Some(k) = t.valide(systeme, r.base) {
-        let i = &mut t.liste[k];
-        i.vue = vue;
-        if r.mettre_a_jour {
-            (i.inode.uid, i.inode.gid, i.inode.mode) = (r.inode.uid, r.inode.gid, r.inode.mode);
+        if !r.neuve {
+            let i = &mut t.liste[k];
+            i.vue = vue;
+            if r.mettre_a_jour {
+                (i.inode.uid, i.inode.gid, i.inode.mode) = (r.inode.uid, r.inode.gid, r.inode.mode);
+            }
+            return Some(i.numero);
         }
-        return Some(i.numero);
+        t.invalider(k);
     }
     // Une génération libre : aucune autre instance de l'entrée (tenue,
     // invalide) n'a ce numéro. Au plus autant d'essais que d'instances ;

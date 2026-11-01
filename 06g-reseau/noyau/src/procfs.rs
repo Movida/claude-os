@@ -9,7 +9,8 @@
 //! (inodes_du_noyau.rs). Sa partie fixe est un système de fichiers
 //! du noyau tout fait (fichiers::noyaufs, monté sur /proc au démarrage,
 //! vfs.rs) : /proc/sys/vm/overcommit_memory et mmap_min_addr,
-//! /proc/sys/fs/pipe-max-size et pipe-user-pages-*, à root ; /proc/version
+//! /proc/sys/fs/pipe-max-size et pipe-user-pages-*, à root ; /proc/net
+//! (dev, pnp, route : le réseau, 6g, reseau/proc.rs) ; /proc/version
 //! (qui est le noyau, et qui l'a construit) ; /proc/self,
 //! un lien vers le numéro du processus qui le lit, et /proc/thread-self,
 //! vers « <pid>/task/<tid> », le dossier du fil qui le lit. Le reste, la
@@ -141,6 +142,10 @@ const MAPS_SANS_MEMOIRE: u32 = 39;
 const PIPE_MAX_SIZE: u32 = 6;
 const PIPE_USER_PAGES_SOFT: u32 = 7;
 const PIPE_USER_PAGES_HARD: u32 = 8;
+/// /proc/net/pnp, route et dev (6g, reseau/proc.rs).
+const NET_PNP: u32 = 20;
+const NET_ROUTE: u32 = 21;
+const NET_DEV: u32 = 22;
 /// /proc/sys/kernel/yama/ptrace_scope (pidfd.rs) : 1, le réglage d'Ubuntu,
 /// que suit pidfd_getfd.
 const YAMA_PTRACE_SCOPE: u32 = 43;
@@ -175,6 +180,15 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     let kernel = p.ajouter(sys, b"kernel", 0o555, (0, 0), Contenu::Dossier, maintenant)?;
     let yama = p.ajouter(kernel, b"yama", 0o555, (0, 0), Contenu::Dossier, maintenant)?;
     p.ajouter(yama, b"ptrace_scope", 0o644, (0, 0), reglage(YAMA_PTRACE_SCOPE), maintenant)?;
+    // /proc/net : chez Linux, un lien vers self/net, le réseau de l'espace
+    // de noms du processus qui lit ; sans espaces de noms (un seul réseau),
+    // un dossier de la partie fixe : un écart, qu'aucun programme ne voit
+    // en lisant /proc/net/route ou pnp.
+    let net = p.ajouter(racine, b"net", 0o555, (0, 0), Contenu::Dossier, maintenant)?;
+    let net_fichier = |source| Contenu::Fichier { source, argument: 0 };
+    p.ajouter(net, b"dev", 0o444, (0, 0), net_fichier(NET_DEV), maintenant)?;
+    p.ajouter(net, b"pnp", 0o444, (0, 0), net_fichier(NET_PNP), maintenant)?;
+    p.ajouter(net, b"route", 0o444, (0, 0), net_fichier(NET_ROUTE), maintenant)?;
     p.ajouter(racine, b"stat", 0o444, (0, 0), Contenu::Fichier { source: STAT_NOYAU, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"uptime", 0o444, (0, 0), Contenu::Fichier { source: UPTIME, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, maintenant)?;
@@ -440,14 +454,18 @@ impl<'a> ProcVue<'a> {
             parent: dossier,
             inode: Inode::neuf(uid, gid, mode, temps::maintenant()),
             mettre_a_jour,
+            neuve: false,
         })
     }
 
     /// L'instance de l'entrée `b` de la partie fixe, cherchée ou listée dans
-    /// `dossier`, gardée ; la racine, self et thread-self, épinglés au
-    /// montage (`creer`), s'y retrouvent.
+    /// `dossier` : neuve à chaque recherche dans /proc/net
+    /// (`proc_net_d_revalidate` rend 0 ; mesuré : une autre date à chaque
+    /// `stat`), gardée ailleurs ; la racine, self et thread-self, épinglés
+    /// au montage (`creer`), s'y retrouvent.
     fn instance_fixe(&self, dossier: u64, b: u64) -> Option<u64> {
         let a = self.fixe.attributs(b);
+        let net = self.fixe.chercher(self.fixe.racine(), b"net") == Some(base(dossier));
         inodes_du_noyau::chercher(Recherche {
             systeme: vfs::PROC,
             base: b,
@@ -455,6 +473,7 @@ impl<'a> ProcVue<'a> {
             parent: dossier,
             inode: Inode::neuf(a.uid, a.gid, a.mode, temps::maintenant()),
             mettre_a_jour: false,
+            neuve: net,
         })
     }
 
@@ -860,7 +879,8 @@ pub fn lecture(source: u32) -> Lecture {
     match source {
         OVERCOMMIT_MEMORY | MMAP_MIN_ADDR | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | PIPE_USER_PAGES_HARD
         | YAMA_PTRACE_SCOPE => Lecture::Valeur,
-        MAPS | MAPS_SANS_MEMOIRE | STATM | COMM | STAT | STAT_FIL | STATUS | FDINFO | BANNIERE | STAT_NOYAU | UPTIME | CPUINFO => Lecture::Sequence,
+        MAPS | MAPS_SANS_MEMOIRE | STATM | COMM | STAT | STAT_FIL | STATUS | FDINFO | BANNIERE | STAT_NOYAU | UPTIME | CPUINFO | NET_PNP
+        | NET_ROUTE | NET_DEV => Lecture::Sequence,
         // Nommées une à une, sans cas par défaut : une source que cette liste
         // ne connaît pas est une erreur du noyau, pas un attribut.
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
@@ -917,14 +937,15 @@ pub fn donnees(source: u32, argument: u64) -> Donnees {
 /// Le fichier ouvert `f` se lit-il par `read_iter` chez Linux ? Ce qui
 /// décide des drapeaux RWF_* que preadv2 y accepte (appels_fichiers.rs,
 /// `operation`). Oui pour /proc/sys (`proc_sys_read`), /sys
-/// (`kernfs_fop_read_iter`), /proc/version et /proc/uptime
+/// (`kernfs_fop_read_iter`), /proc/version, /proc/uptime et /proc/net/pnp
 /// (`proc_create_single` : `seq_read_iter`), /proc/stat et /proc/cpuinfo
 /// (les leurs, `stat_proc_ops` et `cpuinfo_proc_ops`, aussi) ; non pour
-/// /proc/<pid>, lu par `seq_read` (mesuré sous Linux 6.18,
-/// `linux/fichiers.c`).
+/// /proc/<pid> et le reste de /proc/net (`proc_create_net*`), lus par
+/// `seq_read` (mesuré sous Linux 6.18, `linux/fichiers.c` ; pnp lu dans les
+/// sources, le Linux de WSL n'ayant pas CONFIG_IP_PNP).
 pub fn par_iter(f: Fichier) -> bool {
     let (source, _) = source(f);
-    matches!(source, BANNIERE | STAT_NOYAU | UPTIME | CPUINFO) || lecture(source) != Lecture::Sequence
+    matches!(source, BANNIERE | STAT_NOYAU | UPTIME | CPUINFO | NET_PNP) || lecture(source) != Lecture::Sequence
 }
 
 /// La source du fichier ouvert `f` (d'un système du noyau), et son argument.
@@ -1100,6 +1121,17 @@ fn produire(source: u32, argument: u64, curseur: u64) -> Result<Enregistrement, 
                     Ok(Some((t.0, curseur + 1)))
                 }
                 None => Ok(None),
+            }
+        }
+        NET_PNP | NET_ROUTE | NET_DEV => {
+            let f = match source {
+                NET_PNP => crate::reseau::proc::Fichier::Pnp,
+                NET_ROUTE => crate::reseau::proc::Fichier::Route,
+                _ => crate::reseau::proc::Fichier::Dev,
+            };
+            match crate::reseau::proc::ligne(f, curseur) {
+                Ok(l) => Ok(l.map(|l| (l, curseur + 1))),
+                Err(()) => Err(Erreur::ENOMEM),
             }
         }
         _ => Ok(None),

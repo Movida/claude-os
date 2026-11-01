@@ -216,6 +216,7 @@ impl Monte for Montage<'_> {
                     parent: dossier,
                     inode: Inode::neuf(a.uid, a.gid, a.mode, crate::temps::maintenant()),
                     mettre_a_jour: false,
+                    neuve: false,
                 })
             }),
         }

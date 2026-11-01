@@ -422,6 +422,7 @@ extern "C" fn noyau_main(infos: u64) -> ! {
             None => {}
         }
         tester_reseau();
+        reseau::configurer();
         programmes::demarrer();
         // Le compte à la fin des programmes : le code du démarrage, devenu
         // la tâche inactive, l'afficherait avant que rien n'ait tourné.
