@@ -1,6 +1,7 @@
 # Sous-étape 6g : le réseau. Le bus PCI (formats/src/pci.rs et
 # noyau/src/pci.rs), les vecteurs d'interruption à la demande et MSI-X,
-# virtio (noyau/src/virtio.rs) et la carte virtio-net (noyau/src/reseau/).
+# virtio (noyau/src/virtio.rs, virtqueue.rs) et la carte virtio-net, ses
+# files et la tâche du réseau (noyau/src/reseau/).
 # De 6f : les signaux livrés à leurs gestionnaires (le
 # cadre de signal, rt_sigreturn, la reprise des appels interrompus),
 # l'attente d'événements (poll, select, epoll), les tubes, /proc fabriqué
@@ -1014,6 +1015,9 @@ $(WAST2JSON):
 #     BIOS lui a donné (depuis 6g) ;
 #   - une carte virtio-net sans MSI-X (vectors=0) : le pilote la laisse
 #     éteinte, et le dit (6g) ;
+#   - une carte virtio-net à deux entrées MSI-X (vectors=2) : une pour la
+#     configuration, une pour les deux files, et les sondes ARP passent par
+#     elle (6g) ;
 #   - le câble débranché puis rebranché au moniteur (set_link) : chaque
 #     fois, l'interruption de configuration de la carte, par MSI-X, et le
 #     noyau le dit (6g) ;
@@ -1057,6 +1061,9 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	grep -F "[pci] 00:04.0 1b36:0001 pont PCI, bus 1-1" test-pont.log
 	$(call attendre,$(QEMU_TEST) -netdev user$(,)id=n0 -device virtio-net-pci$(,)netdev=n0$(,)vectors=0 -drive format=raw$(,)file=vide.bin \
 	  -serial file:test-sans-msix.log,test-sans-msix.log,"[virtio] 00:03.0 : pas de MSI-X : carte laissee eteinte.",:)
+	$(call attendre,$(QEMU_TEST) -netdev user$(,)id=n0 -device virtio-net-pci$(,)netdev=n0$(,)vectors=2 -drive format=raw$(,)file=vide.bin \
+	  -serial file:test-deux-vecteurs.log,test-deux-vecteurs.log,"[reseau] eth0 : deux sondes ARP (qui a 10.0.2.2 ?) emises$(,) reponses de la passerelle de QEMU recues : ok.",:)
+	grep -qF "une pour les deux files" test-deux-vecteurs.log
 	rm -f test-lien.log $(MON_TESTS); \
 	$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-lien.log 2>/dev/null && return 0; \
