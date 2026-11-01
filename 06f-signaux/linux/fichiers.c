@@ -1496,34 +1496,22 @@ static void temporaires(void)
     verifier(rmdir(d) == 0, "O_TMPFILE : le dossier est reste vide");
 }
 
-/* SIGXFSZ est-il en attente (`sigpending`) ? Puis jeté : une action qui
- * ignore efface ce qui attendait (SIG_IGN, puis l'action par défaut
- * rendue). */
-static int xfsz_en_attente(void)
+static volatile int xfsz_recus;
+
+static void compter_xfsz(int sig)
 {
-    sigset_t attente;
-    sigpending(&attente);
-    int oui = sigismember(&attente, SIGXFSZ);
-    struct sigaction ignorer = { .sa_handler = SIG_IGN }, defaut = { .sa_handler = SIG_DFL };
-    sigaction(SIGXFSZ, &ignorer, NULL);
-    sigaction(SIGXFSZ, &defaut, NULL);
-    return oui;
+    (void)sig;
+    xfsz_recus++;
 }
 
 /* RLIMIT_FSIZE (`generic_write_check_limits`, `inode_newsize_ok`) : une écriture coupée à la
  * limite ; à partir d'elle, SIGXFSZ et EFBIG ; agrandir par ftruncate au-delà, de même ;
  * raccourcir, toujours permis. writev, coupé d'avance sur le total : à cheval sur la limite,
- * une écriture courte, sans signal (mesuré sous Linux 6.18).
- *
- * SIGXFSZ est BLOQUÉ pendant le test : l'action par défaut tuerait le programme, et un
- * gestionnaire qui le compterait n'est appelé qu'à partir de 6f. Bloqué, le signal reste en
- * attente là où Linux le met, et `sigpending` montre qu'il a bien été envoyé. */
+ * une écriture courte, sans signal (mesuré sous Linux 6.18). */
 static void limite_de_taille(void)
 {
-    sigset_t xfsz, ancien;
-    sigemptyset(&xfsz);
-    sigaddset(&xfsz, SIGXFSZ);
-    sigprocmask(SIG_BLOCK, &xfsz, &ancien);
+    struct sigaction sa = { .sa_handler = compter_xfsz }, ancienne;
+    sigaction(SIGXFSZ, &sa, &ancienne);
     struct rlimit avant, l;
     getrlimit(RLIMIT_FSIZE, &avant);
     char chemin[64], t[8192] = { 0 };
@@ -1532,26 +1520,26 @@ static void limite_de_taille(void)
     l = (struct rlimit){ 4096, avant.rlim_max };
     setrlimit(RLIMIT_FSIZE, &l);
     long a = write(fd, t, sizeof t);
-    int vu = xfsz_en_attente();
+    int vus = xfsz_recus;
     long b = write(fd, t, 1);
     int e = errno;
-    verifier(a == 4096 && !vu && b == -1 && e == EFBIG && xfsz_en_attente(),
+    verifier(a == 4096 && vus == 0 && b == -1 && e == EFBIG && xfsz_recus == 1,
              "RLIMIT_FSIZE : une ecriture coupee a la limite, puis SIGXFSZ et EFBIG");
-    verifier(write(fd, t, 0) == 0 && !xfsz_en_attente(), "RLIMIT_FSIZE : 0 octet a la limite, sans signal");
-    verifier(ERREUR(ftruncate(fd, 8192), EFBIG) && xfsz_en_attente() && ftruncate(fd, 100) == 0 && !xfsz_en_attente(),
+    verifier(write(fd, t, 0) == 0 && xfsz_recus == 1, "RLIMIT_FSIZE : 0 octet a la limite, sans signal");
+    verifier(ERREUR(ftruncate(fd, 8192), EFBIG) && xfsz_recus == 2 && ftruncate(fd, 100) == 0,
              "RLIMIT_FSIZE : ftruncate au-dela, SIGXFSZ et EFBIG ; en deca, permis");
     /* writev de 4096 puis 1 octet, depuis 0 : 4096, sans signal ; depuis la limite : SIGXFSZ. */
     struct iovec v[2] = { { t, 4096 }, { t, 1 } };
     lseek(fd, 0, SEEK_SET);
     long c = writev(fd, v, 2);
-    vu = xfsz_en_attente();
+    vus = xfsz_recus;
     long d = writev(fd, v, 2);
     e = errno;
-    verifier(c == 4096 && !vu && d == -1 && e == EFBIG && xfsz_en_attente(),
+    verifier(c == 4096 && vus == 2 && d == -1 && e == EFBIG && xfsz_recus == 3,
              "RLIMIT_FSIZE : writev a cheval sur la limite, coupe sans signal ; depuis elle, SIGXFSZ et EFBIG");
 
     setrlimit(RLIMIT_FSIZE, &avant);
-    sigprocmask(SIG_SETMASK, &ancien, NULL);
+    sigaction(SIGXFSZ, &ancienne, NULL);
     close(fd);
     unlink(chemin);
 }
