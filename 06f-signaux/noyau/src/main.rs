@@ -37,6 +37,7 @@ mod cpu;
 mod demarrage;
 mod descripteurs;
 mod drapeaux_du_processeur;
+mod epoll;
 mod espace;
 mod espace_utilisateur;
 mod evenements;

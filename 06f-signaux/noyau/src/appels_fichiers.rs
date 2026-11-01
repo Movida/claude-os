@@ -212,7 +212,15 @@ impl FichierTenu {
     pub fn eventfd(&self) -> &evenements::EventFd {
         match &self.prive {
             Prive::EventFd(e) => e,
-            Prive::Aucun => unreachable!("un eventfd sans compteur"),
+            _ => unreachable!("un eventfd sans compteur"),
+        }
+    }
+
+    /// L'epoll d'un fichier de sorte Epoll.
+    pub fn epoll(&self) -> &crate::epoll::Epoll {
+        match &self.prive {
+            Prive::Epoll(e) => e,
+            _ => unreachable!("un epoll sans objet"),
         }
     }
 
@@ -239,22 +247,30 @@ pub fn tenir(fd: u64) -> Result<FichierTenu, i64> {
         // Le verrou des fichiers, pris sous celui du processus (l'ordre de
         // vfs.rs) : le descripteur ne peut pas être fermé entre les deux.
         Some(vfs::avec_systeme(|s, _| {
-            s.ouverts.prendre(d.fichier);
-            let f = s.ouverts.fichier(d.fichier);
-            FichierTenu {
-                fichier: d.fichier,
-                sorte: f.sorte,
-                prive: f.prive.clone(),
-                objet: f.objet(),
-                lecture: f.lecture,
-                ecriture: f.ecriture,
-                drapeaux: f.drapeaux,
-                sans_attente: f.sans_attente,
-                fermer_a_l_exec: d.fermer_a_l_exec,
-            }
+            let mut o = tenir_ouvert(s, d.fichier);
+            o.fermer_a_l_exec = d.fermer_a_l_exec;
+            o
         }))
     })
     .ok_or(-EBADF)
+}
+
+/// Tient le fichier ouvert `f`, sous le verrou des fichiers : un élément
+/// d'epoll le désigne ainsi, sans descripteur (epoll.rs).
+pub fn tenir_ouvert(s: &mut Systeme, f: Fichier) -> FichierTenu {
+    s.ouverts.prendre(f);
+    let o = s.ouverts.fichier(f);
+    FichierTenu {
+        fichier: f,
+        sorte: o.sorte,
+        prive: o.prive.clone(),
+        objet: o.objet(),
+        lecture: o.lecture,
+        ecriture: o.ecriture,
+        drapeaux: o.drapeaux,
+        sans_attente: o.sans_attente,
+        fermer_a_l_exec: false,
+    }
 }
 
 /// Les verrous de position des fichiers ouverts (le `f_pos_lock` de
@@ -878,12 +894,22 @@ fn errno_table(r: Refus) -> i64 {
 /// numéro libre, avec FD_CLOEXEC si demandé : rend le numéro, EMFILE s'il
 /// n'y en a plus, ENOMEM si une table ne peut pas grandir (rien ne reste).
 pub fn installer_fichier(f: FichierOuvert, fermer_a_l_exec: bool) -> i64 {
+    installer_fichier_puis(f, fermer_a_l_exec, |_| {})
+}
+
+/// installer_fichier, en appelant `range` avec le fichier ouvert dès qu'il
+/// est dans la table, avant que son descripteur n'existe (personne ne peut
+/// encore s'en servir) : un epoll y apprend sa case.
+pub fn installer_fichier_puis(f: FichierOuvert, fermer_a_l_exec: bool, range: impl FnOnce(Fichier)) -> i64 {
     let fd = match reserver() {
         Ok(fd) => fd,
         Err(e) => return e,
     };
     match vfs::avec_systeme(|s, _| s.ouverts.ajouter(f)) {
-        Ok(fichier) => fd.installer(fichier, fermer_a_l_exec) as i64,
+        Ok(fichier) => {
+            range(fichier);
+            fd.installer(fichier, fermer_a_l_exec) as i64
+        }
         Err(_) => -ENOMEM,
     }
 }
@@ -1394,17 +1420,21 @@ enum Operation {
     /// RWF_HIPRI (EOPNOTSUPP pour tout autre, même RWF_APPEND avec
     /// RWF_NOAPPEND).
     Boucle,
+    /// Ni l'un ni l'autre (FMODE_CAN_READ ou FMODE_CAN_WRITE manque) :
+    /// EINVAL, avant même de regarder les morceaux.
+    Aucune,
 }
 
 /// L'opération de `o` pour lire, ou pour écrire. Un dossier se lit par
 /// `generic_read_dir` (EISDIR), les fichiers de /proc faits
 /// d'enregistrements par `seq_read` (maps, statm : /proc/<pid>), et /dev/full
 /// et un eventfd s'écrivent par `write` (ils se lisent par `read_iter`) ;
-/// tous nos autres fichiers, le tmpfs, /dev/null, /dev/zero, l'aléa, la
-/// console (un terminal chez Linux) et /proc/sys, par `read_iter` et
-/// `write_iter`.
+/// un epoll ne se lit ni ne s'écrit ; tous nos autres fichiers, le tmpfs,
+/// /dev/null, /dev/zero, l'aléa, la console (un terminal chez Linux) et
+/// /proc/sys, par `read_iter` et `write_iter`.
 fn operation(o: &FichierTenu, ecrire: bool) -> Operation {
     match (o.sorte, ecrire) {
+        (Sorte::Epoll, _) => Operation::Aucune,
         (Sorte::Dossier, false) | (Sorte::Plein | Sorte::EventFd, true) => Operation::Boucle,
         (Sorte::Noyau { lecture: Lecture::Sequence }, _) => Operation::Boucle,
         _ => Operation::Iter,
@@ -1429,7 +1459,7 @@ fn verifier_rwf(o: &FichierTenu, operation: Operation, rwf: u64) -> Result<(), i
     match operation {
         _ if rwf == 0 => Ok(()),
         Operation::Boucle if rwf & !RWF_HIPRI != 0 => Err(-EOPNOTSUPP),
-        Operation::Boucle => Ok(()),
+        Operation::Boucle | Operation::Aucune => Ok(()),
         Operation::Iter if rwf & !RWF_SUPPORTED != 0 => Err(-EOPNOTSUPP),
         Operation::Iter if rwf & RWF_APPEND != 0 && rwf & RWF_NOAPPEND != 0 => Err(-EINVAL),
         Operation::Iter if rwf & RWF_NOWAIT != 0 && !o.sans_attente => Err(-EOPNOTSUPP),
@@ -1455,7 +1485,8 @@ fn en_ajout(o: &FichierTenu, rwf: u64) -> bool {
 /// preadv2, pwritev2 : `position`, et les drapeaux RWF_* `rwf`), dans
 /// l'ordre de `do_preadv` et `vfs_readv` (de même pour écrire) : une
 /// position donnée à un fichier qui n'en a pas, ESPIPE, avant tout le
-/// reste ; pas ouvert pour cela, EBADF ; les morceaux (EINVAL, EFAULT) ;
+/// reste ; pas ouvert pour cela, EBADF ; sans opération (un epoll), EINVAL ;
+/// les morceaux (EINVAL, EFAULT) ;
 /// rien à transférer, 0, sans regarder ni la position, ni les drapeaux
 /// (`if (!tot_len) goto out`) ; la position plus le TOTAL au-delà de
 /// 2^63 - 1, EINVAL, avant de rien transférer (`rw_verify_area`) ; les
@@ -1472,6 +1503,10 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     }
     if (ecrire && !o.ecriture) || (!ecrire && !o.lecture) {
         return -EBADF;
+    }
+    let operation = operation(&o, ecrire);
+    if operation == Operation::Aucune {
+        return -EINVAL;
     }
     let morceaux = match morceaux(adresse, nombre) {
         Ok(m) => m,
@@ -1490,7 +1525,6 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     if position.unwrap_or_else(|| o.position()).saturating_add(total) > i64::MAX as u64 {
         return -EINVAL;
     }
-    let operation = operation(&o, ecrire);
     if let Err(e) = verifier_rwf(&o, operation, rwf) {
         return e;
     }
