@@ -59,6 +59,27 @@ impl Ipv4 {
 /// présent, sa somme, puis une longueur totale qui tient dans ce qui a été
 /// reçu et couvre l'en-tête.
 pub fn lire(o: &[u8]) -> Result<(Ipv4, &[u8]), Erreur> {
+    let h = entete(o, true)?;
+    if (h.longueur as usize) > o.len() {
+        return Err(Erreur::Tronque);
+    }
+    Ok((h, &o[h.longueur_entete..h.longueur as usize]))
+}
+
+/// L'en-tête d'un paquet qu'on cite dans une erreur ICMP qu'on va envoyer
+/// (`__icmp_send` ne le relit pas en entier, ni sa somme) : les mêmes
+/// vérifications que `lire`, sauf la longueur totale, qui peut dépasser ce
+/// qu'on a (une longueur plus courte que l'en-tête reste refusée), et la
+/// somme : elle était juste à l'arrivée, mais la lecture des options a pu
+/// changer l'en-tête depuis sans la refaire (`compiler_options`), comme
+/// chez Linux.
+pub fn lire_cite(o: &[u8]) -> Result<Ipv4, Erreur> {
+    entete(o, false)
+}
+
+/// L'en-tête au début de `o`, dans l'ordre d'`ip_rcv_core` ; sa somme
+/// vérifiée si `somme_verifiee`.
+fn entete(o: &[u8], somme_verifiee: bool) -> Result<Ipv4, Erreur> {
     let debut = o.get(..ENTETE).ok_or(Erreur::Tronque)?;
     let ihl = (debut[0] & 0x0F) as usize;
     if debut[0] >> 4 != 4 || ihl < 5 {
@@ -66,18 +87,15 @@ pub fn lire(o: &[u8]) -> Result<(Ipv4, &[u8]), Erreur> {
     }
     let longueur_entete = ihl * 4;
     let entete = o.get(..longueur_entete).ok_or(Erreur::Tronque)?;
-    if plier(somme(entete, 0)) != 0 {
+    if somme_verifiee && plier(somme(entete, 0)) != 0 {
         return Err(Erreur::Somme);
     }
     let longueur = mot16(entete, 2).ok_or(Erreur::Tronque)?;
-    if (longueur as usize) > o.len() {
-        return Err(Erreur::Tronque);
-    }
     if (longueur as usize) < longueur_entete {
         return Err(Erreur::Invalide);
     }
     let fragment = mot16(entete, 6).ok_or(Erreur::Tronque)?;
-    let h = Ipv4 {
+    Ok(Ipv4 {
         tos: entete[1],
         longueur,
         identifiant: mot16(entete, 4).ok_or(Erreur::Tronque)?,
@@ -89,8 +107,7 @@ pub fn lire(o: &[u8]) -> Result<(Ipv4, &[u8]), Erreur> {
         source: adresse(entete, 12).ok_or(Erreur::Tronque)?,
         destination: adresse(entete, 16).ok_or(Erreur::Tronque)?,
         longueur_entete,
-    };
-    Ok((h, &o[longueur_entete..longueur as usize]))
+    })
 }
 
 /// Écrit l'en-tête `h` (sans options : `longueur_entete` est ignoré) dans

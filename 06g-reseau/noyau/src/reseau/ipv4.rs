@@ -20,16 +20,16 @@
 //! routeur, `ip_forward` = 0). Les options, entre les deux comme chez
 //! Linux (`ip_rcv_options`, après la route d'entrée, que Linux fait aussi
 //! pour un paquet qui n'est pas pour lui) : vérifiées une à une et notées
-//! sur place (`compiler_options`, l'`ip_options_compile` de Linux) ; un
-//! paquet dont une option est fausse est jeté ; un paquet à route source
-//! (LSRR, SSRR) est jeté sans rien dire, comme Linux par défaut
-//! (`accept_source_route` à 0). Un fragment est jeté (pas de réassemblage :
+//! sur place (`compiler_options`, l'`ip_options_compile` de Linux) ; une
+//! option fausse reçoit un « problème de paramètre » qui dit son octet, et
+//! le paquet est jeté ; un paquet à route source (LSRR, SSRR) est jeté sans
+//! rien dire, comme Linux par défaut (`accept_source_route` à 0). Un fragment est jeté (pas de réassemblage :
 //! « Reste à faire »). Avant la configuration, les réponses au client DHCP
 //! (port 68) lui sont passées quelle que soit leur destination (le
 //! `ic_bootp_recv` de Linux, branché avant ce tri, qui ne prend qu'un paquet
 //! entier, sans options).
-//! Puis le protocole : UDP (udp.rs) ; les autres sont jetés (ICMP : le
-//! commit suivant).
+//! Puis le protocole : UDP (udp.rs), ICMP (icmp.rs) ; un autre, ou un
+//! datagramme UDP sans socket, reçoit l'erreur ICMP de Linux.
 //!
 //! LA SORTIE (`ip_queue_xmit`, `ip_make_skb`) : la route (`router`), puis
 //! l'en-tête, puis l'interface : `lo` pour une de nos adresses (Linux
@@ -48,7 +48,7 @@ use super::interface::{self, Interface};
 use super::paquet::Paquet;
 use crate::verrou::Verrou;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use formats::reseau::{dhcp as format_dhcp, ethernet, ipv4, udp};
+use formats::reseau::{dhcp as format_dhcp, ethernet, icmp, ipv4, udp};
 use inet::routes::{Chemin, Table};
 
 const ENETUNREACH: i64 = 101;
@@ -131,21 +131,15 @@ fn lire_options(i: &Interface, h: &ipv4::Ipv4, p: &mut Paquet) -> Option<Result<
     } else {
         de_l_interface()
     };
-    let ici = ipv4::Ici { adresse, heure: horodatage(), unicast: &|a| t.est_unicast(a) };
+    let ici = ipv4::Ici { adresse, heure: super::icmp::horodatage(), unicast: &|a| t.est_unicast(a) };
     let entete = p.donnees_mut().get_mut(..h.longueur_entete)?;
     Some(ipv4::compiler_options(entete, &ici))
 }
 
-/// Les millisecondes depuis minuit, temps universel (`inet_current_timestamp`) :
-/// l'option d'horodatage.
-fn horodatage() -> u32 {
-    let t = crate::temps::maintenant();
-    ((t.secondes.rem_euclid(86_400) as u64) * 1000 + t.nanosecondes as u64 / 1_000_000) as u32
-}
-
 /// Un paquet IPv4 (sans son en-tête Ethernet) reçu par `i`, dans la tâche
-/// du réseau.
-pub fn recevoir(i: &'static Interface, p: Paquet) {
+/// du réseau ; `trame_diffusee` : sa trame allait à toutes les machines
+/// (jamais d'erreur ICMP en réponse).
+pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
     let Ok((h, charge)) = ipv4::lire(p.donnees()) else { return compter(&ENTETES_FAUX) };
     // Le client DHCP d'abord, avant le tri des destinations : l'interface
     // n'a pas encore d'adresse.
@@ -175,7 +169,17 @@ pub fn recevoir(i: &'static Interface, p: Paquet) {
     if h.longueur_entete > ipv4::ENTETE {
         match lire_options(i, &h, &mut p) {
             None => return,
-            Some(Err(_)) => return compter(&OPTIONS),
+            // Une option fausse : le « problème de paramètre » dit son
+            // octet, dans les 8 bits forts de ses 4 octets (`icmp_send`
+            // d'`ip_options_compile`) ; jamais pour une diffusion.
+            Some(Err(place)) => {
+                compter(&OPTIONS);
+                if !diffusion {
+                    super::icmp::envoyer_erreur(icmp::PARAMETRE, 0, (place as u32) << 24, p.donnees(), i.boucle(), pour_nous,
+                                                trame_diffusee);
+                }
+                return;
+            }
             Some(Ok(o)) if o.route_source != 0 => return compter(&ROUTES_SOURCES),
             Some(Ok(_)) => {}
         }
@@ -186,7 +190,7 @@ pub fn recevoir(i: &'static Interface, p: Paquet) {
     if !pour_nous {
         return compter(&PAS_POUR_NOUS);
     }
-    livrer(i, h, p, diffusion, !i.boucle());
+    livrer(i, h, p, diffusion, trame_diffusee, !i.boucle());
 }
 
 /// La copie `p` d'une diffusion que nous avons envoyée par la carte `i`
@@ -197,26 +201,38 @@ pub fn recevoir(i: &'static Interface, p: Paquet) {
 /// `dev_loopback_xmit`).
 pub fn recevoir_la_diffusion(i: &'static Interface, p: Paquet) {
     let Ok((h, _)) = ipv4::lire(p.donnees()) else { return };
-    livrer(i, h, p, true, false);
+    livrer(i, h, p, true, false, false);
 }
 
 /// Livre aux protocoles le paquet `p` pour nous (son en-tête : `h`) arrivé
 /// par `i` (`ip_local_deliver`) ; `diffusion` : sa destination est une
 /// diffusion (la limitée, ou celle d'un réseau de l'interface), qui va à
-/// chaque socket qui l'accepte ; `a_verifier` : sa somme d'UDP reste à
-/// vérifier (venu par une carte ; par lo, Linux laisse l'envoi à
-/// CHECKSUM_PARTIAL, qui vaut une somme juste).
-fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, diffusion: bool, a_verifier: bool) {
+/// chaque socket qui l'accepte ; `trame_diffusee` : sa trame allait à
+/// toutes les machines (jamais d'erreur ICMP en réponse) ; `a_verifier` :
+/// sa somme d'UDP reste à vérifier (venu par une carte ; par lo, Linux
+/// laisse l'envoi à CHECKSUM_PARTIAL, qui vaut une somme juste).
+fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, diffusion: bool, trame_diffusee: bool, a_verifier: bool) {
     let longueur = h.longueur as usize - h.longueur_entete;
     let _ = p.retirer_entete(h.longueur_entete);
     p.couper(longueur);
+    // Un protocole sans destinataire : l'erreur ICMP de Linux (« port
+    // injoignable » d'UDP, `__udp4_lib_rcv` ; « protocole injoignable »
+    // sinon, `ip_local_deliver_finish`), avec le paquet d'origine, son
+    // en-tête remis devant ; jamais pour une diffusion.
+    let injoignable = |code: u8, mut p: Paquet| {
+        if diffusion || p.ajouter_entete(h.longueur_entete).is_none() {
+            return;
+        }
+        super::icmp::envoyer_erreur(icmp::INJOIGNABLE, code, 0, p.donnees(), i.boucle(), true, trame_diffusee);
+    };
     match h.protocole {
         ipv4::UDP => {
-            super::udp::recevoir(i.index, h.source, h.destination, diffusion, a_verifier, p);
+            if let Err(p) = super::udp::recevoir(i.index, h.source, h.destination, diffusion, a_verifier, p) {
+                injoignable(icmp::PORT, p);
+            }
         }
-        // ICMP, et « protocole injoignable » pour les autres : le commit
-        // suivant.
-        _ => {}
+        ipv4::ICMP => super::icmp::recevoir(i, &h, diffusion, p),
+        _ => injoignable(icmp::PROTOCOLE, p),
     }
 }
 
@@ -284,14 +300,16 @@ pub fn mtu(c: &Chemin) -> u32 {
     interface_de(c).map_or(super::boucle::MTU, |i| i.mtu()).min(0xFFFF)
 }
 
-/// Un identifiant pour un paquet qui n'est pas d'une socket connectée
-/// (sauf IP_PMTUDISC_DO et PROBE, qui ont 0 : voir udp.rs). Linux le tire
-/// de compteurs choisis par un hachage à clé secrète de la destination
-/// (`__ip_select_ident`), pour qu'un tiers ne puisse pas compter, par la
-/// différence de deux identifiants qu'il reçoit, ce que la machine envoie
-/// aux autres ; chez nous, un compteur parti du hasard, que ce tiers peut
-/// lire : un écart écrit, jusqu'au générateur ChaCha20 de 6h (qui
-/// servira aussi aux numéros de séquence de TCP).
+/// Un identifiant pour un paquet qui n'est pas d'une socket connectée :
+/// un envoi d'UDP ou de ping (sauf IP_PMTUDISC_DO et PROBE, qui ont 0 :
+/// voir `datagramme::preparer`), et chaque réponse et erreur d'ICMP. Linux
+/// le tire de compteurs choisis par un hachage à clé secrète de la
+/// destination (`__ip_select_ident`), pour qu'un tiers ne puisse pas
+/// compter, par la différence de deux identifiants qu'il reçoit, ce que la
+/// machine envoie aux autres ; chez nous, un compteur parti du hasard, que
+/// ce tiers peut lire (deux pings lui disent combien d'ICMP sont partis
+/// entre-temps vers d'autres) : un écart écrit, jusqu'au générateur
+/// ChaCha20 de 6h (qui servira aussi aux numéros de séquence de TCP).
 pub fn identifiant() -> u16 {
     IDENTIFIANT.fetch_add(1, Ordering::Relaxed)
 }
