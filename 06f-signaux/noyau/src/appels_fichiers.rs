@@ -50,7 +50,7 @@ use crate::copie_utilisateur::{
     ErreurChaine, chaine_depuis_utilisateur, copier_depuis_utilisateur,
     copier_vers_utilisateur, copier_vers_utilisateur_partiel, dans_les_bornes,
 };
-use crate::descripteurs::{Descripteur, Fichier, FichierOuvert, Lecture, Refus, Sorte, Tenu};
+use crate::descripteurs::{Descripteur, Fichier, FichierOuvert, Lecture, Prive, Refus, Sorte, Tenu};
 use crate::processus::Processus;
 use crate::vfs::{self, CadresDuNoyau, Systeme};
 use crate::{aleatoire, console, evenements, pages, processus, procfs, signaux, tache, temps};
@@ -158,6 +158,8 @@ fn chemin(adresse: u64) -> Result<Vec<u8>, i64> {
 pub struct FichierTenu {
     fichier: Fichier,
     pub sorte: Sorte,
+    /// Son objet du noyau, s'il en a un (un eventfd).
+    pub prive: Prive,
     pub objet: Objet,
     pub lecture: bool,
     pub ecriture: bool,
@@ -188,6 +190,14 @@ impl FichierTenu {
         vfs::avec_systeme(|s, _| s.ouverts.fichier(self.fichier).position = position);
     }
 
+    /// L'eventfd d'un fichier de sorte EventFd.
+    pub fn eventfd(&self) -> &evenements::EventFd {
+        match &self.prive {
+            Prive::EventFd(e) => e,
+            Prive::Aucun => unreachable!("un eventfd sans compteur"),
+        }
+    }
+
     /// Son objet, tenu à son tour (le fichier peut ensuite être rendu).
     fn tenir_objet(&self) -> ObjetTenu {
         vfs::avec_systeme(|s, _| ObjetTenu::tenir(s, self.objet))
@@ -216,6 +226,7 @@ pub fn tenir(fd: u64) -> Result<FichierTenu, i64> {
             FichierTenu {
                 fichier: d.fichier,
                 sorte: f.sorte,
+                prive: f.prive.clone(),
                 objet: f.objet(),
                 lecture: f.lecture,
                 ecriture: f.ecriture,
@@ -1144,7 +1155,7 @@ fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u6
         Sorte::Zero | Sorte::Plein => zeros_vers_programme(tampon, longueur),
         Sorte::Aleatoire { .. } => produire(tampon, longueur, aleatoire::remplir),
         Sorte::Chemin => Err(-EBADF),
-        Sorte::EventFd => evenements::lire(o.fichier(), o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),
+        Sorte::EventFd => evenements::lire(o.eventfd(), o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),
         Sorte::Epoll => Err(-EINVAL),
         Sorte::Noyau { .. } => {
             let contenu = procfs::lire(o.fichier(), ici, longueur)?;
@@ -1234,7 +1245,7 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
         Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } => Ok(longueur),
         Sorte::Plein => Err(-ENOSPC),
         Sorte::Dossier | Sorte::Chemin => Err(-EBADF),
-        Sorte::EventFd => evenements::ecrire(o.fichier(), o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),
+        Sorte::EventFd => evenements::ecrire(o.eventfd(), non_bloquant(o, rwf), tampon, longueur),
         Sorte::Epoll => Err(-EINVAL),
         // Un fichier du noyau qui s'écrit (procfs::ecrivable : comm) :
         // seuls ses 15 premiers octets comptent, copiés d'abord, sans rien
@@ -1370,12 +1381,13 @@ enum Operation {
 /// L'opération de `o` pour lire, ou pour écrire. Un dossier se lit par
 /// `generic_read_dir` (EISDIR), les fichiers de /proc faits
 /// d'enregistrements par `seq_read` (maps, statm : /proc/<pid>), et /dev/full
-/// s'écrit par `write` (il se lit par `read_iter`) ; tous nos autres
-/// fichiers, le tmpfs, /dev/null, /dev/zero, l'aléa, la console (un terminal
-/// chez Linux) et /proc/sys, par `read_iter` et `write_iter`.
+/// et un eventfd s'écrivent par `write` (ils se lisent par `read_iter`) ;
+/// tous nos autres fichiers, le tmpfs, /dev/null, /dev/zero, l'aléa, la
+/// console (un terminal chez Linux) et /proc/sys, par `read_iter` et
+/// `write_iter`.
 fn operation(o: &FichierTenu, ecrire: bool) -> Operation {
     match (o.sorte, ecrire) {
-        (Sorte::Dossier, false) | (Sorte::Plein, true) => Operation::Boucle,
+        (Sorte::Dossier, false) | (Sorte::Plein | Sorte::EventFd, true) => Operation::Boucle,
         (Sorte::Noyau { lecture: Lecture::Sequence }, _) => Operation::Boucle,
         _ => Operation::Iter,
     }
@@ -1393,8 +1405,8 @@ fn operation(o: &FichierTenu, ecrire: bool) -> Operation {
 /// EPERM : chattr +a, que nous n'avons pas.) RWF_HIPRI, RWF_DSYNC,
 /// RWF_SYNC et RWF_NOSIGNAL sont permis et sans effet ici : pas de disque à
 /// sonder, le tmpfs n'a rien à écrire ailleurs (son fsync ne fait rien), et
-/// aucun de nos fichiers n'envoie SIGPIPE. RWF_NOWAIT permis ne change rien
-/// non plus : aucun d'eux n'attend.
+/// aucun de nos fichiers n'envoie SIGPIPE. RWF_NOWAIT permis : le seul qui
+/// attendrait, un eventfd, rend EAGAIN à la place (`non_bloquant`).
 fn verifier_rwf(o: &FichierTenu, operation: Operation, rwf: u64) -> Result<(), i64> {
     match operation {
         _ if rwf == 0 => Ok(()),
@@ -1406,6 +1418,13 @@ fn verifier_rwf(o: &FichierTenu, operation: Operation, rwf: u64) -> Result<(), i
         Operation::Iter if rwf & (RWF_ATOMIC | RWF_DONTCACHE) != 0 => Err(-EOPNOTSUPP),
         Operation::Iter => Ok(()),
     }
+}
+
+/// Lire ou écrire `o` sans attendre : O_NONBLOCK, ou RWF_NOWAIT pour cette
+/// requête (`(file->f_flags & O_NONBLOCK) || (iocb->ki_flags &
+/// IOCB_NOWAIT)` chez chaque sorte qui le connaît).
+fn non_bloquant(o: &FichierTenu, rwf: u64) -> bool {
+    o.drapeaux as u64 & O_NONBLOCK != 0 || rwf & RWF_NOWAIT != 0
 }
 
 /// Écrire à la fin de `o` (l'IOCB_APPEND de Linux) : O_APPEND, sauf
@@ -1453,12 +1472,13 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     if position.unwrap_or_else(|| o.position()).saturating_add(total) > i64::MAX as u64 {
         return -EINVAL;
     }
-    if let Err(e) = verifier_rwf(&o, operation(&o, ecrire), rwf) {
+    let operation = operation(&o, ecrire);
+    if let Err(e) = verifier_rwf(&o, operation, rwf) {
         return e;
     }
     // Un eventfd se lit d'un coup, sur tous les morceaux (evenements.rs).
     if !ecrire && o.sorte == Sorte::EventFd {
-        return match evenements::lire_morceaux(o.fichier(), o.drapeaux as u64 & O_NONBLOCK != 0, &morceaux) {
+        return match evenements::lire_morceaux(o.eventfd(), non_bloquant(&o, rwf), &morceaux) {
             Ok(n) => n as i64,
             Err(e) => e,
         };
@@ -1479,9 +1499,13 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     }
     let mut ici = position;
     let mut fait = 0u64;
-    for (base, longueur) in morceaux {
+    for (i, (base, longueur)) in morceaux.into_iter().enumerate() {
         let longueur = longueur.min(permis - fait);
-        if longueur == 0 {
+        // Un morceau vide est sauté (`iov_iter_advance` passe les vides),
+        // sauf le premier d'une sorte qui ne se lit ou ne s'écrit que par
+        // `read` ou `write` : `do_loop_readv_writev` le lui donne, avant
+        // tout avancement (un eventfd rend alors EINVAL ; mesuré).
+        if longueur == 0 && (i != 0 || operation != Operation::Boucle) {
             if fait == permis {
                 break;
             }

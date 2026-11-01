@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1342,6 +1343,12 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(v2(plein, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && v2(plein, 0, lu, 1, -1, V_DSYNC) == 1
              && ERREUR(v2(plein, 1, "z", 1, -1, V_HIPRI), ENOSPC) && ERREUR(v2(plein, 1, "z", 1, -1, V_DSYNC), EOPNOTSUPP),
              "/dev/full : lu par read_iter, sans RWF_NOWAIT ; ecrit par write (RWF_DSYNC : EOPNOTSUPP)");
+    uint64_t compte = 1;
+    int ev = eventfd(0, 0);
+    verifier(ERREUR(v2(ev, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(ev, 1, &compte, 8, -1, V_DSYNC), EOPNOTSUPP)
+             && v2(ev, 1, &compte, 8, -1, V_HIPRI) == 8, "eventfd : lu par read_iter (RWF_NOWAIT : EAGAIN), ecrit par write (RWF_HIPRI seul)");
+    struct iovec vide = {lu, 0};
+    verifier(readv(ev, &vide, 1) == 0 && ERREUR(read(ev, lu, 0), EINVAL), "eventfd : readv de 0 octet, 0 (un read de 0 octet : EINVAL)");
     /* /proc et /sys : par read (/proc/<pid>) ou par read_iter ; aucun sans
      * attendre ; pwrite, ESPIPE pour un seq_file (même en lecture seule),
      * EBADF pour /proc/sys. */
@@ -1359,7 +1366,7 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(pwrite(co, "x", 1, 0), ESPIPE) && ERREUR(syscall(SYS_pwritev, co, &nouveau, 1, 0L, 0L), ESPIPE),
              "/proc/self/comm ouvert en ecriture : pwrite et pwritev, ESPIPE");
     close(co);
-    int tous[] = {fd, ro, aj, d, nul, plein, ma, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, ev, ma, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0, "preadv : effacer le fichier");

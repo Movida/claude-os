@@ -239,7 +239,7 @@ impl Table {
 fn attendre(vue: u64) -> Result<(), i64> {
     let interruptions = cpu::couper_interruptions();
     let r = loop {
-        let mut t = TABLE.verrouiller();
+        let t = TABLE.verrouiller();
         if t.generation != vue {
             break Ok(());
         }
@@ -247,7 +247,7 @@ fn attendre(vue: u64) -> Result<(), i64> {
         drop(t);
         let reveil = attente::dormir(None, Sommeil::Interruptible);
         let moi = tache::courante();
-        let mut t = TABLE.verrouiller();
+        let t = TABLE.verrouiller();
         let encore = t.file.contient(moi);
         t.file.retirer(moi);
         drop(t);
