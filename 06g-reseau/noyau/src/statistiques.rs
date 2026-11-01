@@ -35,7 +35,9 @@
 //! « nohz_full » (où plus aucun tic ne compte).
 //!
 //! Les compteurs :
-//!   - chaque IRQ ISA, à son numéro ;
+//!   - chaque IRQ d'un périphérique, sous le numéro que lui donnerait Linux
+//!     (irq.rs) : les IRQ ISA à leur numéro, les MSI-X à partir du premier
+//!     numéro après les broches des IO-APIC ;
 //!   - les interruptions propres à x86 (`irq_stats`, arch/x86/kernel/irq.c,
 //!     que /proc/interrupts détaille) : le timer de l'APIC (LOC), les NMI,
 //!     les fantômes de l'APIC (SPU) ; et les erreurs (ERR : celles de
@@ -159,8 +161,13 @@ impl ParProcesseur {
 /// Ceux de notre seul processeur.
 static PROCESSEUR: ParProcesseur = ParProcesseur::new();
 
-/// Les IRQ ISA, par numéro (les `kstat_irqs` de Linux).
+/// Les IRQ ISA, par numéro ; les vecteurs donnés à la demande (irq.rs), par
+/// vecteur (les `kstat_irqs` de Linux) : leur numéro de Linux se lit dans
+/// irq.rs, et le compte d'un vecteur repart de 0 quand il est redonné
+/// (`remettre_vecteur` : chez Linux, le compte vit dans le descripteur de
+/// l'IRQ, rendu avec elle).
 static ISA: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static VECTEURS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 /// Les erreurs d'interruption (ERR, `irq_err_count`).
 static ERREURS: AtomicU64 = AtomicU64::new(0);
 /// Les tâches créées depuis le démarrage (`total_forks`).
@@ -220,6 +227,17 @@ pub fn compter_isa(irq: u8) {
     }
 }
 
+/// Une interruption du vecteur à la demande `v` est arrivée.
+pub fn compter_vecteur(v: u8) {
+    VECTEURS[v as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Le vecteur `v` est donné à une nouvelle IRQ (irq.rs) : son compte
+/// repart de 0.
+pub fn remettre_vecteur(v: u8) {
+    VECTEURS[v as usize].store(0, Ordering::Relaxed);
+}
+
 /// Une erreur d'interruption (ERR).
 pub fn compter_erreur() {
     ERREURS.fetch_add(1, Ordering::Relaxed);
@@ -246,12 +264,13 @@ fn temps() -> [u64; 10] {
 /// montre tous) : `arch_probe_nr_irqs` (arch/x86/kernel/apic/vector.c), avec
 /// `gsi_top` le premier GSI après les broches des IO-APIC, 16 IRQ ISA (le
 /// 8259 est là) et `nr_cpu_ids` le plus haut processeur possible plus un ;
-/// au plus 256 par processeur. 256 sous QEMU, avec 24 broches et un seul
-/// processeur.
-fn nombre_d_irq(gsi_top: u64, processeurs: u64) -> u64 {
+/// au plus 256 par processeur ; et assez pour la plus haute donnée (l'IRQ
+/// « clairsemée » de Linux grandit à la demande). 256 sous QEMU, avec 24
+/// broches et un seul processeur.
+fn nombre_d_irq(gsi_top: u64, processeurs: u64, plus_haute: u64) -> u64 {
     let mut nr = gsi_top + 16 + 8 * processeurs;
     nr += if gsi_top <= 16 { 8 * processeurs } else { gsi_top * 16 };
-    nr.min(256 * processeurs).max(16)
+    nr.min(256 * processeurs).max(16).max(plus_haute + 1)
 }
 
 /// Écrit /proc/stat (`show_stat`, fs/proc/stat.c), d'une traite : Linux
@@ -268,18 +287,39 @@ pub fn ecrire_stat(t: &mut impl Write) -> fmt::Result {
         }
         t.write_str("\n")?;
     }
-    // Les IRQ ISA, à leur numéro, et le total « intr » : elles, plus les
-    // interruptions propres à x86 (`arch_irq_stat_cpu` : LOC, NMI, SPU ;
-    // `arch_irq_stat` : ERR). `nr_cpu_ids` : 1, notre seul processeur
-    // possible (sysfs.rs).
+    // Les IRQ, par numéro de Linux : les ISA, puis celles des vecteurs
+    // donnés à la demande (irq.rs dit leur numéro) ; et le total « intr » :
+    // elles, plus les interruptions propres à x86 (`arch_irq_stat_cpu` :
+    // LOC, NMI, SPU ; `arch_irq_stat` : ERR). `nr_cpu_ids` : 1, notre seul
+    // processeur possible (sysfs.rs).
+    let mut par_numero = [(0u64, 0u64); crate::irq::NB_DYNAMIQUES];
+    let mut donnees = 0;
+    crate::irq::pour_chaque_numero(|numero, v| {
+        if donnees < par_numero.len() {
+            par_numero[donnees] = (numero as u64, VECTEURS[v as usize].load(Ordering::Relaxed));
+            donnees += 1;
+        }
+    });
+    let par_numero = &mut par_numero[..donnees];
+    par_numero.sort_unstable();
     let isa: [u64; 16] = core::array::from_fn(|i| ISA[i].load(Ordering::Relaxed));
     let interruptions = isa.iter().sum::<u64>()
+        + par_numero.iter().map(|&(_, c)| c).sum::<u64>()
         + PROCESSEUR.evenements.iter().map(|e| e.load(Ordering::Relaxed)).sum::<u64>()
         + ERREURS.load(Ordering::Relaxed);
-    let nombre = nombre_d_irq(crate::ioapic::fin_des_gsi() as u64, 1);
+    let plus_haute = par_numero.last().map_or(0, |&(n, _)| n);
+    let nombre = nombre_d_irq(crate::ioapic::fin_des_gsi() as u64, 1, plus_haute);
     write!(t, "intr {}", interruptions)?;
+    let mut suivante = par_numero.iter().peekable();
     for numero in 0..nombre {
-        write!(t, " {}", if numero < 16 { isa[numero as usize] } else { 0 })?;
+        let c = if numero < 16 {
+            isa[numero as usize]
+        } else if suivante.peek().is_some_and(|&&(n, _)| n == numero) {
+            suivante.next().map_or(0, |&(_, c)| c)
+        } else {
+            0
+        };
+        write!(t, " {}", c)?;
     }
     // btime : la date du démarrage, en secondes (`getboottime64` : la date
     // moins le temps depuis le démarrage, qui ne change qu'avec elle).

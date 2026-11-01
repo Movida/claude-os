@@ -152,8 +152,8 @@ pub fn demasquer(irq: u8) -> bool {
 }
 
 /// Le premier GSI après les broches de tous les IO-APIC (le `gsi_top` de
-/// Linux) ; 0 sans IO-APIC. Le nombre d'IRQ de Linux en dépend (/proc/stat,
-/// statistiques.rs).
+/// Linux) ; 0 sans IO-APIC. Les numéros d'IRQ de Linux des MSI-X commencent
+/// là (irq.rs).
 pub fn fin_des_gsi() -> u32 {
     ETAT.verrouiller().ioapics.iter().map(|i| i.gsi_base + i.entrees).max().unwrap_or(0)
 }
