@@ -57,6 +57,10 @@
 [wasm] lecteur : ../../etc/bonjour.txt refuse (EPERM) : ok
 [wasm] lecteur : etc/lien-absolu refuse (EPERM) : ok
 [wasm] lecteur : le 3 ferme puis repris n'est plus pre-ouvert : ok
+[wasm] lecteur : poll_oneoff d'une horloge de 20 ms : attendu, un evenement : ok
+[wasm] lecteur : poll_oneoff, une heure et la sortie a ecrire : la sortie, sans attendre : ok
+[wasm] lecteur : poll_oneoff, une horloge echue et la sortie a ecrire : les deux : ok
+[wasm] lecteur : poll_oneoff sans abonnement : EINVAL ; sched_yield : 0 : ok
 [wasm] lecteur : memoire portee a 12 Mio, ecrite et relue : ok ; a 20 Mio, au-dela du budget : -1 : ok
 [noyau] lecteur.wasm : termine, code de sortie 0, … unites de carburant en … tranches.
 [noyau] bonjour-asm : programme Linux (ELF ET_EXEC), … octets, point d'entree …, segments :
@@ -155,8 +159,8 @@
 [linux] proc parti : toutes les verifications : ok
 [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] ajout b : 300 lignes ecrites : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
+~ [linux] ajout b : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
 [linux] clone : toutes les verifications : ok
 [noyau] clone : termine, code de sortie 0 ; memoire rendue : ok.
