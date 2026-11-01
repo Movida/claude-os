@@ -461,9 +461,12 @@ static void signalfd_creation(void)
     verifier(sfd4(-1, (void *)8, 8, 0) == -EFAULT && sfd4(-1, (void *)8, 8, 0x40) == -EFAULT && sfd4(-1, &usr1, 8, 0x40) == -EINVAL,
              "un masque invalide : EFAULT, avant un drapeau inconnu (EINVAL)");
     int a = (int)sfd4(-1, &usr1, 8, SFD_NONBLOCK | SFD_CLOEXEC), b = (int)sfd(-1, &rien, 8);
+    char lien[64] = "", chemin[64];
+    snprintf(chemin, sizeof chemin, "/proc/self/fd/%d", a);
+    long n = readlink(chemin, lien, sizeof lien - 1);
     verifier(a >= 0 && b >= 0 && fcntl(a, F_GETFL) == (O_RDWR | O_NONBLOCK) && fcntl(a, F_GETFD) == FD_CLOEXEC
-                 && fcntl(b, F_GETFL) == O_RDWR && fcntl(b, F_GETFD) == 0,
-             "creation : O_RDWR, plus O_NONBLOCK et FD_CLOEXEC s'ils sont demandes");
+                 && fcntl(b, F_GETFL) == O_RDWR && fcntl(b, F_GETFD) == 0 && n == 21 && memcmp(lien, "anon_inode:[signalfd]", 21) == 0,
+             "creation : O_RDWR, plus O_NONBLOCK et FD_CLOEXEC s'ils sont demandes ; anon_inode:[signalfd]");
     /* Un nouveau masque pour un signalfd : son numéro rendu ; les drapeaux
      * sont vérifiés, mais pas appliqués. */
     verifier(sfd4(b, &usr1, 8, SFD_NONBLOCK | SFD_CLOEXEC) == b && fcntl(b, F_GETFL) == O_RDWR && fcntl(b, F_GETFD) == 0

@@ -124,10 +124,28 @@ pub trait Monte {
     /// processus s'écrit `lecteur`, et le chemin de son fil (dans /proc)
     /// `fil` : /proc/self et /proc/thread-self dépendent de qui les lit.
     fn cible<'a>(&'a self, lien: u64, lecteur: &'a [u8], fil: &'a [u8]) -> Texte<'a>;
+    /// Ce que désigne directement le lien magique `lien` (chemins::Arbre::saut).
+    fn saut(&self, _lien: u64) -> Option<Objet> {
+        None
+    }
     /// Ce que le système a à dire avant qu'on cherche dans `dossier`
     /// (voir `Arbre::traverser`) ; Ok par défaut.
     fn traverser(&self, _dossier: u64) -> Result<(), Erreur> {
         Ok(())
+    }
+    /// Les droits qu'il accorde sur `n` en plus de son mode (voir
+    /// `Arbre::permis_en_plus`) ; aucun par défaut.
+    fn permis_en_plus(&self, _n: u64, _masque: u32) -> bool {
+        false
+    }
+    /// Le chemin qu'aura ce qu'on ouvre par le lien magique `lien` : celui
+    /// du fichier ouvert qu'il désigne (vide s'il n'en a pas). Linux rouvre
+    /// le même `struct path` (`nd_jump_link`), dont `d_path` donne le même
+    /// texte ; un chemin calculé d'après l'objet n'existe que pour un
+    /// dossier (un fichier ne connaît pas son parent, et peut en avoir
+    /// plusieurs par ses liens physiques). None : pas un lien magique.
+    fn chemin_du_saut(&self, _lien: u64) -> Option<Texte<'_>> {
+        None
     }
     /// Les entrées du dossier à partir de `position`, comme
     /// `Tmpfs::lire_dossier` : `entree(nom, inode, type, position suivante)`
@@ -275,6 +293,15 @@ impl<'a, M: Monte> Vue<'a, M> {
             }),
             Objet::Monte(s, n) => self.monte(s).lire_dossier(n, position, &mut entree),
             Objet::Anonyme => Err(Erreur::ENOTDIR),
+        }
+    }
+
+    /// Le chemin de ce qu'on ouvre par le lien magique `lien`
+    /// (Monte::chemin_du_saut) ; None : pas un lien magique.
+    pub fn chemin_du_saut(&self, lien: Objet) -> Option<Texte<'_>> {
+        match lien {
+            Objet::Monte(s, n) => self.monte(s).chemin_du_saut(n),
+            Objet::Tmpfs(_) | Objet::Anonyme => None,
         }
     }
 
@@ -624,6 +651,12 @@ pub fn en_tmpfs(fin: Fin<Objet>) -> Result<Fin<Numero>, Fin<Objet>> {
         (Some(dossier), Some(objet)) => {
             Ok(Fin { dossier, nom: fin.nom, objet, dernier: fin.dernier, barre: fin.barre })
         }
+        // Un lien magique a mené d'un système monté à un inode du tmpfs qui
+        // existe (/proc/self/fd/N, chemins::Arbre::saut) : c'est lui qu'on
+        // ouvre ou modifie ; aucun nom ne sera créé, son dossier ne sert pas.
+        (None, Some(Some(n))) if fin.dernier == Dernier::Nom => {
+            Ok(Fin { dossier: n, nom: fin.nom, objet: Some(n), dernier: fin.dernier, barre: fin.barre })
+        }
         _ => Err(fin),
     }
 }
@@ -677,10 +710,24 @@ impl<M: Monte> Arbre for Vue<'_, M> {
         }
     }
 
+    fn saut(&self, lien: Objet) -> Option<Objet> {
+        match lien {
+            Objet::Monte(s, n) => self.monte(s).saut(n),
+            Objet::Tmpfs(_) | Objet::Anonyme => None,
+        }
+    }
+
     fn traverser(&self, dossier: Objet) -> Result<(), Erreur> {
         match dossier {
             Objet::Monte(s, n) => self.monte(s).traverser(n),
             Objet::Tmpfs(_) | Objet::Anonyme => Ok(()),
+        }
+    }
+
+    fn permis_en_plus(&self, o: Objet, masque: u32) -> bool {
+        match o {
+            Objet::Monte(s, n) => self.monte(s).permis_en_plus(n, masque),
+            Objet::Tmpfs(_) | Objet::Anonyme => false,
         }
     }
 }

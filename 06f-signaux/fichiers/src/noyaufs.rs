@@ -262,9 +262,9 @@ impl NoyauFs {
             uid: e.uid,
             gid: e.gid,
             parent: e.parent as u64,
-            processus: false,
             immuable: false,
             dans_proc_sys: self.dans_proc_sys(n),
+            fd_du_lecteur: false,
         }
     }
 
@@ -429,9 +429,6 @@ pub struct Proprietes {
     pub uid: u32,
     pub gid: u32,
     pub parent: u64,
-    /// Un dossier où une écriture est refusée par EPERM avant même les
-    /// droits (mesuré) : celui d'un processus, d'un fil, et fd/ (procfs.rs).
-    pub processus: bool,
     /// Immuable (le S_IMMUTABLE de Linux, que procfs pose sur /proc/<pid>
     /// et task/<tid>, `proc_pid_instantiate`, `proc_task_instantiate`) :
     /// ni son propriétaire, ni ses droits, ni ses dates ne changent, pour
@@ -441,6 +438,10 @@ pub struct Proprietes {
     pub immuable: bool,
     /// /proc/sys ou dedans.
     pub dans_proc_sys: bool,
+    /// Le dossier fd/ du processus qui demande (ou d'un de ses fils) : il y
+    /// a tous les droits (le `proc_fd_permission` de Linux : `generic_permission`,
+    /// puis le même groupe de fils que la tâche courante).
+    pub fd_du_lecteur: bool,
 }
 
 /// Ce que répond un système du noyau de genre `genre` à la modification `m`
@@ -452,9 +453,10 @@ pub struct Proprietes {
 ///     EACCES pour open (`lookup_open`, lu dans les sources : un dossier
 ///     sans opération `create`) ;
 ///   - effacer, renommer, lier dans le système : dans le dossier d'un
-///     processus, d'un fil ou fd/, EPERM ; ailleurs, le droit d'écrire
-///     (EACCES), puis EPERM ; renommer vers un nom absent de procfs :
-///     ENOENT ;
+///     processus ou d'un fil (immuable), EPERM ; ailleurs, le droit
+///     d'écrire (EACCES ; fd/ l'accorde à son processus), puis, pour
+///     effacer, la sorte de l'entrée (`may_delete` : ENOTDIR, EISDIR),
+///     puis EPERM ; renommer vers un nom absent de procfs : ENOENT ;
 ///   - changer les droits : EPERM ;
 ///   - changer le propriétaire : d'une entrée immuable (le dossier d'un
 ///     processus, d'un fil), ou dans /proc/sys (`proc_sys_setattr`),
@@ -474,8 +476,9 @@ pub struct Proprietes {
 ///     refuse d'écrire un inode immuable avant tout) ; /proc/sys et ses
 ///     dossiers, EACCES, même pour root (`proc_sys_permission` : la racine
 ///     n'est jamais à écrire, les autres suivent leurs droits sans
-///     privilège) ; ailleurs, le droit d'écrire (EACCES) ; puis
-///     EOPNOTSUPP (aucun n'a d'opération `tmpfile`).
+///     privilège) ; fd/ du processus lui-même, permis à tous ; ailleurs,
+///     le droit d'écrire (EACCES) ; puis EOPNOTSUPP (aucun n'a
+///     d'opération `tmpfile`).
 /// Écarts pour root, écrits ici faute de pouvoir les mesurer sans
 /// écrire dans /proc (nos programmes ne sont jamais root) : Linux le
 /// laisse changer les droits de la racine de /proc (`simple_setattr`)
@@ -486,15 +489,17 @@ pub fn refus(genre: Genre, qui: Identite, m: Interne, proprietes: impl Fn(u64) -
         permis(e.mode, e.uid, e.gid, qui, masque)
     };
     let proprietaire = |n: u64| qui.root() || qui.uid == proprietes(n).uid;
-    // Écrire dans le dossier `d` : refusé dans un dossier de processus
-    // (EPERM), sinon par les droits.
-    let ecrire_dans = |d: u64| -> Erreur {
-        if proprietes(d).processus {
-            Erreur::EPERM
-        } else if !droits(d, ECRIRE | EXECUTER) {
-            Erreur::EACCES
+    // Écrire dans le dossier `d` (`inode_permission`) : immuable, EPERM avant
+    // les droits ; /proc/sys et ses dossiers, à personne ; fd/, à son
+    // processus ; ailleurs, selon les droits.
+    let ecrire_dans = |d: u64| -> Result<(), Erreur> {
+        let e = proprietes(d);
+        if e.immuable {
+            Err(Erreur::EPERM)
+        } else if e.dans_proc_sys || !(e.fd_du_lecteur || droits(d, ECRIRE | EXECUTER)) {
+            Err(Erreur::EACCES)
         } else {
-            Erreur::EPERM
+            Ok(())
         }
     };
     match m {
@@ -503,10 +508,21 @@ pub fn refus(genre: Genre, qui: Identite, m: Interne, proprietes: impl Fn(u64) -
             Genre::Sys if !droits(dossier, ECRIRE | EXECUTER) || ouvrir => Erreur::EACCES,
             Genre::Sys => Erreur::EPERM,
         }),
-        Interne::Effacer { dossier, .. } => Err(ecrire_dans(dossier)),
+        Interne::Effacer { dossier, objet, rmdir } => {
+            ecrire_dans(dossier)?;
+            let e = proprietes(objet);
+            let est_dossier = e.mode & S_IFMT == S_IFDIR;
+            Err(if !e.immuable && rmdir && !est_dossier {
+                Erreur::ENOTDIR
+            } else if !e.immuable && !rmdir && est_dossier {
+                Erreur::EISDIR
+            } else {
+                Erreur::EPERM
+            })
+        }
         Interne::Renommer { ancien, nouveau } => Err(match (genre, nouveau) {
             (Genre::Proc, None) => Erreur::ENOENT,
-            _ => ecrire_dans(proprietes(ancien).parent),
+            _ => ecrire_dans(proprietes(ancien).parent).err().unwrap_or(Erreur::EPERM),
         }),
         Interne::Lier { .. } | Interne::ChangerMode { .. } => Err(Erreur::EPERM),
         Interne::ChangerProprietaire { objet, uid, gid } => {
@@ -532,14 +548,8 @@ pub fn refus(genre: Genre, qui: Identite, m: Interne, proprietes: impl Fn(u64) -
         }
         Interne::Tronquer { objet } => if droits(objet, ECRIRE) { Ok(()) } else { Err(Erreur::EACCES) },
         Interne::Temporaire { dossier } => {
-            let e = proprietes(dossier);
-            Err(if e.immuable {
-                Erreur::EPERM
-            } else if e.dans_proc_sys || !droits(dossier, ECRIRE | EXECUTER) {
-                Erreur::EACCES
-            } else {
-                Erreur::EOPNOTSUPP
-            })
+            ecrire_dans(dossier)?;
+            Err(Erreur::EOPNOTSUPP)
         }
     }
 }
@@ -798,8 +808,8 @@ mod tests {
         const PID: u64 = 100;
         const MAPS: u64 = 101;
         let fabriquees = |n: u64| match n {
-            PID => Proprietes { mode: S_IFDIR | 0o555, uid: 1000, gid: 1000, parent: RACINE as u64, processus: true, immuable: true, dans_proc_sys: false },
-            MAPS => Proprietes { mode: S_IFREG | 0o444, uid: 1000, gid: 1000, parent: PID, processus: true, immuable: false, dans_proc_sys: false },
+            PID => Proprietes { mode: S_IFDIR | 0o555, uid: 1000, gid: 1000, parent: RACINE as u64, immuable: true, dans_proc_sys: false, fd_du_lecteur: false },
+            MAPS => Proprietes { mode: S_IFREG | 0o444, uid: 1000, gid: 1000, parent: PID, immuable: false, dans_proc_sys: false, fd_du_lecteur: false },
             n => p.proprietes(n),
         };
         let r = |qui, m| super::refus(Genre::Proc, qui, m, &fabriquees);
@@ -825,6 +835,31 @@ mod tests {
             assert_eq!(r(qui, Interne::ChangerTemps { objet: PID, maintenant: false }), Err(Erreur::EPERM));
         }
         assert_eq!(r(DAVID, Interne::ChangerProprietaire { objet: PID, uid: None, gid: None }), Ok(()));
+        // O_TMPFILE (mesuré) : /proc/self, EPERM même pour root ; fd/ du
+        // processus lui-même, EOPNOTSUPP pour tous ; /proc et /proc/sys
+        // (0555) : EACCES, et pour root, EOPNOTSUPP et EACCES (/proc/sys
+        // n'est jamais à écrire) ; /sys : EACCES, et pour root, EOPNOTSUPP.
+        const FD: u64 = 102;
+        let fd = |n: u64| match n {
+            FD => Proprietes { mode: S_IFDIR | 0o500, uid: 1000, gid: 1000, parent: PID, immuable: false, dans_proc_sys: false, fd_du_lecteur: true },
+            n => fabriquees(n),
+        };
+        let t = |qui, dossier| super::refus(Genre::Proc, qui, Interne::Temporaire { dossier }, &fd);
+        // Effacer dans fd/ (MAPS y tient lieu d'un lien) : permis à son
+        // processus, puis la sorte, puis l'opération absente. Un dossier 0555
+        // qui n'est pas immuable (fdinfo/) : EACCES ; root y passe.
+        let e = |qui, dossier, objet, rmdir| super::refus(Genre::Proc, qui, Interne::Effacer { dossier, objet, rmdir }, &fd);
+        assert_eq!((e(DAVID, FD, MAPS, false), e(DAVID, FD, MAPS, true)), (Err(Erreur::EPERM), Err(Erreur::ENOTDIR)));
+        assert_eq!((e(DAVID, FD, PID, true), e(DAVID, FD, d as u64, false)), (Err(Erreur::EPERM), Err(Erreur::EISDIR)));
+        assert_eq!(e(DAVID, d as u64, f as u64, true), Err(Erreur::EACCES));
+        assert_eq!(e(Identite::ROOT, d as u64, f as u64, true), Err(Erreur::ENOTDIR));
+        for (qui, racine, proc_sys) in [(DAVID, Erreur::EACCES, Erreur::EACCES), (Identite::ROOT, Erreur::EOPNOTSUPP, Erreur::EACCES)] {
+            assert_eq!((t(qui, PID), t(qui, FD)), (Err(Erreur::EPERM), Err(Erreur::EOPNOTSUPP)));
+            assert_eq!((t(qui, RACINE as u64), t(qui, sys), t(qui, vm)), (Err(racine), Err(proc_sys), Err(proc_sys)));
+        }
+        let s = NoyauFs::new(Genre::Sys, (0, 22), 0o755, Temps::default()).unwrap();
+        assert_eq!(s.refuser(DAVID, Interne::Temporaire { dossier: RACINE as u64 }), Err(Erreur::EACCES));
+        assert_eq!(s.refuser(Identite::ROOT, Interne::Temporaire { dossier: RACINE as u64 }), Err(Erreur::EOPNOTSUPP));
         // La partie fixe : ni dossier de processus ni immuable ; un dossier
         // à David mais 0555 refuse d'effacer par les droits.
         assert_eq!(p.refuser(DAVID, Interne::Effacer { dossier: d, objet: f, rmdir: false }), Err(Erreur::EACCES));

@@ -1172,11 +1172,33 @@ static void programme_en_cours(const char *moi)
     verifier(ERREUR(open(moi, O_WRONLY), ETXTBSY), "ouvrir en ecriture le programme en cours : ETXTBSY");
 }
 
+/* Le dossier des cas qui comparent les noms de /proc/self/fd : /dev/shm
+ * sur l'hôte (un tmpfs, comme notre /tmp : le /tmp de la machine de
+ * référence est un overlayfs, qui nomme autrement), /tmp chez nous. */
 static char lieu[32];
 
 static void choisir_lieu(void)
 {
     snprintf(lieu, sizeof lieu, "%s", access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp");
+}
+
+/* Le texte du lien /proc/self/fd/<fd> dans `lu` ; 0 si readlink échoue. */
+static int lien_fd(int fd, char *lu, size_t taille)
+{
+    char p[32];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(p, lu, taille - 1);
+    if (n < 0)
+        return 0;
+    lu[n] = 0;
+    return 1;
+}
+
+/* /proc/self/fd/<fd> dit-il exactement `attendu` ? */
+static int nomme(int fd, const char *attendu)
+{
+    char lu[256];
+    return lien_fd(fd, lu, sizeof lu) && strcmp(lu, attendu) == 0;
 }
 
 /* Les appels à deux chemins : le premier jugé en entier (jusqu'à son dossier) avant l'adresse
@@ -1204,30 +1226,33 @@ static void chemins_dans_l_ordre(void)
              && ERREUR(syscall(SYS_renameat2, AT_FDCWD, nom_a, 999, "", 0), ENOENT), "un chemin vide : ENOENT, avant EBADF");
 }
 
-/* Un dossier effacé encore tenu garde son parent (le dentry de Linux) :
- * « .. » y remonte encore, et « ../.. » au-dessus, même quand ce parent est
- * effacé à son tour ; getcwd, lui, refuse (ENOENT). Dans un tmpfs (le /tmp
- * de la machine de référence est un overlayfs) : /dev/shm sur l'hôte. */
+/* Un dossier effacé encore tenu garde son nom et son parent (le dentry de
+ * Linux) : « .. » y remonte encore, /proc le nomme par son dernier chemin
+ * suivi de « (deleted) », même rouvert par « . » après l'effacement ;
+ * getcwd, lui, refuse (ENOENT). */
 static void dossier_efface(void)
 {
-    char p[64], s[80];
+    char p[64], s[80], attendu[100];
     snprintf(p, sizeof p, "%s/fichiers.%d.p", lieu, getpid());
     snprintf(s, sizeof s, "%s/sous", p);
-    struct stat sp, sl, st;
-    verifier(mkdir(p, 0755) == 0 && mkdir(s, 0755) == 0 && stat(p, &sp) == 0 && stat(lieu, &sl) == 0, "dossier efface : mkdir");
+    struct stat sp, st;
+    verifier(mkdir(p, 0755) == 0 && mkdir(s, 0755) == 0 && stat(p, &sp) == 0, "dossier efface : mkdir");
     int fd = open(s, O_RDONLY | O_DIRECTORY);
     verifier(fd >= 0 && rmdir(s) == 0, "dossier efface : rmdir d'un dossier tenu");
     int haut = openat(fd, "..", O_RDONLY | O_DIRECTORY);
     verifier(haut >= 0 && fstat(haut, &st) == 0 && st.st_ino == sp.st_ino, "dossier efface : .. remonte a l'ancien parent");
+    int point = openat(fd, ".", O_RDONLY | O_DIRECTORY);
+    snprintf(attendu, sizeof attendu, "%s (deleted)", s);
+    verifier(point >= 0 && nomme(fd, attendu) && nomme(point, attendu), "dossier efface : /proc/self/fd, meme rouvert par . : <chemin> (deleted)");
     /* Y renommer son ancien parent : le nom ne se cherche pas dans un
      * dossier mort (ENOENT), avant le piège de l'ancêtre (EINVAL). */
     errno = 0;
     verifier(renameat(AT_FDCWD, p, fd, "y") == -1 && errno == ENOENT, "dossier efface : y renommer son ancien parent : ENOENT");
     /* Son parent, effacé à son tour, vit tant qu'il le tient. */
     verifier(rmdir(p) == 0, "dossier efface : rmdir de son parent");
+    snprintf(attendu, sizeof attendu, "%s (deleted)", p);
     int pp = openat(fd, "../..", O_RDONLY | O_DIRECTORY);
-    verifier(pp >= 0 && fstat(pp, &st) == 0 && st.st_ino == sl.st_ino && st.st_dev == sl.st_dev,
-             "dossier efface : ../.. remonte encore, au-dessus du parent efface");
+    verifier(nomme(haut, attendu) && pp >= 0 && nomme(pp, lieu), "dossier efface : ../.. remonte encore, au-dessus du parent efface");
     char c[64];
     int ici = open(".", O_RDONLY | O_DIRECTORY);
     errno = 0;
@@ -1235,6 +1260,7 @@ static void dossier_efface(void)
     verifier(fchdir(ici) == 0, "dossier efface : en sortir");
     close(ici);
     close(pp);
+    close(point);
     close(haut);
     close(fd);
 }
@@ -1354,6 +1380,11 @@ static void vecteurs_a_une_position(void)
              "/dev/full : lu par read_iter, sans RWF_NOWAIT ; ecrit par write (RWF_DSYNC : EOPNOTSUPP)");
     verifier(ERREUR(v2(p[0], 0, lu, 1, -1, V_NOWAIT), EAGAIN) && write(p[1], "abc", 3) == 3 && v2(p[0], 0, lu, 8, -1, V_NOWAIT) == 3,
              "tube de pipe2, bloquant : RWF_NOWAIT, EAGAIN vide, sinon ce qu'il y a");
+    char chemin[32];
+    snprintf(chemin, sizeof chemin, "/proc/self/fd/%d", p[0]);
+    int r = open(chemin, O_RDONLY | O_NONBLOCK);
+    verifier(ERREUR(v2(r, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(r, 0, lu, 1, -1, V_HIPRI), EAGAIN),
+             "le meme tube rouvert par /proc/self/fd : pas de RWF_NOWAIT (fifo_open)");
     uint64_t compte = 1;
     int ev = eventfd(0, 0);
     verifier(ERREUR(v2(ev, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(ev, 1, &compte, 8, -1, V_DSYNC), EOPNOTSUPP)
@@ -1403,6 +1434,7 @@ static void vecteurs_a_une_position(void)
     sigaddset(&tuyau, SIGPIPE);
     sigprocmask(SIG_UNBLOCK, &tuyau, NULL);
     close(p[0]);
+    close(r);
     sigpipes = 0;
     verifier(ERREUR(v2(p[1], 1, "z", 1, -1, V_NOSIGNAL), EPIPE) && sigpipes == 0 && ERREUR(v2(p[1], 1, "z", 1, -1, 0), EPIPE) && sigpipes == 1,
              "tube sans lecteur : RWF_NOSIGNAL, EPIPE sans SIGPIPE");
@@ -1438,12 +1470,12 @@ static int monte_en_lecture_seule(const char *chemin)
 /* O_TMPFILE : un fichier ordinaire sans nom, dans un dossier (le
  * `do_o_tmpfile` de Linux). Mesuré sous Linux 6.18.33 : les drapeaux, le
  * chemin (un dossier, même effacé), le fichier (nlink 0, droits sous
- * l'umask avec les bits spéciaux, F_GETFL), linkat (une fois, jamais avec
- * O_EXCL), et les systèmes montés, qui ne savent pas en faire. Dans un
- * tmpfs : /dev/shm sur l'hôte. */
+ * l'umask avec les bits spéciaux, F_GETFL), son nom dans /proc
+ * (« #<inode> (deleted) »), linkat (une fois, jamais avec O_EXCL), et les
+ * systèmes montés, qui ne savent pas en faire. */
 static void temporaires(void)
 {
-    char d[64], x[96];
+    char d[64], x[96], attendu[128];
     snprintf(d, sizeof d, "%s/fichiers.%d.t", lieu, getpid());
     verifier(mkdir(d, 0755) == 0, "O_TMPFILE : mkdir");
     errno = 0;
@@ -1497,6 +1529,8 @@ static void temporaires(void)
     verifier(write(t, "abc", 3) == 3 && pread(t, b, sizeof b, 0) == 3 && memcmp(b, "abc", 3) == 0, "O_TMPFILE : ecrire, relire");
     struct stat sd;
     verifier(stat(d, &sd) == 0 && sd.st_nlink == 2, "O_TMPFILE : le dossier n'a pas d'entree de plus");
+    snprintf(attendu, sizeof attendu, "%s/#%lu (deleted)", d, (unsigned long)st.st_ino);
+    verifier(nomme(t, attendu), "O_TMPFILE : /proc/self/fd : <dossier>/#<inode> (deleted)");
 
     /* linkat : par AT_EMPTY_PATH, une fois. */
     snprintf(x, sizeof x, "%s/lie", d);
@@ -1508,14 +1542,20 @@ static void temporaires(void)
     errno = 0;
     verifier(ERREUR(linkat(t, "", AT_FDCWD, x, AT_EMPTY_PATH), ENOENT), "O_TMPFILE : lie puis efface, plus de lien : ENOENT");
     close(t);
-    /* Avec O_EXCL, jamais. */
+    /* Par /proc/self/fd/N et AT_SYMLINK_FOLLOW ; avec O_EXCL, jamais. */
+    t = open(d, O_TMPFILE | O_WRONLY, 0600);
+    char lien[32];
+    snprintf(lien, sizeof lien, "/proc/self/fd/%d", t);
+    verifier(linkat(AT_FDCWD, lien, AT_FDCWD, x, AT_SYMLINK_FOLLOW) == 0 && unlink(x) == 0,
+             "O_TMPFILE : linkat par /proc/self/fd/N (AT_SYMLINK_FOLLOW)");
+    close(t);
     t = open(d, O_TMPFILE | O_RDWR | O_EXCL, 0600);
     errno = 0;
     verifier(t >= 0 && ERREUR(linkat(t, "", AT_FDCWD, x, AT_EMPTY_PATH), ENOENT), "O_TMPFILE | O_EXCL : jamais lie (ENOENT)");
     close(t);
 
     /* Dans un dossier effacé, tenu : permis (pas de may_create, qui
-     * refuse O_CREAT). */
+     * refuse O_CREAT), et nommé par le dernier chemin du dossier. */
     snprintf(x, sizeof x, "%s/sous", d);
     mkdir(x, 0755);
     int s = open(x, O_RDONLY | O_DIRECTORY);
@@ -1524,6 +1564,8 @@ static void temporaires(void)
     verifier(ERREUR(openat(s, "n", O_CREAT | O_RDWR, 0600), ENOENT), "dossier efface : O_CREAT : ENOENT");
     t = openat(s, ".", O_TMPFILE | O_RDWR, 0600);
     verifier(t >= 0 && fstat(t, &st) == 0, "dossier efface : O_TMPFILE permis");
+    snprintf(attendu, sizeof attendu, "%s/#%lu (deleted)", x, (unsigned long)st.st_ino);
+    verifier(nomme(t, attendu), "dossier efface : O_TMPFILE : <dossier>/#<inode> (deleted)");
     close(t);
     close(s);
 
@@ -1536,6 +1578,8 @@ static void temporaires(void)
     }
     errno = 0;
     verifier(ERREUR(open("/proc/self", O_TMPFILE | O_RDWR, 0600), EPERM), "O_TMPFILE dans /proc/self (immuable) : EPERM");
+    errno = 0;
+    verifier(ERREUR(open("/proc/self/fd", O_TMPFILE | O_RDWR, 0600), EOPNOTSUPP), "O_TMPFILE dans /proc/self/fd : EOPNOTSUPP");
     errno = 0;
     verifier(ERREUR(open("/proc/sys", O_TMPFILE | O_RDWR, 0600), monte_en_lecture_seule("/proc/sys") ? EROFS : EACCES),
              "O_TMPFILE dans /proc/sys : EACCES (monte en lecture seule : EROFS)");

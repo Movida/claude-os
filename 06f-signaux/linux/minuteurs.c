@@ -79,6 +79,10 @@ static void creation(void)
     int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     verifier(t >= 0 && fcntl(t, F_GETFL) == (O_RDWR | O_NONBLOCK), "F_GETFL : O_RDWR | O_NONBLOCK");
     verifier(fcntl(t, F_GETFD) == FD_CLOEXEC, "TFD_CLOEXEC : FD_CLOEXEC");
+    char chemin[64], lien[64] = { 0 };
+    snprintf(chemin, sizeof chemin, "/proc/self/fd/%d", t);
+    verifier(readlink(chemin, lien, sizeof lien - 1) > 0 && strcmp(lien, "anon_inode:[timerfd]") == 0,
+             "/proc/self/fd : anon_inode:[timerfd]");
 
     uint64_t v;
     struct itimerspec s;

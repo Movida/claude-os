@@ -199,9 +199,11 @@ impl FichierOuvert {
         // `linux/fichiers.c`) : /dev/null, /dev/zero, /dev/random et
         // /dev/urandom (la table `devlist` de drivers/char/mem.c ; pas
         // /dev/full), un eventfd, un timerfd et un signalfd
-        // (`anon_inode_getfile_fmode`), et un tube, que `pipe2` marque
-        // lui-même (tube.rs, `create_pipe_files`). Ni un fichier du tmpfs
-        // (shmem ne le met pas), ni un dossier, ni la console (un terminal).
+        // (`anon_inode_getfile_fmode`). Un tube seulement s'il vient de
+        // pipe2 (`create_pipe_files`) : pas un tube rouvert par
+        // /proc/<pid>/fd, qui passe par `fifo_open` (tube.rs : `pipe2` le met
+        // lui-même). Ni un fichier du tmpfs (shmem ne le met pas), ni un
+        // dossier, ni la console (un terminal).
         let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::EventFd | Sorte::TimerFd
                                            | Sorte::SignalFd);
         FichierOuvert { sorte, tenu, lecture, ecriture, drapeaux, sans_attente, position: 0, donnees: Donnees::Aucune, prive: Prive::Aucun,
@@ -277,6 +279,11 @@ impl Ouverts {
 
     pub fn fichier(&mut self, f: Fichier) -> &mut FichierOuvert {
         self.cases[f.0 as usize].as_mut().expect("fichier ouvert disparu")
+    }
+
+    /// Le fichier ouvert `f`, s'il l'est encore, à lire.
+    pub fn voir(&self, f: Fichier) -> Option<&FichierOuvert> {
+        self.cases.get(f.0 as usize).and_then(Option::as_ref)
     }
 
     /// Le fichier ouvert `f`, s'il l'est encore.
