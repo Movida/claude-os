@@ -356,9 +356,7 @@ $(LINUX)/dynamique: linux/dynamique.c $(LINUX)/.chaine
 # grande-pile font au contraire des fautes que le noyau doit SERVIR (la
 # page de zéros et la copie à l'écriture, la pile qui grandit jusqu'à
 # 8 Mio), pile-executable (lié avec ld -z execstack) exécute du code posé
-# sur sa pile ; limite-pile baisse RLIMIT_STACK à 1 Mio puis descend sa pile :
-# la limite courante, et non les 8 Mio par défaut, doit l'arrêter (SIGSEGV) ;
-# oom touche plus de mémoire que la machine n'en a, et doit être
+# sur sa pile ; oom touche plus de mémoire que la machine n'en a, et doit être
 # tué par le noyau, qui doit ensuite tout récupérer ; boucle et brk-boucle
 # se donnent une seconde de calcul (RLIMIT_CPU), et doivent être arrêtés
 # par SIGXCPU, limite-egale par SIGKILL (sa limite courante est égale à la
@@ -366,8 +364,9 @@ $(LINUX)/dynamique: linux/dynamique.c $(LINUX)/.chaine
 # défaut, le temps de calcul est infini, comme sous Linux ; des signaux
 # qu'un programme s'envoie (sig-term, sig-abort : terminés par leur
 # action par défaut), un gestionnaire appelé (sig-gestion : le programme
-# continue), un gestionnaire de faute que le noyau n'appelle pas encore
-# (sig-faute : arrêté, le message le dit, alors que Linux l'appelle), des
+# continue), un gestionnaire de faute (sig-faute : il est appelé, et sort
+# avec 0), une faute dans le gestionnaire de la même faute (sig-refaute :
+# tué), des
 # cadres de signal impossibles (sig-restorer : sans adresse de
 # retour ; sig-pile-perdue : un RSP où rien n'est projeté ;
 # sig-secours : une pile de secours trop petite pour deux cadres) et
@@ -406,8 +405,8 @@ $(LINUX)/dynamique: linux/dynamique.c $(LINUX)/.chaine
 # doivent les retrouver intacts (avx).
 TESTS_PARALLELES = lignes cible signaler avx
 TESTS_LINUX = mmx-ecrit mmx-lit pointeurs tas mprotect ecrire-code executer-pile lire-noyau lire-zero hlt int80 icebp pas-a-pas mov-ss sgdt \
-              zero grande-pile limite-pile pile-executable recursion oom boucle brk-boucle calcul-long limite-egale \
-              sig-term sig-abort sig-gestion sig-faute sig-restorer sig-pile-perdue sig-mxcsr sig-secours \
+              zero grande-pile pile-executable recursion oom boucle brk-boucle calcul-long limite-egale \
+              sig-term sig-abort sig-gestion sig-faute sig-refaute sig-restorer sig-pile-perdue sig-mxcsr sig-secours \
               sig-retour-cs sig-retour-ss sig-retour-rip \
               xcpu-ignore futex-sans-fin nom-faute eventfd-bloque \
               wx derniere-page et-dyn tronque bus-fichier faute-libc dort

@@ -15,6 +15,8 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -343,10 +345,31 @@ static size_t taille_virtuelle(void)
     return pages * PAGE;
 }
 
+static sigjmp_buf retour_de_faute;
+
+static void sur_faute(int sig)
+{
+    (void)sig;
+    siglongjmp(retour_de_faute, 1);
+}
+
+/* Toucher `octets` sous l'adresse courante de la pile, en descendant (une page à la fois,
+ * comme une fonction qui réserve un grand tableau) : 1 si une faute a arrêté avant. */
+static __attribute__((noinline)) int toucher_la_pile(size_t octets)
+{
+    /* Une adresse de la pile, par un entier : le compilateur ne la borne pas. */
+    volatile char *p = (volatile char *)(uintptr_t)__builtin_frame_address(0);
+    if (sigsetjmp(retour_de_faute, 1))
+        return 1;
+    for (size_t k = PAGE; k <= octets; k += PAGE)
+        p[-(long)k] = 1;
+    return 0;
+}
+
 /* Les limites de ressources de la mémoire, appliquées comme Linux : RLIMIT_AS à mmap
  * (`may_expand_vm`), RLIMIT_DATA à mmap, mprotect et brk (les zones privées inscriptibles
- * hors de la pile, et le tas avec le segment des données). Chaque limite remise ensuite.
- * RLIMIT_STACK a son propre programme (tests-qemu : limite-pile). */
+ * hors de la pile, et le tas avec le segment des données), RLIMIT_STACK à la croissance de
+ * la pile (`acct_stack_growth` : une faute, SIGSEGV). Chaque limite remise ensuite. */
 static void limites(void)
 {
     struct rlimit avant, l;
@@ -414,6 +437,22 @@ static void limites(void)
     if (a != MAP_FAILED)
         munmap(a, 1 << 20);
     setrlimit(RLIMIT_DATA, &avant);
+
+    /* La pile : une faute au-delà de RLIMIT_STACK, la place pour sa propre faute sur une
+     * pile de secours. */
+    static char secours[64 << 10];
+    stack_t ss = { .ss_sp = secours, .ss_size = sizeof secours };
+    sigaltstack(&ss, NULL);
+    struct sigaction sa = { .sa_handler = sur_faute, .sa_flags = SA_ONSTACK | SA_NODEFER }, ancienne;
+    sigaction(SIGSEGV, &sa, &ancienne);
+    getrlimit(RLIMIT_STACK, &avant);
+    l = (struct rlimit){ 1 << 20, avant.rlim_max };
+    setrlimit(RLIMIT_STACK, &l);
+    int arrete = toucher_la_pile(2 << 20);
+    setrlimit(RLIMIT_STACK, &avant);
+    int passe = !toucher_la_pile(2 << 20);
+    sigaction(SIGSEGV, &ancienne, NULL);
+    verifier(arrete && passe, "RLIMIT_STACK a 1 Mio : la pile ne grandit pas de 2 Mio (SIGSEGV) ; remise, elle grandit");
 }
 
 /* Les droits de la zone qui contient `a`, lus dans /proc/self/maps (« rw-p »), ou "" si aucune. */
