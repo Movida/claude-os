@@ -232,6 +232,14 @@ impl FichierTenu {
         }
     }
 
+    /// Le tube d'un bout de tube.
+    pub fn tube(&self) -> &crate::tube::Tube {
+        match &self.prive {
+            Prive::Tube(t) => t,
+            _ => unreachable!("un tube sans objet"),
+        }
+    }
+
     /// L'epoll d'un fichier de sorte Epoll.
     pub fn epoll(&self) -> &crate::epoll::Epoll {
         match &self.prive {
@@ -913,6 +921,54 @@ pub fn installer_fichier(f: FichierOuvert, fermer_a_l_exec: bool) -> i64 {
     installer_fichier_puis(f, fermer_a_l_exec, |_| {})
 }
 
+/// Range deux fichiers ouverts neufs (les deux bouts d'un tube) aux deux plus
+/// petits numéros libres, avec FD_CLOEXEC si demandé, comme `do_pipe2` : les
+/// deux numéros réservés (EMFILE), les fichiers rangés (ENOMEM), puis
+/// `ecrire` reçoit les numéros pour les donner au programme ; s'il échoue
+/// (EFAULT), rien ne reste. Rend 0.
+pub fn installer_paire(a: FichierOuvert, b: FichierOuvert, fermer_a_l_exec: bool, ecrire: impl FnOnce([u64; 2]) -> bool) -> i64 {
+    let fermer = |f: FichierOuvert| vfs::avec_systeme(|s, cadres| {
+        if let Tenu::Tmpfs(o) = f.tenu {
+            s.fs.fermer(&o, cadres);
+        }
+        crate::tube::fichier_ferme(&f);
+    });
+    let (fa, fb) = match (reserver(), reserver()) {
+        (Ok(x), Ok(y)) => (x, y),
+        (Err(e), _) | (_, Err(e)) => {
+            fermer(a);
+            fermer(b);
+            return e;
+        }
+    };
+    let x = match vfs::avec_systeme(|s, _| s.ouverts.ajouter(a)) {
+        Ok(x) => x,
+        Err(a) => {
+            fermer(a);
+            fermer(b);
+            return -ENOMEM;
+        }
+    };
+    let y = match vfs::avec_systeme(|s, _| s.ouverts.ajouter(b)) {
+        Ok(y) => y,
+        Err(b) => {
+            fermer(b);
+            vfs::avec_systeme(|s, cadres| s.lacher(x, cadres));
+            return -ENOMEM;
+        }
+    };
+    if !ecrire([fa.0, fb.0]) {
+        vfs::avec_systeme(|s, cadres| {
+            s.lacher(x, cadres);
+            s.lacher(y, cadres);
+        });
+        return -EFAULT;
+    }
+    fa.installer(x, fermer_a_l_exec);
+    fb.installer(y, fermer_a_l_exec);
+    0
+}
+
 /// installer_fichier, en appelant `range` avec le fichier ouvert dès qu'il
 /// est dans la table, avant que son descripteur n'existe (personne ne peut
 /// encore s'en servir) : un epoll y apprend sa case.
@@ -1160,11 +1216,11 @@ fn verifier_transfert(tampon: u64, longueur: u64, position: u64) -> Result<u64, 
 }
 
 /// Une position donnée a un sens (FMODE_PREAD et FMODE_PWRITE ; sinon
-/// ESPIPE) : pas pour la console, un terminal chez Linux (`tty_open` passe
-/// par `nonseekable_open`), ni pour un eventfd, un epoll, un timerfd ou un
-/// signalfd.
+/// ESPIPE) : pas pour un tube (`stream_open`), la console, un terminal chez
+/// Linux (`tty_open` passe par `nonseekable_open`), ni pour un eventfd, un
+/// epoll, un timerfd ou un signalfd.
 fn a_des_positions(o: &FichierTenu) -> bool {
-    !matches!(o.sorte, Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd)
+    !matches!(o.sorte, Sorte::Tube | Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd)
 }
 
 /// Une position donnée a un sens pour écrire (FMODE_PWRITE ; sinon ESPIPE) :
@@ -1178,13 +1234,13 @@ fn ecrit_a_une_position(o: &FichierTenu) -> bool {
 
 /// Lire, selon la sorte du fichier, `longueur` octets à `position` (ou à
 /// la position du fichier, `None`, qui avance d'autant : l'appelant tient
-/// son verrou, voir `verrous`).
-fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u64) -> Result<u64, i64> {
-    // Un fichier sans position (la console, un eventfd, un epoll, un
-    // timerfd) : pread
-    // rend ESPIPE avant tout, le tampon compris (FMODE_PREAD n'est pas mis,
-    // `ksys_pread64`) ; un epoll ne se lit pas (pas d'opération read :
-    // EINVAL, avant de regarder le tampon).
+/// son verrou, voir `verrous`). `rwf` : les drapeaux RWF_* de preadv2, déjà
+/// vérifiés (`verifier_rwf`) ; 0 pour les autres appels.
+fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u64, rwf: u64) -> Result<u64, i64> {
+    // Un fichier sans position (un tube, la console, un eventfd, un epoll,
+    // un timerfd, un signalfd) : pread rend ESPIPE avant tout, le tampon
+    // compris (FMODE_PREAD n'est pas mis, `ksys_pread64`) ; un epoll ne se
+    // lit pas (pas d'opération read : EINVAL, avant de regarder le tampon).
     if position.is_some() && !a_des_positions(o) {
         return Err(-ESPIPE);
     }
@@ -1194,6 +1250,7 @@ fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u6
     if !o.lecture {
         return Err(-EBADF);
     }
+    let non_bloquant = non_bloquant(o, rwf);
     let ici = position.unwrap_or_else(|| o.position());
     let longueur = verifier_transfert(tampon, longueur, ici)?;
     match o.sorte {
@@ -1217,9 +1274,10 @@ fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u6
         Sorte::Zero | Sorte::Plein => zeros_vers_programme(tampon, longueur),
         Sorte::Aleatoire { .. } => produire(tampon, longueur, aleatoire::remplir),
         Sorte::Chemin => Err(-EBADF),
-        Sorte::EventFd => evenements::lire(o.eventfd(), o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),
-        Sorte::TimerFd => crate::timerfd::lire_morceaux(o, &[(tampon, longueur)], o.drapeaux as u64 & O_NONBLOCK != 0),
-        Sorte::SignalFd => crate::signalfd::lire_morceaux(o, &[(tampon, longueur)], o.drapeaux as u64 & O_NONBLOCK != 0),
+        Sorte::EventFd => evenements::lire(o.eventfd(), non_bloquant, tampon, longueur),
+        Sorte::TimerFd => crate::timerfd::lire_morceaux(o, &[(tampon, longueur)], non_bloquant),
+        Sorte::SignalFd => crate::signalfd::lire_morceaux(o, &[(tampon, longueur)], non_bloquant),
+        Sorte::Tube => en_resultat(o.tube().lire(&[(tampon, longueur)], non_bloquant)),
         Sorte::Epoll => Err(-EINVAL),
         Sorte::Noyau { .. } => {
             let contenu = procfs::lire(o.fichier(), ici, longueur)?;
@@ -1270,6 +1328,7 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
     if !o.ecriture {
         return Err(-EBADF);
     }
+    let non_bloquant = non_bloquant(o, rwf);
     let ici = position.unwrap_or_else(|| o.position());
     let longueur = verifier_transfert(tampon, longueur, ici)?;
     match o.sorte {
@@ -1312,7 +1371,9 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
         Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } => Ok(longueur),
         Sorte::Plein => Err(-ENOSPC),
         Sorte::Dossier | Sorte::Chemin => Err(-EBADF),
-        Sorte::EventFd => evenements::ecrire(o.eventfd(), non_bloquant(o, rwf), tampon, longueur),
+        Sorte::EventFd => evenements::ecrire(o.eventfd(), non_bloquant, tampon, longueur),
+        Sorte::Tube => en_resultat(o.tube().ecrire(&[(tampon, longueur)], non_bloquant, o.drapeaux as u64 & O_DIRECT != 0,
+                                               rwf & RWF_NOSIGNAL != 0)),
         Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd => Err(-EINVAL),
         // Un fichier du noyau qui s'écrit (procfs::ecrivable : comm) :
         // seuls ses 15 premiers octets comptent, copiés d'abord, sans rien
@@ -1329,6 +1390,11 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
     }
 }
 
+/// Un résultat d'appel (négatif : une erreur) en Result.
+fn en_resultat(r: i64) -> Result<u64, i64> {
+    if r < 0 { Err(r) } else { Ok(r as u64) }
+}
+
 fn resultat(r: Result<u64, i64>) -> i64 {
     match r {
         Ok(n) => n as i64,
@@ -1340,7 +1406,7 @@ fn resultat(r: Result<u64, i64>) -> i64 {
 pub fn read(fd: u64, tampon: u64, longueur: u64) -> i64 {
     resultat(tenir(fd).and_then(|o| {
         let _verrous = verrous(&o, true, false);
-        lire_ouvert(&o, None, tampon, longueur)
+        lire_ouvert(&o, None, tampon, longueur, 0)
     }))
 }
 
@@ -1361,7 +1427,7 @@ pub fn pread64(fd: u64, tampon: u64, longueur: u64, position: u64) -> i64 {
     }
     resultat(tenir(fd).and_then(|o| {
         let _verrous = verrous(&o, false, false);
-        lire_ouvert(&o, Some(position), tampon, longueur)
+        lire_ouvert(&o, Some(position), tampon, longueur, 0)
     }))
 }
 
@@ -1429,6 +1495,7 @@ const RWF_APPEND: u64 = 0x10;
 const RWF_NOAPPEND: u64 = 0x20;
 const RWF_ATOMIC: u64 = 0x40;
 const RWF_DONTCACHE: u64 = 0x80;
+const RWF_NOSIGNAL: u64 = 0x100;
 const RWF_SUPPORTED: u64 = 0x1ff;
 
 /// Par quelle opération Linux lit ou écrit un fichier de cette sorte : ce
@@ -1454,9 +1521,8 @@ enum Operation {
 /// et un eventfd s'écrivent par `write` (ils se lisent par `read_iter`) ;
 /// un epoll ne se lit ni ne s'écrit, un timerfd et un signalfd ne
 /// s'écrivent pas (ils se lisent par `read_iter`) ; tous nos autres
-/// fichiers, le tmpfs,
-/// /dev/null, /dev/zero, l'aléa, la console (un terminal chez Linux) et
-/// /proc/sys, par `read_iter` et `write_iter`.
+/// fichiers, le tmpfs, un tube, /dev/null, /dev/zero, l'aléa, la console
+/// (un terminal chez Linux) et /proc/sys, par `read_iter` et `write_iter`.
 fn operation(o: &FichierTenu, ecrire: bool) -> Operation {
     match (o.sorte, ecrire) {
         (Sorte::Epoll, _) | (Sorte::TimerFd | Sorte::SignalFd, true) => Operation::Aucune,
@@ -1475,11 +1541,12 @@ fn operation(o: &FichierTenu, ecrire: bool) -> Operation {
 /// (FMODE_CAN_ATOMIC_WRITE : ext4, xfs), le second un système qui sait
 /// lâcher ses pages (FOP_DONTCACHE : ext4, xfs, btrfs), ce que tmpfs ne
 /// fait pas. (Linux refuse aussi RWF_NOAPPEND à un inode en ajout seul,
-/// EPERM : chattr +a, que nous n'avons pas.) RWF_HIPRI, RWF_DSYNC,
-/// RWF_SYNC et RWF_NOSIGNAL sont permis et sans effet ici : pas de disque à
-/// sonder, le tmpfs n'a rien à écrire ailleurs (son fsync ne fait rien), et
-/// aucun de nos fichiers n'envoie SIGPIPE. RWF_NOWAIT permis : le seul qui
-/// attendrait, un eventfd, rend EAGAIN à la place (`non_bloquant`).
+/// EPERM : chattr +a, que nous n'avons pas.) RWF_HIPRI, RWF_DSYNC et
+/// RWF_SYNC sont permis et sans effet ici : pas de disque à sonder, et le
+/// tmpfs n'a rien à écrire ailleurs (son fsync ne fait rien). RWF_NOSIGNAL
+/// ne change qu'une écriture dans un tube sans lecteur (EPIPE, sans
+/// SIGPIPE) ; RWF_NOWAIT, là où il est permis, rend EAGAIN là où il
+/// faudrait attendre (`non_bloquant`).
 fn verifier_rwf(o: &FichierTenu, operation: Operation, rwf: u64) -> Result<(), i64> {
     match operation {
         _ if rwf == 0 => Ok(()),
@@ -1513,11 +1580,13 @@ fn en_ajout(o: &FichierTenu, rwf: u64) -> bool {
 /// reste ; pas ouvert pour cela, EBADF ; sans opération (un epoll), EINVAL ;
 /// les morceaux (EINVAL, EFAULT) ;
 /// rien à transférer, 0, sans regarder ni la position, ni les drapeaux
-/// (`if (!tot_len) goto out`) ; la position plus le TOTAL au-delà de
-/// 2^63 - 1, EINVAL, avant de rien transférer (`rw_verify_area`) ; les
-/// drapeaux ; puis morceau par morceau, jusqu'au premier qui n'est pas fait
-/// en entier (une fin de fichier, une faute) : le total transféré, ou
-/// l'erreur du premier morceau si rien ne l'a été.
+/// (`if (!tot_len) goto out`). Un flux (un tube, un timerfd, un signalfd,
+/// un eventfd qu'on lit : sans position, `rw_verify_area` n'a rien à y
+/// vérifier) : les drapeaux, puis tout d'un coup. Les autres : la position
+/// plus le TOTAL au-delà de 2^63 - 1, EINVAL, avant de rien transférer
+/// (`rw_verify_area`) ; les drapeaux ; puis morceau par morceau, jusqu'au
+/// premier qui n'est pas fait en entier (une fin de fichier, une faute) :
+/// le total transféré, ou l'erreur du premier morceau si rien ne l'a été.
 fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u64>, rwf: u64) -> i64 {
     let o = match tenir(fd) {
         Ok(o) => o,
@@ -1542,6 +1611,30 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     if total == 0 {
         return 0;
     }
+    let non_bloquant = non_bloquant(&o, rwf);
+    let flux = matches!(o.sorte, Sorte::Tube | Sorte::TimerFd | Sorte::SignalFd) || (o.sorte == Sorte::EventFd && !ecrire);
+    if flux {
+        if let Err(e) = verifier_rwf(&o, operation, rwf) {
+            return e;
+        }
+        let r = match o.sorte {
+            // Un tube se lit et s'écrit d'un coup, sur tous les morceaux (le
+            // `read_iter` et le `write_iter` de Linux : un writev de PIPE_BUF
+            // octets en plusieurs morceaux reste atomique).
+            Sorte::Tube if ecrire => {
+                return o.tube().ecrire(&morceaux, non_bloquant, o.drapeaux as u64 & O_DIRECT != 0, rwf & RWF_NOSIGNAL != 0);
+            }
+            Sorte::Tube => return o.tube().lire(&morceaux, non_bloquant),
+            // Un timerfd, un signalfd et un eventfd se lisent d'un coup, sur
+            // tous les morceaux (timerfd.rs, signalfd.rs, evenements.rs) ;
+            // les deux premiers ne s'écrivent pas (`operation` : EINVAL, plus
+            // haut).
+            Sorte::TimerFd => crate::timerfd::lire_morceaux(&o, &morceaux, non_bloquant),
+            Sorte::SignalFd => crate::signalfd::lire_morceaux(&o, &morceaux, non_bloquant),
+            _ => evenements::lire_morceaux(o.eventfd(), non_bloquant, &morceaux),
+        };
+        return resultat(r);
+    }
     // Les verrous tenus sur tous les morceaux, dès qu'on lit la position :
     // chacun part de la position où s'est arrêté le précédent, sans qu'un
     // autre fil s'intercale. Pas de verrou de position pour une position
@@ -1552,26 +1645,6 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     }
     if let Err(e) = verifier_rwf(&o, operation, rwf) {
         return e;
-    }
-    // Un timerfd et un signalfd se lisent d'un coup, sur tous les morceaux
-    // (timerfd.rs, signalfd.rs) ; ils ne s'écrivent pas (`operation` :
-    // EINVAL, plus haut).
-    if !ecrire && matches!(o.sorte, Sorte::TimerFd | Sorte::SignalFd) {
-        let r = match o.sorte {
-            Sorte::TimerFd => crate::timerfd::lire_morceaux(&o, &morceaux, non_bloquant(&o, rwf)),
-            _ => crate::signalfd::lire_morceaux(&o, &morceaux, non_bloquant(&o, rwf)),
-        };
-        return match r {
-            Ok(n) => n as i64,
-            Err(e) => e,
-        };
-    }
-    // Un eventfd se lit d'un coup, sur tous les morceaux (evenements.rs).
-    if !ecrire && o.sorte == Sorte::EventFd {
-        return match evenements::lire_morceaux(o.eventfd(), non_bloquant(&o, rwf), &morceaux) {
-            Ok(n) => n as i64,
-            Err(e) => e,
-        };
     }
     // Un fichier ordinaire s'écrit en un seul `write_iter` chez Linux
     // (`do_iter_readv_writev`) : ses limites (`generic_write_checks`) se
@@ -1601,7 +1674,7 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
             }
             continue;
         }
-        let r = if ecrire { ecrire_ouvert(&o, ici, base, longueur, rwf) } else { lire_ouvert(&o, ici, base, longueur) };
+        let r = if ecrire { ecrire_ouvert(&o, ici, base, longueur, rwf) } else { lire_ouvert(&o, ici, base, longueur, rwf) };
         match r {
             Ok(n) => {
                 fait += n;
@@ -1713,7 +1786,7 @@ pub fn lseek(fd: u64, decalage: u64, depuis: u64) -> i64 {
     let position = o.position();
     let nouvelle = match (o.sorte, depuis) {
         (Sorte::Chemin, _) => return -EBADF,
-        (Sorte::Console, _) => return -ESPIPE,
+        (Sorte::Console | Sorte::Tube, _) => return -ESPIPE,
         (Sorte::Null | Sorte::Zero | Sorte::Plein | Sorte::Aleatoire { .. }, _) => return 0,
         // Ni position ni taille : `noop_llseek`, qui rend la position, nulle.
         (Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd, _) => return position as i64,
@@ -2032,6 +2105,8 @@ pub fn dup2(ancien: u64, nouveau: u64) -> i64 {
 ///     comme Linux ;
 ///   - F_GETLK, F_SETLK, F_SETLKW et leurs versions « OFD » : les verrous
 ///     de fichiers (`verrou_posix`, verrous_de_fichiers.rs) ;
+///   - F_GETPIPE_SZ, F_SETPIPE_SZ : la capacité d'un tube (tube.rs) ; d'un
+///     autre fichier : EBADF (mesuré) ;
 ///   - le reste : EINVAL.
 /// Sur un descripteur O_PATH, seules F_DUPFD*, F_GETFD, F_SETFD et F_GETFL
 /// sont permises (EBADF sinon).
@@ -2049,6 +2124,8 @@ pub fn fcntl(fd: u64, commande: u64, argument: u64) -> i64 {
     const F_OFD_SETLK: u64 = 37;
     const F_OFD_SETLKW: u64 = 38;
     const F_DUPFD_CLOEXEC: u64 = 1030;
+    const F_SETPIPE_SZ: u64 = 1031;
+    const F_GETPIPE_SZ: u64 = 1032;
     const FD_CLOEXEC: u64 = 1;
     const CHANGEABLES: u64 = O_APPEND | O_NONBLOCK | 0o20000 | 0o40000 | O_NOATIME;
     let d = match tenir(fd) {
@@ -2088,9 +2165,9 @@ pub fn fcntl(fd: u64, commande: u64, argument: u64) -> i64 {
                 {
                     return errno(Erreur::EPERM);
                 }
-                // O_DIRECT : à un fichier ordinaire du tmpfs seulement (`direct_refuse`) ;
-                // sinon EINVAL, et rien ne change.
-                if argument & O_DIRECT != 0 && s.ouverts.fichier(d.fichier).sorte != Sorte::Fichier {
+                // O_DIRECT : à un fichier ordinaire du tmpfs (`direct_refuse`), ou à un
+                // tube, qu'il fait passer en paquets ; sinon EINVAL, et rien ne change.
+                if argument & O_DIRECT != 0 && !matches!(s.ouverts.fichier(d.fichier).sorte, Sorte::Fichier | Sorte::Tube) {
                     return -EINVAL;
                 }
                 s.ouverts.fichier(d.fichier).drapeaux = ((drapeaux as u64 & !CHANGEABLES) | (argument & CHANGEABLES)) as u32;
@@ -2101,6 +2178,10 @@ pub fn fcntl(fd: u64, commande: u64, argument: u64) -> i64 {
             fd, argument, false, matches!(commande, F_OFD_SETLK | F_OFD_SETLKW), matches!(commande, F_SETLKW | F_OFD_SETLKW),
         ),
         F_GETLK | F_OFD_GETLK => verrou_posix(fd, argument, true, commande == F_OFD_GETLK, false),
+        // La capacité d'un tube (`pipe_fcntl`) ; un autre fichier : EBADF.
+        F_SETPIPE_SZ | F_GETPIPE_SZ if d.sorte != Sorte::Tube => -EBADF,
+        F_GETPIPE_SZ => d.tube().capacite(),
+        F_SETPIPE_SZ => d.tube().changer_capacite(argument, processus::avec(|p| p.identite.root())),
         _ => -EINVAL,
     }
 }
@@ -2320,6 +2401,11 @@ pub fn ioctl(fd: u64, requete: u64, argument: u64) -> i64 {
                 Err(_) => -EFAULT,
             }
         }
+        // Les octets présents dans un tube (`pipe_ioctl`).
+        FIONREAD if o.sorte == Sorte::Tube => match copier_vers_utilisateur(argument, &o.tube().octets_presents().to_le_bytes()) {
+            Ok(()) => 0,
+            Err(_) => -EFAULT,
+        },
         _ if o.sorte == Sorte::Epoll => -EINVAL,
         _ if o.sorte == Sorte::TimerFd => crate::timerfd::ioctl(&o, requete as u32 as u64, argument),
         _ if matches!(o.sorte, Sorte::Aleatoire { .. }) => ioctl_aleatoire(requete as u32 as u64, argument),

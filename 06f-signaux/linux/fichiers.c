@@ -1260,6 +1260,14 @@ static long v2(int fd, int ecrire, const void *tampon, size_t longueur, long pos
     return syscall(ecrire ? SYS_pwritev2 : SYS_preadv2, fd, &v, 1, position, 0L, drapeaux);
 }
 
+static volatile sig_atomic_t sigpipes;
+
+static void compter_sigpipe(int s)
+{
+    (void)s;
+    sigpipes++;
+}
+
 /* preadv, pwritev, preadv2 et pwritev2, mesurés sous Linux 6.18 : readv et
  * writev à une position ; à -1 (preadv2 et pwritev2), à celle du fichier,
  * qui avance ; et les drapeaux RWF_*, que chaque sorte de fichier accepte
@@ -1296,13 +1304,11 @@ static void vecteurs_a_une_position(void)
              "preadv a -1 : EINVAL, avant le descripteur");
     verifier(ERREUR(v2(999, 0, lu, 1, -1, 0), EBADF) && ERREUR(v2(fd, 0, lu, 1, -2, 0), EINVAL) && ERREUR(v2(999, 0, lu, 1, -2, 0), EINVAL),
              "preadv2 : a -1, le descripteur (EBADF) ; a -2, EINVAL avant lui");
-    /* Un descripteur sans position (la sortie : voir bornes) : ESPIPE avant
-     * tout, même des morceaux faux. */
-    if (ERREUR(lseek(1, 0, SEEK_CUR), ESPIPE)) {
-        errno = 0;
-        verifier(ERREUR(syscall(SYS_preadv, 1, NULL, 1, 0L, 0L), ESPIPE) && ERREUR(syscall(SYS_pwritev, 1, NULL, 1, 0L, 0L), ESPIPE),
-                 "la sortie, sans position : preadv et pwritev, ESPIPE avant les morceaux");
-    }
+    int p[2];
+    verifier(pipe(p) == 0, "un tube");
+    errno = 0;
+    verifier(ERREUR(syscall(SYS_preadv, p[0], &un, 1, 0L, 0L), ESPIPE) && ERREUR(syscall(SYS_pwritev, p[1], &un, 1, 0L, 0L), ESPIPE),
+             "preadv et pwritev d'un tube : ESPIPE");
     int ro = open(n, O_RDONLY);
     verifier(ERREUR(v2(ro, 1, "z", 1, 0, 0x200), EBADF), "pwritev2 d'un fichier en lecture seule : EBADF, avant les drapeaux");
     verifier(ERREUR(v2(fd, 0, lu, 1, 0, 0x200), EOPNOTSUPP) && v2(fd, 0, lu, 0, 0, 0x200) == 0,
@@ -1346,6 +1352,8 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(v2(plein, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && v2(plein, 0, lu, 1, -1, V_DSYNC) == 1
              && ERREUR(v2(plein, 1, "z", 1, -1, V_HIPRI), ENOSPC) && ERREUR(v2(plein, 1, "z", 1, -1, V_DSYNC), EOPNOTSUPP),
              "/dev/full : lu par read_iter, sans RWF_NOWAIT ; ecrit par write (RWF_DSYNC : EOPNOTSUPP)");
+    verifier(ERREUR(v2(p[0], 0, lu, 1, -1, V_NOWAIT), EAGAIN) && write(p[1], "abc", 3) == 3 && v2(p[0], 0, lu, 8, -1, V_NOWAIT) == 3,
+             "tube de pipe2, bloquant : RWF_NOWAIT, EAGAIN vide, sinon ce qu'il y a");
     uint64_t compte = 1;
     int ev = eventfd(0, 0);
     verifier(ERREUR(v2(ev, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(ev, 1, &compte, 8, -1, V_DSYNC), EOPNOTSUPP)
@@ -1386,8 +1394,21 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(pwrite(co, "x", 1, 0), ESPIPE) && ERREUR(syscall(SYS_pwritev, co, &nouveau, 1, 0L, 0L), ESPIPE),
              "/proc/self/comm ouvert en ecriture : pwrite et pwritev, ESPIPE");
     close(co);
+
+    /* RWF_NOSIGNAL : EPIPE, sans SIGPIPE. */
+    struct sigaction sa = {.sa_handler = compter_sigpipe}, ancien;
+    sigaction(SIGPIPE, &sa, &ancien);
+    sigset_t tuyau;
+    sigemptyset(&tuyau);
+    sigaddset(&tuyau, SIGPIPE);
+    sigprocmask(SIG_UNBLOCK, &tuyau, NULL);
+    close(p[0]);
+    sigpipes = 0;
+    verifier(ERREUR(v2(p[1], 1, "z", 1, -1, V_NOSIGNAL), EPIPE) && sigpipes == 0 && ERREUR(v2(p[1], 1, "z", 1, -1, 0), EPIPE) && sigpipes == 1,
+             "tube sans lecteur : RWF_NOSIGNAL, EPIPE sans SIGPIPE");
+    sigaction(SIGPIPE, &ancien, NULL);
     sigprocmask(SIG_SETMASK, &avant, NULL);
-    int tous[] = {fd, ro, aj, d, nul, plein, ev, tf, sf, ep, ma, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, p[1], ev, tf, sf, ep, ma, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0, "preadv : effacer le fichier");

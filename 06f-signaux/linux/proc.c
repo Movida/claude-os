@@ -384,7 +384,8 @@ static void arborescence(void)
      * dans /proc/sys, par les octets (`namecmp`). */
     verifier(DANS_L_ORDRE("/proc", "sys", "stat", "uptime", "cpuinfo", "self", moi)
              && DANS_L_ORDRE("/proc/self", "task", "comm", "statm", "maps", "exe")
-             && DANS_L_ORDRE("/proc/sys", "vm")
+             && DANS_L_ORDRE("/proc/sys", "fs", "vm")
+             && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
              && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory"),
              "/proc liste ses dossiers dans l'ordre de Linux");
     char cwd[256];

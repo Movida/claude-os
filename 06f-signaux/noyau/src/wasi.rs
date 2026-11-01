@@ -564,9 +564,9 @@ impl Wasi {
                 }
                 (Sorte::Dossier, _) => Err(EISDIR),
                 // Un programme WebAssembly n'a ni eventfd, ni epoll, ni
-                // timerfd, ni signalfd : ce descripteur ne peut pas être à
-                // lui.
-                (Sorte::Chemin | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd, _) => Err(EBADF),
+                // tube, ni timerfd, ni signalfd : ce descripteur ne peut pas
+                // être à lui.
+                (Sorte::Chemin | Sorte::EventFd | Sorte::Epoll | Sorte::Tube | Sorte::TimerFd | Sorte::SignalFd, _) => Err(EBADF),
                 // Un fichier de /proc ou de /sys : son contenu fabriqué à la
                 // lecture, comme pour un programme Linux (seule une mémoire
                 // qui manque peut échouer) ; il ne s'écrit pas.

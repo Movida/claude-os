@@ -1018,19 +1018,6 @@ pub fn en_attente_non_bloque(p: &mut Processus, tid: u32) -> bool {
     })
 }
 
-/// `sig` au fil courant, de lui-même (le `send_sig(sig, current, 0)` de
-/// Linux : SI_USER, son pid et son uid) : SIGXFSZ pour qui dépasse
-/// RLIMIT_FSIZE. Ignoré, il est perdu ; bloqué, il attend ; sinon il est
-/// livré au retour vers l'anneau 3. Sans processus (une tâche du noyau),
-/// rien.
-pub fn au_fil_courant(sig: u64) {
-    let tid = tache::courante().tid();
-    processus::essayer_avec(|p| {
-        let info = Info::par(sig, SI_USER, p.pid, p.identite.uid);
-        envoyer(p, sig, Destinataire::Fil(tid), info, false)
-    });
-}
-
 /// Le prochain signal à livrer, s'il y en a un qui arrête le programme :
 /// appelée au retour vers l'anneau 3, comme le `get_signal` de Linux. Les
 /// signaux en attente et non bloqués sont pris un par un, comme le fait
@@ -1506,6 +1493,15 @@ fn envoyer_a(pid: u32, sig: u64, a: Destinataire, info: Info) -> i64 {
 fn info_de_soi(sig: u64, code: i32) -> Info {
     let (pid, uid) = processus::avec(|p| (p.pid, p.identite.uid));
     Info::par(sig, code, pid, uid)
+}
+
+/// `sig` au fil courant, de lui-même (le `send_sig(sig, current, 0)` de
+/// Linux : SI_USER, son pid et son uid) : SIGXFSZ pour qui dépasse
+/// RLIMIT_FSIZE, SIGPIPE pour qui écrit dans un tube sans lecteur. Ignoré,
+/// il est perdu.
+pub fn au_fil_courant(sig: u64) {
+    let tid = tache::courante().tid();
+    au_fil(None, tid as i32, sig, info_de_soi(sig, SI_USER));
 }
 
 /// kill(pid, signal), comme `kill_something_info` : pid > 0, un processus,
