@@ -353,9 +353,11 @@ static void arborescence(void)
     struct dirent *e;
     char moi[32];
     snprintf(moi, sizeof moi, "%d", getpid());
-    int vu_self = 0, vu_fil = 0, vu_moi = 0, vu_sys = 0, vu_stat = 0, vu_uptime = 0, vu_cpuinfo = 0;
-    int autres = 0;
+    int vu_self = 0, vu_fil = 0, vu_moi = 0, vu_sys = 0, vu_version = 0, vu_stat = 0, vu_uptime = 0;
+    int vu_cpuinfo = 0;
+    int autres = 0, numeros = 0;
     while ((e = readdir(d))) {
+        numeros += e->d_name[0] >= '1' && e->d_name[0] <= '9';
         if (!strcmp(e->d_name, "self"))
             vu_self = e->d_type == DT_LNK;
         else if (!strcmp(e->d_name, "thread-self"))
@@ -364,6 +366,8 @@ static void arborescence(void)
             vu_moi = e->d_type == DT_DIR;
         else if (!strcmp(e->d_name, "sys"))
             vu_sys = e->d_type == DT_DIR;
+        else if (!strcmp(e->d_name, "version"))
+            vu_version = e->d_type == DT_REG;
         else if (!strcmp(e->d_name, "stat"))
             vu_stat = e->d_type == DT_REG;
         else if (!strcmp(e->d_name, "uptime"))
@@ -374,15 +378,21 @@ static void arborescence(void)
             autres++;
     }
     closedir(d);
-    verifier(vu_self && vu_fil && vu_moi && vu_sys && vu_stat && vu_uptime && vu_cpuinfo,
-             "/proc contient self, thread-self, sys, stat, uptime, cpuinfo et le dossier du processus");
+    verifier(vu_self && vu_fil && vu_moi && vu_sys && vu_version && vu_stat && vu_uptime && vu_cpuinfo,
+             "/proc contient self, thread-self, sys, stat, uptime, cpuinfo, version et le dossier du processus");
+    /* Les liens de /proc : deux, un par sous-dossier fixe, et un par
+     * processus (`proc_root_getattr`) ; sur l'hôte, bien plus de dossiers
+     * fixes, et tous les processus de la machine. */
+    stat("/proc", &p);
+    verifier(p.st_nlink >= 3 + (nlink_t)numeros, "/proc : un lien de plus par processus");
     if (chez_nous)
         verifier(autres == 0, "chez nous, rien d'autre");
     /* L'ordre des listes : dans /proc, par la longueur du nom puis ses
-     * octets (`proc_match`), self après, puis les processus ; dans le
+     * octets (`proc_match`), self et thread-self après, puis les
+     * processus ; dans le
      * dossier d'un processus, celui du tableau de Linux (`tgid_base_stuff`) ;
      * dans /proc/sys, par les octets (`namecmp`). */
-    verifier(DANS_L_ORDRE("/proc", "sys", "stat", "uptime", "cpuinfo", "self", moi)
+    verifier(DANS_L_ORDRE("/proc", "sys", "stat", "uptime", "cpuinfo", "version", "self", "thread-self", moi)
              && DANS_L_ORDRE("/proc/self", "task", "comm", "statm", "maps", "exe")
              && DANS_L_ORDRE("/proc/sys", "fs", "vm")
              && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
@@ -618,6 +628,27 @@ static void fils(void)
     verifier(pthread_setname_np(f, "autre") == 0 && pthread_getname_np(f, nom, sizeof nom) == 0 && strcmp(nom, "autre") == 0,
              "nommer un autre fil (task/<tid>/comm)");
     verifier(prctl(PR_GET_NAME, nom) == 0 && strcmp(nom, "proc") == 0, "le nom du fil principal n'a pas change");
+    /* /proc/<tid> d'un fil qui n'est pas le principal (6f) : résolu, sans
+     * être listé dans /proc ; son comm est celui du fil. */
+    struct stat st;
+    snprintf(chemin, sizeof chemin, "/proc/%d", tid_autre);
+    int resolu = stat(chemin, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid();
+    snprintf(chemin, sizeof chemin, "/proc/%d/comm", tid_autre);
+    lire_tout(chemin, t, sizeof t, 1024);
+    DIR *racine = opendir("/proc");
+    struct dirent *e;
+    int liste = 0;
+    while (racine && (e = readdir(racine)) != NULL)
+        liste |= atoi(e->d_name) == tid_autre;
+    if (racine)
+        closedir(racine);
+    verifier(resolu && strcmp(t, "autre\n") == 0 && !liste, "/proc/<tid> d'un autre fil : resolu (son comm), sans etre liste");
+    /* Le dossier d'un fil est immuable comme celui du processus
+     * (`proc_task_instantiate`) ; task/ suit ses droits (0555). */
+    snprintf(chemin, sizeof chemin, "/proc/self/task/%d", tid_autre);
+    verifier(erreur(utimensat(AT_FDCWD, chemin, NULL, 0)) == EPERM && erreur(chown(chemin, getuid(), getgid())) == EPERM
+                 && erreur(rmdir(chemin)) == EACCES,
+             "task/<tid> : immuable (utimensat, chown : EPERM) ; rmdir : EACCES");
     pthread_mutex_lock(&verrou);
     fini = 1;
     pthread_cond_signal(&condition);
@@ -951,6 +982,12 @@ static int autre(void)
     int maps = open(chemin, O_RDONLY);
     snprintf(chemin, sizeof chemin, "/proc/%d/statm", cible);
     int statm = open(chemin, O_RDONLY);
+    snprintf(chemin, sizeof chemin, "/proc/%d", cible);
+    int dossier = open(chemin, O_RDONLY | O_DIRECTORY);
+    snprintf(chemin, sizeof chemin, "/proc/%d/task", cible);
+    int dossier_task = open(chemin, O_RDONLY | O_DIRECTORY);
+    snprintf(chemin, sizeof chemin, "/proc/%d/task/%d", cible, cible);
+    int dossier_fil = open(chemin, O_RDONLY | O_DIRECTORY);
     verifier(maps >= 0 && statm >= 0 && read(maps, tampon, sizeof tampon) > 0 && read(statm, tampon, sizeof tampon) > 0,
              "maps et statm d'un autre processus, vivant : lus");
     /* Ses limites : baissées, elles se relisent telles quelles tant qu'il
@@ -971,8 +1008,87 @@ static int autre(void)
     lseek(statm, 0, SEEK_SET);
     verifier(kill(cible, 0) == -1 && erreur(read(maps, tampon, sizeof tampon)) == ESRCH && erreur(read(statm, tampon, sizeof tampon)) == ESRCH,
              "ses fichiers gardes ouverts, une fois recueilli : ESRCH");
+    /* Son dossier, gardé ouvert : le même mode, à root (`pid_getattr`) ; y chercher un nom,
+     * ESRCH (la permission de traverser, `proc_pid_permission`) ; le lister, ENOENT. */
+    struct stat d;
+    verifier(dossier >= 0 && fstat(dossier, &d) == 0 && d.st_mode == (S_IFDIR | 0555) && d.st_uid == 0,
+             "son dossier garde ouvert, une fois recueilli : le meme mode, a root");
+    char liste[256];
+    verifier(erreur(openat(dossier, "maps", O_RDONLY)) == ESRCH && erreur(fstatat(dossier, "statm", &d, 0)) == ESRCH
+             && erreur(syscall(SYS_getdents64, dossier, liste, sizeof liste)) == ENOENT,
+             "y chercher, une fois recueilli : ESRCH ; le lister : ENOENT");
+    /* Seuls lui et task/ ont cette permission ; task/<tid> (aucune) cherche, et ne trouve
+     * plus la tâche : ENOENT. */
+    verifier(dossier_task >= 0 && dossier_fil >= 0 && erreur(openat(dossier_task, "1", O_RDONLY)) == ESRCH
+             && erreur(openat(dossier_fil, "comm", O_RDONLY)) == ENOENT,
+             "dans task/, une fois recueilli : ESRCH ; dans task/<tid> : ENOENT");
     printf("[linux] proc autre : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;
+}
+
+/* « proc parti » (6f) : le fil principal finit le premier (pthread_exit),
+ * un autre fil regarde alors /proc/<pid>. Linux le montre d'après la tâche
+ * du fil principal, qui n'a plus de mémoire (mesuré sous 6.18) : maps
+ * vide, statm à zéro, exe ENOENT ; son comm reste, et le fil vivant garde
+ * tout dans /proc/<tid>. maps, ouvert avant la fin du principal, garde la
+ * mémoire qu'il a trouvée à l'ouverture (`proc_mem_open`). */
+static pid_t pid_parti;
+static int maps_ouvert = -1;
+
+static void *apres_le_principal(void *a)
+{
+    char chemin[64], t[4096];
+    pid_t tid = syscall(SYS_gettid);
+    /* Le principal a effacé son numéro (pthread_join le guette) un peu
+     * avant de quitter sa mémoire : exe le dit. */
+    struct timespec ms = { 0, 1000000 };
+    snprintf(chemin, sizeof chemin, "/proc/%d/exe", pid_parti);
+    int parti = 0;
+    for (int i = 0; i < 10000 && !parti; i++) {
+        parti = readlink(chemin, t, sizeof t) == -1 && errno == ENOENT;
+        if (!parti)
+            nanosleep(&ms, NULL);
+    }
+    verifier(parti, "parti : exe du fil principal, ENOENT");
+    snprintf(chemin, sizeof chemin, "/proc/%d/maps", pid_parti);
+    verifier(lire_tout(chemin, t, sizeof t, sizeof t) == 0, "parti : maps vide");
+    snprintf(chemin, sizeof chemin, "/proc/%d/statm", pid_parti);
+    lire_tout(chemin, t, sizeof t, sizeof t);
+    verifier(strcmp(t, "0 0 0 0 0 0 0\n") == 0, "parti : statm a zero");
+    verifier(maps_ouvert >= 0 && read(maps_ouvert, t, sizeof t) > 0, "parti : maps ouvert avant, la memoire du processus");
+    /* Ce qui n'est pas un dossier 0555 passe à root (`task_dump_owner`),
+     * sous task/<pid> aussi. */
+    struct stat st, m, c;
+    snprintf(chemin, sizeof chemin, "/proc/%d/maps", pid_parti);
+    int r = stat(chemin, &m);
+    snprintf(chemin, sizeof chemin, "/proc/%d/task/%d/comm", pid_parti, pid_parti);
+    r |= stat(chemin, &c);
+    snprintf(chemin, sizeof chemin, "/proc/%d/task/%d", pid_parti, pid_parti);
+    r |= stat(chemin, &st);
+    verifier(r == 0 && m.st_uid == 0 && c.st_uid == 0 && st.st_uid == getuid(),
+             "parti : maps et task/<pid>/comm a root, task/<pid> a lui");
+    snprintf(chemin, sizeof chemin, "/proc/%d/comm", pid_parti);
+    lire_tout(chemin, t, sizeof t, sizeof t);
+    verifier(strcmp(t, "proc\n") == 0 && entrees("/proc/self/task") == 2, "parti : son comm reste, et sa place dans task/");
+    snprintf(chemin, sizeof chemin, "/proc/%d/maps", tid);
+    int carte = lire_tout(chemin, t, sizeof t, sizeof t) > 0;
+    snprintf(chemin, sizeof chemin, "/proc/%d/exe", tid);
+    verifier(carte && readlink(chemin, t, sizeof t) > 0, "parti : le fil vivant garde maps et exe");
+    printf("[linux] proc parti : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
+    exit(echecs != 0);
+    return a;
+}
+
+static int principal_parti(void)
+{
+    char chemin[64];
+    pid_parti = getpid();
+    snprintf(chemin, sizeof chemin, "/proc/%d/maps", pid_parti);
+    maps_ouvert = open(chemin, O_RDONLY);
+    pthread_t f;
+    if (pthread_create(&f, NULL, apres_le_principal, NULL) != 0)
+        return 1;
+    pthread_exit(NULL);
 }
 
 /* Les nombres de `p`, chacun après une espace (`seq_put_decimal_ull`), et
@@ -1244,6 +1360,8 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && strcmp(argv[1], "autre") == 0)
         return autre();
+    if (argc == 2 && strcmp(argv[1], "parti") == 0)
+        return principal_parti();
     chez_nous = access("/etc/bonjour.txt", F_OK) == 0;
     printf("[linux] proc : debut\n"); /* le tampon de stdout, alloue avant de lire les cartes */
     carte();

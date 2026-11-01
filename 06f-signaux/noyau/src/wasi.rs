@@ -87,6 +87,7 @@ const ENOTSUP: u32 = 58;
 const ENXIO: u32 = 60;
 const EPERM: u32 = 63;
 const ESPIPE: u32 = 70;
+const ESRCH: u32 = 71;
 const ETXTBSY: u32 = 74;
 
 /// Une erreur du système de fichiers, en errno de WASI. Sortir du dossier
@@ -95,6 +96,7 @@ fn errno(e: Erreur) -> u32 {
     match e {
         Erreur::EPERM | Erreur::EXDEV => EPERM,
         Erreur::ENOENT => ENOENT,
+        Erreur::ESRCH => ESRCH,
         Erreur::ENXIO => ENXIO,
         Erreur::ENOMEM => ENOMEM,
         Erreur::EACCES => EACCES,
@@ -462,7 +464,7 @@ fn filestat(a: &Attributs, dev: (u32, u32)) -> [u8; 64] {
     let mut s = [0u8; 64];
     // dev : celui de son système de fichiers, codé comme st_dev.
     s[0..8].copy_from_slice(&appels_fichiers::encoder_peripherique(dev).to_le_bytes());
-    s[8..16].copy_from_slice(&(a.numero.0 as u64).to_le_bytes());
+    s[8..16].copy_from_slice(&a.numero.to_le_bytes());
     s[16] = type_wasi(a.mode);
     s[24..32].copy_from_slice(&(a.nlink as u64).to_le_bytes());
     s[32..40].copy_from_slice(&a.taille.to_le_bytes());

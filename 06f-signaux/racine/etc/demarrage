@@ -62,6 +62,8 @@ wait
 # Le fichier de /proc d'un processus recueilli, gardé ouvert : ESRCH (6e).
 /bin/proc cible &
 /bin/proc autre
+# Le fil principal parti avant les autres (6f) : son /proc/<pid> comme sous Linux.
+/bin/proc parti
 # Deux programmes à la fois (6e) : lancés par `&`, ils se partagent le
 # processeur ; deux autres ajoutent au même fichier, sans rien perdre.
 /bin/partage a b &

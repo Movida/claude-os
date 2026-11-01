@@ -878,8 +878,6 @@ pub fn lancer_fil(n: NouveauFil) -> Result<u32, i64> {
     if n.parent_tid != 0 {
         let _ = crate::copie_utilisateur::copier_vers_utilisateur(n.parent_tid, &tid.to_le_bytes());
     }
-    let proprietaire = processus::avec(|p| (p.identite.uid, p.identite.gid));
-    crate::procfs::ajouter_fil(processus.pid(), tid, proprietaire);
     demarrer(&t);
     Ok(tid)
 }
@@ -999,11 +997,6 @@ pub fn terminer(statut: i32) -> ! {
             cpu::activer_interruptions();
         }
         p.fil_termine(t.tid, statut, &t.usage);
-        // Son dossier de /proc/<pid>/task ; celui du fil principal reste
-        // jusqu'à ce que le processus soit recueilli (procfs.rs).
-        if t.tid != p.pid() {
-            crate::procfs::retirer_fil(p.pid(), t.tid);
-        }
     }
     cpu::couper_interruptions();
     t.morte.store(true, Ordering::Relaxed);
@@ -1154,6 +1147,22 @@ fn renommer_tache(t: &Tache, nom: NomCourt) {
     {
         p.renommer(nom);
     }
+}
+
+/// Le fil `tid` vit-il, sa mémoire encore à lui (un programme qui n'a pas
+/// encore quitté l'espace de son processus en finissant, `terminer`) ? Sa
+/// « mm » au sens de /proc : Linux la détache dans `exit_mm`, et
+/// /proc/<tid> n'en montre plus rien (maps vide, statm à zéro, pas
+/// d'`exe`), même si d'autres fils la gardent ; un fil principal parti, ou
+/// un fil inconnu : faux.
+pub fn a_sa_memoire(tid: u32) -> bool {
+    let mut oui = false;
+    pour_chaque(|t| {
+        if t.tid == tid && tid != 0 {
+            oui = t.programme.is_some() && t.espace.load(Ordering::Relaxed) != pagination::pml4_noyau();
+        }
+    });
+    oui
 }
 
 /// Le nom du fil `tid`, s'il vit.

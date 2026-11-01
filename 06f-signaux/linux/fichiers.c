@@ -1380,13 +1380,13 @@ static void vecteurs_a_une_position(void)
     /* /proc et /sys : par read (/proc/<pid>) ou par read_iter ; aucun sans
      * attendre ; pwrite, ESPIPE pour un seq_file (même en lecture seule),
      * EBADF pour /proc/sys. */
-    int ma = open("/proc/self/maps", O_RDONLY), oc = open("/proc/sys/vm/overcommit_memory", O_RDONLY);
-    int cpu = open("/sys/devices/system/cpu/online", O_RDONLY);
-    verifier(ERREUR(v2(ma, 0, lu, 1, 0, V_DSYNC), EOPNOTSUPP) && v2(ma, 0, lu, 1, 0, V_HIPRI) == 1 && v2(oc, 0, lu, 1, 0, V_DSYNC) == 1
-             && v2(cpu, 0, lu, 1, 0, V_DSYNC) == 1,
-             "/proc/self/maps par read (RWF_HIPRI seul) ; /proc/sys et /sys par read_iter");
-    verifier(ERREUR(v2(oc, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(cpu, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP),
-             "/proc et /sys : pas de RWF_NOWAIT");
+    int ma = open("/proc/self/maps", O_RDONLY), ve = open("/proc/version", O_RDONLY);
+    int oc = open("/proc/sys/vm/overcommit_memory", O_RDONLY), cpu = open("/sys/devices/system/cpu/online", O_RDONLY);
+    verifier(ERREUR(v2(ma, 0, lu, 1, 0, V_DSYNC), EOPNOTSUPP) && v2(ma, 0, lu, 1, 0, V_HIPRI) == 1 && v2(ve, 0, lu, 1, 0, V_DSYNC) == 1
+             && v2(oc, 0, lu, 1, 0, V_DSYNC) == 1 && v2(cpu, 0, lu, 1, 0, V_DSYNC) == 1,
+             "/proc/self/maps par read (RWF_HIPRI seul) ; /proc/version, /proc/sys et /sys par read_iter");
+    verifier(ERREUR(v2(ve, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(oc, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP)
+             && ERREUR(v2(cpu, 0, lu, 1, 0, V_NOWAIT), EOPNOTSUPP), "/proc et /sys : pas de RWF_NOWAIT");
     verifier(ERREUR(pwrite(ma, "x", 1, 0), ESPIPE) && ERREUR(pwrite(cpu, "x", 1, 0), ESPIPE) && ERREUR(pwrite(oc, "x", 1, 0), EBADF),
              "pwrite : /proc/self/maps et /sys, ESPIPE ; /proc/sys en lecture seule, EBADF");
     int co = open("/proc/self/comm", O_RDWR);
@@ -1408,7 +1408,7 @@ static void vecteurs_a_une_position(void)
              "tube sans lecteur : RWF_NOSIGNAL, EPIPE sans SIGPIPE");
     sigaction(SIGPIPE, &ancien, NULL);
     sigprocmask(SIG_SETMASK, &avant, NULL);
-    int tous[] = {fd, ro, aj, d, nul, plein, p[1], ev, tf, sf, ep, ma, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, p[1], ev, tf, sf, ep, ma, ve, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0, "preadv : effacer le fichier");
