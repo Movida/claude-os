@@ -74,7 +74,8 @@
 //! un absolu, KTIME_MAX moins la date. Chaque armement garde donc l'écart
 //! de sa base au temps monotone (`decalage` : 0, ou celui de la date).
 
-use alloc::sync::Arc;
+use crate::faillible::VecFaillible;
+use crate::partage::Arc;
 use alloc::vec::Vec;
 
 use crate::attente::FileAttente;
@@ -179,10 +180,9 @@ fn ajuster(ecart: isize) -> bool {
                 // Trop petit : la réserve a grandi entre-temps. Un autre tour.
                 continue;
             }
-            // Sans allocation : la place y est (`push` ne grandit pas un
-            // tableau qui a sa capacité).
+            // Sans allocation : la place y est.
             for entree in t.armes.drain(..) {
-                neuf.push(entree);
+                neuf.ajouter_dans_la_place(entree);
             }
             t.reserves = reserves;
             core::mem::replace(&mut t.armes, neuf)
@@ -198,7 +198,7 @@ impl Minuteur {
     /// réservée dans la table. None : plus de mémoire.
     pub fn nouveau(quoi: Quoi) -> Option<Minuteur> {
         let etat = Etat { echeance: 0, decalage: 0, en_file: false, intervalle: 0, echus: 0, echu: false };
-        let coeur = Arc::new(Coeur { etat: Verrou::new(etat), quoi });
+        let coeur = Arc::new(Coeur { etat: Verrou::new(etat), quoi }).ok()?;
         if !ajuster(1) {
             return None;
         }
@@ -343,8 +343,8 @@ impl GardeMinuteur<'_> {
         let i = t.armes.partition_point(|&(e, _)| e > echeance);
         // Après les échéances plus lointaines, avant les égales : les égales
         // sont servies dans l'ordre de leur armement. La place est réservée
-        // (`Minuteur::nouveau`) : `insert` n'alloue pas.
-        t.armes.insert(i, (echeance, self.coeur.clone()));
+        // (`Minuteur::nouveau`).
+        t.armes.inserer_dans_la_place(i, (echeance, self.coeur.clone()));
     }
 
     /// Le réarme pour son échéance, telle que `avancer` l'a mise

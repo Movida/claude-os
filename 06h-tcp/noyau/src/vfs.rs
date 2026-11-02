@@ -48,6 +48,7 @@ use core::fmt;
 use crate::descripteurs::{Fichier, Ouverts, Tenu};
 use crate::memoire::Echec;
 use crate::verrou::Verrou;
+use crate::faillible::{self, VecFaillible};
 use crate::{copie_utilisateur, espace, pages, pile, temps};
 use fichiers::chemins::{Depart, Fin, Suivre, Texte, resoudre};
 use fichiers::montages::{Interne, Monte, Objet, Vue};
@@ -466,20 +467,13 @@ fn date(secondes: u32) -> Horodatage {
 
 /// Le chemin absolu d'une entrée de l'archive (« bin/x » : « /bin/x »).
 fn absolu(nom: &[u8]) -> Result<Vec<u8>, Erreur> {
-    let mut chemin = Vec::new();
-    chemin.try_reserve_exact(nom.len() + 1).map_err(|_| Erreur::ENOMEM)?;
-    chemin.push(b'/');
-    chemin.extend_from_slice(nom);
-    Ok(chemin)
+    Ok(faillible::concatenation(&[b"/", nom])?)
 }
 
 /// Une copie d'un chemin, gardée d'une entrée à l'autre (sans mémoire :
 /// ENOMEM, pas de panique).
 fn copie(chemin: &[u8]) -> Result<Vec<u8>, Erreur> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(chemin.len()).map_err(|_| Erreur::ENOMEM)?;
-    v.extend_from_slice(chemin);
-    Ok(v)
+    Ok(faillible::copie(chemin)?)
 }
 
 /// Le nom d'une entrée, pour un message (sans accents : tel quel, l'ASCII
@@ -533,7 +527,7 @@ fn monter(nom: &str, chemin: &[u8], creer: fn(Temps) -> Result<NoyauFs, Erreur>)
             None => s.fs.creer(Identite::ROOT, &fin, S_IFDIR | 0o555, (0, 0), &[], maintenant)?,
         };
         s.fs.prendre(point);
-        s.montes.push((point, systeme));
+        s.montes.ajouter_dans_la_place((point, systeme));
         Ok(())
     })?;
     afficherln!("[noyau] {} monte sur {}.", nom, Chemin(chemin));
@@ -645,8 +639,7 @@ fn deballer_entree(entree: &formats::cpio::Entree, chemin: &[u8], d: &mut Deball
             Some(i) => Some(i),
             None => {
                 let nom = copie(chemin)?;
-                d.liens.try_reserve(1).map_err(|_| Erreur::ENOMEM)?;
-                d.liens.push((cle, nom));
+                d.liens.ajouter((cle, nom))?;
                 None
             }
         }
@@ -723,8 +716,7 @@ fn deballer_entree(entree: &formats::cpio::Entree, chemin: &[u8], d: &mut Deball
         }
         S_IFDIR => {
             let nom = copie(chemin)?;
-            d.dossiers.try_reserve(1).map_err(|_| Erreur::ENOMEM)?;
-            d.dossiers.push((nom, entree.date));
+            d.dossiers.ajouter((nom, entree.date))?;
             avec(|fs, _| proprietes(fs, n, entree, false, maintenant))
         }
         // Un nœud lié à un nom précédent est laissé tel quel (Linux ne

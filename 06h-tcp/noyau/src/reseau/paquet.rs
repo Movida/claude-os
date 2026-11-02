@@ -20,7 +20,8 @@
 
 use crate::attente::FileAttente;
 use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
-use alloc::sync::Arc;
+use crate::partage::Arc;
+use crate::faillible::{self, VecFaillible};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -227,18 +228,14 @@ impl Paquet {
     /// Un paquet vide, avec la marge pour ses en-têtes et la place pour
     /// `longueur` octets de données. None : plus de mémoire.
     pub fn vide(longueur: usize) -> Option<Paquet> {
-        let mut tampon = Vec::new();
-        tampon.try_reserve_exact(MARGE + longueur).ok()?;
-        tampon.resize(MARGE + longueur, 0);
+        let tampon = faillible::remplie(MARGE + longueur, 0).ok()?;
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
         Some(Paquet::de(tampon, MARGE, MARGE))
     }
 
     /// Une copie de la trame `octets` (reçue), sans marge.
     pub fn copie(octets: &[u8]) -> Option<Paquet> {
-        let mut tampon = Vec::new();
-        tampon.try_reserve_exact(octets.len()).ok()?;
-        tampon.extend_from_slice(octets);
+        let tampon = faillible::copie(octets).ok()?;
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
         Some(Paquet::de(tampon, 0, octets.len()))
     }
@@ -281,8 +278,7 @@ impl Paquet {
         let fin = self.fin.checked_add(n)?;
         if fin > self.tampon.len() {
             let avant = self.tampon.capacity();
-            self.tampon.try_reserve(fin - self.tampon.len()).ok()?;
-            self.tampon.resize(fin, 0);
+            self.tampon.redimensionner(fin, 0).ok()?;
             VIVANTS.fetch_add(self.tampon.capacity() - avant, Ordering::Relaxed);
         }
         self.ajouter_fin(n)

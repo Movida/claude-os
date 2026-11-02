@@ -20,7 +20,7 @@
 use super::interface::Interface;
 use super::paquet::{self, Paquet};
 use super::socket::{self, Socket};
-use alloc::sync::Arc;
+use crate::partage::Arc;
 use alloc::vec::Vec;
 use inet::filtre::{self as cbpf, Carte, Instruction, Refus, Vue};
 
@@ -66,7 +66,7 @@ pub fn faire(octets: &[u8]) -> Result<Arc<Filtre>, i64> {
     let programme = cbpf::decoder(octets).map_err(refus)?;
     cbpf::verifier(&programme).map_err(refus)?;
     let taille = cbpf::taille(cbpf::longueur_convertie(&programme).map_err(refus)?);
-    Ok(Arc::new(Filtre { programme, taille }))
+    Arc::new(Filtre { programme, taille }).map_err(|_| -ENOMEM)
 }
 
 /// `taille` octets de plus peuvent-ils entrer dans la mémoire des options d'une

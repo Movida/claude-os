@@ -48,6 +48,7 @@
 //! l'indice de son tampon) qu'`obtenir` lui rend.
 
 use crate::espace;
+use crate::faillible;
 use crate::pages;
 use alloc::boxed::Box;
 use core::sync::atomic::{Ordering, compiler_fence, fence};
@@ -117,7 +118,8 @@ impl Virtqueue {
     /// tableaux vides. None : plus de mémoire.
     pub fn new(taille: u16, evenements: bool) -> Option<Virtqueue> {
         debug_assert!(taille.is_power_of_two() && taille <= TAILLE_MAX);
-        let jetons = alloc::vec![None; taille as usize].into_boxed_slice();
+        // Les jetons d'abord : rien à rendre s'ils manquent.
+        let jetons = faillible::en_boite(faillible::remplie(taille as usize, None).ok()?).ok()?;
         let page_descripteurs = pages::allouer(0)?;
         let Some(page_anneaux) = pages::allouer(0) else {
             pages::liberer(page_descripteurs, 0);

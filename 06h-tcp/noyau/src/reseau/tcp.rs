@@ -16,12 +16,14 @@
 //! écoute crée une fille (SYN_RECEIVED, une `Tcb` neuve), qui reste une
 //! valeur dans la file de l'écoute jusqu'à `accept`, comme la
 //! `request_sock` de Linux avant le troisième ACK (Linux, lui, en fait une
-//! socket entière dès la poignée de main finie) : rien de ce qu'un client
-//! du dehors déclenche n'alloue sans pouvoir échouer (`Arc::new` ne sait
-//! pas échouer en Rust stable). Le prix : une fille établie n'est pas une
-//! socket, et ce qui la concerne (poll de l'écoute, accept, un RST, une
-//! erreur ICMP) passe par l'écoute (`Fille::prete`, `ranger_filles`). La
-//! table des ports la désigne par
+//! socket entière dès la poignée de main finie). Choix gardé : la socket
+//! (son Arc, son inode, sa partie possédée) ne naît que dans l'appel
+//! système qui la donne au programme, où sa mémoire peut manquer sans rien
+//! perdre (la fille reste en file) ; un client du dehors ne fait allouer
+//! au noyau que la petite valeur de la fille, sous la borne de la file. Le
+//! prix : une fille établie n'est pas une socket, et ce qui la concerne
+//! (poll de l'écoute, accept, un RST, une erreur ICMP) passe par l'écoute
+//! (`Fille::prete`, `ranger_filles`). La table des ports la désigne par
 //! « l'écoute, et sa fille de tel numéro » ; `accept4`, dans l'appel
 //! système, la sort de la file et lui fait sa socket. La file : au plus
 //! `backlog + 1` filles en tout, un SYN jeté quand les filles prêtes
@@ -45,12 +47,13 @@ use super::paquet::Paquet;
 use super::snmp::MIB;
 use super::socket::{self, Protocole, Socket};
 use crate::attente::{FileAttente, Possede, Possession, Sommeil};
+use crate::faillible::{self, FileFaillible, VecFaillible};
+use crate::partage::{Arc, ArcVide};
 use crate::sondage::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 use crate::tache::Reveil;
 use crate::verrou::Verrou;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -69,12 +72,14 @@ const EPIPE: i64 = 32;
 const EACCES: i64 = 13;
 const EADDRINUSE: i64 = 98;
 const EADDRNOTAVAIL: i64 = 99;
+const ENFILE: i64 = 23;
 const EAFNOSUPPORT: i64 = 97;
 const EISCONN: i64 = 106;
 const ENOTCONN: i64 = 107;
 const EALREADY: i64 = 114;
 const EINPROGRESS: i64 = 115;
 const ENOBUFS: i64 = 105;
+const ENOMEM: i64 = 12;
 const ECONNABORTED: i64 = 103;
 
 /// SOCK_STREAM, et le protocole d'IPv4.
@@ -584,8 +589,10 @@ impl Partie {
             // L'entrée de TIME_WAIT prend un numéro neuf, et l'échéance
             // qui va avec ; la socket n'a plus d'entrée dans la table.
             let mut tw = TW.verrouiller();
-            if tw.len() < MAX_TW {
-                tw.push(e);
+            // La place prise au démarrage : MAX_TW entrées, ou aucune si le
+            // tas n'avait pas pu la donner (`initialiser`).
+            if tw.len() < tw.capacity() {
+                tw.ajouter_dans_la_place(e);
                 drop(tw);
                 if let Some(t) = TABLE.verrouiller().as_mut() {
                     t.temps_attente(self.numero, numero);
@@ -736,10 +743,9 @@ fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifi
     t.emettre(|s| {
         // Sans place, le segment ne part pas : la retransmission y pourvoira. Il
         // compte comme un paquet que Linux n'a pas pu faire.
-        if a_envoyer.try_reserve(1).is_ok() {
-            a_envoyer.push(s);
-        } else {
-            s.compte.compter(&MIB, true, false);
+        let compte = s.compte;
+        if a_envoyer.ajouter(s).is_err() {
+            compte.compter(&MIB, true, false);
         }
     });
     for s in a_envoyer {
@@ -1031,8 +1037,8 @@ impl Partie {
         if pretes > backlog || filles.len() > backlog || filles.try_reserve(1).is_err() {
             return;
         }
-        let place = Box::new_uninit();
-        let place_heritage = Box::new_uninit();
+        let Ok(place) = faillible::boite_vide() else { return };
+        let Ok(place_heritage) = faillible::boite_vide() else { return };
         let numero = socket::nouveau_numero();
         let iss = s.isn.unwrap_or_else(|| numero_initial(s.destination, s.source, h.destination, h.source));
         // L'écho des options du SYN (`tcp_v4_save_options` : impossible, aucune) :
@@ -1076,7 +1082,8 @@ impl Partie {
             arrivee: (0, 0, 0), options, interface: ip.oif, transparent: ip.transparent, heritage: heritage_avant(place_heritage),
         };
         f.emettre(ip, None);
-        filles.push_back(f);
+        // La place est prise plus haut, avant tout changement.
+        filles.ajouter_derriere_dans_la_place(f);
     }
 }
 
@@ -1513,11 +1520,11 @@ pub fn ecouter(s: &Arc<Socket>, backlog: i32) -> Result<(), i64> {
         Mode::Connexion(_) => return Err(-EINVAL),
         Mode::Neuve => {}
     }
-    // Ce que garde l'écoute (`Ecoute` : sa file, le miroir de ses options), dans le tas. Le
-    // miroir est lu sous la possession, comme à chaque changement qui le suivra
-    // (`options_changees`) : aucun ne peut passer entre deux.
+    // La place de ce que garde l'écoute d'abord (`Ecoute` : sa file, le miroir de ses options),
+    // avant tout changement : sans mémoire, ENOMEM. Le miroir est lu sous la possession, comme
+    // à chaque changement qui le suivra (`options_changees`) : aucun ne peut passer entre deux.
     let op = s.appels.verrouiller().options;
-    let ecoute = Box::new(Ecoute { backlog, miroir: op });
+    let Ok(ecoute) = faillible::boite(Ecoute { backlog, miroir: op }) else { return Err(-ENOMEM) };
     let p = g.donnee();
     if !p.adresses.lie {
         // L'adresse d'un `bind` sans port (IP_BIND_ADDRESS_NO_PORT), s'il y en a eu un.
@@ -1642,7 +1649,7 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 if matches!(chemin, inet::routes::Chemin::Diffusion { .. } | inet::routes::Chemin::Multidiffusion { .. }) {
                     return Err(-ENETUNREACH);
                 }
-                let place = Box::new_uninit();
+                let place = faillible::boite_vide().map_err(|_| -ENOBUFS)?;
                 let lien = Lien {
                     sorte: Sorte::Liee, adresse: source, port: 0, distante: [0; 4], port_distant: 0, reuseaddr: op.reuseaddr,
                     reuseport: op.reuseport, uid: s.uid, par_connect: false, plage: op.local_port_range, interface: op.interface,
@@ -1730,10 +1737,15 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
         let p = g.donnee();
         let Mode::Ecoute { filles, .. } = &mut p.mode else { return Err(-EINVAL) };
         if let Some(i) = filles.iter().position(|f| f.prete()) {
+            // La place de la socket neuve d'abord : sans mémoire, la fille
+            // reste dans la file, pour un prochain accept (ENFILE, comme le
+            // `sock_alloc` de `do_accept`).
+            let (Ok(place_flux), Ok(place_socket), Some(enfant)) =
+                (faillible::boite_vide(), ArcVide::new(), Socket::new(Protocole::Tcp, SOCK_STREAM as u16, IPPROTO_TCP as u16, uid))
+            else { return Err(-ENFILE) };
             let f = filles.remove(i).expect("la fille");
             let (port, distante, port_distant, locale) = (f.tcb.port_local, f.distante, f.tcb.port_distant, f.locale);
             let (numero, h) = (f.numero, f.heritage);
-            let enfant = Socket::new(Protocole::Tcp, SOCK_STREAM as u16, IPPROTO_TCP as u16, uid);
             let enfant = enfant.avec_numero(numero);
             // Une fille fermée avant l'accept (un RST) a déjà quitté la
             // table : sa lecture dira son erreur.
@@ -1748,7 +1760,8 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
                 options: h.tcp, etat_socket: EtatSocket::Connectee, deconnexions: 0,
             };
             let premier = partie.premier(0, SNDBUF_DEFAUT as usize);
-            let enfant = Arc::new(enfant.avec_flux(alloc::boxed::Box::new(Possession::new(partie, premier))));
+            let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));
+            let enfant = place_socket.remplir(enfant.avec_flux(flux));
             // Une copie de l'écoute à sa naissance (`sk_clone_lock`) : ses tampons, et les
             // copies de ses options que lit le réseau.
             enfant.rcvbuf.store(h.rcvbuf, Ordering::Relaxed);

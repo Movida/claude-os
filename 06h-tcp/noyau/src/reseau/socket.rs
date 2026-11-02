@@ -42,13 +42,13 @@ use super::snmp::MIB;
 use crate::appels_fichiers::FichierTenu;
 use crate::attente::{self, FileAttente, Mutex, Sommeil};
 use crate::descripteurs::{FichierOuvert, Prive};
+use crate::partage::Arc;
 use crate::sondage::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM, Table};
 use crate::tache::{self, Reveil};
 use crate::verrou::Verrou;
+use crate::faillible::{self, FileFaillible};
 use crate::{cpu, temps};
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use inet::reserve::Reserve;
 use inet::snmp::Udp;
@@ -578,13 +578,14 @@ pub struct Socket {
 }
 
 impl Socket {
-    /// Une socket neuve, sans port.
-    pub fn new(protocole: Protocole, sorte: u16, proto: u16, uid: u32) -> Socket {
-        let attente = Arc::new(FileAttente::new());
-        Socket {
+    /// Une socket neuve, sans port ; None : plus de mémoire (pour sa file
+    /// d'attente et sa retenue).
+    pub fn new(protocole: Protocole, sorte: u16, proto: u16, uid: u32) -> Option<Socket> {
+        let attente = Arc::new(FileAttente::new()).ok()?;
+        Some(Socket {
             numero: NUMEROS.fetch_add(1, Ordering::Relaxed),
             protocole, sorte, proto, uid,
-            envois: Arc::new(Retenue::new(TAMPON_DEFAUT as usize, attente.clone())),
+            envois: Arc::new(Retenue::new(TAMPON_DEFAUT as usize, attente.clone())).ok()?,
             attente,
             reception: Verrou::new(Reception {
                 file: VecDeque::new(), erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0, lecteur: 0, deficit: 0,
@@ -614,16 +615,16 @@ impl Socket {
             filtre: Verrou::new(None),
             suivante: Verrou::new(None),
             flux: None,
-        }
+        })
     }
 
     /// Une socket TCP : son flux, et ses tampons de départ (`tcp_rmem[1]`,
-    /// `tcp_wmem[1]`).
-    pub fn tcp(mut self) -> Socket {
-        self.flux = Some(alloc::boxed::Box::new(super::tcp::nouvelle(self.numero)));
+    /// `tcp_wmem[1]`). None : plus de mémoire pour le flux.
+    pub fn tcp(mut self) -> Option<Socket> {
+        self.flux = Some(faillible::boite(super::tcp::nouvelle(self.numero)).ok()?);
         self.rcvbuf.store(super::tcp::RCVBUF_DEFAUT, Ordering::Relaxed);
         self.sndbuf.store(super::tcp::SNDBUF_DEFAUT, Ordering::Relaxed);
-        self
+        Some(self)
     }
 
     /// La même, avec un flux déjà fait (la fille d'une écoute, à
@@ -674,7 +675,7 @@ impl Socket {
                 r.reserve.charger(d.taille);
             }
             let taille = d.taille;
-            r.file.push_back(d);
+            r.file.ajouter_derriere_dans_la_place(d);
             r.octets += taille;
         }
         self.attente.reveiller(POLLIN | POLLRDNORM, 1);
@@ -715,14 +716,15 @@ impl Socket {
         let rcvbuf = self.rcvbuf.load(Ordering::Relaxed) as usize;
         {
             let mut r = self.reception.verrouiller();
-            if r.octets + e.taille >= rcvbuf || r.erreurs.try_reserve(1).is_err() {
+            let taille = e.taille;
+            let icmp = (e.origine == ORIGINE_ICMP).then_some(e.errno);
+            if r.octets + taille >= rcvbuf || r.erreurs.ajouter_derriere(e).is_err() {
                 return false;
             }
-            if e.origine == ORIGINE_ICMP {
-                r.erreur = e.errno;
+            if let Some(errno) = icmp {
+                r.erreur = errno;
             }
-            r.octets += e.taille;
-            r.erreurs.push_back(e);
+            r.octets += taille;
         }
         self.attente.reveiller(POLLERR, 1);
         true
@@ -947,9 +949,7 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                 };
                 let mut ip = ControleIp { entete: premier.entete, source: premier.source, port: Some(premier.port_destination), somme: None };
                 let copie = if regarder {
-                    let mut v = Vec::new();
-                    v.try_reserve_exact(total).map_err(|_| -ENOMEM)?;
-                    v.extend_from_slice(premier.paquet.donnees());
+                    let v = faillible::copie(premier.paquet.donnees()).map_err(|_| -ENOMEM)?;
                     drop(r);
                     ip.somme = somme_lue(somme, &v);
                     copier(&v)?

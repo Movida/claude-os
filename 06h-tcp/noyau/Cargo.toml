@@ -40,5 +40,18 @@ test-programmes = []
 # (make trace).
 trace = []
 
+# Les règles que `cargo clippy` vérifie (make le lance avant de compiler,
+# la CI aussi) : les nôtres, refusées comme des erreurs. Pas l'ensemble
+# par défaut de clippy (`all`), des conseils de style : sur ce noyau, 528
+# avertissements, dont 292 sur la mise en forme des listes dans les
+# commentaires de documentation, écrites pour se lire en français. Une
+# règle choisie et justifiée, plutôt que d'en suivre beaucoup sans les
+# avoir choisies.
+[lints.clippy]
+all = { level = "allow", priority = -1 }
+# Les méthodes et macros de clippy.toml : les allocations qui paniquent.
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+
 # Les profils de compilation sont dans ../Cargo.toml : dans un espace de
 # travail, cargo ne lit que ceux de la racine.

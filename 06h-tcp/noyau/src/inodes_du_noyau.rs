@@ -64,9 +64,9 @@
 //! sous le verrou des fichiers (vfs.rs), sous celui d'un processus (la fin
 //! d'un fil, processus.rs), jamais sous un autre verrou du dernier niveau.
 
-use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
+use crate::faillible::VecFaillible;
 use crate::verrou::Verrou;
 use fichiers::Temps;
 use fichiers::montages::{Objet, Systeme};
@@ -272,8 +272,7 @@ pub fn chercher(r: Recherche) -> Option<u64> {
         vue,
         inode: r.inode,
     };
-    t.liste.try_reserve(1).ok()?;
-    t.liste.push(instance);
+    t.liste.ajouter(instance).ok()?;
     if let Some(p) = parent {
         t.liste[p].enfants += 1;
     }
@@ -281,7 +280,7 @@ pub fn chercher(r: Recherche) -> Option<u64> {
 }
 
 /// La place de la table, prise au montage de /proc (ENOMEM : il échoue).
-pub fn reserver() -> Result<(), TryReserveError> {
+pub fn reserver() -> Result<(), crate::faillible::PlusDeMemoire> {
     let mut t = TABLE.verrouiller();
     let manque = CAPACITE.saturating_sub(t.liste.capacity());
     t.liste.try_reserve_exact(manque)?;
@@ -293,7 +292,7 @@ pub fn reserver() -> Result<(), TryReserveError> {
 /// superbloc (`proc_fill_super`, `proc_setup_self`), datés du montage. Son
 /// numéro est la base. ENOMEM si la table ne peut pas grandir (au
 /// démarrage).
-pub fn epingler(systeme: usize, base: u64, inode: Inode) -> Result<(), TryReserveError> {
+pub fn epingler(systeme: usize, base: u64, inode: Inode) -> Result<(), crate::faillible::PlusDeMemoire> {
     let mut t = TABLE.verrouiller();
     let instance = Instance {
         systeme: systeme as u8,
@@ -307,9 +306,7 @@ pub fn epingler(systeme: usize, base: u64, inode: Inode) -> Result<(), TryReserv
         vue: 0,
         inode,
     };
-    t.liste.try_reserve(1)?;
-    t.liste.push(instance);
-    Ok(())
+    t.liste.ajouter(instance)
 }
 
 /// Une recherche de l'entrée `base` ne la trouve plus (un descripteur

@@ -45,7 +45,7 @@ use crate::sondage::{POLLIN, Table};
 use crate::signaux::{self, IMBLOQUABLES, Info};
 use crate::tache::{self, Reveil};
 use crate::{cpu, processus};
-use alloc::sync::Arc;
+use crate::partage::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use fichiers::montages::Objet;
 
@@ -53,6 +53,7 @@ const EAGAIN: i64 = 11;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
+const ENOMEM: i64 = 12;
 
 const O_RDWR: u32 = 2;
 /// SFD_NONBLOCK et SFD_CLOEXEC : les valeurs d'O_NONBLOCK et d'O_CLOEXEC.
@@ -96,7 +97,7 @@ pub fn signalfd4(fd: u64, masque: u64, taille: u64, drapeaux: u64) -> i64 {
     // désignent aucun descripteur.
     let fd = fd as u32;
     if fd as i32 == -1 {
-        let s = Arc::new(SignalFd { masque: AtomicU64::new(masque) });
+        let Ok(s) = Arc::new(SignalFd { masque: AtomicU64::new(masque) }) else { return -ENOMEM };
         let mut f = FichierOuvert::new(Sorte::SignalFd, Tenu::Noyau(Objet::Anonyme), true, true,
                                        O_RDWR | (drapeaux & O_NONBLOCK) as u32, b"anon_inode:[signalfd]");
         f.chemin = crate::evenements::nom_anonyme(b"anon_inode:[signalfd]");

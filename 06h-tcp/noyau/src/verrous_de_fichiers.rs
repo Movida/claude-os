@@ -44,6 +44,7 @@
 use crate::attente::{self, FileAttente, Sommeil};
 use crate::cpu;
 use crate::descripteurs::Fichier;
+use crate::faillible::VecFaillible;
 use crate::tache::{self, Reveil};
 use crate::verrou::Verrou;
 use alloc::vec::Vec;
@@ -224,7 +225,7 @@ impl Table {
     /// Insère `p` dans son groupe (objet, propriétaire), trié par début ; un
     /// groupe vidé à sa place d'avant (`ancre`), un groupe neuf à la fin. La
     /// place est réservée (`appliquer` : deux de plus au plus, pour un
-    /// verrou coupé en deux et le nouveau) : `insert` n'alloue pas.
+    /// verrou coupé en deux et le nouveau).
     fn inserer(&mut self, p: Plage, ancre: Option<usize>) {
         let meme = |q: &Plage| q.objet == p.objet && q.proprietaire == p.proprietaire;
         let i = match self.plages.iter().position(meme) {
@@ -233,7 +234,7 @@ impl Table {
             }
             None => ancre.unwrap_or(self.plages.len()).min(self.plages.len()),
         };
-        self.plages.insert(i, p);
+        self.plages.inserer_dans_la_place(i, p);
     }
 
     /// OCCUPEE suit la table ; une liste vide rend sa mémoire (le contrôle
@@ -316,8 +317,7 @@ pub fn poser(d: &Plage, genre: Option<bool>, attendre_le_verrou: bool) -> Result
                 return Err(-EDEADLK);
             }
             if posix {
-                t.attentes.try_reserve(1).map_err(|_| -ENOLCK)?;
-                t.attentes.push((d.proprietaire, c.proprietaire));
+                t.attentes.ajouter((d.proprietaire, c.proprietaire)).map_err(|_| -ENOLCK)?;
             }
             let vue = t.generation;
             drop(t);
@@ -367,8 +367,7 @@ pub fn flock(objet: Objet, fichier: Fichier, pid: u32, genre: Option<bool>, atte
         if let Some(exclusif) = genre.filter(|_| !conflit) {
             // L'ancien, s'il y en avait un, a laissé sa place : un refus ne
             // le perd pas.
-            t.flocks.try_reserve(1).map_err(|_| -ENOLCK)?;
-            t.flocks.push(Flock { objet, fichier, exclusif, pid });
+            t.flocks.ajouter(Flock { objet, fichier, exclusif, pid }).map_err(|_| -ENOLCK)?;
         }
         t.mettre_a_jour();
         if ancien.is_some() {

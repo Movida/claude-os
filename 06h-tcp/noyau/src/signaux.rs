@@ -50,13 +50,14 @@
 //! en attente.
 
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::attente::FileAttente;
 use crate::copie_utilisateur::{copier_depuis_utilisateur, copier_vers_utilisateur};
+use crate::faillible::{FileFaillible, VecFaillible};
 use crate::fil;
 use crate::linux::Signal;
+use crate::partage::Arc;
 use crate::processus::{self, Processus};
 use crate::tache::{self, Tache};
 
@@ -404,11 +405,10 @@ impl EnAttente {
     fn garder(&mut self, info: Info) -> bool {
         // Une place de plus que celles des minuteurs POSIX (`places`) : un
         // siginfo ordinaire ne prend jamais la leur.
-        if self.file.try_reserve(self.places + 1).is_err() {
+        if self.file.try_reserve(self.places + 1).is_err() || self.file.ajouter_derriere(info).is_err() {
             EN_FILE.fetch_sub(1, Ordering::Relaxed);
             return false;
         }
-        self.file.push_back(info);
         true
     }
 
@@ -571,8 +571,12 @@ const MINSIGSTKSZ: u64 = 2048;
 /// Les signaux d'un processus, partagés par ses fils : l'action de chaque
 /// signal, et ceux envoyés au processus.
 pub struct Signaux {
-    /// L'action de chaque signal (l'indice : le signal moins 1).
-    actions: [Action; NSIG as usize],
+    /// L'action de chaque signal (l'indice : le signal moins 1). Les 64
+    /// actions (2 Kio), dans leur boîte : un `Processus` passe par valeur de
+    /// main en main à sa création (programmes.rs, puis processus::ajouter,
+    /// puis l'Arc de l'entrée), et chaque main en garderait une copie sur la
+    /// pile d'init.
+    actions: alloc::boxed::Box<[Action]>,
     /// Ceux qui attendent d'être livrés, envoyés au processus (le
     /// `shared_pending` de Linux).
     attente: EnAttente,
@@ -675,14 +679,19 @@ pub enum Destinataire {
 
 impl Signaux {
     /// Ceux d'un programme neuf : toutes les actions par défaut, rien en
-    /// attente, personne dans la file des signalfd.
-    pub fn new() -> Signaux {
-        Signaux {
-            actions: [Action::default(); NSIG as usize],
+    /// attente, personne dans la file des signalfd. None : plus de mémoire
+    /// (pour cette file).
+    pub fn new() -> Option<Signaux> {
+        // Copiée d'une constante (en lecture seule dans l'image), jamais
+        // construite sur la pile.
+        const DEFAUT: Action = Action { gestionnaire: SIG_DFL, drapeaux: 0, restaurateur: 0, masque: 0 };
+        static PAR_DEFAUT: [Action; NSIG as usize] = [DEFAUT; NSIG as usize];
+        Some(Signaux {
+            actions: crate::faillible::boite_de_tranche(&PAR_DEFAUT).ok()?,
             attente: EnAttente::default(),
             cible: 0,
-            file_signalfd: Arc::new(FileAttente::new()),
-        }
+            file_signalfd: Arc::new(FileAttente::new()).ok()?,
+        })
     }
 
     fn action(&self, sig: u64) -> &Action {
@@ -949,8 +958,7 @@ pub fn orpheliner(p: &mut Processus, a: Destinataire, id: i32) -> bool {
 pub fn mettre_en_file_prealloue(p: &mut Processus, a: Destinataire, info: Info) -> Option<Arc<Tache>> {
     let sig = info.signal();
     let attente = file_de(p, a)?;
-    // Dans sa place réservée (`reserver_place`) : `push_back` n'alloue pas.
-    attente.file.push_back(info);
+    attente.file.ajouter_derriere_dans_la_place(info);
     attente.ensemble |= bit(sig);
     p.signaux.file_signalfd.reveiller_une();
     match a {
@@ -1555,8 +1563,8 @@ pub fn kill(pid: u64, sig: u64) -> i64 {
         -1 => {
             let mut autres = alloc::vec::Vec::new();
             processus::pour_chaque_pid(|p| {
-                if p != soi && autres.try_reserve(1).is_ok() {
-                    autres.push(p);
+                if p != soi {
+                    let _ = autres.ajouter(p);
                 }
             });
             let mut r = -ESRCH;

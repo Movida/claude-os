@@ -55,6 +55,7 @@
 //! disent sans calcul à quelle pile appartient une garde touchée.
 
 use crate::pagination::{self, ECRITURE, SANS_CACHE};
+use crate::faillible::VecFaillible;
 use crate::{cpu, pages};
 use crate::verrou::Verrou;
 use alloc::vec::Vec;
@@ -126,11 +127,13 @@ pub fn initialiser() -> Bilan {
     }
     let tables = (avant - pages::libres()) as u64 * PAGE;
     let mut r = REGION.verrouiller();
-    // Les numéros dans l'ordre inverse : `pop` donne d'abord la case 0.
+    // Les numéros dans l'ordre inverse : `pop` donne d'abord la case 0. La
+    // liste a la place de toutes les piles : une pile rendue y retrouve
+    // toujours la sienne.
     r.piles_libres.try_reserve_exact(piles).expect("plus de memoire pour la liste des piles");
-    r.piles_libres.extend((0..piles as u32).rev());
+    r.piles_libres.ajouter_tout((0..piles as u32).rev()).expect("plus de memoire pour la liste des piles");
     r.plages.try_reserve_exact(16).expect("plus de memoire pour la liste des plages");
-    r.plages.push((debut_projections(piles), DEBUT + TAILLE));
+    r.plages.ajouter_dans_la_place((debut_projections(piles), DEBUT + TAILLE));
     PILES.store(piles, Ordering::Relaxed);
     Bilan { piles, tables }
 }
@@ -185,7 +188,7 @@ impl Drop for Pile {
                 pages::liberer(cadre, 0);
             }
         }
-        REGION.verrouiller().piles_libres.push(self.case);
+        REGION.verrouiller().piles_libres.ajouter_dans_la_place(self.case);
     }
 }
 
@@ -339,23 +342,24 @@ fn rendre_plage(debut: u64, fin: u64) {
                     return;
                 }
                 (false, false) if r.plages.len() < r.plages.capacity() => {
-                    r.plages.insert(i, (debut, fin));
+                    r.plages.inserer_dans_la_place(i, (debut, fin));
                     return;
                 }
                 (false, false) => r.plages.capacity(),
             }
         };
-        let mut neuve: Vec<(u64, u64)> = Vec::new();
-        if neuve.try_reserve_exact(capacite * 2).is_err() {
+        let Ok(mut neuve) = crate::faillible::avec_capacite::<(u64, u64)>(capacite * 2) else {
             afficherln!("[noyau] vmalloc : plus de memoire pour la liste des plages, {} Kio d'adresses perdus.", (fin - debut) >> 10);
             return;
-        }
+        };
         // Échangée si personne ne l'a fait grandir entre-temps ; l'ancienne
         // (ou la neuve, inutile) rendue hors du verrou.
         let a_rendre = {
             let mut r = REGION.verrouiller();
             if r.plages.capacity() == capacite {
-                neuve.extend_from_slice(&r.plages);
+                for &p in r.plages.iter() {
+                    neuve.ajouter_dans_la_place(p);
+                }
                 core::mem::swap(&mut r.plages, &mut neuve);
             }
             neuve

@@ -55,7 +55,8 @@
 //! défaut de Linux sans Ubuntu ; nos tests sur l'hôte diraient autre
 //! chose que chez nous), et Yama absent (la même chose).
 
-use alloc::sync::Arc;
+use crate::faillible::VecFaillible;
+use crate::partage::Arc;
 use alloc::vec::Vec;
 
 use crate::appels_fichiers::{FichierTenu, Prepare, preparer_fichier, recevoir_fichier, reserver, tenir, tenir_du_processus};
@@ -133,7 +134,10 @@ impl PidFd {
     fn new(entree: Arc<Entree>, fil: Option<Arc<Tache>>) -> Result<Arc<PidFd>, i64> {
         let numero = fil.as_ref().map_or(entree.pid(), |t| t.tid());
         prendre_inode(numero)?;
-        Ok(Arc::new(PidFd { entree, fil }))
+        // Sans place pour l'Arc, `Arc::new` lâche l'objet : son Drop rend
+        // l'inode pris (le rendre ici aussi le rendrait deux fois, et un
+        // autre pidfd ouvert du même numéro perdrait le sien).
+        Arc::new(PidFd { entree, fil }).map_err(|_| -ENOMEM)
     }
 
     /// Son numéro : celui du fil, ou du processus (l'inode de pidfs, et
@@ -231,11 +235,7 @@ fn prendre_inode(numero: u32) -> Result<(), i64> {
         i.ouverts += 1;
         return Ok(());
     }
-    if inodes.try_reserve(1).is_err() {
-        return Err(-ENOMEM);
-    }
-    inodes.push(Inode { numero, ouverts: 1, date });
-    Ok(())
+    inodes.ajouter(Inode { numero, ouverts: 1, date }).map_err(|_| -ENOMEM)
 }
 
 /// Un fichier ouvert O_PATH (pas un pidfd) sur l'inode `numero` de pidfs : il
@@ -570,11 +570,10 @@ pub fn pr_set_ptracer(argument: u64) -> i64 {
         r.traceur = traceur;
         return 0;
     }
-    if relations.try_reserve(1).is_err() {
-        return -ENOMEM;
+    match relations.ajouter(Relation { cible: moi, traceur }) {
+        Ok(()) => 0,
+        Err(_) => -ENOMEM,
     }
-    relations.push(Relation { cible: moi, traceur });
-    0
 }
 
 /// Une tâche disparaît (le `yama_task_free` de Linux) : les relations qui

@@ -16,7 +16,7 @@ use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
 use crate::{cpu, tache, temps};
-use alloc::sync::Arc;
+use crate::partage::Arc;
 use core::sync::atomic::Ordering;
 use formats::reseau::ipv4 as format_ipv4;
 use inet::ports;
@@ -37,7 +37,7 @@ pub mod table {
     use super::super::filtre::Filtre;
     use super::super::socket::{Inet, Protocole, Socket};
     use super::super::{ping, udp};
-    use alloc::sync::Arc;
+    use crate::partage::Arc;
     use inet::groupes::Refus;
 
     pub fn inscrire(s: &Arc<Socket>, inet: &mut Inet, port: u16) -> Result<(), i64> {

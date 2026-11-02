@@ -50,6 +50,7 @@
 
 use super::interface::{self, Compteurs, Interface, Materiel};
 use super::paquet::{Contexte, Paquet};
+use crate::faillible::FileFaillible;
 use crate::verrou::Verrou;
 use alloc::collections::VecDeque;
 use formats::reseau::ethernet;
@@ -141,7 +142,7 @@ fn deposer(t: Trame) -> bool {
     if f.len() >= MAX {
         return false;
     }
-    f.push_back(t);
+    f.ajouter_derriere_dans_la_place(t);
     true
 }
 

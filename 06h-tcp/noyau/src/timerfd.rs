@@ -38,7 +38,7 @@ use crate::minuteurs::{Minuteur, Quoi};
 use crate::sondage::{POLLIN, Table};
 use crate::tache::Reveil;
 use crate::{cpu, tache, temps};
-use alloc::sync::Arc;
+use crate::partage::Arc;
 use fichiers::montages::Objet;
 
 const EAGAIN: i64 = 11;
@@ -91,7 +91,7 @@ pub fn timerfd_create(horloge: u64, drapeaux: u64) -> i64 {
         return -EPERM;
     }
     let Some(minuteur) = Minuteur::nouveau(Quoi::Fichier(FileAttente::new())) else { return -ENOMEM };
-    let t = Arc::new(TimerFd { minuteur, horloge, drapeaux: core::sync::atomic::AtomicU32::new(0) });
+    let Ok(t) = Arc::new(TimerFd { minuteur, horloge, drapeaux: core::sync::atomic::AtomicU32::new(0) }) else { return -ENOMEM };
     let mut f = FichierOuvert::new(Sorte::TimerFd, Tenu::Noyau(Objet::Anonyme), true, true,
                                    O_RDWR | (drapeaux & O_NONBLOCK) as u32, b"anon_inode:[timerfd]");
     f.chemin = crate::evenements::nom_anonyme(b"anon_inode:[timerfd]");

@@ -63,7 +63,7 @@ use crate::processus::{self, Processus};
 use crate::signaux::{self, Destinataire, Info};
 use crate::tache::{self, Tache};
 use crate::temps::{self, Mesure, TIC_NS};
-use alloc::sync::Arc;
+use crate::partage::Arc;
 
 const EINVAL: i64 = 22;
 const EFAULT: i64 = 14;

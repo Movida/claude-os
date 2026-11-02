@@ -59,8 +59,9 @@ use super::snmp::MIB;
 use super::socket::{self, Admission, AF_INET, AF_UNSPEC, Datagramme, ErreurEnFile, Inet, Rejet, Socket, Somme};
 use crate::aleatoire;
 use crate::attente::GardeMutex;
+use crate::faillible::{self, VecFaillible};
+use crate::partage::Arc;
 use crate::verrou::Verrou;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use formats::reseau::{Erreur, ethernet, ipv4 as format_ipv4, ipv4::Ipv4, somme_linux, somme_linux_moins, udp};
@@ -869,17 +870,13 @@ fn deposer_gso(s: &Socket, p: &Paquet, a: &Arrivee, carte: inet::filtre::Carte) 
     // Toutes les copies d'abord (la place du tableau, puis chaque segment) : un échec rend
     // les segments déjà faits avec le tableau, et le `sk_buff` est perdu en entier.
     let perdus = || MIB.udp_de(Compteur::InErrors, n as u64);
-    let mut segments: Vec<Paquet> = Vec::new();
-    if segments.try_reserve_exact(n).is_err() {
-        return perdus();
-    }
+    let Ok(mut segments) = faillible::avec_capacite::<Paquet>(n) else { return perdus() };
     for k in 0..n {
         let debut = k * gso;
         let Some(mut segment) = copie_avec_en_tetes(p, debut, (debut + gso).min(charge), k as u16) else { return perdus() };
         segment.poser_contexte(Contexte { segments: 0, taille_segments: 0, tete: 1, ..c });
         segment.poser_taille_vraie(assemblage::segment_gso(ip, segment.longueur()));
-        // Dans la place réservée plus haut : `push` n'alloue pas.
-        segments.push(segment);
+        segments.ajouter_dans_la_place(segment);
     }
     for mut segment in segments {
         let ici = Arrivee { longueur_ip: ip + udp::ENTETE + segment.longueur(), seul: true, ..*a };
@@ -948,8 +945,7 @@ pub fn decouper_gso(p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
     let charge = o.get(debut_charge..)?;
     let u = udp::Udp { source: u16::from_be_bytes([o[udp_debut], o[udp_debut + 1]]), destination: u16::from_be_bytes([o[udp_debut + 2], o[udp_debut + 3]]) };
     let n = charge.len().div_ceil(gso);
-    let mut segments: Vec<Paquet> = Vec::new();
-    segments.try_reserve_exact(n).ok()?;
+    let mut segments: Vec<Paquet> = faillible::avec_capacite(n).ok()?;
     for k in 0..n {
         let morceau = &charge[k * gso..];
         let morceau = &morceau[..morceau.len().min(gso)];
@@ -972,8 +968,7 @@ pub fn decouper_gso(p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
         } else {
             assemblage::segment_sans_sg(h.longueur_entete, morceau.len())
         });
-        // Dans la place réservée plus haut : `push` n'alloue pas.
-        segments.push(s);
+        segments.ajouter_dans_la_place(s);
     }
     if let Some(r) = p.retenue() {
         for s in &mut segments {

@@ -76,6 +76,7 @@
 use alloc::vec::Vec;
 
 use crate::copie_utilisateur::{copier_depuis_utilisateur, copier_vers_utilisateur};
+use crate::faillible::VecFaillible;
 use crate::minuteurs::{self, Minuteur, Quoi};
 use crate::processus::{self, Processus};
 use crate::signaux::{self, Destinataire, Info};
@@ -653,9 +654,7 @@ fn creer(p: &mut Processus, h: Horloge, ev: Option<(u64, i32, i32, i32)>) -> Res
     if !signaux::reserver_place(p, t.destinataire) {
         return Err(-EAGAIN);
     }
-    // Dans la place réservée plus haut (`try_reserve`) : `insert` n'alloue
-    // pas.
-    p.minuteurs.liste.insert(i, t);
+    p.minuteurs.liste.inserer_dans_la_place(i, t);
     Ok(id)
 }
 

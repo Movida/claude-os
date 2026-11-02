@@ -17,11 +17,12 @@ use crate::appels_fichiers::installer_fichier;
 use crate::attente::{self, FileAttente, Sommeil};
 use crate::copie_utilisateur::{copier_depuis_utilisateur, copier_vers_utilisateur};
 use crate::descripteurs::{FichierOuvert, Prive, Sorte, Tenu};
+use crate::partage::Arc;
 use crate::sondage::{POLLERR, POLLIN, POLLOUT, Table};
 use crate::tache::Reveil;
 use crate::verrou::Verrou;
-use crate::{cpu, tache};
-use alloc::sync::Arc;
+use crate::faillible::VecFaillible;
+use crate::{cpu, faillible, tache};
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use fichiers::montages::Objet;
@@ -67,8 +68,7 @@ impl Numeros {
         let i = match self.0.iter().position(|&m| m != u64::MAX) {
             Some(i) => i,
             None => {
-                self.0.try_reserve(1).ok()?;
-                self.0.push(0);
+                self.0.ajouter(0).ok()?;
                 self.0.len() - 1
             }
         };
@@ -113,24 +113,25 @@ pub fn eventfd2(initiale: u64, drapeaux: u64) -> i64 {
     let mut f = FichierOuvert::new(Sorte::EventFd, Tenu::Noyau(Objet::Anonyme), true, true,
                                    O_RDWR | (drapeaux & O_NONBLOCK) as u32, b"anon_inode:[eventfd]");
     f.chemin = nom_anonyme(b"anon_inode:[eventfd]");
+    // Sans place pour l'Arc, `Arc::new` lâche l'objet : son Drop rend le
+    // numéro.
     let id = NUMEROS.verrouiller().prendre().unwrap_or(-ENOMEM as i32);
-    f.prive = Prive::EventFd(Arc::new(EventFd {
+    let Ok(e) = Arc::new(EventFd {
         compteur: Verrou::new(initiale as u32 as u64),
         semaphore: drapeaux & EFD_SEMAPHORE != 0,
         attente: FileAttente::new(),
         id,
-    }));
+    }) else {
+        return -ENOMEM;
+    };
+    f.prive = Prive::EventFd(e);
     installer_fichier(f, drapeaux & O_CLOEXEC != 0)
 }
 
 /// Le « chemin » d'un fichier anonyme, celui que Linux montre dans
 /// /proc/self/fd (vide s'il n'y a pas la place de le copier).
 pub fn nom_anonyme(nom: &[u8]) -> alloc::vec::Vec<u8> {
-    let mut v = alloc::vec::Vec::new();
-    if v.try_reserve_exact(nom.len()).is_ok() {
-        v.extend_from_slice(nom);
-    }
-    v
+    faillible::copie(nom).unwrap_or_default()
 }
 
 /// eventfd(valeur initiale) : eventfd2 sans drapeaux.

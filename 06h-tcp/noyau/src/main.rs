@@ -42,6 +42,7 @@ mod epoll;
 mod espace;
 mod espace_utilisateur;
 mod evenements;
+mod faillible;
 mod faute_de_page;
 mod failles_du_processeur;
 mod futex;
@@ -59,6 +60,7 @@ mod minuteurs;
 mod alarmes;
 mod minuteurs_posix;
 mod pagination;
+mod partage;
 mod pci;
 mod pile;
 mod ordonnanceur;
@@ -819,6 +821,7 @@ fn tester_vmalloc() {
 /// créées pour lui restent, comptées : `tables_gardees`). Puis trois pages
 /// prises directement par vmalloc::allouer (le secours du tas quand la
 /// mémoire est morcelée), et un alignement de plus d'une page, refusé.
+#[allow(clippy::disallowed_macros)]
 fn tester_grands_blocs() {
     use alloc::vec;
     const TAILLE: usize = 6 << 20;
@@ -898,7 +901,11 @@ fn tester_vecteurs() {
 }
 
 /// Vérifie le tas : des collections de Rust de toutes tailles, et un objet
-/// rendu qui sert à nouveau.
+/// rendu qui sert à nouveau. Exprès avec les allocations ordinaires de
+/// `alloc` (Box::new, vec!, format!, collect), celles que clippy.toml
+/// refuse ailleurs : c'est elles qu'on essaie, au démarrage, où un échec
+/// est l'échec du test.
+#[allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 fn tester_tas() {
     use alloc::{boxed::Box, format, vec, vec::Vec};
     // Un Vec qui grandit : il passe par plusieurs classes, puis par des
