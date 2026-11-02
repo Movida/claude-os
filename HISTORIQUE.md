@@ -31,6 +31,8 @@ Plus tard :
 - un compilateur WebAssembly vers x86_64 dans le noyau (du code compilé en anneau 0, isolé par des pages de garde : ce qui fait la force de Nebulet), puis les flottants du processeur, dans une section « FPU du noyau » (le `kernel_fpu_begin` de Linux), à la place des flottants en arithmétique entière de l'interpréteur ;
 - les pilotes du vrai matériel : un disque (AHCI ou NVMe), une carte réseau (e1000e ou Realtek), le clavier USB (xHCI), PCI Express par ECAM et l'AML de l'ACPI ; puis le démarrage sur une vraie clé USB.
 
+(L'étape 2, antérieure à la règle des lettres : `02-mode-protege/` et `02-mode-long/`, tags `etape-02a` et `etape-02b`.)
+
 ## Les décisions
 
 - [Le début](historique/debut.md) : d'où vient le projet, l'architecture hybride, le choix de Rust, la façon de travailler.
