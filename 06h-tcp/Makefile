@@ -1,0 +1,1343 @@
+# Sous-étape 6h : le générateur aléatoire de Linux, TCP, AF_UNIX. La
+# bibliothèque crypto/ (ChaCha20, BLAKE2s, SipHash), rejouée par le noyau
+# au démarrage.
+# De 6g : le réseau. Le bus PCI (formats/src/pci.rs et
+# noyau/src/pci.rs), les vecteurs d'interruption à la demande et MSI-X,
+# virtio (noyau/src/virtio.rs, virtqueue.rs) et la carte virtio-net, ses
+# files et la tâche du réseau (noyau/src/reseau/) ; Ethernet, IPv4 et la
+# configuration par DHCP (formats/src/reseau/, et la bibliothèque inet/ :
+# les routes, le client DHCP), ARP et la table des voisins ; les sockets
+# et UDP, avec l'interface de boucle lo ; ICMP et les sockets de ping ; le
+# DNS, par la glibc (linux/dns.c).
+# De 6f : les signaux livrés à leurs gestionnaires (le
+# cadre de signal, rt_sigreturn, la reprise des appels interrompus),
+# l'attente d'événements (poll, select, epoll), les tubes, /proc fabriqué
+# à la demande, et claude -p, qui va jusqu'à essayer le réseau. De 6e :
+# l'ordonnanceur, l'APIC et les fils (ACPI, l'APIC local et l'IO-APIC, le
+# TSC, une pile noyau par tâche, EEVDF, clone et futex). De 6d : claude
+# --version, le vrai binaire de Claude Code, RLIMIT_CPU, les signaux
+# enregistrés, /proc et /sys (fichiers/src/noyaufs.rs). Le reste
+# vient de 6c (les programmes dynamiques : ld-linux et la glibc
+# partagée, le lanceur /etc/demarrage), de 6b (le système de fichiers en
+# mémoire, fichiers/, et les fichiers projetés), de 6a (la mémoire
+# virtuelle à la demande, zones/) et de l'étape 5 : le noyau (noyau/)
+# exécute des binaires Linux et garde l'interpréteur WebAssembly de
+# l'étape 4 (wasm/) ; il est lancé par notre chargeur (boot.asm), qui le
+# lit par morceaux, en mode irréel.
+#   make        -> compile le noyau et les programmes, fabrique l'archive,
+#                  assemble le chargeur, colle les trois dans boot.bin
+#   make run    -> démarre dans QEMU avec une fenêtre (port série dans le terminal)
+#   make texte  -> même chose, mais l'écran VGA s'affiche dans le terminal
+#                  (pratique dans un conteneur sans fenêtre ; quitter : Echap puis 2, puis « quit »)
+#   make test   -> démarre sans écran (DUREE secondes), puis affiche serial.log
+#   make duree  -> le temps qu'il faut laisser au démarrage (pour verifier.sh),
+#                  et make qemu-disque, make qemu-options : la machine
+#                  (un disque virtio, un processeur Nehalem, 2 Gio)
+#   make debug  -> sans écran, journalise exceptions et reset du CPU dans qemu.log
+#   make capture -> démarre sans écran, et enregistre l'écran dans ecran.png
+#                  une fois claude terminé
+#   make gdb    -> QEMU figé au démarrage, en attente de GDB sur le port 1234
+#   make dump   -> affiche l'image octet par octet
+#   make trace  -> démarre un noyau qui affiche chaque appel système des
+#                  programmes Linux (comme strace), puis montre ceux de
+#                  claude --version, et leurs noms sous Linux, sur l'hôte,
+#                  avec strace, pour comparer
+#   make tests-qemu -> les scénarios dans QEMU : un noyau qui déborde exprès
+#                  de sa pile doit le dire (page de garde, double faute) ;
+#                  un noyau gonflé au-delà de 1 Mio doit être lu en entier ;
+#                  une carte derrière un pont PCI doit être trouvée ;
+#                  une carte sans MSI-X laissée éteinte ; le câble
+#                  débranché puis rebranché, vu ; un réseau sans DHCP ;
+#                  et make claude-p
+#   make claude-p -> le jalon de 6f et de 6g, dans une image à part :
+#                  claude -p bonjour jusqu'à la connexion à l'API
+#                  (claude-p-attendu.txt)
+#   make tests-hote -> les tests sur la machine hôte : ceux de la
+#                  bibliothèque des formats (formats/ : archive cpio,
+#                  exécutables ELF, essayés aussi sur de vrais programmes
+#                  Linux, dont un gcc -static) ; ceux de la carte des zones
+#                  (zones/ : des cas écrits à la main, puis des milliers
+#                  d'opérations au hasard comparées à un modèle) ; ceux du
+#                  système de fichiers (fichiers/ : une règle de Linux par
+#                  cas, puis des milliers d'opérations au hasard comparées
+#                  à un modèle naïf) ; ceux de la pile d'IPv4 (inet/ :
+#                  les routes, le client DHCP, à l'horloge simulée) ; ceux
+#                  de la bibliothèque crypto (crypto/ : ChaCha20, BLAKE2s
+#                  et SipHash, contre les vecteurs officiels) ; puis
+#                  pour l'interpréteur WebAssembly, télécharge et
+#                  convertit la suite de tests officielle si besoin, puis la
+#                  rejoue contre la bibliothèque (tableau par fichier) ;
+#                  vérifie aussi que les six bibliothèques se compilent
+#                  pour le noyau (no_std), sans avertissement ; enfin
+#                  lance linux/memoire sur l'hôte : nos codes d'erreur de
+#                  mmap & co. doivent être ceux du vrai Linux ; et
+#                  linux/claude-version, qui doit y réussir aussi, comme
+#                  linux/temps (les horloges), linux/fichiers (nos codes
+#                  d'erreur des fichiers doivent être ceux de Linux),
+#                  linux/verrous (les verrous de fichiers, dans /dev/shm),
+#                  linux/dynamique (ld-linux, la glibc partagée, dlopen),
+#                  linux/signaux (nos codes d'erreur des signaux),
+#                  linux/systeme (uname, futex, prctl...),
+#                  linux/evenements (eventfd, epoll), linux/minuteurs
+#                  (timerfd ; setitimer et alarm ; timer_create), linux/proc,
+#                  linux/clone (clone, clone3), linux/fils et
+#                  linux/courses (des programmes à plusieurs fils),
+#                  linux/reseau (les sockets UDP et ICMP, sur lo) et
+#                  linux/dns (getaddrinfo, par un DNS du programme),
+#                  linux/snmp (les compteurs de /proc/net/snmp, sur lo)
+#   make suite  -> seulement télécharger et convertir la suite
+#   make clean  -> supprime les fichiers générés, la suite, wabt et la compilation
+#
+# L'image disque : secteur 0 = 1er étage, puis le 2e étage, puis le noyau,
+# puis l'archive de programmes, chacun complété au secteur.
+
+# La machine de l'étape : `claude` demande un processeur qui a SSE4.2 et
+# POPCNT (qemu64 n'en a pas : SIGILL, mesuré en 6a ; Nehalem suffit, sans
+# AVX) et de la mémoire (le tmpfs a droit à la moitié de la machine, et
+# claude pèse 291 Mo : 1 Gio suffit, mesuré, 2 laissent de la marge). Le
+# disque en virtio : le BIOS de QEMU lit un disque IDE mot par mot, 74 s
+# pour les 307 Mo de l'archive, contre 3,8 s en virtio (mesuré sur une
+# machine tranquille, du lancement de QEMU à la dernière ligne du
+# chargeur) ; le chargeur (int 0x13) ne change pas. verifier.sh les demande par
+# `make qemu-disque` et `make qemu-options`.
+#
+# La carte réseau (6g) : virtio-net, sur le réseau « utilisateur » de QEMU
+# (slirp : 10.0.2.0/24, la passerelle 10.0.2.2, son DNS 10.0.2.3). Chaque
+# machine de l'étape la nomme, celles de tests-qemu comprises : sans
+# option de réseau, QEMU ajoute d'office une Intel e1000 (mesuré). Et par
+# -netdev et -device : la forme courte -nic user,model=virtio-net-pci donne
+# une carte sans MSI-X (vectors = 0, mesuré avec QEMU 8.2).
+QEMU_DISQUE = virtio
+QEMU_RESEAU = -netdev user,id=n0 -device virtio-net-pci,netdev=n0
+QEMU_OPTIONS = -cpu Nehalem -m 2G $(QEMU_RESEAU)
+QEMU = qemu-system-x86_64 -drive format=raw,file=boot.bin,if=$(QEMU_DISQUE) $(QEMU_OPTIONS)
+MON  = /tmp/qemu-mon-os.sock
+# cargo pour le noyau, avec les sources de la bibliothèque standard toujours
+# sous leur nom neutre, /rustc/<commit>/library/... C'est ainsi que rustc les
+# écrit dans les messages de panique, sauf si le composant rust-src de rustup
+# est installé (rust-analyzer le demande) : il met alors leur chemin sur le
+# disque, et le noyau change d'une machine à l'autre. L'option s'ajoute à
+# celles de noyau/.cargo/config.toml ; la variable RUSTFLAGS les remplacerait.
+CARGO_NOYAU = cargo --config "target.x86_64-unknown-none.rustflags=['--remap-path-prefix=$$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$$(rustc -vV | sed -n 's/^commit-hash: //p')']"
+# La chaîne C de l'étape : gcc, les binutils, nasm et la glibc, à des versions
+# figées, que ../outils/chaine-c.sh installe dans le cache (il dit pourquoi).
+# Appelés par leur chemin complet, et pas par le PATH : une chaîne absente
+# laisserait sinon revenir ceux de la machine sans un mot, et l'image dépendrait
+# de l'Ubuntu du jour.
+CHAINE_C = 20261024
+CHAINE   = $(HOME)/.cache/claude-os/chaine-c-$(CHAINE_C)
+CC       = $(CHAINE)/bin/gcc
+LD       = $(CHAINE)/bin/ld
+NASM     = $(CHAINE)/bin/nasm
+OBJCOPY  = $(CHAINE)/bin/objcopy
+NM       = $(CHAINE)/bin/nm
+NOYAU_ELF = target/x86_64-unknown-none/noyau/noyau
+# Le programme WebAssembly de l'archive (bonjour/, compilé par rustc pour
+# la cible wasm32-unknown-unknown).
+BONJOUR = bonjour/target/wasm32-unknown-unknown/release/bonjour.wasm
+
+# Assemble une image disque : $(call image,ELF du noyau,archive,NOM) écrit
+# NOM.bin, en passant par NOM-noyau.bin et NOM-chargeur.bin ; l'archive y
+# est recopiée directement, au bout.
+#   - objcopy -O binary retire les en-têtes ELF du noyau et ne garde que
+#     les octets à recopier en mémoire, à partir de 1 Mio ; truncate
+#     complète au secteur ;
+#   - le chargeur doit savoir combien de secteurs lire (NOYAU_SECTEURS),
+#     où s'arrête le noyau en mémoire une fois sa .bss et ses piles
+#     comptées (NOYAU_MEMOIRE, l'adresse du symbole __bss_fin de
+#     linker.ld, moins celle du début du noyau), et la taille de
+#     l'archive (ARCHIVE_OCTETS). Si nm ne trouve pas __bss_fin (le
+#     symbole renommé, un noyau dépouillé), on s'arrête : bash calculerait
+#     sans broncher 0x - 0xffffffff80100000, près de 2 Gio ;
+#   - l'archive va telle quelle au bout de l'image, complétée au secteur
+#     sur l'image elle-même : pas de copie intermédiaire (300 Mo de plus
+#     par image, depuis que l'archive porte claude).
+define image
+	$(OBJCOPY) -O binary $(1) $(3)-noyau.bin
+	truncate -s %512 $(3)-noyau.bin
+	fin=$$($(NM) -P $(1) | awk '$$1 == "__bss_fin" { print $$3 }'); \
+	test -n "$$fin" || { echo "__bss_fin introuvable dans $(1)"; exit 1; }; \
+	$(NASM) -f bin \
+	  -D NOYAU_SECTEURS=$$(( $$(stat -c %s $(3)-noyau.bin) / 512 )) \
+	  -D NOYAU_MEMOIRE=$$(( 0x$$fin - 0xffffffff80100000 )) \
+	  -D ARCHIVE_OCTETS=$$(stat -c %s $(2)) \
+	  boot.asm -o $(3)-chargeur.bin
+	cat $(3)-chargeur.bin $(3)-noyau.bin $(2) > $(3).bin
+	truncate -s %512 $(3).bin
+endef
+
+# cargo décide lui-même s'il faut recompiler : on l'appelle à chaque fois.
+boot.bin: programmes.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),programmes.cpio,boot)
+
+# Les programmes Linux de test (linux/), construits dans linux/construits/.
+# Ils tournent aussi tels quels sous Linux, sur la machine hôte.
+#   - bonjour-asm : nasm puis ld, sans bibliothèque C ;
+#   - pile : nasm puis ld, affiche ce qu'il trouve sur sa pile initiale ;
+#   - sse : nasm puis ld, un calcul en SSE2 ;
+#   - bonjour-c : gcc -static, avec la glibc de la chaîne C (libc.a, du
+#     paquet libc6-dev). -O2 et les avertissements, comme un programme
+#     ordinaire ;
+#   - bonjour-c-pie : le même en gcc -static-pie, un ET_DYN sans
+#     interpréteur, qui se reloge lui-même (6c) ; bonjour-c-dynamique, le
+#     même en gcc sans option, qui demande ld-linux et la glibc partagée ;
+#   - dynamique : lié aux cinq bibliothèques de claude, il vérifie ce que
+#     font ld-linux et la glibc partagée, et charge libessai.so (dlopen),
+#     une bibliothèque à nous (linux/essai.c), installée dans
+#     /usr/local/lib ; sur l'hôte aussi (LD_LIBRARY_PATH pour libessai) ;
+#   - memoire : gcc -static, les appels de la mémoire (mmap, munmap,
+#     mprotect, madvise) contre ce qu'en fait Linux : make tests-hote le
+#     lance aussi sur l'hôte, où chaque vérification doit dire « ok » ;
+#   - claude-version : gcc -static, la séquence mémoire de
+#     `claude --version` (relevée par strace), rejouée ; sur l'hôte aussi ;
+#   - temps : gcc -static, les horloges (clock_gettime...), sur l'hôte
+#     aussi ;
+#   - fichiers : gcc -static, les appels des fichiers contre ce qu'en fait
+#     Linux, comme memoire ; sur l'hôte aussi ;
+#   - verrous : gcc -static, les verrous de fichiers : OFD, POSIX et flock
+#     dans un processus, puis deux processus (a et b, lancés ensemble) pour
+#     F_GETLK, EDEADLK et la fin d'un processus ; sur l'hôte aussi, dans
+#     /dev/shm ;
+#   - pidfd : gcc -static, les pidfd : pidfd_open, le fichier,
+#     pidfd_send_signal, PIDFD_GET_INFO, pidfd_getfd, CLONE_PIDFD, dans un
+#     processus, puis deux (a et b, lancés ensemble) pour Yama et
+#     PR_SET_PTRACER ; sur l'hôte aussi, dans /dev/shm ;
+#   - arbre : gcc -static, liste /etc, /home et /dev ;
+#   - segments : gcc -static, ses propres segments projetés depuis son
+#     fichier (MADV_DONTNEED relit le fichier) ; sur l'hôte aussi ;
+#   - signaux : gcc -static, les signaux enregistrés (rt_sigaction,
+#     rt_sigprocmask, sigaltstack, kill...), leur file (siginfo,
+#     rt_sigqueueinfo, rt_sigtimedwait) et signalfd contre ce qu'en fait
+#     Linux ; sur l'hôte aussi ;
+#   - gestionnaires : gcc -static, les gestionnaires de signaux (le cadre de
+#     signal, rt_sigreturn, la pile de secours, les drapeaux, l'ordre, les
+#     fautes) ; sur l'hôte aussi, et dans l'archive des tests (qemu64 et
+#     -cpu max : avec et sans XSAVE) ;
+#   - reprise : gcc -static, les appels interrompus par un gestionnaire
+#     (EINTR, ou repris : SA_RESTART, restart_syscall ; rt_sigsuspend,
+#     pause, le masque rendu) ; sur l'hôte aussi ;
+#   - suspendre : gcc -static, des fils suspendus et relancés par SIGPWR,
+#     comme le fait JavaScriptCore (sigsuspend dans le gestionnaire) ; sur
+#     l'hôte aussi ;
+#   - attente : gcc -static, attendre plusieurs fichiers à la fois (poll,
+#     ppoll, select, pselect6, epoll : le sondage de chaque sorte, les
+#     délais, les masques, les réveils par un autre fil) ; sur l'hôte aussi ;
+#   - tubes : gcc -static, les tubes (pipe2, les pages et la fusion, la
+#     capacité, la fin, SIGPIPE, les paquets, 10 Mo entre deux fils), les
+#     tubes nommés et les autres sortes de mknod ; sur l'hôte aussi ;
+#     `tubes sigpipe` meurt de SIGPIPE (code 141) ;
+#   - systeme : gcc -static, les petits appels de claude (uname,
+#     sched_getaffinity, futex, prctl) ; sur l'hôte aussi ;
+#   - evenements : gcc -static, eventfd et epoll ; sur l'hôte aussi ;
+#   - minuteurs : gcc -static, timerfd ; setitimer et alarm ; timer_create ;
+#     sur l'hôte aussi ;
+#   - proc : gcc -static, /proc (maps, statm, exe, /proc/sys) et /sys
+#     (cpu/online, transparent_hugepage) ; sur l'hôte aussi ;
+#   - ajout : gcc -static, deux programmes qui ajoutent au même fichier
+#     (O_APPEND), un troisième qui vérifie ; sur l'hôte aussi ;
+#   - clone : gcc -static, les refus de clone et clone3, et un fil créé par
+#     l'appel brut ; sur l'hôte aussi ;
+#   - fils : gcc -static, des fils par la glibc (verrous, conditions,
+#     __thread, un verrou robuste, l'arrondi et les masques hérités ; le
+#     processus finit avec son dernier fil, ou avec le groupe) ; sur l'hôte
+#     aussi ;
+#   - courses : gcc -static, quatre fils qui ferment, changent de dossier et
+#     se servent en même temps des mêmes descripteurs ; sur l'hôte aussi ;
+#   - reseau : gcc -static, les sockets UDP et ICMP sur lo (les appels et
+#     leurs refus, les options, la socket vue comme fichier, les attentes
+#     d'un fil à l'autre, 10 000 allers-retours, les erreurs ICMP, le ping) ;
+#     sur l'hôte aussi ;
+#   - dns : gcc sans option (la glibc partagée, comme claude), getaddrinfo
+#     par un serveur DNS du programme (des réponses de travers, NXDOMAIN,
+#     /etc/hosts) ; sur l'hôte aussi ;
+#   - snmp : gcc -static, les compteurs de /proc/net/snmp, sur lo : le
+#     texte, un datagramme UDP vers soi, une lecture qui faute, un port
+#     fermé et son erreur ICMP, le ping ; chaque scénario rejoué jusqu'à un
+#     tour sans autre trafic ;
+#     sur l'hôte aussi ;
+#   - passerelle : gcc sans option, le réseau que le DHCP du démarrage a
+#     configuré (/proc/net, le DNS de /etc/resolv.conf, un datagramme qui
+#     part par eth0, le ping de la passerelle, api.anthropic.com) ; dans
+#     notre noyau seulement (il connaît les adresses du réseau de QEMU) ;
+#     `passerelle muet` dans le noyau des tests, `passerelle sans-reseau`
+#     sur une machine sans carte (make tests-qemu).
+# Pour les tests du lecteur ELF sur l'hôte, des variantes qu'il doit
+# accepter : bonjour-c-deux-segments (gcc -static -z noseparate-code : code
+# et données dans deux segments seulement, la disposition d'avant binutils
+# 2.31), bonjour-c-pie (gcc -static-pie, un ET_DYN sans interpréteur) et
+# bonjour-c-dynamique (gcc sans option : un ET_DYN qui demande ld-linux et
+# la glibc partagée) ; une qu'il doit refuser, bonjour-asm-wx (ld -N, un
+# segment W+X) ; et bonjour-asm-pile-executable (ld -z execstack), dont il
+# doit lire le PT_GNU_STACK. Les tests lisent aussi ld-linux et la glibc
+# partagée de la machine, là où Ubuntu les installe.
+LINUX = linux/construits
+# La glibc partagée de l'image, copiée dans glibc/ (voir $(GLIBC)/.copiee) :
+# celle de la chaîne C, contre laquelle nos programmes sont liés.
+GLIBC_SOURCE = $(CHAINE)/racine/usr/lib/x86_64-linux-gnu
+# ld-linux, la glibc, et les quatre autres bibliothèques de `claude`
+# (depuis la glibc 2.34, libpthread, libdl et librt sont des coquilles
+# presque vides : tout est dans libc.so.6, mais claude les demande).
+GLIBC_FICHIERS = ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1
+GLIBC = glibc
+CFLAGS_LINUX = -O2 -Wall -Wextra -Werror
+
+# Le témoin de la chaîne C : son empreinte. chaine-c.sh, lancé à chaque
+# construction (FORCE), installe la chaîne si elle manque et vérifie ses
+# fichiers ; le témoin n'est réécrit que si l'empreinte change. Chaque programme
+# compilé en dépend : une autre chaîne les refait tous. Et les archives
+# l'attendent (« | » : sans être refaites pour lui) : le chargeur, qui
+# s'assemble après elles, a besoin de nasm.
+$(LINUX)/.chaine: FORCE
+	@mkdir -p $(LINUX)
+	@empreinte=$$(sh ../outils/chaine-c.sh $(CHAINE_C)) || exit 1; \
+	test "$$(cat $@ 2>/dev/null)" = "$$empreinte" || echo "$$empreinte" > $@
+
+tests.cpio programmes.cpio vide.cpio: | $(LINUX)/.chaine
+
+$(LINUX)/bonjour-asm.o: linux/bonjour.asm $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(NASM) -f elf64 $< -o $@
+
+$(LINUX)/bonjour-asm: $(LINUX)/bonjour-asm.o
+	$(LD) -o $@ $<
+
+$(LINUX)/pile.o: linux/pile.asm $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(NASM) -f elf64 $< -o $@
+
+$(LINUX)/pile: $(LINUX)/pile.o
+	$(LD) -o $@ $<
+
+$(LINUX)/sse.o: linux/sse.asm $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(NASM) -f elf64 $< -o $@
+
+$(LINUX)/sse: $(LINUX)/sse.o
+	$(LD) -o $@ $<
+
+$(LINUX)/bonjour-asm-wx: $(LINUX)/bonjour-asm.o
+	$(LD) -N -o $@ $< 2>/dev/null
+
+$(LINUX)/bonjour-asm-pile-executable: $(LINUX)/bonjour-asm.o
+	$(LD) -z execstack -o $@ $<
+
+$(LINUX)/bonjour-c: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/memoire: linux/memoire.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/claude-version: linux/claude-version.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/temps: linux/temps.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/fichiers: linux/fichiers.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/verrous: linux/verrous.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/pidfd: linux/pidfd.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/arbre: linux/arbre.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/segments: linux/segments.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/signaux: linux/signaux.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/gestionnaires: linux/gestionnaires.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/reprise: linux/reprise.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/suspendre: linux/suspendre.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/attente: linux/attente.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/tubes: linux/tubes.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/systeme: linux/systeme.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/clone: linux/clone.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/fils: linux/fils.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@ -lm
+
+$(LINUX)/courses: linux/courses.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/reseau: linux/reseau.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/snmp: linux/snmp.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/udp-segment: linux/udp-segment.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+$(LINUX)/dns: linux/dns.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/passerelle: linux/passerelle.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/evenements: linux/evenements.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/minuteurs: linux/minuteurs.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/proc: linux/proc.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+# Deux programmes à la fois (6e) : lancés par `&` dans /etc/demarrage.
+$(LINUX)/partage: linux/partage.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/ajout: linux/ajout.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/bonjour-c-deux-segments: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static -Wl,-z,noseparate-code $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/bonjour-c-pie: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static-pie $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/bonjour-c-dynamique: linux/bonjour.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/libessai.so: linux/essai.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -shared -fPIC -Wl,-soname,libessai.so $(CFLAGS_LINUX) $< -o $@
+
+# --no-as-needed : garder les NEEDED des bibliothèques dont le programme
+# n'appelle rien, comme claude ; -l: nomme le fichier exact, parce que
+# depuis la glibc 2.34, -lpthread, -ldl et -lrt ne trouvent que des
+# archives vides (mesuré : aucun NEEDED).
+$(LINUX)/dynamique: linux/dynamique.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) $(CFLAGS_LINUX) $< -o $@ -Wl,--no-as-needed -lm -l:libpthread.so.0 -l:libdl.so.2 -l:librt.so.1
+
+# Les programmes de test de `make tests-qemu` (linux/tests/) : chacun fait
+# une faute que le noyau doit arrêter, ou essaie de mauvais appels système
+# (mmx-ecrit puis mmx-lit : un programme ne doit rien trouver, dans les
+# registres x87, MMX et SSE, de ce qu'y a laissé le précédent) ; zero et
+# grande-pile font au contraire des fautes que le noyau doit SERVIR (la
+# page de zéros et la copie à l'écriture, la pile qui grandit jusqu'à
+# 8 Mio), pile-executable (lié avec ld -z execstack) exécute du code posé
+# sur sa pile ; oom touche plus de mémoire que la machine n'en a, et doit être
+# tué par le noyau, qui doit ensuite tout récupérer ; boucle et brk-boucle
+# se donnent une seconde de calcul (RLIMIT_CPU), et doivent être arrêtés
+# par SIGXCPU, limite-egale par SIGKILL (sa limite courante est égale à la
+# dure), et calcul-long, qui ne pose aucune limite, doit finir : par
+# défaut, le temps de calcul est infini, comme sous Linux ; des signaux
+# qu'un programme s'envoie (sig-term, sig-abort : terminés par leur
+# action par défaut), un gestionnaire appelé (sig-gestion : le programme
+# continue), un gestionnaire de faute (sig-faute : il est appelé, et sort
+# avec 0), une faute dans le gestionnaire de la même faute (sig-refaute :
+# tué), des
+# cadres de signal impossibles (sig-restorer : sans adresse de
+# retour ; sig-pile-perdue : un RSP où rien n'est projeté ;
+# sig-secours : une pile de secours trop petite pour deux cadres) et
+# un contexte refusé au retour (sig-mxcsr : un MXCSR invalide), des
+# contextes que iretq refuse (sig-retour-cs, sig-retour-ss, sig-retour-rip :
+# le « bad iret »), chacun tué par SIGSEGV comme sous Linux, le noyau
+# continuant, SIGXCPU ignoré jusqu'à la
+# limite dure (xcpu-ignore : SIGKILL) ; un futex attendu sans délai, que
+# rien ne peut réveiller (futex-sans-fin : arrêté, le message le dit), de
+# même un eventfd vide lu en bloquant (eventfd-bloque), un
+# programme qui change de nom (PR_SET_NAME) puis fait une faute
+# (nom-faute : le message porte le nouveau nom), un programme qui dort
+# (dort : une touche tapée pendant son sommeil est affichée avant son
+# réveil, voir tests-qemu) ; puis des
+# exécutables que le noyau doit refuser :
+#   - wx : un segment W+X (ld -N) ;
+#   - derniere-page : des segments dans les dernières pages de la moitié
+#     basse (là où est la pile, et dans la page interdite) ;
+#   - tronque : les 40 premiers octets d'un exécutable ;
+# et un qu'il refusait jusqu'en 6b, et doit maintenant placer lui-même :
+#   - et-dyn : un exécutable indépendant de la position, sans
+#     interpréteur ni relocations (ld -pie --no-dynamic-linker).
+# Puis des programmes dynamiques dont l'interpréteur (PT_INTERP) ne va
+# pas, chacun refusé avec l'errno de Linux (TESTS_INTERP, ci-dessous) ;
+# un seul doit tourner, interp-milieu (un zéro au milieu du chemin : Linux
+# n'en lit que le début). Puis le lanceur (/etc/demarrage) : lecteur.wasm sans dossier pré-ouvert
+# (il doit le dire) ; ses lignes refusées, chacune avec son numéro, sont
+# en tête du fichier (voir tests-demarrage.txt). Enfin bonjour-asm, pour
+# montrer que le noyau exécute encore des programmes après tout cela.
+# Des programmes de test lancés ensemble par `&` (6e), avec leurs
+# arguments, après les autres : deux qui écrivent 200 lignes longues sur la
+# console (lignes : make tests-qemu compte les lignes entières de chacun),
+# une cible qui dort 10 s et un programme qui lui envoie SIGTERM
+# (signaler), qui doit la réveiller ; deux qui remplissent leurs registres
+# vectoriels (YMM avec AVX, XMM sinon), MXCSR et x87, se préemptent, et
+# doivent les retrouver intacts (avx).
+TESTS_PARALLELES = lignes cible signaler avx
+TESTS_LINUX = mmx-ecrit mmx-lit pointeurs tas mprotect ecrire-code executer-pile lire-noyau lire-zero hlt int80 icebp pas-a-pas mov-ss sgdt \
+              zero grande-pile pile-executable recursion oom boucle brk-boucle calcul-long limite-egale \
+              sig-term sig-abort sig-gestion sig-faute sig-refaute sig-restorer sig-pile-perdue sig-mxcsr sig-secours \
+              sig-retour-cs sig-retour-ss sig-retour-rip \
+              xcpu-ignore futex-sans-fin nom-faute eventfd-bloque \
+              wx derniere-page et-dyn tronque bus-fichier faute-libc dort
+
+$(LINUX)/tests/%.o: linux/tests/%.asm linux/tests/commun.inc $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(NASM) -f elf64 -i linux/tests/ $< -o $@
+
+$(LINUX)/tests/%: $(LINUX)/tests/%.o
+	$(LD) -o $@ $<
+
+# Les programmes de test écrits en C (sig-*, xcpu-ignore, futex-sans-fin,
+# nom-faute, eventfd-bloque), statiques
+# comme bonjour-c. (Une règle explicite l'emporte : faute-libc et les
+# interp-* ont la leur.)
+$(LINUX)/tests/%: linux/tests/%.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/tests/pile-executable: $(LINUX)/tests/pile-executable.o
+	$(LD) -z execstack -o $@ $<
+
+$(LINUX)/tests/wx: $(LINUX)/bonjour-asm.o
+	mkdir -p $(LINUX)/tests
+	$(LD) -N -o $@ $< 2>/dev/null
+
+$(LINUX)/tests/derniere-page: $(LINUX)/bonjour-asm.o
+	mkdir -p $(LINUX)/tests
+	$(LD) -Ttext=0x7ffffffff000 -o $@ $<
+
+$(LINUX)/tests/et-dyn: $(LINUX)/bonjour-asm.o
+	mkdir -p $(LINUX)/tests
+	$(LD) -pie --no-dynamic-linker -o $@ $<
+
+$(LINUX)/tests/tronque: $(LINUX)/bonjour-asm
+	mkdir -p $(LINUX)/tests
+	head -c 40 $< > $@
+
+# Un programme dynamique qui fait une faute dans la glibc partagée.
+$(LINUX)/tests/faute-libc: linux/tests/faute-libc.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(CC) $(CFLAGS_LINUX) $< -o $@
+
+# Les programmes au mauvais interpréteur (6c). Les premiers, un programme C
+# qui ne doit jamais tourner (linux/tests/interp.c), liés par gcc avec un
+# autre interpréteur, rangé dans /interp de l'archive des tests :
+#   - interp-absent : un chemin qui n'existe pas (ENOENT) ;
+#   - interp-dossier : un dossier (EACCES) ;
+#   - interp-non-exec : un fichier sans le droit d'exécution (EACCES) ;
+#   - interp-pas-elf : 200 octets qui ne sont pas un ELF (ELIBBAD) ;
+#   - interp-court : 8 octets, moins que l'en-tête ELF (EIO) ;
+#   - interp-coupe : les 200 premiers octets de ld-linux, sa table des
+#     en-têtes coupée (ELIBBAD) ;
+#   - interp-core : ld-linux devenu un ET_CORE (refusé ; Linux le tuerait
+#     par SIGSEGV après le point de non-retour) ;
+#   - interp-objet : un fichier objet .o, ET_REL (ELIBBAD) ;
+#   - interp-chevauche : un programme ET_EXEC à 0x400000 (gcc -no-pie)
+#     dont l'interpréteur est bonjour-asm, un ET_EXEC aux mêmes adresses
+#     (refusé ; Linux le poserait par-dessus le programme).
+# Puis des ELF écrits à la main (linux/tests/interp.asm), pour ce que gcc
+# ne sait pas produire : interp-sans-zero (ENOEXEC), interp-hors-fichier
+# (EIO), et interp-milieu, qui doit tourner. Enfin interp-gros, qui doit
+# tourner aussi : son interpréteur (linux/tests/interpreteur-gros.asm) a
+# 48 en-têtes de programme, une table que le noyau copie dans un bloc de
+# plus de 2 Kio, et qu'il doit rendre avant de compter la mémoire.
+TESTS_INTERP = interp-absent interp-dossier interp-non-exec interp-pas-elf interp-court interp-coupe \
+               interp-core interp-objet interp-chevauche interp-sans-zero interp-hors-fichier interp-milieu \
+               interp-gros
+INTERP_absent = /lib/absent
+INTERP_dossier = /tmp
+INTERP_non-exec = /etc/demarrage
+INTERP_pas-elf = /interp/pas-elf
+INTERP_court = /interp/court
+INTERP_coupe = /interp/coupe
+INTERP_core = /interp/core
+INTERP_objet = /interp/objet
+INTERP_gros = /interp/gros
+
+$(addprefix $(LINUX)/tests/interp-,absent dossier non-exec pas-elf court coupe core objet gros): $(LINUX)/tests/interp-%: linux/tests/interp.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(CC) $(CFLAGS_LINUX) -Wl,--dynamic-linker=$(INTERP_$*) $< -o $@
+
+$(LINUX)/tests/interp-chevauche: linux/tests/interp.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(CC) -no-pie $(CFLAGS_LINUX) -Wl,--dynamic-linker=/bin/bonjour-asm $< -o $@
+
+$(LINUX)/tests/interp-sans-zero: linux/tests/interp.asm $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(NASM) -f bin -D SANS_ZERO $< -o $@
+
+$(LINUX)/tests/interp-hors-fichier: linux/tests/interp.asm $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(NASM) -f bin -D HORS_FICHIER $< -o $@
+
+$(LINUX)/tests/interp-milieu: linux/tests/interp.asm $(LINUX)/.chaine
+	mkdir -p $(LINUX)/tests
+	$(NASM) -f bin -D MILIEU $< -o $@
+
+# Les faux interpréteurs, rangés dans /interp de l'archive des tests.
+INTERPRETEURS = $(addprefix $(LINUX)/tests/interpreteurs/,pas-elf court coupe core objet gros)
+
+$(LINUX)/tests/interpreteurs/pas-elf:
+	mkdir -p $(@D)
+	head -c 200 /dev/zero | tr '\0' a > $@
+
+$(LINUX)/tests/interpreteurs/court:
+	mkdir -p $(@D)
+	printf 'pas elf\n' > $@
+
+$(LINUX)/tests/interpreteurs/coupe: $(GLIBC)/.copiee
+	mkdir -p $(@D)
+	head -c 200 $(GLIBC)/racine/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 > $@
+
+# e_type, l'octet 16 de l'en-tête : 4, ET_CORE.
+$(LINUX)/tests/interpreteurs/core: $(GLIBC)/.copiee
+	mkdir -p $(@D)
+	cp $(GLIBC)/racine/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 $@
+	printf '\004' | dd of=$@ bs=1 seek=16 conv=notrunc status=none
+
+$(LINUX)/tests/interpreteurs/objet: $(LINUX)/bonjour-asm.o
+	mkdir -p $(@D)
+	cp $< $@
+
+$(LINUX)/tests/interpreteurs/gros: linux/tests/interpreteur-gros.asm $(LINUX)/.chaine
+	mkdir -p $(@D)
+	$(NASM) -f bin $< -o $@
+
+# La glibc partagée de l'image (6c) : ld-linux, et les bibliothèques que
+# demandent nos programmes dynamiques, copiées dans glibc/racine aux chemins
+# d'Ubuntu (/usr fusionné), avec un /etc/ld.so.cache fabriqué par ldconfig
+# sur cette racine de préparation (-r : sans root ; -X : sans toucher aux
+# liens des bibliothèques), et notre libessai.so dans /usr/local/lib, que le
+# cache doit connaître aussi. Jamais commitées (.gitignore) : des binaires
+# que nous n'avons pas écrits.
+#
+# D'où elles viennent (choix de conception) : de la chaîne C de l'étape
+# (../outils/chaine-c.sh), celle-là même contre laquelle nos programmes
+# dynamiques sont liés : ils ne peuvent pas demander un symbole que la glibc de
+# l'image n'a pas. Écartés : la glibc de la machine qui construit (l'image
+# changerait à chaque mise à jour d'Ubuntu, et ne serait pas la même ailleurs) ;
+# une glibc figée à part, une seconde liste de paquets à tenir d'accord avec
+# celle de la chaîne. ldconfig vient des mêmes paquets (libc-bin) : le format
+# du cache dépend de sa version (ldconfig.real : ldconfig n'est chez Ubuntu
+# qu'un script autour de lui).
+#
+# La copie est refaite chaque fois que le CONTENU de ce qui y entre change
+# (libessai.so, ld.so.conf, ou une autre chaîne), pas sa date : une
+# empreinte (sha256), recalculée à chaque construction (FORCE) et gardée
+# dans .copiee.
+# (GLIBC, GLIBC_SOURCE et GLIBC_FICHIERS sont définis plus haut, avec LINUX :
+# make lit les prérequis d'une règle dès qu'il la rencontre.)
+COPIE_GLIBC = $(addprefix $(GLIBC_SOURCE)/,$(GLIBC_FICHIERS)) racine/etc/ld.so.conf $(LINUX)/libessai.so
+$(GLIBC)/.copiee: $(LINUX)/.chaine $(LINUX)/libessai.so FORCE
+	@empreinte=$$(sha256sum $(COPIE_GLIBC) | sha256sum | cut -d ' ' -f 1); \
+	test "$$(cat $@ 2>/dev/null)" != "$$empreinte" || exit 0; \
+	set -ex; \
+	rm -rf $(GLIBC); \
+	mkdir -p $(GLIBC)/racine/usr/lib/x86_64-linux-gnu $(GLIBC)/racine/usr/local/lib $(GLIBC)/racine/etc; \
+	cp $(addprefix $(GLIBC_SOURCE)/,$(GLIBC_FICHIERS)) $(GLIBC)/racine/usr/lib/x86_64-linux-gnu/; \
+	cp $(LINUX)/libessai.so $(GLIBC)/racine/usr/local/lib/; \
+	ln -s usr/lib $(GLIBC)/racine/lib; \
+	cp racine/etc/ld.so.conf $(GLIBC)/racine/etc/; \
+	$(CHAINE)/racine/usr/sbin/ldconfig.real -X -r $(GLIBC)/racine -C /etc/ld.so.cache -f /etc/ld.so.conf; \
+	echo "$$empreinte" > $@
+
+# L'archive des programmes de test : sa description est fabriquée ici, une
+# ligne par programme (voir archive.sh), avec son /etc/demarrage
+# (tests-demarrage.txt), qui les lance l'un après l'autre.
+LECTEUR = lecteur/target/wasm32-unknown-unknown/release/lecteur.wasm
+tests.cpio: archive.sh tests-demarrage.txt $(addprefix $(LINUX)/tests/,$(TESTS_LINUX) $(TESTS_INTERP) $(TESTS_PARALLELES)) $(INTERPRETEURS) \
+            $(LINUX)/bonjour-asm $(LINUX)/fils $(LINUX)/courses $(LINUX)/gestionnaires $(LINUX)/passerelle $(GLIBC)/.copiee FORCE
+	cd lecteur && cargo build --release
+	{ echo "dir /bin 755 0 0"; \
+	  for p in $(TESTS_LINUX) $(TESTS_INTERP) $(TESTS_PARALLELES); do echo "file /bin/$$p $(LINUX)/tests/$$p 755 0 0"; done; \
+	  echo "file /bin/lecteur.wasm $(LECTEUR) 755 0 0"; \
+	  echo "file /bin/bonjour-asm $(LINUX)/bonjour-asm 755 0 0"; \
+	  echo "file /bin/fils $(LINUX)/fils 755 0 0"; \
+	  echo "file /bin/courses $(LINUX)/courses 755 0 0"; \
+	  echo "file /bin/gestionnaires $(LINUX)/gestionnaires 755 0 0"; \
+	  echo "file /bin/passerelle $(LINUX)/passerelle 755 0 0"; \
+	  echo "dir /etc 755 0 0"; \
+	  echo "file /etc/demarrage tests-demarrage.txt 644 0 0"; \
+	  echo "file /etc/ld.so.conf racine/etc/ld.so.conf 644 0 0"; \
+	  echo "file /etc/ld.so.cache $(GLIBC)/racine/etc/ld.so.cache 644 0 0"; \
+	  echo "dir /tmp 1777 0 0"; \
+	  echo "dir /interp 755 0 0"; \
+	  for i in $(INTERPRETEURS); do echo "file /interp/$${i##*/} $$i 755 0 0"; done; \
+	  echo "dir /usr 755 0 0"; \
+	  echo "dir /usr/lib 755 0 0"; \
+	  echo "dir /usr/lib/x86_64-linux-gnu 755 0 0"; \
+	  for f in $(GLIBC_FICHIERS); do echo "file /usr/lib/x86_64-linux-gnu/$$f $(GLIBC)/racine/usr/lib/x86_64-linux-gnu/$$f 755 0 0"; done; \
+	  echo "dir /usr/lib64 755 0 0"; \
+	  echo "slink /usr/lib64/ld-linux-x86-64.so.2 ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 777 0 0"; \
+	  echo "slink /lib usr/lib 777 0 0"; \
+	  echo "slink /lib64 usr/lib64 777 0 0"; } | sh archive.sh $@ -
+
+# Le /etc/demarrage des tests : d'abord les lignes que le lanceur doit
+# refuser, chacune à un numéro qui ne bouge pas quand on ajoute des
+# programmes (ligne 2 : un guillemet non fermé ; 3 : --dir= devant un
+# programme Linux ; 4 : un chemin relatif ; 5 : un programme absent ; 6 :
+# un dossier ; 7 : une barre finale après un fichier ; 8 : un fichier sans
+# le droit d'exécution) ; puis chaque programme de TESTS_LINUX et de
+# TESTS_INTERP, ceux de TESTS_PARALLELES par deux, un fil qui fait une
+# faute (fils faute : tout le groupe meurt), les courses entre fils et les
+# gestionnaires de signaux (sous qemu64 et max, en plus de Nehalem au
+# démarrage : sans XSAVE, puis avec XSAVE et AVX), les erreurs ICMP d'une
+# adresse muette (passerelle muet : 10.0.2.99, que le noyau des tests a
+# déjà vue échouer au démarrage), lecteur.wasm sans dossier pré-ouvert, et
+# bonjour-asm.
+tests-demarrage.txt: Makefile
+	{ echo "# Fabrique par le Makefile (tests.cpio)."; \
+	  echo "/bin/bonjour-asm \"pas ferme"; \
+	  echo "--dir=/ /bin/bonjour-asm"; \
+	  echo "bin/bonjour-asm"; \
+	  echo "/bin/absent"; \
+	  echo "/bin"; \
+	  echo "/bin/bonjour-asm/"; \
+	  echo "/etc/demarrage"; \
+	  for p in $(TESTS_LINUX) $(TESTS_INTERP); do echo "/bin/$$p"; done; \
+	  echo "/bin/lignes a 200 &"; \
+	  echo "/bin/lignes b 200 &"; \
+	  echo "wait"; \
+	  echo "/bin/cible &"; \
+	  echo "/bin/signaler"; \
+	  echo "wait"; \
+	  echo "/bin/avx a b &"; \
+	  echo "/bin/avx b a &"; \
+	  echo "wait"; \
+	  echo "/bin/fils faute"; \
+	  echo "/bin/courses"; \
+	  echo "/bin/gestionnaires"; \
+	  echo "/bin/passerelle muet"; \
+	  echo "/bin/lecteur.wasm"; \
+	  echo "/bin/bonjour-asm"; } > $@
+
+PROGRAMMES_HOTE = $(addprefix $(LINUX)/,bonjour-asm bonjour-asm.o bonjour-asm-wx bonjour-asm-pile-executable bonjour-c bonjour-c-deux-segments bonjour-c-pie bonjour-c-dynamique)
+
+# Le vrai `claude` (6d), Claude Code 2.1.310 : le binaire du paquet npm
+# officiel de la plateforme (@anthropic-ai/claude-code-linux-x64, celui que
+# la fonctionnalité claude-code du devcontainer installe), téléchargé une
+# fois, à une version figée, et vérifié par l'empreinte SHA-256 DU BINAIRE
+# (c'est lui qu'on exécute), comme wabt. Gardé hors du dépôt, dans un cache
+# que partagent les sous-étapes suivantes : jamais commité ni publié (« All
+# rights reserved ») ; l'image boot.bin qui le contient ne l'est pas non
+# plus (*.bin). L'archive npm est lue en flux : seul package/claude en
+# sort, dans un fichier temporaire, renommé une fois la somme vérifiée
+# (une copie à moitié écrite ne sert jamais). Ce fichier a un nom à lui
+# (mktemp) : deux constructions qui téléchargent en même temps (le dossier
+# de travail et un worktree de verifier-historique, qui partagent le
+# cache) n'écrivent pas le même ; et il est effacé quoi qu'il arrive
+# (trap), même par un Ctrl+C pendant curl. Le nom du binaire porte son
+# empreinte : une autre empreinte est un autre fichier, téléchargé à son
+# tour. Et l'empreinte est revérifiée à chaque construction de l'archive
+# (une demi-seconde) : un fichier du cache abîmé ou remplacé n'entre
+# jamais dans l'image. Pas de cache de la CI pour lui (`actions/cache` se
+# lit depuis une demande de fusion venue d'une copie du dépôt) : la CI le
+# télécharge à chaque fois.
+CLAUDE_VERSION = 2.1.310
+CLAUDE_URL     = https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-$(CLAUDE_VERSION).tgz
+CLAUDE_SHA256  = b73676430af12f97316a798b8371f81d640f90a58bdcb8f3ce56a835bb47df56
+CLAUDE_CACHE   = $(HOME)/.cache/claude-os
+CLAUDE         = $(CLAUDE_CACHE)/claude-$(CLAUDE_VERSION)-$(CLAUDE_SHA256)
+
+$(CLAUDE):
+	mkdir -p $(CLAUDE_CACHE)
+	tmp=$$(mktemp $(CLAUDE_CACHE)/.telechargement.XXXXXX) && trap 'rm -f "$$tmp"' EXIT && \
+	curl -sSfL $(CLAUDE_URL) | tar -xzO package/claude > "$$tmp" && \
+	echo "$(CLAUDE_SHA256)  $$tmp" | sha256sum -c --quiet && \
+	chmod 755 "$$tmp" && mv "$$tmp" $@
+
+# L'archive de démarrage, décrite par archive.txt, et le binaire de claude
+# (son chemin est celui du cache, que la description ne peut pas nommer :
+# le Makefile ajoute sa ligne) : le noyau la déballe, puis lance ce que dit
+# son /etc/demarrage (voir archive.sh).
+# En deux archives mises bout à bout, comme un chargeur ajoute la sienne
+# (un microcode, des modules) à un initramfs, pour que chaque démarrage
+# vérifie aussi leur déballage (formats/src/cpio.rs, vfs.rs) : la
+# première a tout sauf claude, mais à la place du vrai /etc/demarrage un
+# fichier qui n'en est pas un, plus grand que ce que le noyau en lit
+# (bonjour-c, un exécutable statique de plus de 64 Kio : DEMARRAGE_MAX,
+# programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
+# remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
+# de bonjour-c le rendrait trop grand pour être lu).
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/passerelle \
+              racine/etc/hosts racine/etc/nsswitch.conf FORCE
+	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
+	cd bonjour && cargo build --release
+	cd lecteur && cargo build --release
+	sed 's|racine/etc/demarrage |$(LINUX)/bonjour-c |' archive.txt | sh archive.sh programmes-1.cpio -
+	{ echo "file /etc/demarrage racine/etc/demarrage 644 0 0"; echo "file /usr/local/bin/claude $(CLAUDE) 755 0 0"; } \
+	  | sh archive.sh programmes-2.cpio -
+	cat programmes-1.cpio programmes-2.cpio > $@
+	rm -f programmes-1.cpio programmes-2.cpio
+
+# L'archive du jalon de 6f et de 6g : celle de l'étape, dont /etc/demarrage
+# ne lance que claude -p (racine/etc/demarrage-claude-p), puis la liste de
+# HOME.
+claude-p.cpio: programmes.cpio racine/etc/demarrage-claude-p
+	{ sed 's|racine/etc/demarrage |racine/etc/demarrage-claude-p |' archive.txt; echo "file /usr/local/bin/claude $(CLAUDE) 755 0 0"; } \
+	  | sh archive.sh $@ -
+
+# L'archive de la machine sans carte (6g) : celle de l'étape sans claude,
+# dont /etc/demarrage ne lance que `passerelle sans-reseau`.
+sans-reseau.cpio: programmes.cpio racine/etc/demarrage-sans-reseau
+	sed 's|racine/etc/demarrage |racine/etc/demarrage-sans-reseau |' archive.txt | sh archive.sh $@ -
+
+# Le scénario de la carte (make tests-qemu, test-carte) : l'archive de l'étape, dont
+# /etc/demarrage ne lance que `reseau carte` (racine/etc/demarrage-carte).
+carte.cpio: programmes.cpio racine/etc/demarrage-carte
+	sed 's|racine/etc/demarrage |racine/etc/demarrage-carte |' archive.txt | sh archive.sh $@ -
+
+carte.bin: carte.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),carte.cpio,carte)
+
+sans-reseau.bin: sans-reseau.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),sans-reseau.cpio,sans-reseau)
+
+claude-p.bin: claude-p.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),claude-p.cpio,claude-p)
+
+# Le temps que met claude -p dans QEMU sans accélération (28 s mesurées ici
+# en 6f ; 33 s en 6g, l'image construite comprise, avec le DNS et la
+# connexion refusée ; le double ou plus sur une machine de la CI).
+DUREE_CLAUDE_P = 240
+
+# claude -p bonjour, dans notre noyau : il doit aller jusqu'à l'appel de
+# l'API, trouver son adresse par le DNS, et dire que la connexion est
+# refusée (pas de TCP avant 6h). Sa ligne de fin ne dit pas « memoire
+# rendue : ok » : Claude laisse dans HOME sa configuration (.claude.json et
+# ses copies) et la télémétrie qu'il n'a pas pu envoyer (environ 300 Kio),
+# que le tmpfs garde, à raison. Le contrôle ne sait pas les distinguer
+# d'une fuite ; `arbre` les montre, et sa propre mémoire, elle, est rendue.
+claude-p: claude-p.bin
+	rm -f claude-p.log; \
+	timeout $(DUREE_CLAUDE_P) $(QEMU_TEST) -drive format=raw,file=claude-p.bin,if=$(QEMU_DISQUE) $(QEMU_OPTIONS) \
+	  -serial file:claude-p.log & q=$$!; \
+	for i in $$(seq $$(( $(DUREE_CLAUDE_P) * 10 ))); do \
+	  grep -qF -- "arbre : termine" claude-p.log 2>/dev/null && break; kill -0 $$q 2>/dev/null || break; sleep 0.1; \
+	done; \
+	kill $$q 2>/dev/null; wait $$q 2>/dev/null; \
+	grep -E "API Error|claude : termine" claude-p.log; \
+	while IFS= read -r ligne; do \
+	  grep -qF -- "$$ligne" claude-p.log || { echo "claude -p : manque « $$ligne »"; exit 1; }; \
+	done < claude-p-attendu.txt
+
+FORCE:
+
+run: boot.bin
+	$(QEMU) -serial stdio
+
+texte: boot.bin
+	$(QEMU) -display curses -serial file:serial.log
+
+# Le temps que met l'étape à démarrer et à exécuter toute son archive,
+# sous QEMU sans accélération, avec de la marge. Depuis 6d, l'archive porte
+# claude (307 Mo) : lue en 3,8 s (sur un disque virtio), déballée en 1 s,
+# puis tous les programmes, claude --version compris (0,45 s) ; en 6e,
+# avec les programmes à plusieurs fils et leurs temps d'attente (partage,
+# dort, courses), 8,8 s en tout, mesurées sur une machine tranquille. En 6c
+# (la glibc dans l'archive), 3,9 s devenaient 14,6 s quand trois relectures
+# se partageaient les 12 cœurs de la
+# machine : d'où la marge. En 6g, les tests de l'étape et des précédentes
+# (pidfd, les signaux ; reseau, dont les attentes de SO_SNDBUF) : 30,4 s
+# en tout, mesurées sur une machine tranquille, et le double. verifier.sh
+# le demande par `make duree` ; ne pas le lancer sur une machine saturée.
+DUREE = 60
+
+duree:
+	@echo $(DUREE)
+
+# Pour verifier.sh : l'interface du disque, et les autres options de QEMU.
+qemu-disque:
+	@echo $(QEMU_DISQUE)
+
+qemu-options:
+	@echo $(QEMU_OPTIONS)
+
+test: boot.bin
+	-timeout $(DUREE) $(QEMU) -display none -no-reboot -serial file:serial.log
+	@cat serial.log
+
+debug: boot.bin
+	-timeout $(DUREE) $(QEMU) -display none -no-reboot -serial file:serial.log \
+	  -d int,cpu_reset -D qemu.log
+	@cat serial.log
+	@echo "--- exceptions (v=numero, e=code d'erreur) ---"
+	@grep -E "^ *[0-9]+: v=|Triple fault" qemu.log | grep -v "v=08 e=0000 i=1" | head -20 || true
+
+# Une virgule, à passer dans un argument de $(call), qui les sépare.
+, := ,
+
+# Lance QEMU ($(1), en arrière-plan) et attend que le fichier $(2) (son
+# port série) contienne la ligne $(3), au plus DUREE secondes, puis
+# l'arrête (par son numéro de processus) ; $(4) s'exécute juste avant. Le
+# code de sortie dit si la ligne est venue. Plutôt qu'un délai fixe : un
+# démarrage plus lent (une machine chargée) attend plus, un plus rapide
+# n'attend pas pour rien.
+define attendre
+	rm -f $(2); $(1) & q=$$!; \
+	for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	  grep -qF -- $(3) $(2) 2>/dev/null && break; kill -0 $$q 2>/dev/null || break; sleep 0.1; \
+	done; \
+	$(4); kill $$q 2>/dev/null; wait $$q 2>/dev/null; grep -F -- $(3) $(2)
+endef
+
+# L'écran une fois claude terminé : la lecture de l'archive (3,8 s) le
+# laisserait sinon au chargeur.
+capture: boot.bin
+	rm -f $(MON) ecran.png
+	$(call attendre,$(QEMU) -display none -serial file:capture.log -monitor unix:$(MON)$(,)server$(,)nowait,capture.log,"claude : termine",\
+	  echo "screendump ecran.png -f png" | nc -U -q1 $(MON) >/dev/null)
+	@ls ecran.png
+
+gdb: boot.bin
+	$(QEMU) -serial stdio -s -S
+
+dump: boot.bin
+	od -A x -t x1 -v boot.bin
+
+# La suite de tests de la spécification WebAssembly 2.0 (tag wg-2.0 du dépôt
+# WebAssembly/spec), à une version figée : l'empreinte SHA-256 garantit que
+# tout le monde (la VM de David, la CI) teste exactement les mêmes fichiers.
+SPEC_URL    = https://github.com/WebAssembly/spec/archive/refs/tags/wg-2.0.tar.gz
+SPEC_SHA256 = 263aef470fbe49aca2687f5996fee9f8f550944f613769b3fa708eb6d0ceb846
+
+# wast2json, de wabt (WebAssembly Binary Toolkit), convertit les .wast de
+# la suite en modules .wasm et en commandes .json. On télécharge lui aussi
+# sa version officielle (un binaire pour Linux x86_64, comme la VM de David
+# et la CI), figée et vérifiée : celle des distributions (1.0.34 dans
+# Ubuntu 24.04) ne lit pas deux fichiers de la suite (un commentaire en fin
+# de fichier, un `if` sans `then`), et la conversion ne dépend plus de la
+# machine.
+WABT_VERSION = 1.0.39
+WABT_URL     = https://github.com/WebAssembly/wabt/releases/download/$(WABT_VERSION)/wabt-$(WABT_VERSION)-linux-x64.tar.gz
+WABT_SHA256  = 1df1254b6639f5f1f89665907ee8cd0cd30114f40483515e583cccb86240840f
+
+SUITE = suite
+WAST2JSON = $(SUITE)/wabt-$(WABT_VERSION)/bin/wast2json
+
+# Les commandes de test passent par des tuyaux (`cargo ... | tee ... | grep`)
+# dont le code de sortie est, par défaut, celui de la DERNIÈRE commande : un
+# test en échec passerait inaperçu, et la CI resterait verte. pipefail rend
+# le tuyau en échec dès qu'une de ses commandes échoue (option de bash, que
+# le sh de Debian et d'Ubuntu n'a pas).
+SHELL = /bin/bash
+.SHELLFLAGS = -o pipefail -c
+
+# Une recette qui échoue efface ce qu'elle a commencé d'écrire : une
+# archive à moitié écrite (archive.sh interrompu), plus récente que ses
+# sources, servirait sinon telle quelle à la construction suivante.
+.DELETE_ON_ERROR:
+
+tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
+            $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
+            $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment
+	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd zones && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd fichiers && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd fichiers && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd inet && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd inet && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd crypto && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd crypto && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd wasm && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd wasm && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd wasm && cargo test --release -q -- --nocapture suite_officielle 2>/dev/null | grep -v '^running\|^test \|^$$'
+	./$(LINUX)/memoire | tee /dev/stderr | (! grep -q ECHEC)
+	./$(LINUX)/claude-version | tee /dev/stderr | grep -q "rejouee : ok"
+	./$(LINUX)/temps | tee /dev/stderr | (! grep -q ECHEC)
+	./$(LINUX)/fichiers | tee /dev/stderr | (! grep -q ECHEC)
+	./$(LINUX)/segments | tee /dev/stderr | (! grep -q ECHEC)
+	rm -f /dev/shm/verrous*; timeout 60 ./$(LINUX)/verrous /dev/shm | tee /dev/stderr | grep -q "verrous : toutes les verifications : ok"
+	rm -f /dev/shm/verrous*; timeout 60 ./$(LINUX)/verrous /dev/shm a & a=$$!; \
+	  timeout 60 ./$(LINUX)/verrous /dev/shm b | tee /dev/stderr | grep -q "verrous b : toutes les verifications : ok"; r=$$?; \
+	  wait $$a || r=1; exit $$r
+	rm -f /dev/shm/pidfd-*; timeout 60 ./$(LINUX)/pidfd /dev/shm | tee /dev/stderr | grep -q "pidfd : toutes les verifications : ok"
+	rm -f /dev/shm/pidfd-*; timeout 60 ./$(LINUX)/pidfd /dev/shm a & a=$$!; \
+	  timeout 60 ./$(LINUX)/pidfd /dev/shm b | tee /dev/stderr | grep -q "pidfd b : toutes les verifications : ok"; r=$$?; \
+	  wait $$a || r=1; rm -f /dev/shm/pidfd-*; exit $$r
+	LD_LIBRARY_PATH=$(LINUX) ./$(LINUX)/dynamique | tee /dev/stderr | (! grep -q ECHEC)
+	timeout 60 ./$(LINUX)/signaux | tee /dev/stderr | grep -q "signaux : toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/gestionnaires | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/reprise | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/suspendre | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/attente | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/tubes | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 10 ./$(LINUX)/tubes sigpipe; test $$? = 141
+	./$(LINUX)/systeme | tee /dev/stderr | (! grep -q ECHEC)
+	./$(LINUX)/evenements | tee /dev/stderr | (! grep -q ECHEC)
+	timeout 60 ./$(LINUX)/minuteurs | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	./$(LINUX)/proc | tee /dev/stderr | (! grep -q ECHEC)
+	timeout 60 ./$(LINUX)/proc parti | tee /dev/stderr | grep -q "proc parti : toutes les verifications : ok"
+	./$(LINUX)/clone | tee /dev/stderr | (! grep -q ECHEC)
+	./$(LINUX)/fils | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	./$(LINUX)/fils groupe; test $$? = 7
+	./$(LINUX)/courses | tee /dev/stderr | (! grep -q ECHEC)
+	timeout 60 ./$(LINUX)/reseau | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/dns | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/snmp | tee /dev/stderr | grep -q "snmp : toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/udp-segment | tee /dev/stderr | grep -q "udp-segment : toutes les verifications : ok"
+	rm -rf /tmp/ajout; \
+	  ./$(LINUX)/ajout ecrire a 500 & a=$$!; ./$(LINUX)/ajout ecrire b 500 & b=$$!; \
+	  ./$(LINUX)/ajout verifier 500 | tee /dev/stderr | (! grep -q ECHEC); r=$$?; wait $$a $$b; exit $$r
+
+suite: $(SUITE)/.convertie
+
+# La conversion dépend de wast2json : un autre wabt la refait, en effaçant
+# d'abord ce que l'ancien avait produit.
+$(SUITE)/.convertie: $(WAST2JSON)
+	curl -sSfL $(SPEC_URL) -o $(SUITE)/spec.tar.gz
+	echo "$(SPEC_SHA256)  $(SUITE)/spec.tar.gz" | sha256sum -c --quiet
+	cd $(SUITE) && rm -f *.wast *.json *.wasm *.wat
+	tar xzf $(SUITE)/spec.tar.gz -C $(SUITE) --strip-components=3 --wildcards --no-wildcards-match-slash 'spec-wg-2.0/test/core/*.wast'
+	cd $(SUITE) && for f in *.wast; do \
+	  ./wabt-$(WABT_VERSION)/bin/wast2json "$$f" -o "$${f%.wast}.json" || exit 1; \
+	done
+	touch $@
+
+$(WAST2JSON):
+	mkdir -p $(SUITE)
+	curl -sSfL $(WABT_URL) -o $(SUITE)/wabt.tar.gz
+	echo "$(WABT_SHA256)  $(SUITE)/wabt.tar.gz" | sha256sum -c --quiet
+	tar xzf $(SUITE)/wabt.tar.gz -C $(SUITE) wabt-$(WABT_VERSION)/bin/wast2json
+	touch $@
+
+# Les scénarios de `make tests-qemu` : chacun un noyau construit avec la
+# fonctionnalité test-NOM (dans son propre dossier de compilation, pour ne
+# pas défaire celle du noyau normal), qui provoque exprès une situation à
+# vérifier, et dont on cherche la conclusion dans ce qu'il affiche :
+#   - test-garde : déborder de la pile d'une tâche du noyau, que sa page
+#     de garde (vmalloc) doit arrêter net, et le dire ;
+#   - test-gros : un noyau de plus de 1 Mio, que le chargeur doit lire en
+#     entier, chaque secteur à sa place ;
+#   - test-programmes : l'archive des programmes de test (tests.cpio),
+#     exécutés un par un en un seul démarrage ; le noyau doit arrêter
+#     chaque programme fautif et continuer, puis éteindre QEMU (le
+#     périphérique isa-debug-exit : QEMU sort avec le code 2 x valeur + 1).
+#     Chaque ligne de tests-attendu.txt doit être dans ce qu'il affiche.
+#     Trois fois : avec le processeur par défaut (qemu64), avec toutes les
+#     fonctions que QEMU sait imiter (-cpu max : SMEP, SMAP, UMIP...), pour
+#     passer aussi par les chemins « si le processeur l'a », et avec un
+#     processeur AMD (-cpu EPYC) : le contournement de SYSRET (cpu.rs,
+#     `bogue_sysret_ss`) reconnu, et SS rechargé à au moins une bascule (le
+#     noyau compte ces rechargements, et le dit à la fin) ; TCG n'imite pas
+#     le défaut lui-même, le chemin, si. Avec, en plus, les lignes propres
+#     à chacun (tests-attendu-qemu64.txt, tests-attendu-max.txt,
+#     tests-attendu-EPYC.txt).
+#     Et aucun ECHEC dans le journal (depuis 6e : « memoire rendue » de
+#     plusieurs groupes de programmes en parallèle s'écrit pareil, un ECHEC
+#     serait caché par un ok ; cible dit ECHEC si le signal ne l'a pas
+#     réveillée).
+#   - sans tables ACPI (-machine pc,acpi=off), le noyau ordinaire sur
+#     l'archive vide (vide.bin) : il doit revenir au 8259 et au PIT, le
+#     dire, et le clavier doit être prêt (depuis 6e) ; sans HPET ni PM
+#     timer, il dit qu'il n'a pas de compteur d'horloge ; sans APIC local,
+#     pas de MSI-X pour la carte réseau, et il le dit (depuis 6g) ;
+#   - sans TSC constant (test-sans-tsc, -cpu EPYC, le noyau ordinaire et
+#     toute son archive : ni EPYC ni max ne disent leur TSC constant sous
+#     QEMU) : l'heure vient du HPET, mesuré contre le PIT, et ce que le tic
+#     de l'horloge ne donnait pas passe (« temps » : une horloge qui se dit
+#     à la nanoseconde l'est), aucun ECHEC ; à la fin du démarrage, le HPET
+#     a compté ce qu'a compté son témoin, le PM timer, à un millième près
+#     (compteur.rs) ;
+#   - sans HPET (test-pm, -machine pc,hpet=off, -cpu Nehalem, le noyau
+#     ordinaire et toute son archive) : le PM timer prend sa place, mesuré
+#     contre le PIT aussi, et à la fin du démarrage il ne lui manque ni un
+#     cycle ni, d'après le TSC, un tour. Son compteur de 24 bits en fait un
+#     toutes les 4,7 s, mais le démarrage n'en dure que 4 ou 5 sous QEMU
+#     sans KVM (mesuré en 6e) : un tour n'y est pas sûr (l'arithmétique du
+#     tour, elle, se vérifie à chaque démarrage, `tester_compteur`) ;
+#   - un pont PCI (pci-bridge) et une seconde carte virtio-net derrière
+#     lui, avec le noyau ordinaire sur l'archive vide : le parcours du bus
+#     doit descendre par le pont, et trouver la carte sur le bus 1 que le
+#     BIOS lui a donné (depuis 6g) ;
+#   - une carte virtio-net sans MSI-X (vectors=0) : le pilote la laisse
+#     éteinte, et le dit (6g) ;
+#   - une carte virtio-net à deux entrées MSI-X (vectors=2) : une pour la
+#     configuration, une pour les deux files, et le DHCP passe par elle
+#     (6g) ;
+#   - vingt datagrammes de l'hôte, d'un coup, vers un port fermé de la
+#     machine (slirp les fait suivre, `hostfwd`, depuis 10.0.2.2) : six
+#     erreurs ICMP « port injoignable », pas plus, la limite par machine
+#     de Linux (inet::pairs) ; ce qui sort de la carte est lu dans
+#     l'enregistrement de QEMU (`filter-dump`, un fichier pcap, compté par
+#     outils/erreurs-icmp.awk). Le port de l'hôte est tiré au hasard ; s'il
+#     est pris (QEMU s'arrête aussitôt), un autre (6g) ;
+#   - des datagrammes de l'hôte vers un port ouvert de la machine (slirp,
+#     `hostfwd`, carte.bin : `reseau carte`) : la somme d'UDP d'un
+#     datagramme venu par une carte (IP_CHECKSUM : faite à l'arrivée pour un
+#     petit, à la lecture qui coupe ou regarde pour un grand) ; ni lo, ni la
+#     carte de l'hôte (qui vérifie les sommes elle-même) ne la montrent (6g) ;
+#   - une carte sur un réseau sans serveur DHCP (-netdev hubport, un
+#     concentrateur relié à rien) : le DHCP abandonne au bout de 12 à 17 s,
+#     et le démarrage continue (6g) ;
+#   - le câble débranché puis rebranché au moniteur (set_link) : chaque
+#     fois, l'interruption de configuration de la carte, par MSI-X, et le
+#     noyau le dit (6g) ;
+#   - le câble débranché avant le démarrage (QEMU arrêté par -S le temps
+#     de set_link), rebranché quand le noyau dit attendre la porteuse : le
+#     DHCP passe ensuite, comme celui de Linux (`ic_open_devs`, 6g) ;
+#   - une machine sans carte (-nic none : sans cette option, QEMU ajoute
+#     une e1000), et `passerelle sans-reseau` : le DNS de la glibc échoue
+#     vite, EAI_AGAIN (6g). Avec la mémoire de la machine de l'étape
+#     (-m 2G) : l'archive entière y est déballée, et ce que vérifie le
+#     scénario n'en dépend pas (les 128 Mio de QEMU, une marge que chaque
+#     programme de test ronge) ;
+#   test-garde, test-gros, le démarrage sans ACPI et celui du pont ne
+#   s'éteignent pas : QEMU est arrêté dès que la ligne cherchée est venue
+#   (`attendre`), au lieu d'attendre DUREE.
+QEMU_TEST = qemu-system-x86_64 -display none -no-reboot
+# Le moniteur de QEMU pendant les programmes de test (une touche envoyée
+# pendant que `dort` dort) : une socket dans le dossier de l'étape, pour
+# que deux vérifications en même temps (le dossier de travail et un
+# worktree de verifier-historique) ne se gênent pas.
+MON_TESTS = mon-tests.sock
+# 60 s pour les programmes de test : au moins le double de ce qu'ils
+# prennent avec ceux à plusieurs fils, 13,5 à 16,2 s sous -cpu qemu64,
+# max et EPYC, mesurées sur une machine tranquille. Plus juste, une
+# machine chargée (une autre vérification, une compilation) fait manquer
+# sa fin au scénario : QEMU arrêté au milieu d'un programme, et l'on
+# cherche un défaut qui n'existe pas.
+QEMU_PROGRAMMES = timeout 60 qemu-system-x86_64 -display none -no-reboot $(QEMU_RESEAU) \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -drive format=raw,file=test-programmes.bin
+
+tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin sans-reseau.bin carte.bin claude-p
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
+	$(call attendre,$(QEMU_TEST) -cpu EPYC -m 2G $(QEMU_RESEAU) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-sans-tsc.log,test-sans-tsc.log,"[noyau] Compteur d'horloge : HPET et PM timer$(,) ",sleep 1)
+	grep -F "[noyau] TSC non fiable (le processeur ne le dit pas constant) : pas d'heure par lui." test-sans-tsc.log
+	grep -F "[noyau] Compteur d'horloge : HPET a " test-sans-tsc.log
+	grep -F "[noyau] Compteur d'horloge : HPET et PM timer, " test-sans-tsc.log | grep -F " : ok."
+	! grep -E "ECHEC|PANIQUE" test-sans-tsc.log
+	$(call attendre,$(QEMU_TEST) -machine pc$(,)hpet=off -cpu Nehalem -m 2G $(QEMU_RESEAU) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-pm.log,test-pm.log,"[noyau] Compteur d'horloge : PM timer et TSC$(,) ",sleep 1)
+	! grep -F "[noyau] Pas de compteur d'horloge" test-pm.log
+	grep -F "[noyau] Compteur d'horloge : PM timer a 3.579 MHz" test-pm.log
+	grep -F "[noyau] Compteur d'horloge : PM timer et TSC, " test-pm.log | grep -F " : ok."
+	! grep -E "ECHEC|PANIQUE" test-pm.log
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -machine pc$(,)acpi=off -drive format=raw$(,)file=vide.bin -serial file:test-sans-acpi.log,test-sans-acpi.log,"Clavier PS/2 pret",:)
+	grep -F "PIC 8259 (pas de tables ACPI) remappe sur les vecteurs 32-47" test-sans-acpi.log
+	grep -F "MSI-X de 00:03.0 : pas d'APIC local : pas de MSI-X." test-sans-acpi.log
+	grep -F "[noyau] Pas de compteur d'horloge (HPET : pas de table HPET ; PM timer : pas de port dans la FADT) : sans TSC, l'heure au tic." test-sans-acpi.log
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw$(,)file=test-gros.bin -serial file:test-gros.log,test-gros.log,"chaque secteur a sa place : ok",:)
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -device pci-bridge$(,)id=pont$(,)chassis_nr=1 -netdev user$(,)id=n1 \
+	  -device virtio-net-pci$(,)netdev=n1$(,)bus=pont$(,)addr=1 -drive format=raw$(,)file=vide.bin -serial file:test-pont.log,test-pont.log,"[pci] 01:01.0 1af4:1000 Ethernet",:)
+	grep -F "[pci] 00:04.0 1b36:0001 pont PCI, bus 1-1" test-pont.log
+	$(call attendre,$(QEMU_TEST) -netdev hubport$(,)id=n0$(,)hubid=1 -device virtio-net-pci$(,)netdev=n0 -drive format=raw$(,)file=vide.bin \
+	  -serial file:test-sans-dhcp.log,test-sans-dhcp.log,"[reseau] eth0 : pas de reponse DHCP (3 essais) : pas d'adresse.",:)
+	$(call attendre,$(QEMU_TEST) -netdev user$(,)id=n0 -device virtio-net-pci$(,)netdev=n0$(,)vectors=0 -drive format=raw$(,)file=vide.bin \
+	  -serial file:test-sans-msix.log,test-sans-msix.log,"[virtio] 00:03.0 : pas de MSI-X : carte laissee eteinte.",:)
+	$(call attendre,$(QEMU_TEST) -netdev user$(,)id=n0 -device virtio-net-pci$(,)netdev=n0$(,)vectors=2 -drive format=raw$(,)file=vide.bin \
+	  -serial file:test-deux-vecteurs.log,test-deux-vecteurs.log,"[reseau] eth0 : 10.0.2.15/24",:)
+	grep -qF "une pour les deux files" test-deux-vecteurs.log
+	rm -f test-icmp.log test-icmp.pcap; n=; \
+	for essai in 1 2 3 4 5; do \
+	  port=$$(( 20000 + ($$$$ * 31 + essai * 7919) % 40000 )); \
+	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:9 -device virtio-net-pci,netdev=n0 \
+	    -object filter-dump,id=f0,netdev=n0,file=test-icmp.pcap -drive format=raw,file=vide.bin -serial file:test-icmp.log & q=$$!; \
+	  etat=mort; for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	    grep -qF "[reseau] eth0 : 10.0.2.15/24" test-icmp.log 2>/dev/null && { etat=pret; break; }; \
+	    kill -0 $$q 2>/dev/null || { etat=mort; break; }; etat=lent; sleep 0.1; done; \
+	  [ $$etat = mort ] && { wait $$q 2>/dev/null; continue; }; \
+	  [ $$etat = pret ] && { bash -c 'exec 3>/dev/udp/127.0.0.1/'$$port'; for i in $$(seq 20); do printf x >&3; done'; sleep 2; \
+	    n=$$(od -An -v -tu1 test-icmp.pcap | awk -f outils/erreurs-icmp.awk); }; \
+	  kill $$q 2>/dev/null; wait $$q 2>/dev/null; break; \
+	done; \
+	[ "$$n" = 6 ] || { echo "ICMP par machine : $${n:-aucune mesure,} erreurs pour 20 datagrammes (6 attendues) : ECHEC"; exit 1; }; \
+	echo "ICMP par machine : 6 erreurs pour 20 datagrammes : ok"
+	rm -f test-carte.log test-carte.pcap; fin=; igmp=; udp=; \
+	for essai in 1 2 3 4 5; do \
+	  port=$$(( 20000 + ($$$$ * 37 + essai * 7907) % 40000 )); \
+	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:4000 -device virtio-net-pci,netdev=n0 \
+	    -object filter-dump,id=f0,netdev=n0,file=test-carte.pcap \
+	    -drive format=raw,file=carte.bin -serial file:test-carte.log & q=$$!; \
+	  etat=mort; for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	    grep -qF "[reseau] eth0 : 10.0.2.15/24" test-carte.log 2>/dev/null && grep -qF "reseau carte : en attente" test-carte.log && { etat=pret; break; }; \
+	    kill -0 $$q 2>/dev/null || { etat=mort; break; }; etat=lent; sleep 0.1; done; \
+	  [ $$etat = mort ] && { wait $$q 2>/dev/null; continue; }; \
+	  [ $$etat = pret ] && { bash -c 'exec 3>/dev/udp/127.0.0.1/'$$port'; printf "petit datagramme de la carte" >&3; \
+	    for i in 1 2 3; do yes "claude-os, la carte " | head -c 1000 | dd bs=1000 count=1 iflag=fullblock status=none >&3; done'; \
+	    for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	      grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; \
+	    [ -n "$$fin" ] && for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	      grep -qF "[noyau] reseau : termine" test-carte.log && { igmp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/igmp.awk); \
+	        udp=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4004 -f outils/udp.awk); \
+	        gso_do=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4005 -v detail=1 -f outils/udp.awk); \
+	        gso_defaut=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4006 -v detail=2 -f outils/udp.awk); \
+	        gso_connectee=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4007 -v detail=2 -f outils/udp.awk); break; }; \
+	      sleep 0.1; done; }; \
+	  kill $$q 2>/dev/null; wait $$q 2>/dev/null; break; \
+	done; \
+	grep -F "[linux] reseau" test-carte.log; \
+	[ -n "$$fin" ] && grep -qF "[linux] reseau carte : toutes les verifications : ok" test-carte.log || { echo "la carte : ECHEC"; exit 1; }; \
+	v3="01:00:5e:00:00:16 10.0.2.15>224.0.0.22 tos c0 ttl 1 df 1 id 0 ihl 24 opt 94 04 00 00 v3"; \
+	attendu="$$v3 {4 239.1.2.3} somme juste|$$v3 {4 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste"; \
+	[ "$$(echo "$$igmp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les messages IGMP de la carte :"; echo "$$igmp"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, IGMP : ECHEC"; exit 1; }; \
+	echo "la carte, IGMP (deux TO_EX a l'adhesion, deux TO_IN au depart) : ok"; \
+	attendu="10.0.2.15:4004>10.0.2.2:9 longueur 18 somme nulle|10.0.2.15:4004>10.0.2.2:9 longueur 18 somme juste"; \
+	[ "$$(echo "$$udp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes UDP de la carte :"; echo "$$udp"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, SO_NO_CHECK : ECHEC"; exit 1; }; \
+	echo "la carte, SO_NO_CHECK (un datagramme sans somme, puis un avec) : ok"; \
+	attendu="10.0.2.15:4005>10.0.2.2:9 longueur 1008 somme juste df 1 id 0|10.0.2.15:4005>10.0.2.2:9 longueur 1008 somme juste df 1 id 1|10.0.2.15:4005>10.0.2.2:9 longueur 508 somme juste df 1 id 2"; \
+	[ "$$(echo "$$gso_do" | tr '\n' '|')" = "$$attendu|" ] || { echo "les segments d'UDP_SEGMENT de la carte (IP_PMTUDISC_DO) :"; echo "$$gso_do"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT, DO : ECHEC"; exit 1; }; \
+	attendu="10.0.2.15:4006>10.0.2.2:9 longueur 1008 somme juste df 0 id +0|10.0.2.15:4006>10.0.2.2:9 longueur 1008 somme juste df 0 id +1|10.0.2.15:4006>10.0.2.2:9 longueur 508 somme juste df 0 id +2"; \
+	[ "$$(echo "$$gso_defaut" | tr '\n' '|')" = "$$attendu|" ] || { echo "les segments d'UDP_SEGMENT de la carte :"; echo "$$gso_defaut"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT : ECHEC"; exit 1; }; \
+	c="10.0.2.15:4007>10.0.2.2:9 longueur"; \
+	attendu="$$c 13 somme juste df 1 id +0|$$c 1008 somme juste df 0 id +2|$$c 1008 somme juste df 0 id +3|$$c 508 somme juste df 0 id +4|$$c 13 somme juste df 1 id +3"; \
+	[ "$$(echo "$$gso_connectee" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes de la socket connectee de la carte :"; echo "$$gso_connectee"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT, socket connectee : ECHEC"; exit 1; }; \
+	echo "la carte, UDP_SEGMENT (un datagramme par segment : sa longueur, sa somme entiere, DF et des identifiants qui se suivent comme Linux, d'un seul par envoi pour une socket connectee) : ok"
+	$(call attendre,$(QEMU_TEST) -m 2G -nic none -drive format=raw$(,)file=sans-reseau.bin -serial file:test-sans-reseau.log,test-sans-reseau.log,"[noyau] passerelle : termine",:)
+	grep -F "[linux] passerelle : toutes les verifications (sans reseau) : ok" test-sans-reseau.log
+	rm -f test-lien.log $(MON_TESTS); \
+	$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
+	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-lien.log 2>/dev/null && return 0; \
+	  kill -0 $$q 2>/dev/null || return 1; sleep 0.1; done; return 1; }; \
+	ligne "eth0 : virtio-net" && echo "set_link n0 off" | nc -U -q1 $(MON_TESTS) >/dev/null && \
+	ligne "eth0 : lien coupe" && echo "set_link n0 on" | nc -U -q1 $(MON_TESTS) >/dev/null && \
+	ligne "eth0 : lien retabli"; r=$$?; kill $$q 2>/dev/null; wait $$q 2>/dev/null; \
+	grep -F "eth0 : " test-lien.log; exit $$r
+	rm -f test-porteuse.log $(MON_TESTS); \
+	$(QEMU_TEST) -S -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -drive format=raw,file=vide.bin \
+	  -serial file:test-porteuse.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
+	for i in $$(seq 50); do [ -S $(MON_TESTS) ] && break; sleep 0.1; done; \
+	printf 'set_link n0 off\ncont\n' | nc -U -q1 $(MON_TESTS) >/dev/null; \
+	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-porteuse.log 2>/dev/null && return 0; \
+	  kill -0 $$q 2>/dev/null || return 1; sleep 0.1; done; return 1; }; \
+	ligne "eth0 : lien coupe, attente de la porteuse" && sleep 1 && echo "set_link n0 on" | nc -U -q1 $(MON_TESTS) >/dev/null && \
+	ligne "[reseau] eth0 : 10.0.2.15/24"; r=$$?; kill $$q 2>/dev/null; wait $$q 2>/dev/null; \
+	grep -F "eth0 : " test-porteuse.log; exit $$r
+	command -v nc >/dev/null || { echo "nc manque (paquet netcat-openbsd) : la touche de dort ne pourrait pas etre envoyee"; exit 1; }
+	for cpu in qemu64 max EPYC; do \
+	  journal=test-programmes-$$cpu.log; rm -f $$journal $(MON_TESTS); \
+	  ( for i in $$(seq 300); do grep -qF "[linux] Test : dort" $$journal 2>/dev/null && break; sleep 0.1; done; \
+	    echo "sendkey k" | nc -U -q1 $(MON_TESTS) >/dev/null 2>&1 ) & \
+	  $(QEMU_PROGRAMMES) -cpu $$cpu -serial file:$$journal -monitor unix:$(MON_TESTS),server,nowait; code=$$?; \
+	  [ $$code -eq 1 ] || { echo "-cpu $$cpu : QEMU n'a pas ete eteint par le noyau (code $$code)"; exit 1; }; \
+	  sed -n '/Test : dort/,/dort : reveille/p' $$journal | grep -q k || { echo "-cpu $$cpu : la touche n'a pas ete affichee pendant que dort dormait"; exit 1; }; \
+	  for nom in a b; do \
+	    n=$$(grep -cE "^\[linux\] lignes $$nom [0-9]{4} $$nom{160}$$" $$journal); \
+	    [ $$n -eq 200 ] || { echo "-cpu $$cpu : $$n lignes entieres de lignes $$nom sur 200"; exit 1; }; \
+	  done; \
+	  while IFS= read -r ligne; do \
+	    grep -qF -- "$$ligne" test-programmes-$$cpu.log || { echo "-cpu $$cpu : manque « $$ligne »"; exit 1; }; \
+	  done < tests-attendu.txt; \
+	  while IFS= read -r ligne; do \
+	    grep -qF -- "$$ligne" test-programmes-$$cpu.log || { echo "-cpu $$cpu : manque « $$ligne »"; exit 1; }; \
+	  done < tests-attendu-$$cpu.txt; \
+	  [ $$cpu != EPYC ] || grep -qE '^\[noyau\] Processeur AMD : SS recharge a [1-9][0-9]* bascules' $$journal \
+	    || { echo "-cpu EPYC : SS jamais recharge a une bascule"; exit 1; }; \
+	  ! grep -n ECHEC $$journal || { echo "-cpu $$cpu : un ECHEC dans le journal"; exit 1; }; \
+	done
+
+# La trace des appels système : le noyau construit avec la fonctionnalité
+# trace (son propre dossier de compilation), l'archive ordinaire, sur la
+# machine de l'étape. Celle de claude --version dans notre noyau (elle
+# n'affiche que des nombres : les registres de chaque appel), puis les
+# NOMS des appels du même claude sous Linux, sur l'hôte : jamais une trace
+# de claude qui pourrait contenir un jeton. Il est lancé sans
+# environnement (env -i), avec un HOME neuf et vide : il n'a rien à lire ;
+# la sortie de strace va dans un tuyau qui ne garde que le nom de chaque
+# appel (`-o /dev/fd/3`), jamais au terminal ; ce qu'écrit claude, à
+# /dev/null. Sous Linux, les horloges (clock_gettime...) passent par le
+# vDSO, sans appel système : notre trace en a de plus (pas de vDSO avant
+# 6m).
+trace: test-trace.bin $(CLAUDE)
+	-timeout $(DUREE) qemu-system-x86_64 -display none -no-reboot -drive format=raw,file=test-trace.bin,if=$(QEMU_DISQUE) \
+	  $(QEMU_OPTIONS) -serial file:trace.log
+	@echo "--- dans notre noyau ---"
+	@sed -n '/claude : programme/,/claude : termine/p' trace.log | grep -E '^\[(trace|linux)\]|claude :|Claude Code'
+	@echo "--- sous Linux, sur l'hote (strace : les noms des appels seulement) ---"
+	@command -v strace >/dev/null || { echo "strace manque (sudo apt install strace)"; exit 1; }
+	@vide=$$(mktemp -d); \
+	env -i HOME=$$vide strace -f -qq -o /dev/fd/3 $(CLAUDE) --version 3>&1 >/dev/null 2>&1 \
+	  | sed -nE 's/^([0-9]+ +)?([a-z0-9_]+)\(.*/\2/p'; code=$${PIPESTATUS[0]}; \
+	rm -rf $$vide; \
+	test $$code -eq 0 || { echo "strace ou claude : code $$code (ptrace refuse ?)"; exit 1; }
+
+test-trace.bin: programmes.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau --features trace --target-dir ../target/test-trace 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	$(call image,target/test-trace/x86_64-unknown-none/noyau/noyau,programmes.cpio,test-trace)
+
+test-programmes.bin: tests.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau --features test-programmes --target-dir ../target/test-programmes 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	$(call image,target/test-programmes/x86_64-unknown-none/noyau/noyau,tests.cpio,test-programmes)
+
+# Le noyau ordinaire sur l'archive vide : pour les scénarios qui ne
+# regardent que le démarrage (sans tables ACPI : le repli sur le 8259).
+vide.bin: vide.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),vide.cpio,vide)
+
+# Les noyaux de test-garde et test-gros n'ont besoin d'aucun programme :
+# une archive vide, un /etc/demarrage sans commande (celle de démarrage
+# porte claude, 307 Mo, que ces scénarios liraient sur IDE avec 128 Mio ;
+# celle des tests ferait tourner toute la suite pour rien).
+vide.cpio: archive.sh
+	printf 'dir /etc 755 0 0\nfile /etc/demarrage /dev/null 644 0 0\n' | sh archive.sh $@ -
+
+test-%.bin: vide.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau --features test-$* --target-dir ../target/test-$* 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	$(call image,target/test-$*/x86_64-unknown-none/noyau/noyau,vide.cpio,test-$*)
+
+clean:
+	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin carte*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio carte.cpio \
+	  tests-demarrage.txt serial.log trace.log \
+	  capture.log qemu.log ecran.png test-*.log test-*.pcap claude-p.log $(MON_TESTS)
+	rm -rf $(LINUX)
+	rm -rf $(GLIBC)
+	rm -rf $(SUITE)
+	cd noyau && cargo clean
+	cd bonjour && cargo clean
+	cd lecteur && cargo clean
+
+.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump trace tests-hote tests-qemu claude-p suite clean FORCE

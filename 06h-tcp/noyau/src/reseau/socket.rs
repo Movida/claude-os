@@ -1,0 +1,986 @@
+//! Les sockets : ce qu'ont en commun toutes les sortes (la `struct socket`
+//! et la `struct sock` de Linux, net/socket.c et net/core/sock.c).
+//!
+//! Choix de conception. Deux étages, comme Linux : la SOCKET, objet du
+//! noyau derrière un fichier ouvert de sorte `Socket` (son `Prive`, comme
+//! l'eventfd et le tube de 6f), avec ce qu'ont toutes les sortes : sa file
+//! de réception, son erreur en attente (`sk_err`), ses drapeaux d'arrêt
+//! (`shutdown`), ses options, sa file d'attente pour poll et epoll ; et son
+//! PROTOCOLE (UDP, udp.rs), qui fait le reste. Un `enum` des protocoles
+//! plutôt qu'une table de fonctions (les `proto_ops` de Linux) : une
+//! poignée, et chaque `match` dit en un endroit ce que fait chacun ; TCP et
+//! AF_UNIX y ajouteront une ligne (6h). Écarté : un objet par protocole
+//! sans couche commune (chaque appel refaisait les vérifications communes,
+//! et read, write, poll ne sauraient pas à qui parler).
+//!
+//! LES DEUX VERROUS DE LINUX :
+//!   - un `Verrou` pour ce que touche la tâche du réseau quand un datagramme
+//!     arrive (la file de réception et sa taille, l'erreur, l'arrêt) : le
+//!     spinlock de `sk_receive_queue`. Il se prend après celui de la table
+//!     des ports, jamais l'inverse ;
+//!   - un `Mutex`, le `lock_sock` : ce que font les appels du programme
+//!     (lier, connecter, envoyer, prendre un datagramme et le copier), que
+//!     la tâche du réseau ne prend jamais. Un `recvmsg` attend sans aucun
+//!     des deux (dans la file d'attente de la socket), puis prend le
+//!     `Mutex` pour retirer ou lire (MSG_PEEK) le premier datagramme et le
+//!     copier : deux fils qui lisent la même socket ne se marchent pas
+//!     dessus, et un MSG_PEEK ne voit pas son datagramme disparaître
+//!     pendant sa copie.
+//!
+//! La socket vit tant qu'on la tient : son fichier ouvert, un appel en
+//! cours, la table des ports. Son DERNIER `close` (le fichier ouvert rendu,
+//! `fichier_ferme`) la retire de la table des ports : elle ne reçoit plus
+//! rien, et ce qui restait dans sa file (et le bouchon d'UDP, udp.rs) est
+//! rendu avec elle. Un `recv` qui dort dans un autre fil n'est pas réveillé
+//! (Linux non plus, mesuré) : il tient la socket (le `fdget` de 6e)
+//! jusqu'à ce qu'un datagramme arrive.
+
+use super::ipv4::EnteteRecu;
+use super::paquet::{Paquet, Retenue};
+use super::snmp::MIB;
+use crate::appels_fichiers::FichierTenu;
+use crate::attente::{self, FileAttente, Mutex, Sommeil};
+use crate::descripteurs::{FichierOuvert, Prive};
+use crate::sondage::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM, Table};
+use crate::tache::{self, Reveil};
+use crate::verrou::Verrou;
+use crate::{cpu, temps};
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use inet::reserve::Reserve;
+use inet::snmp::Udp;
+
+/// POLLRDHUP : l'autre côté a fermé (ou la lecture est arrêtée).
+pub const POLLRDHUP: u32 = 0x2000;
+
+// Les familles (include/linux/socket.h).
+pub const AF_UNSPEC: u16 = 0;
+pub const AF_INET: u16 = 2;
+/// Le nombre de familles que connaît Linux (NPROTO = AF_MAX) : au-delà,
+/// EAFNOSUPPORT sans chercher.
+pub const NPROTO: u64 = 46;
+// Les sortes.
+pub const SOCK_DGRAM: u64 = 2;
+pub const SOCK_RAW: u64 = 3;
+pub const SOCK_MAX: u64 = 11;
+/// Les drapeaux que `socket` accepte avec la sorte.
+pub const SOCK_NONBLOCK: u64 = 0o4000;
+pub const SOCK_CLOEXEC: u64 = 0o2000000;
+// Les protocoles d'IPv4.
+pub const IPPROTO_IP: u64 = 0;
+pub const IPPROTO_ICMP: u64 = 1;
+pub const IPPROTO_UDP: u64 = 17;
+pub const IPPROTO_MAX: u64 = 263;
+
+/// Les drapeaux d'arrêt (`sk_shutdown`).
+pub const ARRET_LECTURE: u8 = 1;
+pub const ARRET_ECRITURE: u8 = 2;
+
+/// Les tailles des files, celles de Linux 6.18 (`sysctl_rmem_max` dans
+/// net/core/sock.c, et mesurées) : la valeur par défaut (`rmem_default`,
+/// `wmem_default`), le plafond d'une demande (`rmem_max`, `wmem_max` : 4 Mio,
+/// qu'un SO_RCVBUF ou un SO_SNDBUF double ensuite), puis le minimum
+/// (SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF : 2048 et deux fois 2048, plus la taille
+/// d'un sk_buff).
+pub const TAMPON_DEFAUT: u32 = 212_992;
+pub const TAMPON_MAX: u32 = 4 << 20;
+pub const RCVBUF_MIN: u32 = 2304;
+pub const SNDBUF_MIN: u32 = 4608;
+
+/// La taille d'une `sockaddr_in` (famille, port, adresse, 8 octets nuls).
+pub const SOCKADDR_IN: usize = 16;
+
+/// Une adresse d'IPv4 lue d'une `sockaddr_in` : sa famille (vérifiée par
+/// l'appel, chacun à sa façon), son adresse et son port.
+#[derive(Clone, Copy)]
+pub struct AdresseInet {
+    pub famille: u16,
+    pub adresse: [u8; 4],
+    pub port: u16,
+}
+
+/// Lit une `sockaddr_in` (la famille dans l'ordre de la machine, le port
+/// et l'adresse dans celui du réseau). None : moins de 16 octets.
+pub fn lire_adresse(o: &[u8]) -> Option<AdresseInet> {
+    let o = o.get(..SOCKADDR_IN)?;
+    Some(AdresseInet {
+        famille: u16::from_le_bytes([o[0], o[1]]),
+        port: u16::from_be_bytes([o[2], o[3]]),
+        adresse: [o[4], o[5], o[6], o[7]],
+    })
+}
+
+/// La famille seule d'une adresse (`sa_family`). None : moins de 2 octets.
+pub fn famille(o: &[u8]) -> Option<u16> {
+    Some(u16::from_le_bytes([*o.first()?, *o.get(1)?]))
+}
+
+/// Écrit une `sockaddr_in`.
+pub fn sockaddr_in(adresse: [u8; 4], port: u16) -> [u8; SOCKADDR_IN] {
+    let mut o = [0u8; SOCKADDR_IN];
+    o[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+    o[2..4].copy_from_slice(&port.to_be_bytes());
+    o[4..8].copy_from_slice(&adresse);
+    o
+}
+
+const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
+
+/// Le numéro de la prochaine socket (pour la table des ports).
+static NUMEROS: AtomicU64 = AtomicU64::new(1);
+
+/// Les sortes de sockets qui existent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocole {
+    Udp,
+    /// Les sockets de ping (ping.rs) : SOCK_DGRAM et IPPROTO_ICMP.
+    Ping,
+}
+
+/// La règle qui accepte un datagramme en file.
+#[derive(Clone, Copy)]
+pub enum Admission {
+    /// Celle d'UDP (`__udp_enqueue_schedule_skb`) : une file vide accepte
+    /// toujours ; sinon la taille vraie du datagramme doit tenir dans
+    /// SO_RCVBUF.
+    Udp,
+    /// Celle des autres (`__sock_queue_rcv_skb`) : accepté tant que la file
+    /// n'a pas atteint SO_RCVBUF, quelle que soit sa taille.
+    Ordinaire,
+}
+
+/// Pourquoi un datagramme n'entre pas en file (les RcvbufErrors et
+/// MemErrors d'UDP : `__udp_queue_rcv_skb`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rejet {
+    /// SO_RCVBUF est plein (l'ENOMEM d'`__udp_enqueue_schedule_skb`).
+    Pleine,
+    /// Plus de mémoire pour la file : notre propre allocation a échoué (Linux n'a pas
+    /// d'échec ici : son `sk_buff` est déjà fait).
+    Memoire,
+    /// La mémoire d'UDP de la machine refuse les pages qu'il faudrait (`udp_rmem_schedule`
+    /// échoue, la machine au-delà de `udp_mem` et la socket gardant déjà `udp_rmem_min`) :
+    /// en 6.18, `__udp_enqueue_schedule_skb` le jette (`to_drop`, SKB_DROP_REASON_PROTO_MEM),
+    /// le compte dans les pertes de la socket, et rend 0 (« TODO: update SNMP values ») :
+    /// `__udp_queue_rcv_skb` ne voit aucune erreur, ni MemErrors ni InErrors.
+    Reserve,
+}
+
+// D'où vient une erreur de la file d'erreurs (SO_EE_ORIGIN_*).
+pub const ORIGINE_LOCALE: u8 = 1;
+pub const ORIGINE_ICMP: u8 = 2;
+
+/// Une erreur dans la file d'erreurs (la `sk_error_queue` de Linux, avec
+/// IP_RECVERR), lue par MSG_ERRQUEUE : sa `sock_extended_err` (l'errno,
+/// l'origine, le genre et le code du message ICMP, son `info`), la
+/// destination du paquet qui l'a causée (le `msg_name` rendu), qui l'a dite
+/// (SO_EE_OFFENDER : la source du message ICMP), où ce message est arrivé
+/// (IP_PKTINFO), ce que la réception a gardé de son en-tête et sa somme
+/// (les autres messages de contrôle IP), et ce que lira le programme : ce
+/// que le message portait de la charge d'origine (rien pour une erreur
+/// locale).
+pub struct ErreurEnFile {
+    pub errno: i32,
+    pub origine: u8,
+    pub genre: u8,
+    pub code: u8,
+    pub info: u32,
+    /// Le `ee_data` : où commencent les extensions du message (RFC 4884),
+    /// si la socket avait IP_RECVERR_RFC4884 quand il est arrivé ; 0 sinon.
+    pub ee_data: u32,
+    pub adresse: [u8; 4],
+    pub port: u16,
+    pub emetteur: [u8; 4],
+    pub interface: u32,
+    pub arrivee: [u8; 4],
+    pub entete: EnteteRecu,
+    /// La somme de tout le message ICMP (IP_CHECKSUM : `icmp_rcv` l'a
+    /// calculée en le vérifiant, CHECKSUM_COMPLETE).
+    pub somme: u32,
+    pub donnees: Paquet,
+    /// Sa taille vraie (elle compte dans SO_RCVBUF, avec les datagrammes).
+    pub taille: usize,
+}
+
+/// La somme d'un datagramme que rendra IP_CHECKSUM (le `skb->csum` de
+/// Linux, quand il est CHECKSUM_COMPLETE) : voir udp.rs, `recevoir`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Somme {
+    /// Jamais calculée en entier.
+    Aucune,
+    /// Calculée (la valeur de `formats::reseau::somme_linux`).
+    Calculee(u32),
+    /// Pour la lecture qui coupe le datagramme : Linux le vérifie alors avant la
+    /// copie, et la somme lui reste (`udp_recvmsg`, `__udp_lib_checksum_complete`) ;
+    /// une lecture entière la fait en copiant, et ne la garde pas. MSG_PEEK vérifie
+    /// aussi avant de copier, mais sur un `sk_buff` que la file partage avec lui
+    /// (`skb_shared`) : rien n'en est gardé ni rendu (mesuré).
+    ALaLecture,
+    /// Pour toute lecture : FIONREAD, ou `poll` sur un fichier bloquant, a déjà fait
+    /// vérifier ce datagramme en tête de file (`first_packet_length`).
+    Voulue,
+}
+
+/// Un datagramme reçu, en file : sa charge (les données du paquet), qui
+/// l'a envoyé, à quelle adresse et par quelle interface il est arrivé (pour
+/// IP_PKTINFO), ce que la réception a gardé de son en-tête IP, les deux
+/// octets 2 et 3 de son en-tête de transport (IP_ORIGDSTADDR : le port de
+/// destination d'UDP, la somme d'un message ICMP), sa somme, et sa taille
+/// vraie (ce qu'il compte dans SO_RCVBUF).
+pub struct Datagramme {
+    pub paquet: Paquet,
+    pub source: [u8; 4],
+    pub port: u16,
+    pub destination: [u8; 4],
+    /// L'interface et l'adresse locale que rendra IP_PKTINFO (le
+    /// `PKTINFO_SKB_CB` de Linux) : ce qu'a préparé l'arrivée d'un datagramme
+    /// UDP pour une socket qui avait IP_PKTINFO, sinon 0 et 0.0.0.0 (udp.rs) ;
+    /// pour une réponse de ping, rien de préparé : l'interface qui l'a reçue
+    /// et 0.0.0.0 (ping.rs).
+    pub pktinfo: (u32, [u8; 4]),
+    pub entete: EnteteRecu,
+    pub port_destination: u16,
+    pub somme: Somme,
+    pub taille: usize,
+    /// Sa taille vraie s'il se condense en arrivant dans une file d'UDP plus
+    /// qu'à moitié pleine (`skb_condense`, inet::assemblage) ; `taille` sinon
+    /// (ping, un paquet d'une carte, une copie d'une diffusion : partagée,
+    /// elle ne se condense pas).
+    pub condensee: usize,
+    /// La taille des segments d'un datagramme que lo a gardé entier pour une socket qui a
+    /// UDP_GRO (`skb_shinfo(skb)->gso_size` : il tient tous ses segments à la suite, que
+    /// rend un seul `recvmsg`, avec cette taille en message de contrôle) ; 0 : un
+    /// datagramme ordinaire, ou un seul segment.
+    pub gso: u16,
+}
+
+impl ErreurEnFile {
+    /// Une erreur « locale » (`ip_local_error`) : vue par l'envoi lui-même,
+    /// sans message ICMP ni données : son `sk_buff` n'a que la place d'un en-tête
+    /// IP. None : plus de mémoire.
+    pub fn locale(errno: i32, info: u32, adresse: [u8; 4], port: u16) -> Option<ErreurEnFile> {
+        let donnees = Paquet::vide(0)?;
+        Some(ErreurEnFile {
+            errno, origine: ORIGINE_LOCALE, genre: 0, code: 0, info, ee_data: 0, adresse, port, emetteur: [0; 4], interface: 0,
+            arrivee: [0; 4], entete: EnteteRecu::AUCUN, somme: 0, taille: inet::assemblage::tete(formats::reseau::ipv4::ENTETE), donnees,
+        })
+    }
+
+    /// Ce que diront ses messages de contrôle IP : pour une erreur venue
+    /// d'ICMP seulement (`ipv4_datagram_support_cmsg`). Les « ports »
+    /// d'IP_ORIGDSTADDR sont les octets 2 et 3 de ce que lira le programme :
+    /// Linux fait de sa charge l'en-tête de transport de l'erreur
+    /// (`ip_icmp_error`), et n'en dit rien si elle a moins de 4 octets
+    /// (mesuré : UDP « abc », aucun ; un écho, sa somme).
+    pub fn controle(&self) -> Option<ControleIp> {
+        if self.origine != ORIGINE_ICMP {
+            return None;
+        }
+        let port = self.donnees.donnees().get(..4).map(|o| u16::from_be_bytes([o[2], o[3]]));
+        Some(ControleIp { entete: self.entete, source: self.emetteur, port, somme: Some(self.somme) })
+    }
+}
+
+/// Ce que disent les messages de contrôle IP d'une réception, après
+/// IP_PKTINFO (`ip_cmsg_recv_offset`) : l'en-tête reçu et sa source (que
+/// retire l'écho d'une route source), les octets 2 et 3 de l'en-tête de
+/// transport (None : il n'y en a pas quatre), et la somme (None : pas de
+/// somme complète).
+#[derive(Clone, Copy)]
+pub struct ControleIp {
+    pub entete: EnteteRecu,
+    pub source: [u8; 4],
+    pub port: Option<u16>,
+    pub somme: Option<u32>,
+}
+
+/// Ce que touche la tâche du réseau (sous le `Verrou`).
+pub struct Reception {
+    pub file: VecDeque<Datagramme>,
+    /// La file d'erreurs (IP_RECVERR).
+    pub erreurs: VecDeque<ErreurEnFile>,
+    /// La taille vraie de ce qui est en file, dans les deux files
+    /// (`sk_rmem_alloc`).
+    pub octets: usize,
+    /// L'erreur en attente (`sk_err`, un errno positif ; 0 : aucune).
+    pub erreur: i32,
+    /// ARRET_LECTURE, ARRET_ECRITURE.
+    pub arret: u8,
+    /// UDP (udp.rs, « LA MÉMOIRE DE LA RÉCEPTION ») : combien de datagrammes,
+    /// en tête de `file`, sont dans la file du lecteur (`reader_queue`) ; les
+    /// suivants sont dans celle de la réception (`sk_receive_queue`).
+    pub lecteur: usize,
+    /// UDP : ce que les lectures ont pris et qui n'est pas encore rendu
+    /// (`forward_deficit`) ; il compte encore dans `octets`.
+    pub deficit: usize,
+    /// UDP : la réserve de la socket (`sk_forward_alloc`, inet::reserve).
+    pub reserve: Reserve,
+}
+
+impl Reception {
+    /// UDP, `first_packet_length` : le premier datagramme, cherché dans la file du
+    /// lecteur, remplie de celle de la réception si elle est vide ; et sa somme
+    /// vérifiée (déjà, chez nous : udp.rs, `recevoir`), qui lui reste (`Somme`) :
+    /// calculée seulement si une lecture la demande.
+    fn verifier_le_premier(&mut self) {
+        if self.lecteur == 0 {
+            self.lecteur = self.file.len();
+        }
+        if let Some(d) = self.file.front_mut()
+            && d.somme == Somme::ALaLecture
+        {
+            d.somme = Somme::Voulue;
+        }
+    }
+}
+
+/// Les options d'une socket que lisent ses appels (sous le `Mutex`).
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub reuseaddr: bool,
+    pub reuseport: bool,
+    pub broadcast: bool,
+    pub keepalive: bool,
+    /// SO_DEBUG (root seul) et SO_OOBINLINE : gardés et relus, sans effet
+    /// sur UDP ; SO_NO_CHECK : UDP envoie sans somme (udp.rs, `emettre`) ;
+    /// SO_DONTROUTE : seulement les machines d'un réseau directement
+    /// branché (datagramme::router).
+    pub debug: bool,
+    pub dontroute: bool,
+    pub oobinline: bool,
+    pub no_check: bool,
+    pub priority: u32,
+    /// SO_LINGER : en marche, et le délai en tics (`sk_lingertime`, en
+    /// jiffies) : LINGER_INFINI pour un délai qui ne finit pas.
+    pub linger: (bool, u64),
+    pub rcvlowat: u32,
+    /// Les délais de réception et d'émission (SO_RCVTIMEO, SO_SNDTIMEO), en
+    /// nanosecondes, déjà arrondis au tic ; None : sans délai.
+    pub rcvtimeo: Option<u64>,
+    pub sndtimeo: Option<u64>,
+    pub tos: u8,
+    /// IP_TTL : None, celui du système (64).
+    pub ttl: Option<u8>,
+    pub pktinfo: bool,
+    /// IP_UNICAST_IF : l'interface des envois sans IP_PKTINFO, sauf vers une
+    /// multidiffusion (le `uc_index` de Linux ; datagramme::router) ; 0 :
+    /// aucune.
+    pub unicast_if: u32,
+    /// SO_BINDTODEVICE et SO_BINDTOIFINDEX : l'interface à laquelle la socket
+    /// est liée (`sk_bound_dev_if`, son index) ; 0 : aucune. Les tables de
+    /// ports en gardent la copie, lue à chaque recherche et à chaque conflit
+    /// (`datagramme::table::interface_changee`) ; c'est l'interface des envois
+    /// d'UDP et de ping quand IP_PKTINFO n'en donne pas (`interface_demandee`).
+    pub interface: u32,
+    pub recverr: bool,
+    /// IP_MTU_DISCOVER (IP_PMTUDISC_WANT, 1, par défaut).
+    pub pmtudisc: u8,
+    /// UDP_CORK : tout envoi bouche la socket (udp.rs, `Bouchon`).
+    pub udp_cork: bool,
+    /// UDP_SEGMENT (`up->gso_size`) : la taille des segments dont l'envoi d'un datagramme
+    /// plus grand est fait (udp.rs) ; 0 : aucune segmentation. Un message de contrôle de
+    /// l'envoi la remplace pour lui (`Controle::gso`).
+    pub gso_size: u16,
+    /// Les drapeaux de SOL_IP qui demandent un message de contrôle à la
+    /// réception (IP_RECVTTL, IP_RECVTOS, IP_RECVOPTS, IP_RETOPTS,
+    /// IP_PASSSEC, IP_RECVORIGDSTADDR, IP_CHECKSUM, IP_RECVFRAGSIZE), et
+    /// IP_RECVERR_RFC4884 (les extensions d'une erreur ICMP en file).
+    pub recvttl: bool,
+    pub recvtos: bool,
+    pub recvopts: bool,
+    pub retopts: bool,
+    pub passsec: bool,
+    pub origdstaddr: bool,
+    pub checksum: bool,
+    pub recvfragsize: bool,
+    pub rfc4884: bool,
+    /// IP_FREEBIND et IP_TRANSPARENT : `bind` d'une adresse qui n'est pas à
+    /// nous (`inet_can_nonlocal_bind`) ; IP_TRANSPARENT envoie aussi depuis
+    /// elle (FLOWI_FLAG_ANYSRC).
+    pub freebind: bool,
+    pub transparent: bool,
+    /// IP_BIND_ADDRESS_NO_PORT : `bind(adresse, 0)` ne prend pas de port ;
+    /// il viendra au premier envoi ou au `connect`.
+    pub bind_no_port: bool,
+    /// IP_MINTTL : posé et relu ; chez Linux, seul TCP s'en sert (un
+    /// segment reçu d'un TTL plus petit est jeté).
+    pub minttl: u8,
+    /// IP_LOCAL_PORT_RANGE, tel que donné (inet::ports::plage).
+    pub local_port_range: u32,
+    /// IP_MULTICAST_TTL : le TTL des paquets de multidiffusion (`mc_ttl`, 1).
+    pub mc_ttl: u8,
+    /// IP_MULTICAST_IF : l'index de l'interface des envois vers un groupe
+    /// (`mc_index`, 0 : aucune, celle de leur route).
+    pub mc_index: u32,
+    /// IP_MULTICAST_IF : l'adresse demandée avec l'interface (`mc_addr`), la
+    /// source d'un envoi vers un groupe qui n'en a pas d'autre ; et
+    /// IP_MULTICAST_LOOP (`MC_LOOP`, 1) : un envoi vers un groupe de la
+    /// machine lui en rend une copie.
+    pub mc_addr: [u8; 4],
+    pub mc_loop: bool,
+    /// IP_OPTIONS : les options de chaque envoi (`inet_opt`), vérifiées pour
+    /// l'envoi (formats, `options_a_envoyer`).
+    pub ip_options: formats::reseau::ipv4::OptionsSortantes,
+    /// SO_LOCK_FILTER (SOCK_FILTER_LOCKED) : son filtre ne se change plus, ni ne
+    /// s'enlève (filtre.rs), et le verrou ne s'ouvre plus.
+    pub lock_filter: bool,
+}
+
+/// Le HZ de Linux, la résolution des délais des sockets : 1 000 tics par
+/// seconde, ceux de notre horloge (6e), et de la machine du Linux de
+/// référence (CONFIG_HZ=1000 ; 250 sous WSL). Il se voit : un SO_LINGER
+/// infini se relit `LINGER_INFINI / HZ`, tronqué à 32 bits.
+pub const HZ: u64 = 1_000;
+
+/// SO_LINGER d'un délai qui ne finit pas : MAX_SCHEDULE_TIMEOUT (LONG_MAX
+/// jiffies), ce que Linux garde pour un délai négatif ou trop grand.
+pub const LINGER_INFINI: u64 = i64::MAX as u64;
+
+/// La mémoire des options d'une socket (`optmem_max`, net.core) : ce que
+/// `sock_kmalloc` lui laisse prendre en tout (son filtre, filtre.rs ; ses
+/// messages de contrôle d'un envoi le temps de les lire, appels_reseau.rs).
+pub const OPTMEM_MAX: usize = 131_072;
+
+/// Le programme qui appelle a-t-il les droits d'administrer le réseau
+/// (CAP_NET_ADMIN, CAP_NET_RAW, CAP_NET_BIND_SERVICE : chez nous, root les
+/// a tous, et lui seul) ? Ceux de QUI APPELLE (`sockopt_ns_capable`,
+/// `ns_capable` dans `inet_bind`), pas de qui a créé la socket : une
+/// socket passée à un autre processus (SCM_RIGHTS), ou gardée après un
+/// changement d'identité, suit les droits de son nouvel utilisateur.
+/// `Socket::uid`, lui, reste celui du créateur (`sk_uid`), que compare
+/// SO_REUSEPORT.
+pub fn appelant_privilegie() -> bool {
+    crate::processus::avec(|p| p.identite).root()
+}
+
+impl Options {
+    const DEFAUT: Options = Options {
+        reuseaddr: false, reuseport: false, broadcast: false, keepalive: false, debug: false, dontroute: false,
+        oobinline: false, no_check: false, priority: 0, linger: (false, 0), rcvlowat: 1,
+        rcvtimeo: None, sndtimeo: None, tos: 0, ttl: None, pktinfo: false, unicast_if: 0, interface: 0, recverr: false, pmtudisc: 1,
+        udp_cork: false, gso_size: 0, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
+        origdstaddr: false, checksum: false, recvfragsize: false, rfc4884: false, freebind: false, transparent: false,
+        bind_no_port: false, minttl: 0, local_port_range: 0, mc_ttl: 1, mc_index: 0, mc_addr: [0; 4], mc_loop: true,
+        ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE, lock_filter: false,
+    };
+}
+
+/// Où est la socket (l'`inet_sock` de Linux), et ses options : sous le
+/// `Mutex`.
+pub struct Inet {
+    /// A-t-elle un port (dans la table des ports) ?
+    pub lie: bool,
+    pub adresse: [u8; 4],
+    pub port: u16,
+    /// Le port a-t-il été choisi par `bind` (SOCK_BINDPORT_LOCK : gardé à
+    /// la déconnexion), l'adresse aussi (SOCK_BINDADDR_LOCK) ?
+    pub port_choisi: bool,
+    pub adresse_choisie: bool,
+    pub connecte: bool,
+    pub distante: [u8; 4],
+    pub port_distant: u16,
+    /// L'adresse source de la connexion (pour getsockname).
+    pub source: [u8; 4],
+    /// La route qu'a gardée `connect` (le `sk_dst_cache` de Linux), dite par
+    /// l'interface qu'elle demandait (0 : aucune) : la destination et la
+    /// source sont à côté, et les routes ne changent plus après le
+    /// démarrage. Un envoi d'UDP sur la connexion la reprend
+    /// (datagramme::preparer), IP_MTU la lit. None : pas de route gardée.
+    pub route_gardee: Option<u32>,
+    /// L'identifiant IP des paquets d'une socket connectée (l'`inet_id`).
+    pub identifiant: u16,
+    pub options: Options,
+    /// Le datagramme d'UDP qui s'assemble (MSG_MORE, UDP_CORK).
+    pub bouchon: Option<super::udp::Bouchon>,
+}
+
+pub struct Socket {
+    pub numero: u64,
+    pub protocole: Protocole,
+    /// La sorte et le protocole demandés (SO_TYPE, SO_PROTOCOL).
+    pub sorte: u16,
+    pub proto: u16,
+    /// L'utilisateur qui l'a créée (`sk_uid` : SO_REUSEPORT) ;
+    /// pas ses droits (`appelant_privilegie`).
+    pub uid: u32,
+    /// Qui attend : `recv`, un envoi, `poll`, epoll (le `sk_wq`). Dans un
+    /// `Arc` : la `Retenue` de ses envois la garde, pour réveiller qui
+    /// attend la place (paquet.rs).
+    pub attente: Arc<FileAttente>,
+    pub reception: Verrou<Reception>,
+    pub appels: Mutex<Inet>,
+    /// SO_RCVBUF et SO_SNDBUF (lus par la tâche du réseau sans le Mutex).
+    pub rcvbuf: AtomicU32,
+    pub sndbuf: AtomicU32,
+    /// Ce que la tâche du réseau doit savoir d'une socket quand une erreur
+    /// ICMP arrive, sans prendre le `Mutex` : est-elle connectée (le
+    /// `sk_state` de Linux) ? a-t-elle IP_RECVERR (un bit atomique de
+    /// Linux aussi) ? et IP_MTU_DISCOVER (lu par READ_ONCE chez Linux) ?
+    /// Écrits sous le `Mutex`, avec leurs copies d'`Inet`.
+    pub connectee: AtomicBool,
+    pub recverr: AtomicBool,
+    pub pmtudisc: AtomicU8,
+    /// IP_RECVERR_RFC4884, lu par la tâche du réseau quand elle met une
+    /// erreur ICMP en file (un bit atomique de Linux, `inet_test_bit`, lu à
+    /// ce moment-là : le poser ensuite ne change pas les erreurs déjà en
+    /// file). UDP et ping.
+    pub rfc4884: AtomicBool,
+    /// IP_PKTINFO, lu par la tâche du réseau à l'arrivée d'un datagramme UDP,
+    /// qu'il fait préparer (`ipv4_pktinfo_prepare`, un bit de Linux lu à ce
+    /// moment-là : posé ensuite, il ne vaut que pour les suivants, mesuré).
+    pub pktinfo: AtomicBool,
+    /// UDP_GRO (`ACCEPT_L4`, `gro_enabled`), lu par la tâche du réseau à l'arrivée d'un
+    /// datagramme que lo a gardé entier (UDP_SEGMENT) : la socket le veut entier, avec
+    /// la taille de ses segments pour message de contrôle ; sinon, un datagramme par
+    /// segment (udp.rs, `deposer_gso`).
+    pub gro: AtomicBool,
+    /// IP_MULTICAST_ALL (`MC_ALL`, 1), lu par la tâche du réseau à la
+    /// livraison d'un datagramme pour un groupe : sans adhésion à ce groupe,
+    /// la socket le reçoit-elle (multidiffusion.rs, `permet`) ?
+    pub mc_all: AtomicBool,
+    /// Ses adhésions à des groupes (inet::multidiffusion), sous leur verrou :
+    /// la livraison les lit sans le `Mutex`, qui dort.
+    pub adhesions: Verrou<inet::multidiffusion::Adhesions>,
+    /// Un envoi a manqué de place dans SO_SNDBUF (le bit SOCK_NOSPACE de
+    /// Linux, tel que le voit une socket de datagrammes : posé par
+    /// `sock_alloc_send_pskb`, jamais effacé, `sock_def_write_space` ne le
+    /// touche pas) : toute erreur d'un envoi UDP compte alors un
+    /// SndbufErrors (udp.rs).
+    pub place_manquee: AtomicBool,
+    /// Ce que ses datagrammes en route tiennent, borné par SO_SNDBUF (le
+    /// `sk_wmem_alloc`, paquet.rs).
+    pub envois: Arc<Retenue>,
+    /// Le hachage du flux de la socket, son `sk_txhash` : tiré à chaque `connect`
+    /// réussi (`ip4_datagram_connect` : `sk_set_txhash`), gardé après la
+    /// déconnexion, et porté par chacun de ses datagrammes, même envoyé par
+    /// `sendto` à un autre (`skb_set_hash_from_sk`, paquet.rs ; tout mesuré) ; 0 :
+    /// jamais connectée, ses datagrammes n'en ont pas.
+    pub hachage: AtomicU32,
+    /// Son filtre (SO_ATTACH_FILTER, filtre.rs). Linux le lit sous RCU à chaque paquet ;
+    /// ici, sous un verrou court, le temps d'en prendre une référence (l'`Arc`) : le
+    /// programme tourne hors de lui, et un nouveau filtre peut se poser pendant ce temps.
+    pub filtre: Verrou<Option<Arc<super::filtre::Filtre>>>,
+}
+
+impl Socket {
+    /// Une socket neuve, sans port.
+    pub fn new(protocole: Protocole, sorte: u16, proto: u16, uid: u32) -> Socket {
+        let attente = Arc::new(FileAttente::new());
+        Socket {
+            numero: NUMEROS.fetch_add(1, Ordering::Relaxed),
+            protocole, sorte, proto, uid,
+            envois: Arc::new(Retenue::new(TAMPON_DEFAUT as usize, attente.clone())),
+            attente,
+            reception: Verrou::new(Reception {
+                file: VecDeque::new(), erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0, lecteur: 0, deficit: 0,
+                reserve: Reserve::new(),
+            }),
+            appels: Mutex::new(Inet {
+                lie: false, adresse: [0; 4], port: 0, port_choisi: false, adresse_choisie: false, connecte: false,
+                distante: [0; 4], port_distant: 0, source: [0; 4], route_gardee: None, identifiant: 0,
+                // Une socket de ping naît avec SO_REUSEADDR (INET_PROTOSW_REUSE,
+                // `inet_create`, mesuré) : deux pings du même identifiant se
+                // partagent ses réponses tant qu'aucune ne l'a retiré (idents.rs).
+                options: Options { reuseaddr: protocole == Protocole::Ping, ..Options::DEFAUT },
+                bouchon: None,
+            }),
+            rcvbuf: AtomicU32::new(TAMPON_DEFAUT),
+            sndbuf: AtomicU32::new(TAMPON_DEFAUT),
+            connectee: AtomicBool::new(false),
+            recverr: AtomicBool::new(false),
+            place_manquee: AtomicBool::new(false),
+            pmtudisc: AtomicU8::new(Options::DEFAUT.pmtudisc),
+            rfc4884: AtomicBool::new(false),
+            pktinfo: AtomicBool::new(false),
+            gro: AtomicBool::new(false),
+            mc_all: AtomicBool::new(true),
+            adhesions: Verrou::new(inet::multidiffusion::Adhesions::new()),
+            hachage: AtomicU32::new(0),
+            filtre: Verrou::new(None),
+        }
+    }
+
+    /// Dépose un datagramme reçu (dans la tâche du réseau), si la règle
+    /// `admission` le permet ; puis ceux qui attendent sont réveillés (le
+    /// `sock_def_readable`). Err : jeté, la file pleine (SO_RCVBUF), plus de
+    /// mémoire pour elle, ou la mémoire d'UDP de la machine qui refuse
+    /// (udp.rs).
+    pub fn deposer(&self, mut d: Datagramme, admission: Admission) -> Result<(), Rejet> {
+        let rcvbuf = self.rcvbuf.load(Ordering::Relaxed) as usize;
+        {
+            let mut r = self.reception.verrouiller();
+            let refuse = match admission {
+                Admission::Udp => r.octets > 0 && r.octets + d.taille > rcvbuf,
+                Admission::Ordinaire => r.octets >= rcvbuf,
+            };
+            if refuse {
+                return Err(Rejet::Pleine);
+            }
+            if r.file.try_reserve(1).is_err() {
+                return Err(Rejet::Memoire);
+            }
+            // UDP (`__udp_enqueue_schedule_skb`) : dans une file plus qu'à moitié pleine,
+            // le datagramme se condense s'il le peut (`skb_condense`) ; puis sa mémoire,
+            // prévue dans la réserve (`udp_rmem_schedule` : la limite de la machine,
+            // `udp_mem`), y est chargée.
+            if matches!(admission, Admission::Udp) {
+                if r.octets > rcvbuf >> 1 {
+                    d.taille = d.condensee;
+                }
+                if !super::udp::prevoir(&mut r, d.taille) {
+                    return Err(Rejet::Reserve);
+                }
+                r.reserve.charger(d.taille);
+            }
+            let taille = d.taille;
+            r.file.push_back(d);
+            r.octets += taille;
+        }
+        self.attente.reveiller(POLLIN | POLLRDNORM, 1);
+        Ok(())
+    }
+
+    /// Pose l'erreur `errno` (`sk_err`) et réveille (le `sk_error_report`).
+    pub fn signaler_erreur(&self, errno: i32) {
+        self.reception.verrouiller().erreur = errno;
+        self.rapporter_erreur();
+    }
+
+    /// Le `sk_error_report` seul : réveille ceux qui attendent une
+    /// erreur, sans en poser (après une erreur ICMP mise en file, qui a
+    /// posé sk_err avec elle : `mettre_en_file`).
+    pub fn rapporter_erreur(&self) {
+        self.attente.reveiller(POLLERR, 1);
+    }
+
+    /// Met l'erreur `e` dans la file d'erreurs, s'il y a la place
+    /// (`sock_queue_err_skb` : elle compte avec les datagrammes, et doit
+    /// laisser de la place sous SO_RCVBUF), et réveille. false : jetée.
+    ///
+    /// Une erreur ICMP admise pose aussi l'erreur en attente (`sk_err`),
+    /// sous le même verrou. Linux fait l'un puis l'autre : `ip_icmp_error`
+    /// met en file et réveille, puis `__udp4_lib_err` et `ping_err` posent
+    /// sk_err et réveillent encore, dans un softirq que rien ne préempte.
+    /// Notre tâche du réseau, elle, est préemptible : un lecteur réveillé
+    /// par la file passerait entre les deux, prendrait l'erreur (sk_err
+    /// remis à 0, `prendre_en_file`), puis sk_err serait reposé pour une
+    /// file vide : POLLERR, et rien à lire (MSG_ERRQUEUE : EAGAIN). Posées
+    /// ensemble, la file et sk_err ne montrent que des états de Linux ;
+    /// l'appelant fait ensuite le second réveil (`rapporter_erreur`), sans
+    /// reposer sk_err. Une erreur jetée (pas de place) ne pose rien : à
+    /// l'appelant de poser sk_err (`signaler_erreur`), comme Linux le fait
+    /// alors aussi.
+    pub fn mettre_en_file(&self, e: ErreurEnFile) -> bool {
+        let rcvbuf = self.rcvbuf.load(Ordering::Relaxed) as usize;
+        {
+            let mut r = self.reception.verrouiller();
+            if r.octets + e.taille >= rcvbuf || r.erreurs.try_reserve(1).is_err() {
+                return false;
+            }
+            if e.origine == ORIGINE_ICMP {
+                r.erreur = e.errno;
+            }
+            r.octets += e.taille;
+            r.erreurs.push_back(e);
+        }
+        self.attente.reveiller(POLLERR, 1);
+        true
+    }
+
+    /// Prend la première erreur de la file (`sock_dequeue_err_skb`) : l'erreur
+    /// en attente devient celle de la suivante si elle vient d'ICMP, ou 0 si
+    /// celle-ci en venait et qu'il n'en reste pas d'ICMP ; une erreur locale
+    /// n'y touche pas. S'il en reste, ceux qui attendent sont réveillés.
+    pub fn prendre_en_file(&self) -> Option<ErreurEnFile> {
+        let (e, reste) = {
+            let mut r = self.reception.verrouiller();
+            let e = r.erreurs.pop_front()?;
+            r.octets = r.octets.saturating_sub(e.taille);
+            let suivante_icmp = r.erreurs.front().filter(|s| s.origine == ORIGINE_ICMP).map(|s| s.errno);
+            if let Some(errno) = suivante_icmp {
+                r.erreur = errno;
+            } else if e.origine == ORIGINE_ICMP {
+                r.erreur = 0;
+            }
+            (e, !r.erreurs.is_empty())
+        };
+        if reste {
+            self.attente.reveiller(POLLERR, 1);
+        }
+        Some(e)
+    }
+
+    /// Vide la file d'erreurs (IP_RECVERR remis à 0).
+    pub fn vider_erreurs(&self) {
+        let mut r = self.reception.verrouiller();
+        let rendus: usize = r.erreurs.iter().map(|e| e.taille).sum();
+        r.octets = r.octets.saturating_sub(rendus);
+        r.erreurs.clear();
+    }
+
+    /// Prend l'erreur en attente (le `sock_error` : lue et effacée).
+    pub fn prendre_erreur(&self) -> i32 {
+        core::mem::take(&mut self.reception.verrouiller().erreur)
+    }
+
+    /// Ce qu'on peut faire de la socket sans attendre (le `datagram_poll`
+    /// de Linux) : une erreur en attente ou en file (POLLERR), l'arrêt de la lecture (POLLRDHUP,
+    /// et POLLIN : un recv rendra 0), les deux arrêts (POLLHUP), un
+    /// datagramme en file (POLLIN), et l'écriture si moins de la moitié de
+    /// SO_SNDBUF est en route (`sock_writeable`).
+    pub fn sonder(&self, table: &mut Table, tenu: &FichierTenu) -> u32 {
+        table.attendre(&self.attente, tenu);
+        let mut m = if self.envois.ecriture_possible() { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
+        let mut r = self.reception.verrouiller();
+        // UDP, un fichier bloquant à lire, la lecture pas arrêtée (`udp_poll`) : Linux
+        // cherche le premier datagramme, pour ne pas annoncer un datagramme faux.
+        if self.protocole == Protocole::Udp && tenu.drapeaux as u64 & SOCK_NONBLOCK == 0 && r.arret & ARRET_LECTURE == 0 {
+            r.verifier_le_premier();
+        }
+        if r.erreur != 0 || !r.erreurs.is_empty() {
+            m |= POLLERR;
+        }
+        if r.arret & ARRET_LECTURE != 0 {
+            m |= POLLRDHUP | POLLIN | POLLRDNORM;
+        }
+        if r.arret == ARRET_LECTURE | ARRET_ECRITURE {
+            m |= POLLHUP;
+        }
+        if !r.file.is_empty() {
+            m |= POLLIN | POLLRDNORM;
+        }
+        m
+    }
+
+    /// Attend qu'il y ait de quoi lire : un datagramme, une erreur, ou
+    /// l'arrêt de la lecture (le `__skb_wait_for_more_packets`). Ok : il y
+    /// en a. EAGAIN : l'échéance `echeance` (celle de SO_RCVTIMEO, en temps
+    /// monotone) passée ; un signal : ERESTARTSYS
+    /// sans délai, EINTR avec (le `sock_intr_errno` de Linux : un appel qui
+    /// a un délai n'est pas refait). L'attente est exclusive : un datagramme
+    /// arrivé ne réveille qu'un des fils qui attendent (le
+    /// `prepare_to_wait_exclusive` de Linux), pas tous pour un seul.
+    pub fn attendre_lecture(&self, echeance: Option<u64>) -> Result<(), i64> {
+        const EINTR: i64 = 4;
+        let pret = || {
+            let r = self.reception.verrouiller();
+            !r.file.is_empty() || r.erreur != 0 || r.arret & ARRET_LECTURE != 0
+        };
+        if pret() {
+            return Ok(());
+        }
+        let interruptions = cpu::couper_interruptions();
+        let t = tache::courante();
+        let r = loop {
+            // La condition d'abord, à chaque tour, même réveillé par un
+            // signal : un datagramme arrivé en même temps se lit.
+            if pret() {
+                break Ok(());
+            }
+            if tache::signal_en_attente() {
+                break Err(if echeance.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS });
+            }
+            if echeance.is_some_and(|e| e <= temps::ns_monotone()) {
+                break Err(-EAGAIN);
+            }
+            self.attente.inscrire_exclusive();
+            let reveil = attente::dormir(echeance, Sommeil::Interruptible);
+            self.attente.retirer(t);
+            if reveil == Reveil::Echeance && !pret() {
+                break Err(-EAGAIN);
+            }
+        };
+        if interruptions {
+            cpu::activer_interruptions();
+        }
+        r
+    }
+
+    /// Arrête la lecture, l'écriture, ou les deux (les drapeaux de
+    /// `shutdown`), et réveille tout le monde : un recv bloqué rend 0.
+    pub fn arreter(&self, arret: u8) {
+        self.reception.verrouiller().arret |= arret;
+        self.attente.reveiller(0, 0);
+    }
+
+    /// La longueur du premier datagramme en file (FIONREAD, SIOCINQ : pas le
+    /// total, mesuré), 0 sans datagramme.
+    pub fn premier(&self) -> usize {
+        let mut r = self.reception.verrouiller();
+        if self.protocole == Protocole::Udp {
+            r.verifier_le_premier();
+        }
+        r.file.front().map_or(0, |d| d.paquet.longueur())
+    }
+}
+
+/// Ce que rend une réception : la longueur copiée (ou, avec MSG_TRUNC, la
+/// vraie), l'émetteur, l'adresse d'arrivée et son interface, si le
+/// datagramme a été coupé, et ses messages de contrôle IP (None : il n'en a
+/// pas) ; `vide` : aucun datagramme (la lecture arrêtée), donc pas
+/// d'émetteur à dire.
+pub struct Recu {
+    pub vide: bool,
+    pub longueur: usize,
+    pub source: [u8; 4],
+    pub port: u16,
+    pub destination: [u8; 4],
+    /// L'interface et l'adresse locale d'IP_PKTINFO (`Datagramme::pktinfo`).
+    pub pktinfo: (u32, [u8; 4]),
+    pub coupe: bool,
+    /// La taille des segments du datagramme lu, s'il est entier pour une socket qui a
+    /// UDP_GRO (`Datagramme::gso`) : son message de contrôle SOL_UDP/UDP_GRO.
+    pub gso: u16,
+    pub ip: Option<ControleIp>,
+}
+
+impl Recu {
+    /// Rien de reçu (la lecture arrêtée) : ni émetteur, ni messages de
+    /// contrôle IP.
+    pub fn sans_emetteur(longueur: usize, coupe: bool) -> Recu {
+        Recu { vide: true, longueur, source: [0; 4], port: 0, destination: [0; 4], pktinfo: (0, [0; 4]), coupe, gso: 0, ip: None }
+    }
+}
+
+/// Prend (ou lit, MSG_PEEK) le premier datagramme et le copie par `copier`
+/// (au plus ce qu'elle peut prendre : elle rend combien elle a copié, ou
+/// EFAULT), dans l'ordre d'`__skb_recv_udp` : l'erreur en attente d'abord
+/// (lue et effacée), même s'il y a des datagrammes ; puis le premier
+/// datagramme ; rien : EAGAIN sans attendre (MSG_DONTWAIT, le fichier en
+/// O_NONBLOCK) ; une lecture arrêtée : 0 ; sinon attendre, au plus
+/// SO_RCVTIMEO. Le datagramme est retiré sous le `Mutex`, puis copié sans
+/// le `Verrou` (une copie peut fauter, et dormir pour servir une faute de
+/// page). Un datagramme plus long que ce qui est copié est coupé, et le
+/// reste perdu (MSG_TRUNC le dit dans `msg_flags`, ou fait rendre la vraie
+/// longueur, pour UDP).
+///
+/// MSG_PEEK laisse le datagramme en file : Linux le copie depuis la file,
+/// le paquet tenu par un compteur de références (`skb_get`). Le nôtre est
+/// copié d'abord dans un tampon du noyau, sous le `Verrou`, puis de là au
+/// programme : une copie de plus (un écart, pour MSG_PEEK seulement), et
+/// pas de paquet partagé entre la file et l'appel.
+///
+/// `place` : ce qu'offre le programme (la somme de ses morceaux), qui dit
+/// avant la copie si la lecture coupera le datagramme (sa somme d'UDP, `Somme`).
+pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut copier: impl FnMut(&[u8]) -> Result<usize, i64>)
+               -> Result<Recu, i64> {
+    // MSG_TRUNC fait rendre la vraie longueur à UDP (`udp_recvmsg`), pas à
+    // ping (`ping_recvmsg` rend ce qu'il a copié).
+    let vraie = s.protocole == Protocole::Udp;
+    const MSG_PEEK: u64 = 2;
+    const MSG_TRUNC: u64 = 0x20;
+    const MSG_DONTWAIT: u64 = 0x40;
+    let delai = s.appels.verrouiller().options.rcvtimeo;
+    let echeance = delai.map(|d| crate::temps::ns_monotone().saturating_add(d));
+    // SO_RCVTIMEO négatif : 0, une réception qui n'attend pas (Linux).
+    let non_bloquant = non_bloquant || drapeaux & MSG_DONTWAIT != 0 || delai == Some(0);
+    loop {
+        let erreur = s.prendre_erreur();
+        if erreur != 0 {
+            return Err(-(erreur as i64));
+        }
+        {
+            let appel = s.appels.verrouiller();
+            let mut r = s.reception.verrouiller();
+            // UDP : la lecture prend dans la file du lecteur, remplie de toute celle de
+            // la réception quand elle est vide (`__skb_recv_udp`, MSG_PEEK compris).
+            if s.protocole == Protocole::Udp && r.lecteur == 0 {
+                r.lecteur = r.file.len();
+            }
+            if let Some(premier) = r.file.front() {
+                let (source, port, destination, pktinfo, gso) = (premier.source, premier.port, premier.destination, premier.pktinfo, premier.gso);
+                let total = premier.paquet.longueur();
+                let regarder = drapeaux & MSG_PEEK != 0;
+                // La somme que rendra IP_CHECKSUM : seulement si elle est demandée, et pas
+                // celle qui attendait une lecture qui coupe (`Somme`). Ce qu'il en reste à
+                // calculer se fait hors du `Verrou` (jusqu'à 64 Kio, interruptions coupées
+                // sinon : la tâche du réseau attendrait), sur la copie de MSG_PEEK ou sur
+                // le datagramme pris (`somme_lue`).
+                let somme = match premier.somme {
+                    _ if !appel.options.checksum => Somme::Aucune,
+                    Somme::ALaLecture if regarder || place >= total => Somme::Aucune,
+                    somme => somme,
+                };
+                let mut ip = ControleIp { entete: premier.entete, source: premier.source, port: Some(premier.port_destination), somme: None };
+                let copie = if regarder {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(total).map_err(|_| -ENOMEM)?;
+                    v.extend_from_slice(premier.paquet.donnees());
+                    drop(r);
+                    ip.somme = somme_lue(somme, &v);
+                    copier(&v)?
+                } else {
+                    // UDP : la mémoire lue, rendue par lots (`udp_skb_destructor`). Ping la
+                    // rend tout de suite (`sock_rfree`).
+                    let d = r.file.pop_front().expect("le premier datagramme");
+                    if s.protocole == Protocole::Udp {
+                        r.lecteur -= 1;
+                        super::udp::rendre_lu(&mut r, d.taille, s.rcvbuf.load(Ordering::Relaxed) as usize, true);
+                    } else {
+                        r.octets = r.octets.saturating_sub(d.taille);
+                    }
+                    drop(r);
+                    ip.somme = somme_lue(somme, d.paquet.donnees());
+                    let copie = copier(d.paquet.donnees());
+                    // `udp_recvmsg` : un datagramme retiré est lu (InDatagrams), ou perdu
+                    // dans une copie qui faute (InErrors) ; MSG_PEEK ne compte rien.
+                    if s.protocole == Protocole::Udp {
+                        MIB.udp(if copie.is_ok() { Udp::InDatagrams } else { Udp::InErrors });
+                    }
+                    copie?
+                };
+                return Ok(Recu {
+                    vide: false,
+                    longueur: if vraie && drapeaux & MSG_TRUNC != 0 { total } else { copie },
+                    source, port, destination, pktinfo, coupe: copie < total, gso, ip: Some(ip),
+                });
+            }
+        }
+        // Rien en file : EAGAIN sans attendre, même après l'arrêt de la
+        // lecture (Linux ne regarde l'arrêt qu'en attendant) ; sinon une
+        // lecture arrêtée rend 0, et on attend.
+        if non_bloquant {
+            return Err(-EAGAIN);
+        }
+        if s.reception.verrouiller().arret & ARRET_LECTURE != 0 {
+            return Ok(Recu::sans_emetteur(0, false));
+        }
+        s.attendre_lecture(echeance)?;
+    }
+}
+
+/// La somme `somme` à rendre avec un datagramme lu, pour IP_CHECKSUM : calculée ici, sur
+/// ses `donnees` entières, si elle ne l'a pas été à l'arrivée (`prendre`).
+fn somme_lue(somme: Somme, donnees: &[u8]) -> Option<u32> {
+    match somme {
+        Somme::Aucune => None,
+        Somme::Calculee(v) => Some(v),
+        Somme::ALaLecture | Somme::Voulue => Some(formats::reseau::somme_linux(donnees)),
+    }
+}
+
+/// Le dernier `close` d'un fichier ouvert : s'il tenait une socket, elle
+/// rend ses adhésions, puis quitte la table des ports (le `sock_close`,
+/// puis `udp_lib_unhash`). Sous le verrou des fichiers : ne dort pas (les
+/// groupes, les adhésions et la table des ports ont un `Verrou`).
+pub fn fichier_ferme(ferme: &FichierOuvert) {
+    if let Prive::Socket(s) = &ferme.prive {
+        // D'abord ses adhésions (`inet_release` : `ip_mc_drop_socket`).
+        super::multidiffusion::fermer(s);
+        match s.protocole {
+            Protocole::Udp => super::udp::fermer(s),
+            Protocole::Ping => super::ping::fermer(s),
+        }
+    }
+}
+
+/// Une socket qui disparaît rend sa réserve d'UDP à la mémoire de la machine
+/// (`udp_destruct_common`).
+impl Drop for Socket {
+    fn drop(&mut self) {
+        super::udp::oublier_reserve(self.reception.verrouiller().reserve.tout_rendre());
+    }
+}

@@ -1,0 +1,678 @@
+//! Ce qu'ont en commun les sockets de datagrammes d'IPv4 (af_inet.c et
+//! datagram.c de Linux) : bind, connect, sa fin (AF_UNSPEC), le port
+//! éphémère d'un envoi, getsockname et getpeername. Chaque appel dans
+//! l'ordre de vérification de Linux ; la table où une socket prend son
+//! port est celle de son protocole (`table`). Ce que fait chaque protocole
+//! d'un envoi et d'une arrivée est dans le sien (udp.rs, ping.rs).
+//! Deux compteurs d'IP (/proc/net/snmp) sont communs à leurs envois : pas de
+//! route (OutNoRoutes, `router` : l'ENETUNREACH d'`udp_sendmsg`, de
+//! `ping_v4_sendmsg` et d'`__ip4_datagram_connect`), et un paquet qu'on ne
+//! peut pas faire (OutDiscards, `jete` : le `error:` d'`__ip_append_data`).
+
+use super::ipv4;
+use super::paquet::{Contexte, Paquet};
+use inet::assemblage::Assemblage;
+use super::snmp::MIB;
+use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
+use crate::attente::{self, Sommeil};
+use crate::{cpu, tache, temps};
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
+use formats::reseau::ipv4 as format_ipv4;
+use inet::ports;
+use inet::routes::{Chemin, Portee};
+use inet::snmp::Ip;
+
+const EAGAIN: i64 = 11;
+const EACCES: i64 = 13;
+const EINVAL: i64 = 22;
+const EAFNOSUPPORT: i64 = 97;
+const EADDRNOTAVAIL: i64 = 99;
+
+/// La table du protocole de la socket : y inscrire une socket à un port (0
+/// : éphémère), récrire son lien, l'en retirer, lui dire que SO_REUSEADDR
+/// ou SO_REUSEPORT a changé, poser le programme de son groupe SO_REUSEPORT.
+/// Sous le `Mutex` de la socket.
+pub mod table {
+    use super::super::filtre::Filtre;
+    use super::super::socket::{Inet, Protocole, Socket};
+    use super::super::{ping, udp};
+    use alloc::sync::Arc;
+    use inet::groupes::Refus;
+
+    pub fn inscrire(s: &Arc<Socket>, inet: &mut Inet, port: u16) -> Result<(), i64> {
+        match s.protocole {
+            Protocole::Udp => udp::inscrire(s, inet, port),
+            Protocole::Ping => ping::inscrire(s, inet, port),
+        }
+    }
+
+    /// `connect` : la destination, et l'adresse locale qu'elle a pu donner.
+    pub fn connecter(s: &Socket, inet: &Inet) {
+        match s.protocole {
+            Protocole::Udp => udp::connecter(s, inet),
+            Protocole::Ping => ping::changer(s, inet),
+        }
+    }
+
+    /// La fin de la connexion, le port gardé, sans interface ;
+    /// `oublier_adresse` : l'adresse locale n'était pas de `bind` (UDP la
+    /// ré-hache : `udp_lib_rehash`).
+    pub fn deconnecter(s: &Socket, inet: &Inet, oublier_adresse: bool) {
+        match s.protocole {
+            Protocole::Udp => udp::deconnecter(s, oublier_adresse),
+            Protocole::Ping => {
+                ping::changer(s, inet);
+                ping::interface_changee(s, inet.options.interface);
+            }
+        }
+    }
+
+    pub fn retirer(s: &Socket) {
+        match s.protocole {
+            Protocole::Udp => udp::liberer(s),
+            Protocole::Ping => ping::liberer(s),
+        }
+    }
+
+    /// SO_ATTACH_REUSEPORT_CBPF (inet::groupes) : rend l'ancien programme.
+    pub fn attacher_programme(s: &Socket, inet: &Inet, f: Arc<Filtre>) -> Result<Option<Arc<Filtre>>, Refus> {
+        match s.protocole {
+            Protocole::Udp => udp::attacher_programme(s, inet, f),
+            Protocole::Ping => ping::attacher_programme(s, inet, f),
+        }
+    }
+
+    /// SO_DETACH_REUSEPORT_BPF (inet::groupes).
+    pub fn detacher_programme(s: &Socket, inet: &Inet) -> Result<Arc<Filtre>, Refus> {
+        match s.protocole {
+            Protocole::Udp => udp::detacher_programme(s, inet),
+            Protocole::Ping => ping::detacher_programme(s, inet),
+        }
+    }
+
+    pub fn reutilisation_changee(s: &Socket, inet: &Inet) {
+        match s.protocole {
+            Protocole::Udp => udp::reutilisation_changee(s, inet),
+            Protocole::Ping => ping::reutilisation_changee(s, inet),
+        }
+    }
+
+    /// La liaison à une interface (SO_BINDTODEVICE) a changé : la table de la
+    /// socket la saura à sa prochaine recherche.
+    pub fn interface_changee(s: &Socket, inet: &Inet) {
+        let k = inet.options.interface;
+        match s.protocole {
+            Protocole::Udp => udp::interface_changee(s, k),
+            Protocole::Ping => ping::interface_changee(s, k),
+        }
+    }
+}
+
+/// L'adresse `a` est-elle une diffusion ou une multidiffusion (le
+/// RTN_BROADCAST et le RTN_MULTICAST d'`inet_addr_type` : la limitée,
+/// celle d'un réseau d'une interface, une de multidiffusion) ?
+pub fn diffusion(a: [u8; 4]) -> bool {
+    a == format_ipv4::DIFFUSION
+        || format_ipv4::multidiffusion(a)
+        || ipv4::avec_table(|t| matches!(t.chercher(a, 0, Portee::Univers), Some(Chemin::Diffusion { .. }))).unwrap_or(false)
+}
+
+/// L'adresse `a` peut-elle être celle d'un `bind` (`inet_addr_valid_or_nonlocal`) :
+/// 0.0.0.0, une adresse à nous, une diffusion ou une multidiffusion, ou
+/// toute adresse avec IP_FREEBIND ou IP_TRANSPARENT (`nonlocale`) ? Une
+/// socket de ping (`ping_check_bind_addr`) refuse les diffusions et les
+/// multidiffusions, même avec IP_FREEBIND.
+pub fn adresse_de_bind(a: [u8; 4], nonlocale: bool, ping: bool) -> bool {
+    if a == format_ipv4::AUCUNE {
+        return true;
+    }
+    let locale = ipv4::avec_table(|t| t.est_a_nous(a)).unwrap_or(false);
+    if ping {
+        return !diffusion(a) && (locale || nonlocale);
+    }
+    locale || nonlocale || diffusion(a)
+}
+
+/// bind(adresse) : la `sockaddr_in` copiée du programme, dans l'ordre
+/// d'`inet_bind` et d'`__inet_bind` : moins de 16 octets : EINVAL ; une
+/// autre famille qu'AF_INET : EAFNOSUPPORT (AF_UNSPEC accepté avec
+/// 0.0.0.0, une compatibilité de Linux) ; une adresse qui ne peut pas
+/// l'être (`adresse_de_bind`) : EADDRNOTAVAIL ; un port de moins de 1024
+/// sans être root : EACCES (pour UDP) ; déjà liée : EINVAL ; le port pris :
+/// EADDRINUSE. Une socket de ping suit le même ordre
+/// (`ping_check_bind_addr`, puis `ping_bind`), son port étant
+/// l'identifiant de ses échos. Avec IP_BIND_ADDRESS_NO_PORT, le port 0
+/// n'en prend pas (UDP seulement : `ping_bind` l'ignore) : la socket garde
+/// son adresse, sans port, et peut être liée de nouveau (le refus de Linux
+/// regarde `inet_num`) ; son port viendra au premier envoi ou au `connect`
+/// (`lier_au_besoin`), avec cette adresse.
+pub fn lier(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
+    let Some(a) = socket::lire_adresse(o) else { return Err(-EINVAL) };
+    if a.famille != AF_INET && !(a.famille == AF_UNSPEC && a.adresse == format_ipv4::AUCUNE) {
+        return Err(-EAFNOSUPPORT);
+    }
+    let op = s.appels.verrouiller().options;
+    if !adresse_de_bind(a.adresse, op.freebind || op.transparent, s.protocole == Protocole::Ping) {
+        return Err(-EADDRNOTAVAIL);
+    }
+    // Un port privilégié pour UDP ; une socket de ping n'a que des
+    // identifiants (`ping_bind` ne regarde pas).
+    if s.protocole == Protocole::Udp && a.port != 0 && a.port < ports::PRIVILEGIE && !socket::appelant_privilegie() {
+        return Err(-EACCES);
+    }
+    let mut inet = s.appels.verrouiller();
+    if inet.lie {
+        return Err(-EINVAL);
+    }
+    inet.adresse = a.adresse;
+    let sans_port = a.port == 0 && s.protocole == Protocole::Udp && inet.options.bind_no_port;
+    if !sans_port && let Err(e) = table::inscrire(s, &mut inet, a.port) {
+        inet.adresse = format_ipv4::AUCUNE;
+        return Err(e);
+    }
+    inet.port_choisi = a.port != 0;
+    inet.adresse_choisie = a.adresse != format_ipv4::AUCUNE;
+    Ok(())
+}
+
+/// Un port éphémère si la socket n'en a pas (l'`inet_autobind` : EAGAIN
+/// s'il n'y en a plus). Sous le `Mutex`.
+pub fn lier_au_besoin(s: &Arc<Socket>, inet: &mut Inet) -> Result<(), i64> {
+    if inet.lie {
+        return Ok(());
+    }
+    table::inscrire(s, inet, 0).map_err(|_| -EAGAIN)
+}
+
+/// L'adresse source d'un envoi : celle de `bind` si elle en est une à
+/// nous (pas une diffusion ni une multidiffusion : Linux laisse alors la
+/// route choisir, `inet_saddr` à 0), sinon celle de la route.
+pub fn source_liee(inet: &Inet) -> Option<[u8; 4]> {
+    let a = inet.adresse;
+    (a != format_ipv4::AUCUNE && a != format_ipv4::DIFFUSION && !format_ipv4::multidiffusion(a)).then_some(a)
+}
+
+/// connect(adresse), dans l'ordre d'`inet_dgram_connect` puis
+/// d'`__ip4_datagram_connect` : moins de 2 octets : EINVAL ; AF_UNSPEC :
+/// la fin de la connexion (`deconnecter`) ; un port éphémère s'il le faut
+/// (AVANT de regarder le reste de l'adresse : EAGAIN) ; moins de 16
+/// octets : EINVAL ; une autre famille : EAFNOSUPPORT ; la route
+/// (`router` : ENETUNREACH, EINVAL, EACCES, ENODEV). Puis l'adresse source
+/// de la route devient l'adresse locale si `bind` n'en avait pas choisi ; la
+/// route est gardée (`sk_dst_set`, voir `Inet::route_gardee`) ; le hachage
+/// de son flux est tiré (`sk_set_txhash`, socket.rs : `Socket::hachage`), puis
+/// l'identifiant IP de la socket (l'`inet_id`, `get_random_u16`).
+pub fn connecter(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
+    let Some(famille) = socket::famille(o) else { return Err(-EINVAL) };
+    if famille == AF_UNSPEC {
+        deconnecter(s);
+        return Ok(());
+    }
+    let mut inet = s.appels.verrouiller();
+    lier_au_besoin(s, &mut inet)?;
+    let Some(a) = socket::lire_adresse(o) else { return Err(-EINVAL) };
+    if a.famille != AF_INET {
+        return Err(-EAFNOSUPPORT);
+    }
+    let Trajet { destination: adresse, source, oif, .. } = router(&inet, a.adresse, &Controle::default(), 0, false, None)?;
+    if !inet.adresse_choisie {
+        inet.adresse = source;
+    }
+    inet.source = source;
+    inet.route_gardee = Some(oif);
+    inet.distante = adresse;
+    inet.port_distant = a.port;
+    inet.connecte = true;
+    s.connectee.store(true, Ordering::Relaxed);
+    // Jamais 0 (`net_tx_rndhash`), qui dirait « pas de hachage ».
+    s.hachage.store(crate::aleatoire::u32().max(1), Ordering::Relaxed);
+    let mut h = [0u8; 2];
+    crate::aleatoire::remplir(&mut h);
+    inet.identifiant = u16::from_le_bytes(h);
+    table::connecter(s, &inet);
+    Ok(())
+}
+
+/// La fin de la connexion (connect AF_UNSPEC, `__udp_disconnect`) : plus
+/// de destination, ni d'interface (SO_BINDTODEVICE oublié, mesuré : UDP et
+/// ping, que Linux déconnecte de la même façon) ; l'adresse locale
+/// oubliée si `bind` ne l'avait pas choisie, et le port rendu s'il était
+/// éphémère (mesuré : getsockname rend ensuite 0.0.0.0:0). Même sans
+/// connexion : une socket UDP liée à 0.0.0.0 quitte ainsi son groupe
+/// SO_REUSEPORT (inet::ports, mesuré).
+pub fn deconnecter(s: &Arc<Socket>) {
+    let mut inet = s.appels.verrouiller();
+    inet.connecte = false;
+    s.connectee.store(false, Ordering::Relaxed);
+    inet.distante = format_ipv4::AUCUNE;
+    inet.port_distant = 0;
+    inet.source = format_ipv4::AUCUNE;
+    inet.route_gardee = None;
+    inet.options.interface = 0;
+    if !inet.adresse_choisie {
+        inet.adresse = format_ipv4::AUCUNE;
+    }
+    if !inet.port_choisi && inet.lie {
+        table::retirer(s);
+        inet.lie = false;
+        inet.port = 0;
+    } else {
+        table::deconnecter(s, &inet, !inet.adresse_choisie);
+    }
+}
+
+/// L'adresse locale et le port (getsockname : `inet_getname`).
+pub fn nom(s: &Socket) -> ([u8; 4], u16) {
+    let inet = s.appels.verrouiller();
+    (inet.adresse, inet.port)
+}
+
+/// L'adresse distante (getpeername) ; None (ENOTCONN) : pas connectée, ou
+/// connectée au port 0 (`inet_getname` ne regarde que `inet_dport`,
+/// mesuré).
+pub fn pair(s: &Socket) -> Option<([u8; 4], u16)> {
+    let inet = s.appels.verrouiller();
+    (inet.connecte && inet.port_distant != 0).then_some((inet.distante, inet.port_distant))
+}
+
+/// La MTU de la route gardée d'une socket connectée (IP_MTU : `sk_dst_get`) ;
+/// None : pas de route gardée (ENOTCONN). Une route gardée est de portée
+/// « univers » : SO_DONTROUTE n'en garde pas (`preparer`).
+pub fn mtu(s: &Socket) -> Option<u32> {
+    let inet = s.appels.verrouiller();
+    let oif = inet.route_gardee.filter(|_| inet.connecte)?;
+    ipv4::router(inet.distante, oif, Portee::Univers).ok().map(|(c, _)| ipv4::mtu(&c))
+}
+
+/// Ce que précisent les messages de contrôle d'un envoi (`ip_cmsg_send`) :
+/// IP_TTL, IP_TOS, et l'adresse source et l'interface d'IP_PKTINFO.
+#[derive(Clone, Copy, Default)]
+pub struct Controle {
+    /// Un message de contrôle d'un autre niveau que SOL_UDP : une socket UDP
+    /// connectée cherche alors une route neuve (`udp_cmsg_send`, puis
+    /// `connected = 0` dans `udp_sendmsg`).
+    pub ip: bool,
+    pub ttl: Option<u8>,
+    pub tos: Option<u8>,
+    pub source: Option<[u8; 4]>,
+    pub interface: Option<u32>,
+    /// IP_RETOPTS : les options de cet envoi, à la place de celles de la
+    /// socket (IP_OPTIONS), même vides (l'`ipc.opt` de Linux, alors posé).
+    pub options: Option<format_ipv4::OptionsSortantes>,
+    /// UDP_SEGMENT de cet envoi (`udp_cmsg_send`, un `u16`), à la place de celui de la
+    /// socket, 0 compris (« pas de segmentation »).
+    pub gso: Option<u16>,
+}
+
+/// Ce que donne la route d'un envoi ou d'une connexion.
+pub struct Trajet {
+    pub chemin: Chemin,
+    /// La destination de l'en-tête (0.0.0.0 remplacée), et la source.
+    pub destination: [u8; 4],
+    pub source: [u8; 4],
+    /// L'interface demandée pour la route (0 : aucune), ce que garde `connect`.
+    pub oif: u32,
+}
+
+/// L'interface que demande un envoi (l'`oif` d'`udp_sendmsg`, de
+/// `ping_v4_sendmsg` et d'`__ip4_datagram_connect`) : celle d'IP_PKTINFO si
+/// elle n'est pas nulle ; sinon celle de la liaison (SO_BINDTODEVICE,
+/// `ipcm_init_sk`) ; sinon, vers une multidiffusion, IP_MULTICAST_IF
+/// (`mc_index`), vers le reste, IP_UNICAST_IF (`uc_index`) ; 0 : aucune.
+/// (Mesuré : IP_PKTINFO, puis la liaison, puis IP_UNICAST_IF.)
+fn interface_demandee(inet: &Inet, destination: [u8; 4], c: &Controle) -> u32 {
+    match c.interface {
+        Some(k) if k != 0 => k,
+        _ if inet.options.interface != 0 => inet.options.interface,
+        _ if format_ipv4::multidiffusion(destination) => inet.options.mc_index,
+        _ => inet.options.unicast_if,
+    }
+}
+
+/// La route d'un envoi ou d'une connexion vers `destination`, par
+/// l'interface demandée (`interface_demandee`, ou celle de la route gardée
+/// `gardee`), dans l'ordre d'`ip_route_output_flow` : une source demandée
+/// (IP_PKTINFO, sinon celle de `bind` ; vers un groupe, à défaut des deux,
+/// l'adresse donnée à IP_MULTICAST_IF, `mc_addr` : `udp_sendmsg`,
+/// `ping_v4_sendmsg`, `__ip4_datagram_connect`) passe par
+/// `ipv4::router_depuis` : de multidiffusion ou de diffusion limitée,
+/// EINVAL ; sans interface demandée, vers une multidiffusion ou la
+/// diffusion limitée, l'interface de cette source, qui doit être à nous (le
+/// « hack de vic/vat » de Linux : une socket liée à 127.0.0.1 diffuse par
+/// lo) : ENETUNREACH sinon ; vers le reste, une source qui n'est pas à nous
+/// (liée par IP_FREEBIND, ou d'IP_PKTINFO) : ENETUNREACH
+/// (`ip_route_output_key_hash_rcu`, mesuré : 0.1.2.3 aussi,
+/// `ipv4_is_zeronet` ne regarde plus que 0.0.0.0), sauf avec
+/// IP_TRANSPARENT (FLOWI_FLAG_ANYSRC) ; l'interface demandée qui n'existe
+/// pas : ENODEV ; 0.0.0.0, la source demandée, celle que propose
+/// l'interface, ou 127.0.0.1 (`ipv4::router`) ; pas de route : ENETUNREACH. Avec
+/// SO_DONTROUTE ou MSG_DONTROUTE, ou une route source stricte (`stricte`,
+/// SSRR : sa première étape doit être une voisine, `is_strictroute`), la
+/// route est de portée « lien » (`ip_sendmsg_scope`) : pas de route par une
+/// passerelle (ENETUNREACH), mais par une interface demandée, une machine
+/// d'ailleurs est sur son lien (mesuré) ; une
+/// source de la boucle (127.0.0.0/8) qui sortirait par une carte : EINVAL
+/// (`__mkroute_output` : l'autre bout la jetterait comme un martien) ; une
+/// diffusion sans SO_BROADCAST : EACCES.
+pub fn router(inet: &Inet, destination: [u8; 4], c: &Controle, drapeaux: u64, stricte: bool, gardee: Option<u32>)
+              -> Result<Trajet, i64> {
+    const MSG_DONTROUTE: u64 = 4;
+    const ENETUNREACH: i64 = 101;
+    let mc_addr = Some(inet.options.mc_addr).filter(|&a| a != format_ipv4::AUCUNE && format_ipv4::multidiffusion(destination));
+    // IP_PKTINFO remplace l'adresse liée, même par 0.0.0.0 : la route choisit
+    // alors (`ip_cmsg_send` : `ipc->addr`, mesuré).
+    let demandee = c.source.or_else(|| source_liee(inet)).filter(|&a| a != format_ipv4::AUCUNE).or(mc_addr);
+    let oif = gardee.unwrap_or_else(|| interface_demandee(inet, destination, c));
+    let portee = if inet.options.dontroute || drapeaux & MSG_DONTROUTE != 0 || stricte { Portee::Lien } else { Portee::Univers };
+    let (chemin, destination, oif) = match demandee {
+        Some(a) => ipv4::router_depuis(destination, a, oif, inet.options.transparent, portee),
+        None => ipv4::router(destination, oif, portee).map(|(c, d)| (c, d, oif)),
+    }
+    .map_err(|e| if e == -ENETUNREACH { sans_route() } else { e })?;
+    let source = demandee.unwrap_or_else(|| chemin.source());
+    if matches!(chemin, Chemin::Diffusion { .. }) && !inet.options.broadcast {
+        return Err(-EACCES);
+    }
+    Ok(Trajet { chemin, destination, source, oif })
+}
+
+/// Ce que fixe un envoi quand il commence (le `flowi4` et l'`inet_cork` de
+/// Linux, `ip_setup_cork`) : la route, les adresses, la MTU du chemin (le
+/// `cork->fragsize`, que le datagramme ne doit pas dépasser : pas de
+/// fragmentation ; avec UDP_SEGMENT, chacun de ses segments), le TOS (`cork->tos` : celui
+/// de ses messages de contrôle, sinon celui de la socket d'alors, `ipcm_init_sk`), le TTL
+/// de ses messages de contrôle (`cork->ttl` : sinon, celui de la socket quand il
+/// part), et ses options (`cork->opt`, `cork->addr`). Le bouchon
+/// d'UDP le garde d'un envoi à l'autre.
+#[derive(Clone, Copy)]
+pub struct Depart {
+    pub chemin: Chemin,
+    pub source: [u8; 4],
+    pub destination: [u8; 4],
+    pub mtu: u32,
+    ttl: Option<u8>,
+    tos: u8,
+    /// MSG_CONFIRM, au premier envoi : la machine voisine est là (arp.rs).
+    confirmer: bool,
+    /// Les options IP (celles d'IP_RETOPTS, sinon d'IP_OPTIONS au premier
+    /// envoi), et la vraie destination, que reçoit une route source
+    /// (`destination` est alors sa première étape).
+    options: format_ipv4::OptionsSortantes,
+    destination_finale: [u8; 4],
+    /// UDP_SEGMENT (`cork->gso_size`) : celui du premier envoi d'un bouchon, qui le garde
+    /// d'un envoi à l'autre (mesuré : un changement de l'option entre deux envois bouchés ne
+    /// compte pas). 0 : aucun ; toujours 0 pour ping.
+    pub gso: u16,
+}
+
+impl Depart {
+    /// La taille de l'en-tête IPv4 des paquets de cet envoi, options comprises
+    /// (le `fragheaderlen` d'`__ip_append_data`).
+    pub fn entete(&self) -> usize {
+        format_ipv4::ENTETE + self.options.longueur as usize
+    }
+
+    /// Le paquet de `charge` octets (après l'en-tête IPv4) part-il avec DF
+    /// (`__ip_make_skb`) ? Avec IP_PMTUDISC_DO et PROBE, et WANT s'il tient dans
+    /// la MTU du chemin : seul un datagramme d'UDP de plusieurs segments
+    /// (UDP_SEGMENT) la passe, et part alors sans DF, comme ses segments.
+    pub fn ne_pas_fragmenter(&self, pmtudisc: u8, charge: usize) -> bool {
+        matches!(pmtudisc, 2 | 3) || (pmtudisc == 1 && charge + self.entete() <= self.mtu as usize)
+    }
+
+    /// L'en-tête IPv4 d'un paquet de `charge` octets, au moment où il part
+    /// (`__ip_make_skb`, sous le `Mutex`) : DF (`ne_pas_fragmenter`, avec
+    /// IP_MTU_DISCOVER d'alors) ; l'identifiant comme
+    /// `ip_select_ident_segs` : celui de la socket si elle est connectée
+    /// (même pour un autre destinataire), qui avance d'un paquet fait (pas
+    /// d'un envoi refusé avant lui, mais de celui qu'UDP_SEGMENT refuse
+    /// après, `udp_send_skb`) ; 0 avec DO et PROBE (un paquet que rien
+    /// ne fragmentera, pas même nous : `ignore_df` faux) ; sinon
+    /// `ipv4::identifiant`. Un seul identifiant même pour un `sk_buff` GSO
+    /// (`__ip_make_skb` passe par `ip_select_ident`, d'un seul ; avancer du
+    /// nombre de segments est pour TCP, `__ip_queue_xmit`) : ses segments
+    /// prennent les suivants (`inet_gso_segment`), que reprendront les
+    /// datagrammes d'après (mesuré sous 6.18.33). Le TTL : celui des messages
+    /// de contrôle du premier envoi, sinon celui de la socket quand il part
+    /// (le TOS, lui, est celui du premier envoi : `Depart`) ; vers un groupe, son
+    /// TTL est IP_MULTICAST_TTL (`mc_ttl` ; IP_TTL ne compte pas :
+    /// `__ip_make_skb`), et IP_MULTICAST_LOOP dit si une copie revient à la
+    /// machine (`sk_mc_loop`).
+    pub fn envoi(&self, inet: &mut Inet, charge: usize, protocole: u8) -> ipv4::Envoi {
+        let pmtudisc = inet.options.pmtudisc;
+        let identifiant = if inet.connecte {
+            inet.identifiant = inet.identifiant.wrapping_add(1);
+            inet.identifiant
+        } else if matches!(pmtudisc, 2 | 3) {
+            0
+        } else {
+            ipv4::identifiant()
+        };
+        ipv4::Envoi {
+            source: self.source, destination: self.destination, protocole,
+            ttl: self.ttl.or(if matches!(self.chemin, Chemin::Multidiffusion { .. }) { Some(inet.options.mc_ttl) } else { inet.options.ttl })
+                .unwrap_or(ipv4::TTL_DEFAUT),
+            tos: self.tos,
+            identifiant, ne_pas_fragmenter: self.ne_pas_fragmenter(pmtudisc, charge), confirmer: self.confirmer,
+            options: self.options, destination_finale: self.destination_finale, boucle_mc: inet.options.mc_loop,
+        }
+    }
+}
+
+/// Trop gros pour la MTU de `d` : EMSGSIZE, et avec IP_RECVERR une erreur
+/// « locale » en file (`ip_local_error` : la destination, le port de la
+/// connexion, la MTU moins la place des options). Avec UDP_SEGMENT, la MTU
+/// que dit l'erreur est IP_MAX_MTU, 65 535 (`__ip_append_data` :
+/// `mtu = cork->gso_size ? IP_MAX_MTU : cork->fragsize`), pas celle du
+/// chemin (mesuré sous 6.18.33 par la route par défaut : 65 535 avec
+/// UDP_SEGMENT, 1500 sans).
+pub fn trop_gros(s: &Socket, inet: &Inet, d: &Depart) -> i64 {
+    const EMSGSIZE: i64 = 90;
+    let info = if d.gso != 0 { 0xFFFF } else { d.mtu } - d.options.longueur as u32;
+    if inet.options.recverr
+        && let Some(e) = socket::ErreurEnFile::locale(EMSGSIZE as i32, info, d.destination, inet.port_distant)
+    {
+        s.mettre_en_file(e);
+    }
+    -EMSGSIZE
+}
+
+/// MSG_PROBE : chercher la route, sans rien envoyer (tracepath s'en sert
+/// pour sonder la MTU d'un chemin).
+pub const MSG_PROBE: u64 = 0x10;
+
+/// Le début d'un envoi, une fois sa destination connue (`ip_make_skb`,
+/// `__ip_append_data`, `sock_alloc_send_pskb`), commun à UDP et ping, sous
+/// le `Mutex` : les options (celles d'IP_RETOPTS, sinon de la socket) ;
+/// avec une route source, une vraie destination (EINVAL pour 0.0.0.0, que
+/// `ipv4::router` remplacerait), et la route va à sa première étape ; la
+/// route et ses refus (`router`) ; `charge` octets (l'en-tête du protocole
+/// compris) plus l'en-tête IPv4, options comprises, au-delà de la MTU du
+/// chemin : `trop_gros` ; l'erreur en attente (lue et effacée : un
+/// ECONNREFUSED revenu après l'envoi précédent sort ici) ; l'écriture
+/// arrêtée : EPIPE, sans SIGPIPE (le signal est l'affaire de TCP). Avec
+/// MSG_PROBE, rien après la route : Linux ne fait aucun paquet
+/// (`ip_make_skb` rend NULL, `ip_append_data` 0, avant `__ip_append_data`),
+/// donc ni la taille, ni l'erreur en attente, ni l'arrêt ne comptent ;
+/// l'envoi rend sa longueur sans rien envoyer ; et avec MSG_CONFIRM, la
+/// machine voisine est dite là (`dst_confirm_neigh`), ce que dit un envoi
+/// en partant. Rend ce que l'envoi fixe
+/// (`Depart`) : l'en-tête IPv4 se décide quand le paquet part
+/// (`Depart::envoi`).
+///
+/// Vers un groupe, la route dit, une fois la source connue, si l'interface
+/// a le groupe et laisse entrer cette source pour `protocole` (RTCF_LOCAL,
+/// `__mkroute_output` : `ip_check_mc_rcu`, multidiffusion.rs).
+///
+/// `connectee` : un envoi d'UDP sans adresse, sur la connexion. Il reprend
+/// la route qu'a gardée `connect` (`udp_sendmsg` : `sk_dst_check`), sauf
+/// avec un message de contrôle (autre que de SOL_UDP), une route source, la
+/// portée du lien (SO_DONTROUTE, MSG_DONTROUTE), ou vers une
+/// multidiffusion : IP_UNICAST_IF posé après le connect ne compte que pour
+/// un envoi avec une adresse (mesuré). Une socket de ping cherche toujours
+/// une route neuve (`ping_v4_sendmsg`).
+#[allow(clippy::too_many_arguments)]
+pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize, drapeaux: u64, c: &Controle, connectee: bool,
+                protocole: u8) -> Result<Depart, i64> {
+    const MSG_CONFIRM: u64 = 0x800;
+    const MSG_DONTROUTE: u64 = 4;
+    const EPIPE: i64 = 32;
+    let options = c.options.unwrap_or(inet.options.ip_options);
+    let p = options.places;
+    if p.route_source != 0 && destination == format_ipv4::AUCUNE {
+        return Err(-EINVAL);
+    }
+    let vers = if p.route_source != 0 { options.premier_saut } else { destination };
+    let garde = connectee && !c.ip && p.route_source == 0 && !inet.options.dontroute && drapeaux & MSG_DONTROUTE == 0
+        && !format_ipv4::multidiffusion(destination);
+    let gardee = if garde { inet.route_gardee } else { None };
+    let Trajet { mut chemin, destination: premiere, source, oif } = router(inet, vers, c, drapeaux, p.stricte, gardee)?;
+    if let Chemin::Multidiffusion { interface, ref mut locale, .. } = chemin {
+        *locale = super::multidiffusion::verifier(interface, premiere, source, protocole);
+    }
+    // Une connexion sans route gardée (oubliée par SO_BINDTODEVICE,
+    // `sk_dst_reset`) garde celle-ci (`sk_dst_set` d'`udp_sendmsg`, quand
+    // `connected` : mesuré, IP_MTU la voit de nouveau après un `send`, pas
+    // après un `sendto` qui nomme la destination). Pas ping : `ping_v4_sendmsg`
+    // ne garde aucune route (`connectee` faux).
+    if garde && inet.route_gardee.is_none() {
+        inet.route_gardee = Some(oif);
+    }
+    let d = Depart {
+        chemin, source, destination: premiere, mtu: ipv4::mtu(&chemin), ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos),
+        confirmer: drapeaux & MSG_CONFIRM != 0, options,
+        destination_finale: if p.route_source != 0 { destination } else { premiere },
+        gso: c.gso.unwrap_or(inet.options.gso_size),
+    };
+    if drapeaux & MSG_PROBE != 0 {
+        if d.confirmer
+            && let Chemin::Unicast { interface, prochain, .. } = d.chemin
+        {
+            super::arp::confirmer(interface, prochain);
+        }
+        return Ok(d);
+    }
+    // Avec UDP_SEGMENT, la MTU d'`__ip_append_data` est celle d'IPv4 (`IP_MAX_MTU`) :
+    // 65 535 octets ; celle du chemin ne compte qu'à l'envoi, par segment (udp.rs,
+    // `verifier_les_segments`).
+    if charge + d.entete() > if d.gso != 0 { 0xFFFF } else { d.mtu as usize } {
+        return Err(trop_gros(s, inet, &d));
+    }
+    // (Chez Linux, ces deux refus viennent de l'attente de la place, dans
+    // `__ip_append_data` : des paquets jetés.)
+    let erreur = s.prendre_erreur();
+    if erreur != 0 {
+        return Err(jete(-(erreur as i64)));
+    }
+    if s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0 {
+        return Err(jete(-EPIPE));
+    }
+    Ok(d)
+}
+
+/// Le paquet d'un envoi de `charge` octets vers `d` (sans l'en-tête IPv4 ;
+/// `remplir` y copie ceux du programme), commun à UDP et ping : la place
+/// dans SO_SNDBUF (`attendre_place`), son `sk_buff` (`Assemblage`, la taille
+/// vraie qu'il aura chez Linux), le paquet (ENOBUFS) attaché à la socket, la
+/// copie (EFAULT). Chaque refus jette le paquet (OutDiscards). Rend aussi
+/// l'assemblage, que les envois suivants d'un datagramme bouché (`bouche`)
+/// prolongent (udp.rs).
+pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_bloquant: bool, delai: Option<u64>,
+                    remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
+    const ENOBUFS: i64 = 105;
+    attendre_place(s, non_bloquant, delai)?;
+    // Le `sk_buff` de Linux pour ce datagramme : un seul, puisqu'il tient dans la MTU
+    // (`preparer`), et le premier passe toujours (`sock_alloc_send_skb` a attendu la place) :
+    // `permis`, que Linux regarde avant chacun des suivants (le double de SO_SNDBUF), n'a rien
+    // à refuser. (L'en-tête du transport : UDP et ICMP en ont un de 8 octets.)
+    // Avec UDP_SEGMENT, le datagramme est « paginé » (`paged`) : sa tête ne garde que les
+    // en-têtes, tout le reste est en fragments de pages, quelle que soit sa taille.
+    // La carte du chemin sait-elle les fragments de pages ? lo, oui ; notre virtio-net, non (mesuré :
+    // `ethtool` de la virtio-net de Linux sur le réseau utilisateur de QEMU n'annonce ni somme, ni SG,
+    // ni GSO : QEMU les retire quand son réseau n'a pas d'en-tête virtio-net). Bouché (MSG_MORE ou
+    // UDP_CORK : `bouche`), le `sk_buff` prend alors une tête de la MTU (inet::assemblage).
+    let sg = ipv4::par_lo(&d.chemin);
+    let mut a = if d.gso != 0 { Assemblage::paginee(d.entete(), sg) } else { Assemblage::new(d.mtu as usize, d.entete(), sg) };
+    a.ajouter(charge, 8, bouche, |_| true).map_err(|()| jete(-ENOBUFS))?;
+    let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
+    p.poser_contexte(Contexte { hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
+    p.poser_assemblage(&a);
+    p.attacher(&s.envois);
+    let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
+    remplir(segment).map_err(jete)?;
+    Ok((p, a))
+}
+
+/// Attend qu'un envoi de la socket `s` ait de la place dans SO_SNDBUF
+/// (paquet.rs, `Retenue`), dans l'ordre de `sock_alloc_send_pskb`, revu à
+/// chaque réveil : une erreur en attente (lue et effacée) ; l'écriture
+/// arrêtée : EPIPE ; moins que SO_SNDBUF en route : la place ; MSG_DONTWAIT
+/// (ou O_NONBLOCK, `non_bloquant`) : EAGAIN ; sinon attendre, au plus
+/// `delai` (SO_SNDTIMEO, en nanosecondes : puis EAGAIN) ; un signal :
+/// ERESTARTSYS sans délai, EINTR avec (`sock_intr_errno`).
+///
+/// Sans le `Mutex` de la socket (Linux ne prend pas son verrou pour un
+/// envoi sans bouchon) : un autre fil peut s'en servir pendant l'attente.
+/// L'attente n'est pas exclusive (`sock_wait_for_wmem`) : la place rendue
+/// réveille tous ceux qui l'attendent, et chacun revoit s'il en reste.
+/// Chaque tour se fait interruptions coupées, de ce qu'on voit jusqu'au
+/// sommeil, comme `Socket::attendre_lecture` : la place ne peut pas être
+/// rendue entre les deux sans réveiller (un seul processeur).
+/// Chaque erreur jette le paquet (OutDiscards).
+pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
+    attendre_la_place(s, non_bloquant, delai).map_err(jete)
+}
+
+fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
+    const EINTR: i64 = 4;
+    const EPIPE: i64 = 32;
+    let echeance = delai.map(|d| temps::ns_monotone().saturating_add(d));
+    let interruptions = cpu::couper_interruptions();
+    let t = tache::courante();
+    let r = loop {
+        let erreur = s.prendre_erreur();
+        if erreur != 0 {
+            break Err(-(erreur as i64));
+        }
+        if s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0 {
+            break Err(-EPIPE);
+        }
+        if s.envois.place() {
+            break Ok(());
+        }
+        // SOCK_NOSPACE, tel que le lit `udp_sendmsg` : posé à chaque place
+        // manquée, il ne s'efface pas (`place_manquee`).
+        s.place_manquee.store(true, Ordering::Relaxed);
+        if non_bloquant {
+            break Err(-EAGAIN);
+        }
+        if tache::signal_en_attente() {
+            break Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS });
+        }
+        if echeance.is_some_and(|e| e <= temps::ns_monotone()) {
+            break Err(-EAGAIN);
+        }
+        s.attente.inscrire();
+        attente::dormir(echeance, Sommeil::Interruptible);
+        s.attente.retirer(t);
+    };
+    if interruptions {
+        cpu::activer_interruptions();
+    }
+    r
+}
+
+/// Pas de route : ENETUNREACH, compté (OutNoRoutes).
+fn sans_route() -> i64 {
+    const ENETUNREACH: i64 = 101;
+    MIB.ip(Ip::OutNoRoutes);
+    -ENETUNREACH
+}
+
+/// Le paquet d'un envoi ne peut pas être fait (la place, la mémoire, la copie : le
+/// `error:` d'`__ip_append_data`) : l'erreur `e`, et un paquet jeté (OutDiscards).
+pub fn jete(e: i64) -> i64 {
+    MIB.ip(Ip::OutDiscards);
+    e
+}
