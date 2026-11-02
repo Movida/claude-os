@@ -185,12 +185,12 @@ fn ports_ephemeres() {
 #[test]
 fn plage_d_une_socket() {
     use inet::ports::plage;
-    assert_eq!(plage(0), (32768, 60999));
-    assert_eq!(plage(40000 | 40001 << 16), (40000, 40001));
-    assert_eq!(plage(1000 | 2000 << 16), (32768, 60999), "hors plage : ignoree");
-    assert_eq!(plage(32770 << 16), (32768, 32770), "0-32770");
-    assert_eq!(plage(50000), (50000, 60999), "le bas seul");
-    assert_eq!(plage(70 | 40000 << 16), (32768, 40000), "le haut seul");
+    assert_eq!(plage(0), (32768, 60999, false));
+    assert_eq!(plage(40000 | 40001 << 16), (40000, 40001, true));
+    assert_eq!(plage(1000 | 2000 << 16), (32768, 60999, true), "hors plage : ignoree");
+    assert_eq!(plage(32770 << 16), (32768, 32770, true), "0-32770");
+    assert_eq!(plage(50000), (50000, 60999, true), "le bas seul");
+    assert_eq!(plage(70 | 40000 << 16), (32768, 40000, true), "le haut seul");
     // Un port éphémère d'UDP reste dans la plage de sa socket, et la
     // remplit.
     let mut t: Table<u32, u32> = Table::new().unwrap();

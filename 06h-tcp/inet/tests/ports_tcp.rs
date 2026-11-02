@@ -1,0 +1,214 @@
+//! La table des ports de TCP : les règles de `inet_bind_conflict`, les
+//! ports éphémères de `bind` (impairs) et de `connect` (pairs), un
+//! quadruplet jamais pris deux fois, la recherche d'un segment.
+
+use inet::ports_tcp::{Destinataire, Lien, Refus, Sorte, Table, EPHEMERE_MAX, EPHEMERE_MIN};
+
+const LO: [u8; 4] = [127, 0, 0, 1];
+const TOUT: [u8; 4] = [0; 4];
+
+fn lien(adresse: [u8; 4], port: u16) -> Lien {
+    Lien { sorte: Sorte::Liee, adresse, port, distante: TOUT, port_distant: 0, reuseaddr: false, reuseport: false, uid: 1000, par_connect: false, plage: 0, interface: 0 }
+}
+
+fn table() -> Table<u32> {
+    let mut x = 7u32;
+    Table::new(64, || {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        x
+    })
+    .unwrap()
+}
+
+#[test]
+fn bind_et_ses_conflits() {
+    let mut t = table();
+    assert_eq!(t.lier(1, lien(LO, 8080), 1, 0), Ok(8080));
+    assert_eq!(t.lier(2, lien(LO, 8080), 2, 0), Err(Refus::Pris));
+    assert_eq!(t.lier(2, lien(TOUT, 8080), 2, 0), Err(Refus::Pris));
+    assert_eq!(t.lier(2, lien([10, 0, 2, 15], 8080), 2, 0), Ok(8080));
+    // SO_REUSEADDR des deux côtés : permis, tant que l'autre n'écoute pas.
+    let mut t = table();
+    let r = Lien { reuseaddr: true, ..lien(TOUT, 9000) };
+    assert_eq!(t.lier(1, r, 1, 0), Ok(9000));
+    assert_eq!(t.lier(2, r, 2, 0), Ok(9000));
+    // Une seule des deux peut écouter.
+    assert_eq!(t.ecouter(1), Ok(()));
+    assert_eq!(t.ecouter(2), Err(Refus::Pris));
+    assert_eq!(t.lier(3, r, 3, 0), Err(Refus::Pris));
+    // SO_REUSEPORT du même utilisateur : permis, même pour écouter.
+    let mut t = table();
+    let p = Lien { reuseport: true, ..lien(TOUT, 9001) };
+    assert_eq!(t.lier(1, p, 1, 0), Ok(9001));
+    assert_eq!(t.lier(2, p, 2, 0), Ok(9001));
+    assert_eq!(t.ecouter(1), Ok(()));
+    assert_eq!(t.ecouter(2), Ok(()));
+    assert_eq!(t.lier(3, Lien { uid: 0, ..p }, 3, 0), Err(Refus::Pris));
+}
+
+/// Une fille par quadruplet (`inet_ehash_insert`) : le même SYN, traité deux fois avant que la table
+/// ne connaisse la première, n'en fait pas une seconde ; ni pendant qu'un TIME_WAIT tient encore le
+/// quadruplet. Par une autre interface, ou d'un autre port du client, si.
+#[test]
+fn une_fille_par_quadruplet() {
+    let mut t = table();
+    t.lier(1, lien(TOUT, 80), 10, 0).unwrap();
+    t.ecouter(1).unwrap();
+    let fille = Lien { adresse: LO, distante: [1, 2, 3, 4], port_distant: 999, ..lien(LO, 80) };
+    assert_eq!(t.connexion([1, 2, 3, 4], 999, LO, 80, 1), None);
+    assert_eq!(t.ajouter_fille(2, fille, 20), Ok(()));
+    assert_eq!(t.connexion([1, 2, 3, 4], 999, LO, 80, 1), Some(2));
+    assert_eq!(t.ajouter_fille(3, fille, 30), Err(Refus::Pris));
+    assert_eq!(t.ajouter_fille(3, Lien { port_distant: 998, ..fille }, 30), Ok(()));
+    t.temps_attente(2, 4);
+    assert_eq!(t.connexion([1, 2, 3, 4], 999, LO, 80, 1), None);
+    assert_eq!(t.ajouter_fille(5, fille, 50), Err(Refus::Pris));
+    t.retirer(4);
+    assert_eq!(t.ajouter_fille(5, fille, 50), Ok(()));
+}
+
+#[test]
+fn ephemeres() {
+    let mut t = table();
+    // bind(0) : impair, dans la plage.
+    for n in 1..=10u64 {
+        let port = t.lier(n, lien(LO, 0), n as u32, (n * 7919) as u32).unwrap();
+        assert!(port % 2 == 1 && (EPHEMERE_MIN..=EPHEMERE_MAX).contains(&port), "{}", port);
+    }
+    // connect : pair, et deux connexions vers le même pair ont des ports
+    // différents.
+    let mut t = table();
+    let a = t.connecter(1, LO, LO, 80, lien(LO, 0), 1, 0x1234_5678_9abc, 3).unwrap();
+    let b = t.connecter(2, LO, LO, 80, lien(LO, 0), 2, 0x1234_5678_9abc, 5).unwrap();
+    assert!(a % 2 == 0 && b % 2 == 0 && a != b, "{} {}", a, b);
+    // Vers un autre pair, le même port local peut resservir (un port de
+    // connect se partage, le quadruplet diffère) : au moins, il est pair.
+    let c = t.connecter(3, LO, [10, 0, 2, 2], 80, lien(LO, 0), 3, 0x1234_5678_9abc, 7).unwrap();
+    assert!(c % 2 == 0);
+}
+
+#[test]
+fn connect_saute_les_ports_de_bind() {
+    let mut t = table();
+    // Tous les ports pairs pris par bind sauf un : connect le trouve.
+    let mut n = 100;
+    for port in (EPHEMERE_MIN..=EPHEMERE_MAX).step_by(2) {
+        if port != 40000 && n < 162 {
+            let _ = t.lier(n, lien(LO, port), 0, 0);
+            n += 1;
+        }
+    }
+    let p = t.connecter(1, LO, LO, 22, lien(LO, 0), 1, (40000u64 - EPHEMERE_MIN as u64 - 10) << 32, 0).unwrap();
+    assert!(p % 2 == 0);
+    assert!(t.lien(1).is_some());
+}
+
+#[test]
+fn quadruplet_et_temps_attente() {
+    let mut t = table();
+    assert_eq!(t.lier(1, lien(LO, 5000), 1, 0), Ok(5000));
+    assert_eq!(t.connecter(1, LO, LO, 80, lien(LO, 0), 1, 0, 0), Ok(5000));
+    // Une autre socket liée au même port (SO_REUSEADDR) vers le même pair :
+    // le quadruplet est pris.
+    let r = Lien { reuseaddr: true, ..lien(LO, 5001) };
+    assert_eq!(t.lier(2, r, 2, 0), Ok(5001));
+    assert_eq!(t.lier(3, r, 3, 0), Ok(5001));
+    assert_eq!(t.connecter(2, LO, LO, 80, r, 2, 0, 0), Ok(5001));
+    assert_eq!(t.connecter(3, LO, LO, 80, r, 3, 0, 0), Err(Refus::Pris));
+    // La connexion passe en TIME_WAIT, sous un numéro à elle : le
+    // quadruplet reste pris, sans objet, et le numéro de la socket est libre.
+    t.temps_attente(2, 20);
+    assert_eq!(t.trouver(LO, 80, LO, 5001, 1), Some(Destinataire::TempsAttente(20)));
+    assert_eq!(t.connecter(3, LO, LO, 80, r, 3, 0, 0), Err(Refus::Pris));
+    assert_eq!((t.nombre_temps_attente(), t.objet(2), t.lien(2).is_none()), (1, None, true));
+    t.retirer(20);
+    assert_eq!(t.connecter(3, LO, LO, 80, r, 3, 0, 0), Ok(5001));
+}
+
+#[test]
+fn recherche_d_un_segment() {
+    let mut t = table();
+    t.lier(1, lien(TOUT, 80), 10, 0).unwrap();
+    t.ecouter(1).unwrap();
+    t.lier(2, lien(LO, 80), 20, 0).unwrap_err();
+    assert_eq!(t.trouver([1, 2, 3, 4], 999, LO, 80, 1), Some(Destinataire::Ecoute(10)));
+    // Une fille de l'écoute : son quadruplet d'abord.
+    t.ajouter_fille(3, Lien { adresse: LO, distante: [1, 2, 3, 4], port_distant: 999, ..lien(LO, 80) }, 30).unwrap();
+    assert_eq!(t.trouver([1, 2, 3, 4], 999, LO, 80, 1), Some(Destinataire::Connexion(30)));
+    assert_eq!(t.trouver([1, 2, 3, 4], 998, LO, 80, 1), Some(Destinataire::Ecoute(10)));
+    t.changer_objet(3, 31);
+    assert_eq!(t.trouver([1, 2, 3, 4], 999, LO, 80, 1), Some(Destinataire::Connexion(31)));
+    assert_eq!(t.trouver([1, 2, 3, 4], 999, LO, 81, 1), None);
+    // Une écoute liée à l'adresse exacte passe avant celle de 0.0.0.0.
+    let mut t = table();
+    t.lier(1, Lien { reuseport: true, ..lien(TOUT, 80) }, 10, 0).unwrap();
+    t.ecouter(1).unwrap();
+    t.lier(2, Lien { reuseport: true, ..lien(LO, 80) }, 20, 0).unwrap();
+    t.ecouter(2).unwrap();
+    assert_eq!(t.trouver([9, 9, 9, 9], 1, LO, 80, 1), Some(Destinataire::Ecoute(20)));
+    assert_eq!(t.trouver([9, 9, 9, 9], 1, [10, 0, 2, 15], 80, 1), Some(Destinataire::Ecoute(10)));
+}
+
+/// SO_BINDTODEVICE (mesuré sous Linux 6.18, `interface-suite.txt` des
+/// sondes) : deux écoutes du même port liées à lo et à eth0 coexistent, une
+/// troisième non liée est refusée ; chacune ne voit que les connexions qui
+/// arrivent par son interface ; une écoute liée passe avant une non liée.
+#[test]
+fn liees_a_une_interface() {
+    const IF_LO: u32 = 1;
+    const IF_ETH0: u32 = 2;
+    const ICI: [u8; 4] = [10, 0, 2, 15];
+    let mut t = table();
+    t.lier(1, Lien { interface: IF_LO, ..lien(TOUT, 80) }, 10, 0).unwrap();
+    t.ecouter(1).unwrap();
+    t.lier(2, Lien { interface: IF_ETH0, ..lien(TOUT, 80) }, 20, 0).unwrap();
+    t.ecouter(2).unwrap();
+    assert_eq!(t.lier(3, lien(TOUT, 80), 30, 0), Err(Refus::Pris));
+    assert_eq!(t.trouver(LO, 4000, LO, 80, IF_LO), Some(Destinataire::Ecoute(10)));
+    assert_eq!(t.trouver(ICI, 4000, ICI, 80, IF_ETH0), Some(Destinataire::Ecoute(20)));
+    assert_eq!(t.trouver(ICI, 4000, ICI, 80, 3), None, "aucune ecoute pour une troisieme interface");
+    // Une écoute non liée et une liée sur un port partagé (SO_REUSEPORT) :
+    // la liée d'abord, par son interface ; la non liée pour les autres.
+    let mut t = table();
+    let p = Lien { reuseport: true, ..lien(TOUT, 81) };
+    t.lier(1, p, 10, 0).unwrap();
+    t.ecouter(1).unwrap();
+    t.lier(2, p, 20, 0).unwrap();
+    t.ecouter(2).unwrap();
+    assert_eq!(t.trouver(LO, 4000, LO, 81, IF_LO), Some(Destinataire::Ecoute(10)), "a egalite, la premiere");
+    t.changer_interface(2, IF_LO);
+    assert_eq!(t.trouver(LO, 4000, LO, 81, IF_LO), Some(Destinataire::Ecoute(20)));
+    assert_eq!(t.trouver(ICI, 4000, ICI, 81, IF_ETH0), Some(Destinataire::Ecoute(10)));
+    // L'adresse avant la liaison : une écoute de l'adresse exacte, non liée,
+    // passe avant une de 0.0.0.0 liée.
+    t.lier(3, Lien { adresse: LO, ..p }, 30, 0).unwrap();
+    t.ecouter(3).unwrap();
+    assert_eq!(t.trouver(LO, 4000, LO, 81, IF_LO), Some(Destinataire::Ecoute(30)));
+    // La fille est liée comme son écoute : elle ne voit que son interface,
+    // son TIME_WAIT aussi.
+    let fille = Lien { sorte: Sorte::Connectee, adresse: LO, distante: LO, port_distant: 5000, interface: IF_LO, ..p };
+    t.ajouter_fille(4, fille, 40).unwrap();
+    assert_eq!(t.trouver(LO, 5000, LO, 81, IF_LO), Some(Destinataire::Connexion(40)));
+    assert_eq!(t.trouver(LO, 5000, LO, 81, IF_ETH0), Some(Destinataire::Ecoute(30)), "par eth0 : pas la fille, l'ecoute non liee");
+    t.temps_attente(4, 41);
+    assert_eq!(t.trouver(LO, 5000, LO, 81, IF_LO), Some(Destinataire::TempsAttente(41)));
+    assert_eq!(t.trouver(LO, 5000, LO, 81, IF_ETH0), Some(Destinataire::Ecoute(30)));
+    // Le quadruplet d'un `connect` (`__inet_check_established`) : une entrée
+    // liée ailleurs ne le prend pas ; une entrée non liée le prend toujours.
+    let mut t = table();
+    let c = Lien { interface: IF_LO, ..lien(TOUT, 0) };
+    let port = t.connecter(1, LO, ICI, 80, c, 1, 0, 0).unwrap();
+    let liee = |n: u64, interface| {
+        let mut l = lien(TOUT, port);
+        l.interface = interface;
+        (n, l)
+    };
+    let lier = |t: &mut Table<u32>, (n, l): (u64, Lien)| {
+        t.lier(n, Lien { reuseaddr: true, ..l }, n as u32, 0).unwrap();
+        t.connecter(n, LO, ICI, 80, l, n as u32, 0, 0)
+    };
+    t.reutiliser(1, true, false);
+    assert_eq!(lier(&mut t, liee(2, IF_ETH0)), Ok(port), "liee ailleurs : quadruplet libre");
+    assert_eq!(lier(&mut t, liee(3, 0)), Ok(port), "non liee : ne voit pas les liees");
+    assert_eq!(lier(&mut t, liee(4, IF_ETH0)), Err(Refus::Pris), "la non liee (3) le prend");
+}

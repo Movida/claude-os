@@ -1,0 +1,2258 @@
+//! TCP dans le noyau (6h) : les sockets de flux d'IPv4. Les règles d'une
+//! connexion sont dans inet::tcp (la machine à états, testée sur l'hôte),
+//! celles des ports dans inet::ports_tcp ; ici, ce qui les relie aux
+//! programmes et au réseau : la socket et sa possession (attente.rs), la
+//! table des ports, les écoutes et leurs filles, TIME_WAIT, l'émission des
+//! segments, les attentes et les copies.
+//!
+//! LA SOCKET. Une socket TCP est une `Socket` de 6g (son fichier, ses
+//! options de SOL_SOCKET et SOL_IP sous son `Mutex`, SO_RCVBUF et
+//! SO_SNDBUF), plus un FLUX : une `Possession<Partie>`. La partie possédée
+//! tient ce que font les appels (l'adresse, le port, la connexion entière
+//! ou l'écoute) ; son premier étage (`Premier`), ce que lisent `poll` et
+//! epoll même quand un appel possède la socket.
+//!
+//! L'ÉCOUTE et ses FILLES (plan de 6h, section 4) : un SYN reçu par une
+//! écoute crée une fille (SYN_RECEIVED, une `Tcb` neuve), qui reste une
+//! valeur dans la file de l'écoute jusqu'à `accept`, comme la
+//! `request_sock` de Linux avant le troisième ACK (Linux, lui, en fait une
+//! socket entière dès la poignée de main finie) : rien de ce qu'un client
+//! du dehors déclenche n'alloue sans pouvoir échouer (`Arc::new` ne sait
+//! pas échouer en Rust stable). Le prix : une fille établie n'est pas une
+//! socket, et ce qui la concerne (poll de l'écoute, accept, un RST, une
+//! erreur ICMP) passe par l'écoute (`Fille::prete`, `ranger_filles`). La
+//! table des ports la désigne par
+//! « l'écoute, et sa fille de tel numéro » ; `accept4`, dans l'appel
+//! système, la sort de la file et lui fait sa socket. La file : au plus
+//! `backlog + 1` filles en tout, un SYN jeté quand les filles prêtes
+//! dépassent `backlog` (`sk_acceptq_is_full`, mesuré).
+//!
+//! LA FIN. Le dernier `close` (différé, socket.rs) envoie FIN, ou RST s'il
+//! reste des données non lues (RFC 2525, mesuré) ; la socket devient
+//! ORPHELINE : la table des ports la garde vivante jusqu'à la fin de la
+//! connexion. Une connexion qui arrive en TIME_WAIT (orpheline ou non),
+//! ou orpheline en FIN_WAIT_2, devient une petite entrée de TIME_WAIT
+//! (`TempsAttente`), et la socket est rendue, comme `tcp_time_wait`.
+//!
+//! LES VERROUS, dans l'ordre de Linux : la possession d'une socket, son
+//! verrou court, puis la table des ports (au plus profond). Ce qui se fait
+//! sous le verrou court se fait dans le contexte réseau (contexte.rs) :
+//! ce qui part par `lo` y est déposé, livré à la fin.
+
+use super::contexte;
+use super::ipv4;
+use super::paquet::Paquet;
+use super::snmp::MIB;
+use super::socket::{self, Protocole, Socket};
+use crate::attente::{FileAttente, Possede, Possession, Sommeil};
+use crate::sondage::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
+use crate::tache::Reveil;
+use crate::verrou::Verrou;
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use formats::reseau::ipv4 as fipv4;
+use formats::reseau::Erreur;
+use formats::reseau::tcp::{self as ftcp, Tcp};
+use inet::ports_tcp::{self, Destinataire, Lien, Sorte};
+use inet::routes::Portee;
+use inet::snmp::{Icmp as CompteurIcmp, Ip as CompteurIp, Tcp as Compteur};
+use inet::tcp::{self as itcp, Charge, Compte, Etat, Tcb};
+
+const EINVAL: i64 = 22;
+const EAGAIN: i64 = 11;
+const EINTR: i64 = 4;
+const EPIPE: i64 = 32;
+const EACCES: i64 = 13;
+const EADDRINUSE: i64 = 98;
+const EADDRNOTAVAIL: i64 = 99;
+const EAFNOSUPPORT: i64 = 97;
+const EISCONN: i64 = 106;
+const ENOTCONN: i64 = 107;
+const EALREADY: i64 = 114;
+const EINPROGRESS: i64 = 115;
+const ENOBUFS: i64 = 105;
+const ECONNABORTED: i64 = 103;
+
+/// SOCK_STREAM, et le protocole d'IPv4.
+pub const SOCK_STREAM: u64 = 1;
+pub const IPPROTO_TCP: u64 = 6;
+
+/// Les tailles de départ des tampons d'une socket TCP (`tcp_rmem[1]`,
+/// `tcp_wmem[1]`, mesurées : 131 072 et 16 384), et leurs plafonds
+/// (`tcp_rmem[2]`, `tcp_wmem[2]` de Linux : 6 Mio et 4 Mio).
+pub const RCVBUF_DEFAUT: u32 = 131_072;
+pub const SNDBUF_DEFAUT: u32 = 16_384;
+/// La plus longue file d'écoute (`somaxconn`).
+pub const SOMAXCONN: usize = 4096;
+/// Le temps en TIME_WAIT (TCP_TIMEWAIT_LEN, 60 s), et celui d'une orpheline
+/// en FIN_WAIT_2 sans TCP_LINGER2 (`tcp_fin_timeout`, 60 s aussi).
+pub const TEMPS_ATTENTE: u64 = 60_000_000_000;
+/// Le nombre d'entrées de la table des ports et de TIME_WAIT
+/// (`tcp_max_tw_buckets`, en plus petit).
+const MAX_PORTS: usize = 1024 + MAX_TW;
+pub const MAX_TW: usize = 4096;
+
+/// Une charge reçue : le paquet, réduit à sa charge TCP.
+impl Charge for Paquet {
+    fn octets(&self) -> &[u8] {
+        self.donnees()
+    }
+    fn avancer(&mut self, n: usize) {
+        let n = n.min(self.longueur());
+        let _ = self.retirer_entete(n);
+    }
+    fn taille_vraie(&self) -> usize {
+        Paquet::taille_vraie(self)
+    }
+}
+
+/// À qui va un segment, dans la table des ports.
+#[derive(Clone)]
+pub enum Cible {
+    Socket(Arc<Socket>),
+    /// La fille `numero` de l'écoute.
+    Fille(Arc<Socket>, u64),
+}
+
+/// Une entrée de TIME_WAIT : de quoi réacquitter un FIN retransmis.
+#[derive(Clone, Copy)]
+struct TempsAttente {
+    /// Son numéro à elle, dans la table et la liste des échéances (pas
+    /// celui de la socket : voir `ports_tcp::Table::temps_attente`).
+    numero: u64,
+    locale: [u8; 4],
+    port: u16,
+    distante: [u8; 4],
+    port_distant: u16,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    /// La fenêtre de réception annoncée (`tw_rcv_wnd`), pour la fenêtre
+    /// d'une orpheline en FIN_WAIT_2.
+    rcv_wnd: u32,
+    /// Le sous-état FIN_WAIT_2 (une orpheline dont l'autre n'a pas encore
+    /// fermé), ou TIME_WAIT.
+    fin_attente2: bool,
+    /// Le TOS de la socket quand elle y est entrée (`tw_tos`) : celui de ses
+    /// ACK.
+    tos: u8,
+    /// La liaison de la socket à une interface (`tw_bound_dev_if`) : celle de
+    /// ses ACK et de ses RST (sa table la garde aussi) ; et son IP_TRANSPARENT
+    /// (`tw_transparent` : leur source peut ne pas être à nous).
+    interface: u32,
+    transparent: bool,
+}
+
+static TABLE: Verrou<Option<ports_tcp::Table<Cible>>> = Verrou::new(None);
+static TW: Verrou<Vec<TempsAttente>> = Verrou::new(Vec::new());
+/// Les sockets orphelines (fermées par le programme, connexion pas finie) :
+/// le repos du réseau les attend.
+static ORPHELINES: AtomicUsize = AtomicUsize::new(0);
+
+/// Fait la table des ports et celle des TIME_WAIT. Au démarrage.
+pub fn initialiser() {
+    *TABLE.verrouiller() = ports_tcp::Table::new(MAX_PORTS, crate::aleatoire::u32);
+    let mut tw = TW.verrouiller();
+    if TABLE.verrouiller().is_none() || tw.try_reserve_exact(MAX_TW).is_err() {
+        afficherln!("[reseau] plus de memoire pour les tables de TCP.");
+    }
+}
+
+/// Les orphelines en vie (le repos du réseau).
+pub fn orphelines() -> usize {
+    ORPHELINES.load(Ordering::Relaxed)
+}
+
+/// L'adresse locale et distante, le port local et distant d'une socket.
+#[derive(Clone, Copy, Default)]
+pub struct Adresses {
+    pub lie: bool,
+    /// L'adresse de `bind`, gardée à la fin d'une connexion
+    /// (SOCK_BINDADDR_LOCK) ; avec IP_BIND_ADDRESS_NO_PORT, elle peut être
+    /// là sans port (`lie` faux).
+    pub adresse_choisie: bool,
+    pub adresse: [u8; 4],
+    pub port: u16,
+    pub port_choisi: bool,
+    pub distante: [u8; 4],
+    pub port_distant: u16,
+    /// L'adresse source de la connexion.
+    pub source: [u8; 4],
+}
+
+/// Une fille d'une écoute, avant `accept`.
+pub struct Fille {
+    numero: u64,
+    tcb: Box<Tcb<Paquet>>,
+    locale: [u8; 4],
+    distante: [u8; 4],
+    identifiant: u16,
+    /// Sa poignée de main a abouti : elle est dans la file d'acceptation
+    /// (`inet_csk_reqsk_queue_add`), et y reste jusqu'à `accept`, quoi
+    /// qu'elle devienne : CLOSE_WAIT (le client a envoyé sa requête et son
+    /// FIN avant l'accept : HTTP/1.0, une sonde de santé), ou fermée par un
+    /// RST (accept la rend, sa première lecture dit ECONNRESET).
+    etablie: bool,
+    /// Le TTL, le TOS et l'interface du segment qui a fini sa poignée de
+    /// main (`tcp_v4_syn_recv_sock` : `mc_ttl`, `rcv_tos`, `mc_index`), que
+    /// sa socket gardera (IP_PKTOPTIONS, IP_MULTICAST_TTL).
+    arrivee: (u8, u8, u32),
+    /// Ses options IP : l'écho de celles de son SYN (`tcp_v4_save_options`),
+    /// celles de son SYN-ACK et de ses segments, que sa socket gardera.
+    options: fipv4::OptionsSortantes,
+    /// La liaison de son écoute à une interface quand son SYN est arrivé (l'`ir_iif`
+    /// de sa demande, `inet_request_bound_dev_if`) : l'interface de ses segments,
+    /// et celle de sa socket (`inet_csk_clone_lock` : `sk_bound_dev_if`), même si
+    /// l'écoute en change ensuite. De même IP_TRANSPARENT de l'écoute (le
+    /// `no_srccheck` de sa demande).
+    interface: u32,
+    transparent: bool,
+    /// Ce que sa socket prendra de son écoute, tel qu'à sa naissance (`Heritage`) : la
+    /// place est prise à son SYN, le contenu écrit à sa naissance (`naitre`).
+    heritage: Box<Heritage>,
+}
+
+/// Ce que la socket d'une fille prend de son écoute, tel qu'à sa naissance : `sk_clone_lock`
+/// y copie toute la socket de l'écoute ; ce que l'écoute change ensuite ne vaut que pour les
+/// filles suivantes, même avant leur `accept` (mesuré). Les options de la socket (`socket`,
+/// d'après le miroir de l'écoute, `Mode::Ecoute`), celles de SOL_TCP (`tcp`), ses tampons et
+/// IP_MULTICAST_ALL ; déjà corrigés de ce que la naissance remet ou prend ailleurs (`naitre`),
+/// tels que sa socket les aura. Une fille née est déjà une socket chez Linux : jusqu'à
+/// l'`accept`, ses segments (`Fille::ip`) et IP_RECVERR de ses erreurs ICMP suivent ces
+/// réglages-là, pas ceux de l'écoute.
+///
+/// Choix de conception : la copie à la naissance, dans le contexte du réseau (le segment qui
+/// finit la poignée de main), d'après un miroir des options de l'écoute que setsockopt tient
+/// à jour (`options_changees`, `copies_changees`). Écartés : tout copier à l'`accept` (une
+/// option posée sur l'écoute entre la naissance et l'`accept` vaudrait pour cette fille-là,
+/// pas chez Linux) ; lire les options de l'écoute à la naissance (elles sont sous un `Mutex`
+/// qui dort, que le contexte du réseau ne peut pas prendre).
+///
+/// Dans le tas, à part, comme sa connexion : plus de 250 octets, qui ne doivent ni grossir
+/// chaque `Fille` que déplacent la file des filles et l'`accept`, ni manquer à la naissance,
+/// qui arrive au milieu d'un segment que la poignée de main a déjà accepté. La place est donc
+/// prise au SYN, avec celle de la connexion (`traiter_ecoute`), comme la file des filles
+/// réserve la sienne (`try_reserve`).
+struct Heritage {
+    socket: socket::Options,
+    tcp: OptionsTcp,
+    /// SO_RCVBUF et SO_SNDBUF ; IP_MULTICAST_ALL.
+    rcvbuf: u32,
+    sndbuf: u32,
+    mc_all: bool,
+}
+
+impl Heritage {
+    /// Ce qu'elle a avant de naître : rien ne s'en sert encore.
+    const AVANT: Heritage =
+        Heritage { socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, rcvbuf: 0, sndbuf: 0, mc_all: true };
+}
+
+/// La place de l'héritage d'une fille, prise à son SYN (`Heritage`) ; écrite à part, comme
+/// `tcb_de_syn` : plus de 250 octets qui ne doivent pas passer par la pile de qui l'appelle.
+#[inline(never)]
+fn heritage_avant(place: Box<MaybeUninit<Heritage>>) -> Box<Heritage> {
+    Box::write(place, Heritage::AVANT)
+}
+
+impl Fille {
+    /// Ce que ses segments mettent dans leur en-tête IPv4 : ses options (l'écho de celles de
+    /// son SYN) et sa liaison (celle de son écoute à son SYN) ; le reste, d'après `ecoute`
+    /// (celui de son écoute) avant sa naissance (sa demande, chez Linux, n'a pas de réglages à
+    /// elle : son SYN-ACK prend ceux de l'écoute, et IP_TRANSPARENT de son SYN), puis d'après
+    /// les siens (`Heritage`).
+    fn ip(&self, ecoute: Ip) -> Ip {
+        if self.etablie {
+            Ip::de(&self.heritage.tcp)
+        } else {
+            Ip { options: self.options, oif: self.interface, transparent: self.transparent, ..ecoute }
+        }
+    }
+
+    /// Elle naît : son héritage (`Heritage`) est la copie de son écoute `ecoute` (None : une
+    /// écoute qui se ferme, que personne n'acceptera plus ; ses tampons restent ceux d'avant),
+    /// de ses options de SOL_TCP `tcp` et du miroir de celles de sa socket, `miroir` ; sauf ce
+    /// que la naissance remet : SO_PRIORITY à 0 (`sk_clone_lock`, mesuré), TCP_DEFER_ACCEPT
+    /// (à la file d'acceptation, vidée par `inet_csk_clone_lock`) ; et ce qu'elle tient
+    /// d'ailleurs : sa liaison de son SYN, ses options IP (l'écho de son SYN, `ireq_opt`), le
+    /// TTL, le TOS et l'interface du segment qui l'a fait naître (IP_MULTICAST_TTL,
+    /// IP_PKTOPTIONS : `tcp_v4_syn_recv_sock`). Ses segments suivent désormais ses réglages
+    /// (`ip`) : elle est établie, dans la file d'acceptation. Hors de `traiter_ecoute`, sur
+    /// le chemin le plus profond du réseau : ses copies ne grossissent pas son cadre.
+    #[inline(never)]
+    fn naitre(&mut self, ecoute: Option<&Socket>, tcp: &OptionsTcp, miroir: &socket::Options) {
+        let (mc_ttl, rcv_tos, mc_index) = self.arrivee;
+        let (ip_options, interface) = (self.options, self.interface);
+        let h = &mut self.heritage;
+        h.socket = socket::Options { priority: 0, interface, ip_options, mc_ttl, rcv_tos, mc_index, ..*miroir };
+        h.tcp = OptionsTcp { defer_accept: 0, ip_options, interface, ..*tcp };
+        if let Some(e) = ecoute {
+            h.rcvbuf = e.rcvbuf.load(Ordering::Relaxed);
+            h.sndbuf = e.sndbuf.load(Ordering::Relaxed);
+            h.mc_all = e.mc_all.load(Ordering::Relaxed);
+        }
+        self.etablie = true;
+    }
+
+    /// Émet ce qu'elle a à envoyer (`emettre_tcb`), avec `ecoute` (voir `ip`).
+    fn emettre(&mut self, ecoute: Ip, recu: Option<&ipv4::EnteteRecu>) {
+        let ip = self.ip(ecoute);
+        emettre_tcb(&mut self.tcb, self.locale, self.distante, &mut self.identifiant, ip, recu);
+    }
+
+    /// Prête pour `accept` (`inet_csk_listen_poll` : la file d'acceptation
+    /// n'est pas vide), la seule définition, pour poll, accept, l'admission
+    /// d'un SYN et /proc/net/tcp.
+    fn prete(&self) -> bool {
+        self.etablie
+    }
+}
+
+/// Après un événement des filles d'une écoute : celles dont la poignée de
+/// main vient d'aboutir entrent dans la file d'acceptation ; une fille
+/// fermée quitte la table (elle ne reçoit plus rien), et la file si sa
+/// poignée de main n'avait pas abouti (un SYN-ACK resté sans réponse, un
+/// RST, une erreur ICMP : `inet_csk_reqsk_queue_drop`).
+fn ranger_filles(filles: &mut VecDeque<Fille>) {
+    for f in filles.iter_mut() {
+        f.etablie |= matches!(f.tcb.etat(), Etat::Etablie | Etat::AttenteFermeture);
+        if f.tcb.etat() == Etat::Fermee
+            && let Some(t) = TABLE.verrouiller().as_mut()
+        {
+            t.retirer(f.numero);
+        }
+    }
+    filles.retain(|f| f.tcb.etat() != Etat::Fermee || f.etablie);
+}
+
+/// Ce que `connect`, `listen` et `shutdown` savent de la connexion (le `sock->state` de Linux,
+/// `socket_state`), à côté de l'état de TCP (`Tcb::etat`, le `sk_state`).
+///
+/// Choix de conception : deux états, comme Linux. Celui de TCP change seul, au gré des
+/// segments et des minuteurs ; celui-ci, seulement dans un appel système : il dit ce que le
+/// programme a vu. Une connexion refusée est TCP_CLOSE, que le programme ait déjà eu
+/// l'échec par `connect` ou pas encore : seul ce second état les distingue (pas vu :
+/// `listen` refuse, EINVAL ; vu, la socket est redevenue neuve). Écartés : tout tirer de
+/// l'état de TCP (ces deux cas-là s'y confondent) ; deux booléens (« établie un jour »,
+/// « connect non bloquant en cours »), qui ne savent pas dire un `connect` bloquant
+/// interrompu par un signal (encore en cours : le suivant rend 0 quand elle est établie).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtatSocket {
+    /// SS_UNCONNECTED : neuve, une écoute, ou défaite (AF_UNSPEC, un `connect` qui a vu
+    /// l'échec).
+    NonConnectee,
+    /// SS_CONNECTING : un `connect` l'a lancée, et aucun ne l'a encore vue aboutir ou échouer.
+    EnConnexion,
+    /// SS_CONNECTED : un `connect` l'a vue établie, ou c'est une fille rendue par `accept`.
+    Connectee,
+}
+
+/// Ce que garde une écoute, à côté de ses filles : la longueur de sa file (`listen`), et le
+/// miroir des options de sa socket (`socket::Options`, sous le `Mutex` de ses appels, qui
+/// dort) : ce que ses filles en copient à leur naissance, dans le contexte du réseau, qui ne
+/// peut pas le prendre (`Fille::naitre`). Le miroir suit chaque changement : sous la
+/// possession qui pose la copie de TCP pour une option qui en a une (`copies_changees`),
+/// après l'option pour les autres (`options_changees`). Dans le tas : plus de 150 octets qui ne
+/// doivent pas grossir chaque `Partie`, que des cadres du chemin le plus profond du réseau
+/// construisent ou copient.
+pub struct Ecoute {
+    backlog: usize,
+    miroir: socket::Options,
+}
+
+/// Ce qu'est la socket.
+pub enum Mode {
+    Neuve,
+    /// Une écoute : ses filles, et le reste (`Ecoute`).
+    Ecoute { filles: VecDeque<Fille>, ecoute: Box<Ecoute> },
+    /// Dans le tas, comme la `tcp_sock` de Linux (`sk_prot_alloc`) : plus d'un Kio qui ne doit
+    /// ni passer par la pile de 16 Kio de qui la manipule, ni grossir chaque `Partie`.
+    Connexion(Box<Tcb<Paquet>>),
+}
+
+/// La partie possédée.
+pub struct Partie {
+    pub numero: u64,
+    pub mode: Mode,
+    pub adresses: Adresses,
+    /// L'identifiant IP des paquets de la connexion (`inet_id`).
+    identifiant: u16,
+    /// Fermée par le programme.
+    orpheline: bool,
+    /// L'entrée de la table n'est plus à elle (rendue, ou en TIME_WAIT).
+    hors_table: bool,
+    /// Les options de SOL_TCP.
+    pub options: OptionsTcp,
+    /// Ce qu'en savent `connect`, `listen` et `shutdown` (`sock->state`).
+    pub etat_socket: EtatSocket,
+    /// Les déconnexions (`sk_disconnects`) : AF_UNSPEC, et un `connect` qui voit l'échec ;
+    /// un `connect` bloquant qui en voit passer une pendant qu'il dort rend EPIPE.
+    deconnexions: u32,
+}
+
+/// Les options de SOL_TCP.
+#[derive(Clone, Copy)]
+pub struct OptionsTcp {
+    pub nodelay: bool,
+    pub cork: bool,
+    pub keepidle: u32,
+    pub keepintvl: u32,
+    pub keepcnt: u32,
+    pub syncnt: u32,
+    pub linger2: i32,
+    pub maxseg: u16,
+    pub quickack: bool,
+    pub defer_accept: u32,
+    pub user_timeout: u32,
+    /// Les copies d'IP_TTL et d'IP_TOS (ceux de chaque segment émis),
+    /// gardées sous le Mutex de la socket, que la réception ne peut pas
+    /// prendre : une fille les hérite de son écoute dans la tâche du réseau.
+    pub ttl: u8,
+    pub tos: u8,
+    /// La copie d'IP_MINTTL, pour la même raison : un segment reçu, ou une
+    /// erreur ICMP, de TTL plus petit est jeté.
+    pub minttl: u8,
+    /// La copie d'IP_OPTIONS, pour la même raison : les options de chaque segment.
+    pub ip_options: fipv4::OptionsSortantes,
+    /// La copie de SO_BINDTODEVICE, pour la même raison : l'interface de la
+    /// route de chaque segment (`sk_bound_dev_if`, la seule de TCP :
+    /// IP_UNICAST_IF ne compte pas).
+    pub interface: u32,
+    /// La copie d'IP_TRANSPARENT : ses segments peuvent partir d'une adresse
+    /// qui n'est pas à nous (FLOWI_FLAG_ANYSRC, `inet_sk_flowi_flags`).
+    pub transparent: bool,
+}
+
+impl OptionsTcp {
+    pub const DEFAUT: OptionsTcp = OptionsTcp {
+        nodelay: false, cork: false, keepidle: 7200, keepintvl: 75, keepcnt: 9, syncnt: 6, linger2: 60, maxseg: 0,
+        quickack: true, defer_accept: 0, user_timeout: 0,
+        ttl: 64, tos: 0, minttl: 0, ip_options: fipv4::OptionsSortantes::AUCUNE, interface: 0, transparent: false,
+    };
+}
+
+/// Le premier étage, lu par `poll` sous le verrou court.
+#[derive(Clone, Copy)]
+pub struct Premier {
+    pub etat: Option<Etat>,
+    pub ecoute: bool,
+    pub lisibles: usize,
+    pub fin_recue: bool,
+    pub erreur: i32,
+    pub place: usize,
+    pub sndbuf: usize,
+    /// Les filles établies, prêtes pour `accept`.
+    pub pretes: usize,
+    pub arret: u8,
+}
+
+/// Ce qui arrive à une socket depuis le réseau : un segment, ou une
+/// erreur ICMP pour un de ses paquets.
+pub enum Arrivee {
+    Segment(Segment),
+    /// L'errno et sa fatalité (`icmp_err_convert`), le numéro de séquence
+    /// du segment d'origine (vérifié contre ce qui est en vol), la fille
+    /// visée ; IP_RECVERR de la socket ; le TTL de l'en-tête recopié dans le
+    /// message (IP_MINTTL).
+    Erreur { errno: i32, fatale: bool, seq: u32, fille: Option<u64>, recverr: bool, abandon: bool, ttl: u8 },
+}
+
+/// Un segment reçu, pour une socket (ou la fille d'une écoute).
+pub struct Segment {
+    entete: Tcp,
+    charge: Paquet,
+    source: [u8; 4],
+    destination: [u8; 4],
+    /// Ce que la réception a gardé de son en-tête IPv4 (le TTL, le TOS, les
+    /// options : leur écho, pour lui répondre), l'interface d'arrivée.
+    ip: ipv4::EnteteRecu,
+    interface: u32,
+    /// Sa destination est une diffusion ou un groupe, dans une trame pour
+    /// nous seuls (le RTCF_BROADCAST | RTCF_MULTICAST de sa route) : une
+    /// écoute de 0.0.0.0 la voit, mais n'en fait jamais de fille.
+    diffusion: bool,
+    fille: Option<u64>,
+    /// Un SYN qui reprend le quadruplet d'une entrée de TIME_WAIT : le
+    /// numéro initial de la fille, plus loin que tout ce que l'ancienne
+    /// connexion a envoyé (RFC 1122 4.2.2.13, `tw_isn`).
+    isn: Option<u32>,
+}
+
+/// La taille vraie de ce qui arrive, pour la borne de la file `backlog`.
+fn taille(a: &Arrivee) -> usize {
+    match a {
+        Arrivee::Segment(s) => s.charge.taille_vraie(),
+        Arrivee::Erreur { .. } => 64,
+    }
+}
+
+impl Partie {
+    /// Le premier étage d'après la partie.
+    fn premier(&self, arret: u8, sndbuf: usize) -> Premier {
+        let (etat, lisibles, fin_recue, erreur, place) = match &self.mode {
+            Mode::Connexion(t) => (Some(t.etat()), t.lisibles(), t.fin_recue(), t.erreur(), t.place()),
+            _ => (None, 0, false, 0, sndbuf),
+        };
+        let (ecoute, pretes) = match &self.mode {
+            Mode::Ecoute { filles, .. } => (true, filles.iter().filter(|f| f.prete()).count()),
+            _ => (false, 0),
+        };
+        Premier { etat, ecoute, lisibles, fin_recue, erreur, place, sndbuf, pretes, arret }
+    }
+
+    /// Recopie le premier étage, et rend les événements qui ont changé
+    /// (pour réveiller).
+    fn rafraichir(&self, court: &mut Premier) -> u32 {
+        let neuf = self.premier(court.arret, court.sndbuf);
+        let mut m = 0;
+        if neuf.lisibles > court.lisibles || neuf.fin_recue != court.fin_recue || neuf.pretes > court.pretes {
+            m |= POLLIN | POLLRDNORM;
+        }
+        if neuf.place > court.place {
+            m |= POLLOUT | POLLWRNORM;
+        }
+        if neuf.etat != court.etat || neuf.erreur != court.erreur {
+            m |= POLLIN | POLLOUT | POLLERR | POLLHUP;
+        }
+        *court = neuf;
+        m
+    }
+
+    /// Émet ce que la connexion a à envoyer.
+    fn emettre(&mut self) {
+        self.emettre_apres(None);
+    }
+
+    /// Le même, juste après avoir reçu un segment de l'en-tête IPv4 `recu`,
+    /// auquel peut répondre la connexion (un RST).
+    fn emettre_apres(&mut self, recu: Option<&ipv4::EnteteRecu>) {
+        let Mode::Connexion(t) = &mut self.mode else { return };
+        emettre_tcb(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, Ip::de(&self.options), recu);
+    }
+
+    /// Ce qu'une connexion devient après un événement : TIME_WAIT (ou
+    /// orpheline en FIN_WAIT_2) : une entrée de TIME_WAIT, la socket n'a
+    /// plus d'entrée dans la table ; fermée et orpheline : l'entrée rendue.
+    /// (Fermée, le programme la tenant encore : l'entrée reste, son
+    /// quadruplet pris, jusqu'au `close`, jusqu'à ce qu'elle redevienne
+    /// neuve, `redevenir_neuve`, ou qu'un `bind` la lie de nouveau, `lier`.)
+    fn apres(&mut self) {
+        let Mode::Connexion(t) = &self.mode else { return };
+        if self.hors_table {
+            return;
+        }
+        // Finie, et liée de nouveau depuis (`lier`) : l'entrée est celle de ce `bind`, pas de la
+        // connexion ; c'est `close` qui la rendra (`fermer`).
+        if t_ferme(self) && self.liee() {
+            return;
+        }
+        let etat = t.etat();
+        let fin_orpheline = self.orpheline && etat == Etat::FinAttente2;
+        if fin_orpheline && self.options.linger2 < 0 {
+            // TCP_LINGER2 négatif : une orpheline n'attend pas en
+            // FIN_WAIT_2, elle coupe la connexion (RST, `tcp_close` et
+            // `tcp_rcv_state_process`, TCPAbortOnLinger).
+            if let Mode::Connexion(t) = &mut self.mode {
+                t.avorter();
+            }
+            self.emettre();
+            if let Some(t) = TABLE.verrouiller().as_mut() {
+                t.retirer(self.numero);
+            }
+            self.quitter_la_table();
+            return;
+        }
+        if etat == Etat::TempsAttente || fin_orpheline {
+            let (_, snd_nxt, rcv_nxt) = t.numeros();
+            // Une orpheline en FIN_WAIT_2 attend TCP_LINGER2 (60 s par
+            // défaut, `tcp_fin_timeout`) ; TIME_WAIT, 60 s.
+            let duree = if fin_orpheline && self.options.linger2 > 0 {
+                self.options.linger2 as u64 * 1_000_000_000
+            } else {
+                TEMPS_ATTENTE
+            };
+            let echeance = crate::temps::ns_monotone() + duree;
+            let numero = socket::nouveau_numero();
+            let e = TempsAttente {
+                numero, locale: self.adresses.source, port: self.adresses.port, distante: self.adresses.distante,
+                port_distant: self.adresses.port_distant, snd_nxt, rcv_nxt, rcv_wnd: t.fenetre_annoncee(), fin_attente2: fin_orpheline,
+                tos: self.options.tos, interface: self.options.interface, transparent: self.options.transparent,
+            };
+            // L'entrée de TIME_WAIT prend un numéro neuf, et l'échéance
+            // qui va avec ; la socket n'a plus d'entrée dans la table.
+            let mut tw = TW.verrouiller();
+            if tw.len() < MAX_TW {
+                tw.push(e);
+                drop(tw);
+                if let Some(t) = TABLE.verrouiller().as_mut() {
+                    t.temps_attente(self.numero, numero);
+                }
+                super::tache::armer(numero, Some(echeance));
+            } else {
+                drop(tw);
+                // Pleine : pas de TIME_WAIT, comme Linux au-delà de
+                // `tcp_max_tw_buckets`.
+                if let Some(t) = TABLE.verrouiller().as_mut() {
+                    t.retirer(self.numero);
+                }
+            }
+            self.quitter_la_table();
+        } else if etat == Etat::Fermee {
+            if self.orpheline {
+                if let Some(t) = TABLE.verrouiller().as_mut() {
+                    t.retirer(self.numero);
+                }
+                self.quitter_la_table();
+            }
+        }
+    }
+
+    /// Un `connect` voit que la connexion n'a pas abouti (`__inet_stream_connect` :
+    /// `sock_error`) : la socket redevient neuve, et c'est une déconnexion
+    /// (`sk_disconnects`).
+    fn voir_l_echec(&mut self, s: &Arc<Socket>) {
+        self.redevenir_neuve(s);
+        self.deconnexions = self.deconnexions.wrapping_add(1);
+    }
+
+    /// La socket redevient neuve (`tcp_disconnect` : TCP_CLOSE), et peut se
+    /// connecter à nouveau ou écouter : après un `connect` qui n'a pas
+    /// abouti (refusé, abandonné), ou `connect(AF_UNSPEC)`. Son entrée de la
+    /// table est rendue ; un port choisi par `bind` est gardé
+    /// (SOCK_BINDPORT_LOCK), lié de nouveau à son adresse.
+    fn redevenir_neuve(&mut self, s: &Arc<Socket>) {
+        let a = self.adresses;
+        // L'adresse du moment, gardée si `bind` en a nommé une (SOCK_BINDADDR_LOCK) : celle d'une
+        // connexion est sa source, même quand `bind` avait nommé une diffusion.
+        let adresse = match &self.mode {
+            _ if !a.adresse_choisie => [0; 4],
+            Mode::Connexion(_) => a.source,
+            _ => a.adresse,
+        };
+        // Le port d'une socket déjà fermée, et liée depuis (`lier`), lui reste, choisi ou non :
+        // `tcp_disconnect` ne repasse pas par `tcp_set_state`, qui l'aurait rendu.
+        let garde = self.liee();
+        if !garde
+            && !self.hors_table
+            && let Some(t) = TABLE.verrouiller().as_mut()
+        {
+            t.retirer(self.numero);
+        }
+        self.mode = Mode::Neuve;
+        self.hors_table = false;
+        self.etat_socket = EtatSocket::NonConnectee;
+        // L'adresse de `bind` reste (SOCK_BINDADDR_LOCK), avec ou sans son port. Un port qui
+        // n'était pas de `bind` est rendu, mais getsockname le montre encore (`inet_sport`, que
+        // `inet_put_port` ne remet pas à 0 : mesuré), sans que la socket le tienne (`lie` faux :
+        // IP_PROTOCOL dit 0, et `bind`, `listen` ou `connect` en prendra un).
+        self.adresses = Adresses { adresse, adresse_choisie: a.adresse_choisie, port: a.port, ..Adresses::default() };
+        if garde {
+            self.adresses = Adresses { lie: true, port_choisi: a.port_choisi, ..self.adresses };
+        } else if a.port_choisi {
+            let op = s.appels.verrouiller().options;
+            let lien = Lien {
+                sorte: Sorte::Liee, adresse, port: a.port, distante: [0; 4], port_distant: 0, reuseaddr: op.reuseaddr,
+                reuseport: op.reuseport, uid: s.uid, par_connect: false, plage: op.local_port_range, interface: op.interface,
+            };
+            let lie = TABLE.verrouiller().as_mut().map(|t| t.lier(self.numero, lien, Cible::Socket(s.clone()), crate::aleatoire::u32()));
+            if let Some(Ok(port)) = lie {
+                self.adresses = Adresses { lie: true, port, port_choisi: true, ..self.adresses };
+            }
+        }
+    }
+
+    /// La socket ne tient plus d'entrée dans la table.
+    fn quitter_la_table(&mut self) {
+        self.hors_table = true;
+        if self.orpheline {
+            ORPHELINES.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Son entrée de la table est-elle celle d'un `bind`, sans plus ? D'une connexion finie, cela dit
+    /// que la socket a été liée de nouveau depuis (`lier`).
+    fn liee(&self) -> bool {
+        TABLE.verrouiller().as_ref().and_then(|t| t.lien(self.numero)).is_some_and(|l| l.sorte == Sorte::Liee)
+    }
+}
+
+/// Ce qu'une connexion met dans l'en-tête IPv4 de ses segments : IP_TTL,
+/// IP_TOS et IP_OPTIONS de sa socket (ses copies, dans les options) ; une
+/// fille, l'écho des options de son SYN. Et ce que demande leur route :
+/// l'interface (`oif` : la liaison, SO_BINDTODEVICE ; 0 : aucune), et une
+/// source qui peut ne pas être à nous (`transparent` : IP_TRANSPARENT,
+/// FLOWI_FLAG_ANYSRC ; sinon, une source qui n'est pas à nous n'a pas de
+/// route, `ip_route_output_key_hash_rcu` : un segment pour une adresse
+/// d'ailleurs, livré ici par lo, ne reçoit aucune réponse).
+#[derive(Clone, Copy)]
+struct Ip {
+    ttl: u8,
+    tos: u8,
+    options: fipv4::OptionsSortantes,
+    oif: u32,
+    transparent: bool,
+}
+
+impl Ip {
+    /// Celui d'une réponse sans socket (un RST, l'ACK d'une fille ou d'une
+    /// entrée de TIME_WAIT : `ip_send_unicast_reply`, par la socket de
+    /// contrôle de TCP, `ipv4_tcp_sk`) au segment reçu `recu`, venu de
+    /// `source` : le TTL du système, 64 (celui de la socket de contrôle,
+    /// pas l'IP_TTL de la connexion), le TOS `tos`, et l'écho des options du
+    /// segment ; sa route par `oif` (l'`arg.bound_dev_if`
+    /// d'`ip_send_unicast_reply` : la liaison de la socket qui répond, celle
+    /// de son écoute pour une fille, celle d'une entrée de TIME_WAIT ; 0 sans
+    /// socket, et pour l'ACK d'une demande, `tcp_v4_reqsk_send_ack`), une
+    /// source qui n'est pas à nous permise si cette socket est `transparent`
+    /// (IP_REPLY_ARG_NOSRCCHECK). None : l'écho est impossible, et Linux ne
+    /// répond pas.
+    fn reponse(recu: &ipv4::EnteteRecu, source: [u8; 4], tos: u8, oif: u32, transparent: bool) -> Option<Ip> {
+        let options = fipv4::options_echo(recu.options(), &recu.compilees, source, &ipv4::unicast).ok()?;
+        Some(Ip { ttl: ipv4::TTL_DEFAUT, tos, options, oif, transparent })
+    }
+
+    fn de(o: &OptionsTcp) -> Ip {
+        Ip { ttl: o.ttl, tos: o.tos, options: o.ip_options, oif: o.interface, transparent: o.transparent }
+    }
+
+    /// Où vont les paquets pour `distante` : d'abord à la première étape d'une
+    /// route source (`faddr`).
+    fn vers(&self, distante: [u8; 4]) -> [u8; 4] {
+        if self.options.places.route_source != 0 { self.options.premier_saut } else { distante }
+    }
+}
+
+/// Émet les segments de la connexion `t`, de `source` à `distante`, avec ce
+/// que dit `ip` de leur en-tête IPv4 et de leur route ; `recu` : l'en-tête du
+/// segment qu'elle vient de recevoir, s'il y en a un, dont ses réponses
+/// prennent le leur. Leur route est cherchée une fois, avant (la même pour
+/// tous : `ip_route_output_ports`) ; une réponse cherche la sienne.
+fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>) {
+    let route = route_de_segment(&ip, source, distante, false);
+    let mut a_envoyer: Vec<itcp::Sortant> = Vec::new();
+    t.emettre(|s| {
+        // Sans place, le segment ne part pas : la retransmission y pourvoira. Il
+        // compte comme un paquet que Linux n'a pas pu faire.
+        if a_envoyer.try_reserve(1).is_ok() {
+            a_envoyer.push(s);
+        } else {
+            s.compte.compter(&MIB, true, false);
+        }
+    });
+    for s in a_envoyer {
+        // La réponse à un segment refusé (le RST d'une connexion ou d'une
+        // fille, l'ACK d'une fille à un segment hors de sa fenêtre) part comme
+        // celle d'un segment sans connexion, pas avec ce qu'a demandé la socket
+        // (`tcp_v4_send_reset`, `tcp_v4_reqsk_send_ack`, puis
+        // `ip_send_unicast_reply`) : le TOS du segment sans ses bits ECN,
+        // l'écho de ses options, rien si l'écho est impossible. Une réponse
+        // naît d'un segment reçu, et part juste après lui : `recu` est là.
+        // Un RST part par la liaison de la socket (celle de l'écoute pour une
+        // fille) ; l'ACK d'une fille en SYN_RECEIVED, sans (`tcp_v4_reqsk_send_ack`).
+        let (ip, sa_route) = match (s.compte, recu) {
+            (Compte::Reponse { rst }, Some(r)) => match Ip::reponse(r, distante, r.tos & !ipv4::ECN, if rst { ip.oif } else { 0 }, ip.transparent) {
+                Some(ip) => (ip, route_de_segment(&ip, source, distante, true)),
+                None => {
+                    s.compte.compter(&MIB, false, false);
+                    continue;
+                }
+            },
+            _ => (ip, route),
+        };
+        envoyer_segment(&s.entete, s.compte, source, distante, identifiant, ip, sa_route, s.longueur, |o| t.copier_envoi(s.debut, o));
+    }
+}
+
+/// La route d'un segment de `source` à `distante`, avec ce que dit `ip` : par
+/// `ip.oif` (sa liaison), d'une source à nous sauf `ip.transparent`, vers la
+/// première étape d'une route source. Une route source stricte dont la
+/// première étape n'est pas une voisine : pas de route pour un segment d'une
+/// socket (`__ip_queue_xmit`, `inet_csk_route_req`) ; une réponse sans socket
+/// (`reponse`) part quand même (`ip_send_unicast_reply` ne la regarde pas).
+fn route_de_segment(ip: &Ip, source: [u8; 4], distante: [u8; 4], reponse: bool) -> Option<(inet::routes::Chemin, [u8; 4])> {
+    ipv4::router_depuis(ip.vers(distante), source, ip.oif, ip.transparent, Portee::Univers).ok().map(|(c, d, _)| (c, d)).filter(|(c, d)| {
+        !ip.options.places.stricte || reponse || !matches!(c, inet::routes::Chemin::Unicast { prochain, .. } if *prochain != *d)
+    })
+}
+
+/// Écrit et émet un segment : l'en-tête `h`, `longueur` octets de charge
+/// remplis par `remplir`, de `source` à `distante`, avec ce que dit `ip`
+/// de l'en-tête IPv4 (DF toujours : IPv4 de 6g), par `route`
+/// (`route_de_segment` ; None : il n'en a pas). La somme n'est pas calculée
+/// par `lo` (comme Linux) ; elle prend la vraie destination
+/// (`tcp_v4_send_check` : `inet_daddr`), et l'en-tête IPv4 va à la première
+/// étape d'une route source. Un segment qui ne part pas (plus de mémoire,
+/// pas de route) est perdu, comme sur un câble. Il compte dans
+/// /proc/net/snmp ce que dit `compte`.
+#[allow(clippy::too_many_arguments)]
+fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip,
+                   route: Option<(inet::routes::Chemin, [u8; 4])>, longueur: usize, remplir: impl FnOnce(&mut [u8])) {
+    let n = ftcp::longueur_entete(&h.options);
+    let paquet = Paquet::vide(n + longueur);
+    compte.compter(&MIB, route.is_some(), paquet.is_some());
+    let (Some((chemin, destination)), Some(mut p)) = (route, paquet) else { return };
+    let Some(o) = p.ajouter_fin(n + longueur) else { return };
+    remplir(&mut o[n..]);
+    let finale = if ip.options.places.route_source != 0 { distante } else { destination };
+    // Sa somme : par lo, la partielle que Linux y laisse (CHECKSUM_PARTIAL, que
+    // personne n'achève) ; entière par une carte, qui ne la calcule pas (notre
+    // virtio-net ne demande pas VIRTIO_NET_F_CSUM : Linux la finirait en logiciel,
+    // `skb_checksum_help`), et pour une réponse sans socket, que Linux calcule
+    // toujours (`ip_send_unicast_reply`).
+    let complete = !ipv4::par_lo(&chemin) || matches!(compte, Compte::Reponse { .. });
+    ftcp::ecrire(o, h, source, finale, complete);
+    *identifiant = identifiant.wrapping_add(1);
+    let envoi = ipv4::Envoi {
+        source, destination, protocole: fipv4::TCP, ttl: ip.ttl, tos: ip.tos, identifiant: *identifiant,
+        ne_pas_fragmenter: true, confirmer: false,
+        // TCP ne parle jamais à un groupe (`connect` le refuse, un SYN pour
+        // un groupe est jeté) : IP_MULTICAST_LOOP n'a rien à régler.
+        options: ip.options, destination_finale: finale, boucle_mc: true,
+    };
+    ipv4::emettre(chemin, &envoi, p);
+}
+
+/// Répond à un segment sans connexion (RST), de `locale` à `distante`, avec
+/// le TOS du segment (`recu`) sans ses bits ECN (`tcp_v4_send_reset`) et
+/// l'écho de ses options, par l'interface `oif` (la liaison de la socket qui
+/// le refuse, une écoute ou une entrée de TIME_WAIT ; 0 sans socket : « When
+/// socket is gone, all binding information is lost », dit Linux), de
+/// `locale` à nous sauf pour une socket `transparent`. Impossible : rien ne
+/// part, mais le RST compte (`tcp_v4_send_reset` compte après
+/// `ip_send_unicast_reply`, qui s'est tue).
+fn repondre_rst(h: &Tcp, longueur_charge: usize, locale: [u8; 4], distante: [u8; 4], recu: &ipv4::EnteteRecu, oif: u32, transparent: bool) {
+    if let Some(r) = itcp::reponse_sans_connexion(h, longueur_charge) {
+        let Some(ip) = Ip::reponse(recu, distante, recu.tos & !ipv4::ECN, oif, transparent) else {
+            return Compte::Reponse { rst: true }.compter(&MIB, false, false);
+        };
+        let mut id = crate::aleatoire::u32() as u16;
+        let route = route_de_segment(&ip, locale, distante, true);
+        envoyer_segment(&r, Compte::Reponse { rst: true }, locale, distante, &mut id, ip, route, 0, |_| {});
+    }
+}
+
+impl Possede for Partie {
+    type Court = Premier;
+    type Element = Arrivee;
+
+    fn traiter(&mut self, a: Arrivee) {
+        // Le garde ici, à part du reste : `lo` se vide quand il tombe, et ce vidage reçoit à
+        // son tour, sur la même pile : autant que le cadre de ce qui suit n'y soit plus.
+        let _contexte = contexte::entrer();
+        self.traiter_arrivee(a);
+    }
+
+    fn publier(&self, court: &mut Premier) -> u32 {
+        self.rafraichir(court)
+    }
+
+    fn minuteur(&mut self) {
+        // Les minuteurs d'une connexion viennent au commit suivant ; une
+        // orpheline en FIN_WAIT_2 est déjà une entrée de TIME_WAIT.
+    }
+}
+
+impl Partie {
+    /// IP_MINTTL (RFC 5082, GTSM) : un segment ou une erreur ICMP de TTL
+    /// `ttl` est-il jeté ? Oui sous le minimum, pour la socket, et pour une
+    /// fille née sous le sien (celui de son écoute à sa naissance, `Heritage`) ;
+    /// pas pour une fille dont la poignée de main n'a pas abouti (`tcp_v4_rcv`
+    /// et `tcp_v4_err` servent une `request_sock` avant de regarder). L'erreur
+    /// ICMP compare le TTL de l'en-tête recopié, comme `tcp_v4_err` (son
+    /// `iph`). Linux compte TCPMinTTLDrop, que nous n'avons pas (pas de
+    /// /proc/net/netstat).
+    fn ttl_trop_petit(&self, ttl: u8, fille: Option<u64>) -> bool {
+        match (&self.mode, fille) {
+            (Mode::Ecoute { filles, .. }, Some(n)) => match filles.iter().find(|f| f.numero == n) {
+                Some(f) if f.tcb.etat() == Etat::SynRecu => false,
+                Some(f) => ttl < f.heritage.tcp.minttl,
+                // Une fille partie entre-temps : le segment ira à l'écoute, qui regarde.
+                None => ttl < self.options.minttl,
+            },
+            // Plus rien n'écoute : Linux ne la trouverait pas, et répondrait
+            // RST quel que soit le TTL.
+            (Mode::Neuve, _) => false,
+            _ => ttl < self.options.minttl,
+        }
+    }
+
+    /// Une erreur ICMP (`tcp_v4_err`) : ignorée si le segment d'origine
+    /// n'est pas en vol (entre SND.UNA et SND.NXT : un ICMP forgé ne peut
+    /// pas couper une connexion sans connaître ses numéros) ; sinon la
+    /// connexion décide, inet::tcp::erreur_icmp. Une fille en SYN_RECEIVED
+    /// (`tcp_req_err`) : retirée seulement pour son SYN-ACK (le numéro
+    /// exact) et une erreur d'`abandon` (réseau ou hôte injoignable, TTL
+    /// dépassé, paramètre), sans rien dire ; une autre erreur (un « port
+    /// injoignable » forgé) ne la touche pas.
+    fn erreur_icmp(&mut self, errno: i32, fatale: bool, seq: u32, fille: Option<u64>, recverr: bool, abandon: bool) {
+        let en_vol = |t: &Tcb<Paquet>| {
+            let (una, nxt, _) = t.numeros();
+            !itcp::avant(seq, una) && itcp::avant(seq, nxt)
+        };
+        match (&mut self.mode, fille) {
+            (Mode::Connexion(t), None) if en_vol(t) => {
+                t.erreur_icmp(errno, fatale, recverr);
+            }
+            (Mode::Ecoute { filles, .. }, Some(n)) => {
+                let Some(f) = filles.iter_mut().find(|f| f.numero == n) else { return };
+                if f.tcb.etat() == Etat::SynRecu {
+                    if abandon && seq == f.tcb.numeros().0 {
+                        if let Some(t) = TABLE.verrouiller().as_mut() {
+                            t.retirer(n);
+                        }
+                        filles.retain(|f| f.numero != n);
+                    }
+                } else if en_vol(&f.tcb) {
+                    // Une fille établie, en attente d'accept : une connexion
+                    // comme une autre (chez Linux, déjà une socket), sous son
+                    // IP_RECVERR à elle (`Heritage`), pas celui de l'écoute.
+                    f.tcb.erreur_icmp(errno, fatale, f.heritage.socket.recverr);
+                    ranger_filles(filles);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Ce qui vient d'arriver du réseau.
+    #[inline(never)]
+    fn traiter_arrivee(&mut self, a: Arrivee) {
+        // Finie, et liée de nouveau (`lier`) entre la recherche de ce segment et son tour : elle n'a
+        // plus de pair, à qui répondre serait écrire à 0.0.0.0. Jeté (`tcp_rcv_state_process`, TCP_CLOSE).
+        if matches!(self.mode, Mode::Connexion(_)) && self.adresses.distante == [0; 4] {
+            return;
+        }
+        let s = match a {
+            Arrivee::Segment(s) => s,
+            Arrivee::Erreur { errno, fatale, seq, fille, recverr, abandon, ttl } => {
+                if !self.ttl_trop_petit(ttl, fille) {
+                    self.erreur_icmp(errno, fatale, seq, fille, recverr, abandon);
+                }
+                self.apres();
+                return;
+            }
+        };
+        // IP_MINTTL (`tcp_v4_rcv`, après la recherche) : une connexion, une
+        // fille établie (une socket chez Linux), une écoute (ses SYN) ; pas
+        // une fille en SYN_RECEIVED (une `request_sock`, servie avant).
+        if self.ttl_trop_petit(s.ip.ttl, s.fille) {
+            return;
+        }
+        let recu = s.ip;
+        match &mut self.mode {
+            Mode::Connexion(t) => {
+                t.recevoir(&s.entete, s.charge);
+            }
+            Mode::Ecoute { .. } => self.traiter_ecoute(s),
+            Mode::Neuve => {
+                // Plus rien n'écoute ici (un `listen` défait par un
+                // `connect` qui a échoué...) : RST, par sa liaison.
+                repondre_rst(&s.entete, s.charge.longueur(), s.destination, s.source, &recu, self.options.interface,
+                             self.options.transparent);
+            }
+        }
+        self.emettre_apres(Some(&recu));
+        self.apres();
+    }
+
+    /// Un segment pour une écoute : un SYN (une fille neuve), ou un
+    /// segment d'une fille.
+    #[inline(never)]
+    fn traiter_ecoute(&mut self, mut s: Segment) {
+        let ip = Ip::de(&self.options);
+        let Mode::Ecoute { filles, ecoute: e } = &mut self.mode else { return };
+        let (backlog, miroir) = (e.backlog, &e.miroir);
+        // Sa connexion est peut-être née depuis que la table l'a donné à l'écoute.
+        if s.fille.is_none() {
+            s.fille = nee_depuis(&s);
+        }
+        if let Some(n) = s.fille {
+            if let Some(f) = filles.iter_mut().find(|f| f.numero == n) {
+                let en_poignee = f.tcb.etat() == Etat::SynRecu;
+                f.tcb.recevoir(&s.entete, s.charge);
+                // Le segment qui la fait naître lui laisse une copie de son écoute d'alors
+                // (`sk_clone_lock`), et ce qu'il porte (`tcp_v4_syn_recv_sock`).
+                if en_poignee && !matches!(f.tcb.etat(), Etat::SynRecu | Etat::Fermee) {
+                    f.arrivee = (s.ip.ttl, s.ip.tos, s.interface);
+                    f.naitre(par_numero(self.numero).as_deref(), &self.options, miroir);
+                    // Sa place dans la table permet ce que permet sa socket (`sk_reuse`,
+                    // `sk_reuseport`, copiés : un `bind` les compare).
+                    if let Some(t) = TABLE.verrouiller().as_mut() {
+                        t.reutiliser(f.numero, f.heritage.socket.reuseaddr, f.heritage.socket.reuseport);
+                    }
+                }
+                f.emettre(ip, Some(&s.ip));
+                ranger_filles(filles);
+                return;
+            }
+            // La fille n'est plus là depuis que le segment l'a trouvée dans
+            // la table. Acceptée entre-temps : la table désigne sa socket,
+            // une autre, à qui il va. Retirée (un RST, ses SYN-ACK restés
+            // sans réponse) : il est traité ici, comme un segment de
+            // l'écoute, jamais relivré par la table, qui le rendrait à
+            // l'écoute elle-même, dont nous pouvons tenir le verrou court
+            // (`du_reseau`). La fille d'une autre écoute (un groupe
+            // SO_REUSEPORT : `nee_depuis`) : ni un RST, qui la couperait, ni
+            // sa livraison sous notre verrou court (deux écoutes se
+            // prendraient l'une l'autre) : jeté, le client le renverra, et la
+            // table le lui donnera.
+            let objet = TABLE.verrouiller().as_ref().and_then(|t| t.objet(n));
+            if let Some(Cible::Fille(..)) = objet {
+                return;
+            }
+            if let Some(Cible::Socket(sock)) = objet {
+                vers_socket(&sock, Arrivee::Segment(Segment { fille: None, ..s }));
+                return;
+            }
+            s.fille = None;
+        }
+        let h = s.entete;
+        if h.drapeaux & ftcp::RST != 0 {
+            return;
+        }
+        if h.drapeaux & ftcp::ACK != 0 || h.drapeaux & ftcp::SYN == 0 {
+            // Un ACK pour une fille qu'on n'a plus : RST (`tcp_v4_rcv`), par la
+            // liaison de l'écoute.
+            repondre_rst(&h, s.charge.longueur(), s.destination, s.source, &s.ip, ip.oif, ip.transparent);
+            return;
+        }
+        // Un SYN vers une diffusion ou un groupe : rien (`tcp_v4_conn_request`).
+        // (Un ACK vers eux a tenté plus haut son RST : il n'a pas de route,
+        // sauf de la diffusion d'un réseau pour une écoute IP_TRANSPARENT.)
+        if s.diffusion {
+            return;
+        }
+        // Un SYN : jeté si la file d'acceptation est pleine, ou s'il y a
+        // déjà backlog + 1 filles (`tcp_conn_request`).
+        let pretes = filles.iter().filter(|f| f.prete()).count();
+        if pretes > backlog || filles.len() > backlog || filles.try_reserve(1).is_err() {
+            return;
+        }
+        let place = Box::new_uninit();
+        let place_heritage = Box::new_uninit();
+        let numero = socket::nouveau_numero();
+        let iss = s.isn.unwrap_or_else(|| numero_initial(s.destination, s.source, h.destination, h.source));
+        // L'écho des options du SYN (`tcp_v4_save_options` : impossible, aucune) :
+        // celles du SYN-ACK et de la fille, qui leur laisse leur place dans son MSS
+        // (`tcp_v4_syn_recv_sock`) ; avec une route source, la route va à sa
+        // première étape (`inet_csk_route_req`).
+        let options = fipv4::options_echo(s.ip.options(), &s.ip.compilees, s.source, &ipv4::unicast)
+            .unwrap_or(fipv4::OptionsSortantes::AUCUNE);
+        let ip_fille = Ip { options, ..ip };
+        // La route du SYN-ACK d'abord (`tcp_conn_request` : `route_req`,
+        // `inet_csk_route_req`) : celle de ses segments, par la liaison de
+        // l'écoute, de l'adresse visée, sa route source stricte comprise ;
+        // sans elle, pas de demande, le SYN est jeté (OutNoRoutes ; et
+        // ListenDrops, un compteur que nous n'avons pas). Ainsi une adresse
+        // d'ailleurs, livrée ici par lo, n'a pas de fille, sauf pour une
+        // écoute IP_TRANSPARENT.
+        if route_de_segment(&ip_fille, s.destination, s.source, false).is_none() {
+            MIB.ip(CompteurIp::OutNoRoutes);
+            return;
+        }
+        let vers = ip_fille.vers(s.source);
+        let mss = mss_vers(vers, ip.oif);
+        let Some(moi) = par_numero(self.numero) else { return };
+        // Une fille hérite des tampons de son écoute, et de SO_SNDBUF fixé
+        // (`sk_clone_lock` : `sk_sndbuf`, `sk_rcvbuf`, `sk_userlocks`) :
+        // c'est ainsi qu'un serveur règle ses connexions, et la fenêtre que
+        // la fille annonce (son échelle est choisie ici, au SYN).
+        let mut tcb = tcb_de_syn(place, &h, iss, mss, moi.rcvbuf.load(Ordering::Relaxed) as usize, moi.sndbuf.load(Ordering::Relaxed) as usize);
+        tcb.mss_utilisateur = self.options.maxseg;
+        tcb.poser_options_ip(options.longueur);
+        let lien = Lien {
+            sorte: Sorte::Connectee, adresse: s.destination, port: h.destination, distante: s.source, port_distant: h.source,
+            reuseaddr: false, reuseport: false, uid: 0, par_connect: false, plage: 0, interface: ip.oif,
+        };
+        let ajoutee = TABLE.verrouiller().as_mut().is_some_and(|t| t.ajouter_fille(numero, lien, Cible::Fille(moi, numero)).is_ok());
+        if !ajoutee {
+            return;
+        }
+        let mut f = Fille {
+            numero, tcb, locale: s.destination, distante: s.source, identifiant: crate::aleatoire::u32() as u16, etablie: false,
+            arrivee: (0, 0, 0), options, interface: ip.oif, transparent: ip.transparent, heritage: heritage_avant(place_heritage),
+        };
+        f.emettre(ip, None);
+        filles.push_back(f);
+    }
+}
+
+/// La connexion du segment `s`, que la table a donné à une écoute, est-elle née depuis ? Il a pu
+/// attendre dans la file `backlog` de l'écoute (un appel la tenait : `accept`), ou derrière un autre
+/// processeur, pendant que le SYN qu'il répète faisait naître sa fille. Rend son numéro.
+///
+/// Linux n'a pas cette attente : une écoute n'a pas de file `backlog` (`tcp_v4_rcv` la sert sans
+/// `lock_sock`), et deux segments servis ensemble par deux processeurs se départagent à
+/// l'insertion (`inet_ehash_insert`, notre `ajouter_fille`) : le perdant est jeté. Sans ce
+/// regard, un SYN dupliqué en route faisait une seconde fille du même client. Écarté : l'insertion
+/// qui refuse, seule : juste, mais le segment jeté ne reviendrait qu'à la retransmission, alors
+/// qu'il est là, et que sa fille sait quoi en faire (un SYN répété : son SYN-ACK de nouveau). À
+/// part : `traiter_ecoute` est sur le chemin le plus profond du réseau.
+#[inline(never)]
+fn nee_depuis(s: &Segment) -> Option<u64> {
+    TABLE.verrouiller().as_ref().and_then(|t| t.connexion(s.source, s.entete.source, s.destination, s.entete.destination, s.interface))
+}
+
+/// Écrit dans sa place du tas le bloc d'une fille, à part : `Tcb::depuis_syn` le rend par
+/// valeur, plus d'un Kio qui resterait sur la pile de qui l'appelle, tant qu'il dure, et
+/// qu'elle copierait (`Tcb::fille_vide` : le bloc s'écrit ici, puis `naitre_du_syn` y remplit ce
+/// que dit le SYN, sans le recopier).
+#[inline(never)]
+fn tcb_de_syn(place: Box<MaybeUninit<Tcb<Paquet>>>, h: &Tcp, iss: u32, mss: u16, rcvbuf: usize, sndbuf: usize) -> Box<Tcb<Paquet>> {
+    let mut t = Box::write(place, Tcb::fille_vide(&MIB, h, iss, mss, rcvbuf, sndbuf));
+    t.naitre_du_syn(h);
+    t
+}
+
+/// De même pour `connect`, qui dort ensuite sur sa pile, jusqu'à la fin de la poignée de main.
+#[inline(never)]
+fn tcb_de_connect(place: Box<MaybeUninit<Tcb<Paquet>>>, port: u16, port_distant: u16, iss: u32, mss: u16, rcvbuf: usize, sndbuf: usize) -> Box<Tcb<Paquet>> {
+    Box::write(place, Tcb::connecter(&MIB, port, port_distant, iss, mss, rcvbuf, sndbuf))
+}
+
+/// Le numéro de séquence initial d'une connexion (`secure_tcp_seq`, RFC
+/// 6528) : SipHash du quadruplet sous une clé secrète, plus l'horloge en
+/// unités de 64 ns (elle fait le tour des 32 bits en 274 s : deux
+/// connexions successives du même quadruplet ne se recouvrent pas).
+pub fn numero_initial(locale: [u8; 4], distante: [u8; 4], port: u16, port_distant: u16) -> u32 {
+    let cle = cle_secrete();
+    let h = crypto::siphash::siphash_3u32(u32::from_ne_bytes(locale), u32::from_ne_bytes(distante),
+                                          (port as u32) << 16 | port_distant as u32, &cle);
+    (h as u32).wrapping_add((crate::temps::ns_monotone() >> 6) as u32)
+}
+
+/// La clé secrète des numéros de séquence et des ports (`net_secret`),
+/// tirée au premier usage.
+fn cle_secrete() -> crypto::siphash::Cle {
+    static CLE: Verrou<Option<crypto::siphash::Cle>> = Verrou::new(None);
+    if let Some(c) = *CLE.verrouiller() {
+        return c;
+    }
+    let c = [crate::aleatoire::u64(), crate::aleatoire::u64()];
+    *CLE.verrouiller().get_or_insert(c)
+}
+
+/// Le MSS qu'on annonce pour parler à `distante` par l'interface `oif` (0 :
+/// toute) : la MTU du chemin moins 40 (les en-têtes d'IPv4 et de TCP).
+fn mss_vers(distante: [u8; 4], oif: u32) -> u16 {
+    match ipv4::router(distante, oif, Portee::Univers) {
+        Ok((c, _)) => (ipv4::mtu(&c).saturating_sub(40)).clamp(itcp::MSS_MIN as u32, 65_495) as u16,
+        Err(_) => itcp::MSS_DEFAUT,
+    }
+}
+
+/// Livre un segment à sa cible, d'après la table.
+fn livrer(s: Segment) {
+    let h = s.entete;
+    let cible = TABLE.verrouiller().as_ref().and_then(|t| t.trouver(s.source, h.source, s.destination, h.destination, s.interface));
+    match cible {
+        Some(Destinataire::Connexion(Cible::Socket(sock))) | Some(Destinataire::Ecoute(Cible::Socket(sock))) => {
+            vers_socket(&sock, Arrivee::Segment(Segment { fille: None, ..s }));
+        }
+        Some(Destinataire::Connexion(Cible::Fille(ecoute, n))) | Some(Destinataire::Ecoute(Cible::Fille(ecoute, n))) => {
+            vers_socket(&ecoute, Arrivee::Segment(Segment { fille: Some(n), ..s }));
+        }
+        Some(Destinataire::TempsAttente(n)) => temps_attente(n, s),
+        // Sans socket, un RST seulement pour une de nos adresses
+        // (`tcp_v4_send_reset` : la route du segment reçu doit être
+        // RTN_LOCAL) : pas pour une diffusion ou un groupe, ni pour une
+        // adresse d'ailleurs que lo nous a livrée (le SYN d'une socket liée à
+        // lo vers 192.0.2.1), sans rien compter.
+        None if ipv4::est_a_nous(s.destination) => {
+            repondre_rst(&h, s.charge.longueur(), s.destination, s.source, &s.ip, 0, false);
+        }
+        None => {}
+    }
+}
+
+/// Donne le segment à la socket : traité tout de suite, ou mis dans sa
+/// file `backlog` si un appel la possède (bornée comme `tcp_add_backlog` :
+/// deux fois SO_RCVBUF, plus la moitié de SO_SNDBUF, plus 64 Kio).
+fn vers_socket(sock: &Arc<Socket>, a: Arrivee) {
+    let Some(flux) = sock.flux.as_ref() else { return };
+    let limite = 2 * sock.rcvbuf.load(Ordering::Relaxed) as usize + sock.sndbuf.load(Ordering::Relaxed) as usize / 2 + 65_536;
+    let t = taille(&a);
+    flux.du_reseau(a, t, limite);
+}
+
+/// Une erreur ICMP pour un segment TCP que nous avons envoyé (`tcp_v4_err`) :
+/// la connexion trouvée par l'en-tête recopié dans le message (ses ports,
+/// son numéro de séquence), puis la règle d'`icmp_err_convert`. Une entrée
+/// de TIME_WAIT, une écoute : rien.
+pub fn erreur(e: &super::icmp::ErreurRecue) {
+    let i = &e.interne;
+    let Some((port_source, port_destination)) = formats::reseau::icmp::ports(e.origine, i) else { return };
+    let tcp = e.origine.get(i.longueur_entete..).unwrap_or(&[]);
+    let Some(seq) = tcp.get(4..8).map(|o| u32::from_be_bytes([o[0], o[1], o[2], o[3]])) else { return };
+    // (Ses 20 premiers octets au moins sont là : `icmp::ports` les a lus.)
+    let ttl = e.origine.get(8).copied().unwrap_or(0);
+    // (Cherchée par l'interface de la route du message, `inet_iif` de `tcp_v4_err`.)
+    let cible = TABLE.verrouiller().as_ref().and_then(|t| t.trouver(i.destination, port_destination, i.source, port_source, e.iif));
+    let (sock, fille) = match cible {
+        Some(Destinataire::Connexion(Cible::Socket(s))) => (s, None),
+        Some(Destinataire::Connexion(Cible::Fille(ecoute, n))) => (ecoute, Some(n)),
+        // Une entrée de TIME_WAIT l'ignore. Sans connexion (une écoute ne compte pas :
+        // `__inet_lookup_established` ne les cherche pas), une erreur pour rien.
+        Some(Destinataire::TempsAttente(_)) => return,
+        Some(Destinataire::Ecoute(_)) | None => {
+            MIB.icmp(CompteurIcmp::InErrors);
+            return;
+        }
+    };
+    use formats::reseau::icmp;
+    // « Fragmentation nécessaire » : pour Linux, la découverte de la MTU du
+    // chemin, qui réduit le MSS (`tcp_v4_mtu_reduced`), jamais une erreur ;
+    // nous ne la faisons pas encore (un écart) : ignorée.
+    if e.genre == icmp::INJOIGNABLE && e.code == icmp::FRAGMENTATION {
+        return;
+    }
+    let Some((errno, fatale)) = super::udp::convertir(e.genre, e.code, true) else { return };
+    // Ce qui retire une fille (l'`abort` de `tcp_req_err`) : le réseau ou
+    // la machine injoignables, le TTL dépassé, un paramètre.
+    let abandon = (e.genre == icmp::INJOIGNABLE && (e.code == icmp::RESEAU || e.code == icmp::HOTE))
+        || e.genre == icmp::TEMPS_DEPASSE
+        || e.genre == icmp::PARAMETRE;
+    let recverr = sock.recverr.load(Ordering::Relaxed);
+    let _contexte = contexte::entrer();
+    vers_socket(&sock, Arrivee::Erreur { errno, fatale, seq, fille, recverr, abandon, ttl });
+}
+
+/// Un segment pour une entrée de TIME_WAIT, dans l'ordre de
+/// `tcp_timewait_state_process`. En FIN_WAIT_2 (une orpheline) : hors de
+/// la fenêtre, un ACK ; un RST l'efface ; un SYN, ou des données après
+/// une fermeture d'un côté, RST et l'entrée disparaît ; le FIN de l'autre
+/// en fait un vrai TIME_WAIT, de 60 s. En TIME_WAIT : au bord gauche, un
+/// RST l'efface (rfc1337 à 0) et un ACK nu la prolonge, sans réponse ; un
+/// SYN plus loin que ce qu'elle a reçu l'efface et va à l'écoute (une
+/// connexion nouvelle du même quadruplet), avec un numéro initial plus
+/// loin que tout ce qu'elle a envoyé ; tout le reste (un FIN retransmis...)
+/// est réacquitté, et un ACK la prolonge de 60 s ; un RST ailleurs, rien.
+fn temps_attente(n: u64, s: Segment) {
+    let e = TW.verrouiller().iter().find(|e| e.numero == n).copied();
+    let Some(e) = e else { return };
+    let h = s.entete;
+    let rst = h.drapeaux & ftcp::RST != 0;
+    let syn = h.drapeaux & ftcp::SYN != 0;
+    let ack = h.drapeaux & ftcp::ACK != 0;
+    let fin = h.drapeaux & ftcp::FIN != 0;
+    let fin_seq = h.seq.wrapping_add(s.charge.longueur() as u32).wrapping_add(u32::from(syn)).wrapping_add(u32::from(fin));
+    let maintenant = crate::temps::ns_monotone();
+    let reacquitter = |ack_num: u32| envoyer_ack_tw(&e, ack_num, &s.ip, true);
+    let prolonger = |echeance: u64, rcv_nxt: Option<u32>| {
+        if let Some(r) = rcv_nxt
+            && let Some(x) = TW.verrouiller().iter_mut().find(|x| x.numero == n)
+        {
+            x.fin_attente2 = false;
+            x.rcv_nxt = r;
+        }
+        super::tache::armer(n, Some(echeance));
+    };
+    if e.fin_attente2 {
+        let fin_fenetre = e.rcv_nxt.wrapping_add(e.rcv_wnd);
+        let dans = h.seq == e.rcv_nxt
+            || (itcp::apres(fin_seq, e.rcv_nxt) && itcp::avant(h.seq, fin_fenetre))
+            || (h.seq == fin_fenetre && h.seq == fin_seq);
+        if !dans {
+            reacquitter(e.rcv_nxt);
+            return;
+        }
+        if rst {
+            effacer_temps_attente(n);
+            return;
+        }
+        if syn && !itcp::avant(h.seq, e.rcv_nxt) {
+            effacer_temps_attente(n);
+            repondre_rst(&h, s.charge.longueur(), s.destination, s.source, &s.ip, e.interface, e.transparent);
+            return;
+        }
+        if !ack || !itcp::apres(fin_seq, e.rcv_nxt) || fin_seq == h.seq {
+            // Un ACK seul, un vieux segment : rien.
+            return;
+        }
+        if !fin || fin_seq != e.rcv_nxt.wrapping_add(1) {
+            // Des données après une fermeture d'un côté : RST, et l'entrée
+            // disparaît (`TCP_TW_RST`).
+            effacer_temps_attente(n);
+            repondre_rst(&h, s.charge.longueur(), s.destination, s.source, &s.ip, e.interface, e.transparent);
+            return;
+        }
+        // Le FIN de l'autre : un vrai TIME_WAIT, de 60 s.
+        prolonger(maintenant + TEMPS_ATTENTE, Some(fin_seq));
+        envoyer_ack_tw(&e, fin_seq, &s.ip, false);
+        return;
+    }
+    if h.seq == e.rcv_nxt && (h.seq == fin_seq || rst) {
+        if rst {
+            effacer_temps_attente(n);
+        } else {
+            prolonger(maintenant + TEMPS_ATTENTE, None);
+        }
+        return;
+    }
+    if syn && !rst && !ack && itcp::apres(h.seq, e.rcv_nxt) {
+        effacer_temps_attente(n);
+        let isn = e.snd_nxt.wrapping_add(65_535 + 2);
+        livrer(Segment { isn: Some(if isn == 0 { 1 } else { isn }), ..s });
+        return;
+    }
+    if !rst {
+        if ack {
+            prolonger(maintenant + TEMPS_ATTENTE, None);
+        }
+        reacquitter(e.rcv_nxt);
+    }
+}
+
+/// L'ACK `ack` d'une entrée de TIME_WAIT (`tcp_v4_timewait_ack`), en réponse
+/// au segment reçu `recu` : avec l'écho de ses options ; impossible, rien ne
+/// part, mais il compte (comme un RST). Son TOS est celui de la socket,
+/// gardé par l'entrée (`tw_tos`), sans les bits ECN s'il répond à un
+/// segment `hors_fenetre` (`TCP_TW_ACK_OOW`) ; par sa liaison.
+fn envoyer_ack_tw(e: &TempsAttente, ack: u32, recu: &ipv4::EnteteRecu, hors_fenetre: bool) {
+    let r = Tcp {
+        source: e.port, destination: e.port_distant, seq: e.snd_nxt, ack, drapeaux: ftcp::ACK,
+        fenetre: 0, urgent: 0, options: ftcp::Options::default(),
+    };
+    let tos = if hors_fenetre { e.tos & !ipv4::ECN } else { e.tos };
+    let Some(ip) = Ip::reponse(recu, e.distante, tos, e.interface, e.transparent) else {
+        return Compte::Reponse { rst: false }.compter(&MIB, false, false);
+    };
+    let mut id = crate::aleatoire::u32() as u16;
+    let route = route_de_segment(&ip, e.locale, e.distante, true);
+    envoyer_segment(&r, Compte::Reponse { rst: false }, e.locale, e.distante, &mut id, ip, route, 0, |_| {});
+}
+
+fn effacer_temps_attente(n: u64) {
+    TW.verrouiller().retain(|e| e.numero != n);
+    if let Some(t) = TABLE.verrouiller().as_mut() {
+        t.retirer(n);
+    }
+    super::tache::armer(n, None);
+}
+
+/// Une échéance du réseau pour l'objet `n` : une entrée de TIME_WAIT
+/// échue (effacée), ou le minuteur d'une socket.
+pub fn echeance(n: u64) -> bool {
+    if TW.verrouiller().iter().any(|e| e.numero == n) {
+        effacer_temps_attente(n);
+        return true;
+    }
+    if let Some(s) = par_numero(n)
+        && let Some(f) = s.flux.as_ref()
+    {
+        f.minuteur_du_reseau();
+        return true;
+    }
+    false
+}
+
+/// La socket de numéro `n`, d'après la table des ports.
+fn par_numero(n: u64) -> Option<Arc<Socket>> {
+    match TABLE.verrouiller().as_ref()?.objet(n)? {
+        Cible::Socket(s) => Some(s),
+        Cible::Fille(..) => None,
+    }
+}
+
+/// Un segment TCP reçu par `interface` (`p` : le segment, en-tête
+/// compris ; `recu` : ce que la réception a gardé de son en-tête IPv4), par
+/// la route de `iif` (`inet_iif` : par lo, celle de notre adresse visée),
+/// de `source` pour `destination`, dans la tâche du réseau ou un
+/// vidage de `lo` (`tcp_v4_rcv`) : l'en-tête et la somme (pas pour `lo`),
+/// puis la socket. Un segment faux est jeté sans rien dire ; il compte
+/// dans InSegs comme les autres (« même mauvais », `tcp_v4_rcv`), et dans
+/// InErrs s'il a un en-tête faux (`bad_packet`) ou une somme fausse (avec
+/// InCsumErrors) ; pas s'il est trop court pour son en-tête (`discard_it`).
+/// `diffusion` : sa destination est une diffusion ou un groupe.
+pub fn recevoir(ip: &fipv4::Ipv4, recu: &ipv4::EnteteRecu, i: &super::interface::Interface, iif: u32, diffusion: bool, mut p: Paquet) {
+    MIB.tcp(Compteur::InSegs);
+    let (source, destination, par_lo) = (ip.source, ip.destination, i.boucle());
+    let (h, charge) = match ftcp::lire(p.donnees(), source, destination, !par_lo) {
+        Ok(x) => x,
+        Err(e) => {
+            if e == Erreur::Somme {
+                MIB.tcp(Compteur::InCsumErrors);
+            }
+            if e != Erreur::Tronque {
+                MIB.tcp(Compteur::InErrs);
+            }
+            return;
+        }
+    };
+    let entete = p.longueur() - charge.len();
+    let _ = p.retirer_entete(entete);
+    let _contexte = contexte::entrer();
+    livrer(Segment { entete: h, charge: p, source, destination, ip: *recu, interface: iif, diffusion, fille: None, isn: None });
+}
+
+// --- Les appels ---
+
+/// Une socket TCP neuve (`tcp_v4_init_sock`) : SO_RCVBUF et SO_SNDBUF de
+/// TCP, son flux.
+pub fn nouvelle(numero: u64) -> Possession<Partie> {
+    let partie = Partie {
+        numero, mode: Mode::Neuve, adresses: Adresses::default(), identifiant: 0, orpheline: false, hors_table: false,
+        options: OptionsTcp::DEFAUT, etat_socket: EtatSocket::NonConnectee, deconnexions: 0,
+    };
+    let premier = partie.premier(0, SNDBUF_DEFAUT as usize);
+    Possession::new(partie, premier)
+}
+
+fn flux(s: &Socket) -> &Possession<Partie> {
+    s.flux.as_ref().expect("une socket TCP a son flux")
+}
+
+/// Lit une adresse d'IPv4 pour `bind` et `connect` : au moins 16 octets
+/// (EINVAL), la famille AF_INET (bind : EAFNOSUPPORT ; AF_UNSPEC permis
+/// avec 0.0.0.0, comme `__inet_bind`).
+fn adresse(o: &[u8]) -> Result<socket::AdresseInet, i64> {
+    socket::lire_adresse(o).ok_or(-EINVAL)
+}
+
+/// bind (`__inet_bind`, `inet_csk_get_port`) : l'adresse comme UDP
+/// (`datagramme::adresse_de_bind` : à nous, une diffusion ou une
+/// multidiffusion, que `connect` remplacera par celle de sa route, ou toute
+/// adresse avec IP_FREEBIND ou IP_TRANSPARENT) ; avec
+/// IP_BIND_ADDRESS_NO_PORT, le port 0 n'en prend pas : il viendra à
+/// `listen` ou à `connect`, et un second `bind` reste permis. L'adresse est
+/// vérifiée avant de prendre la socket, comme Linux (elle prend la table
+/// des routes) ; la liaison à une interface et SO_REUSEADDR sont lus et
+/// inscrits dans la table sous le `Mutex` des appels, qui les change
+/// (`lier_a_une_interface`, `reutilisation_changee`) : un SO_BINDTODEVICE
+/// qui passe pendant le `bind` est vu par la table, avant ou après lui
+/// (`__inet_bind` tient la socket, `lock_sock`, et `inet_csk_get_port` lit
+/// `sk_bound_dev_if` et `sk_reuse` sous elle). L'ordre est celui de
+/// `lier_a_une_interface` : la possession, le `Mutex`, la table.
+///
+/// Il ne demande qu'une socket à TCP_CLOSE et sans port (`inet_num` à 0) : une neuve, ou une
+/// dont la connexion est finie, refusée, coupée ou passée à TIME_WAIT, qu'un `connect` l'ait
+/// vu ou non. Elle change d'adresse et n'a plus de pair, mais garde tout le reste : l'erreur en
+/// attente, les octets à lire, ce que `connect` et `listen` en savent (`sock->state`). Écarté :
+/// la remettre à neuf d'abord, ce que seul `tcp_disconnect` fait : l'erreur et les octets se
+/// perdraient (mesuré : ils restent).
+pub fn lier(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
+    let a = adresse(o)?;
+    if a.famille != socket::AF_INET && !(a.famille == socket::AF_UNSPEC && a.adresse == [0; 4]) {
+        return Err(-EAFNOSUPPORT);
+    }
+    let libre = {
+        let op = &s.appels.verrouiller().options;
+        op.freebind || op.transparent
+    };
+    if !super::datagramme::adresse_de_bind(a.adresse, libre, false) {
+        return Err(-EADDRNOTAVAIL);
+    }
+    if a.port != 0 && a.port < ports_tcp::PRIVILEGIE && !super::socket::appelant_privilegie() {
+        return Err(-EACCES);
+    }
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    // Le port d'une connexion finie n'est plus à elle, sauf celui de `bind` (`tcp_set_state`,
+    // TCP_CLOSE : `inet_put_port` sans SOCK_BINDPORT_LOCK) ; notre table le lui gardait encore.
+    if t_ferme(p) && !p.adresses.port_choisi && !p.liee() {
+        if !p.hors_table && let Some(t) = TABLE.verrouiller().as_mut() {
+            t.retirer(p.numero);
+        }
+        p.quitter_la_table();
+        p.adresses.lie = false;
+    }
+    if p.adresses.lie || !(matches!(p.mode, Mode::Neuve) || t_ferme(p)) {
+        return Err(-EINVAL);
+    }
+    let appels = s.appels.verrouiller();
+    let op = &appels.options;
+    // Plus de pair, ni de port montré ; l'adresse vaut aussi pour une connexion finie, qui se nomme
+    // par sa source. Une adresse une fois choisie le reste (SOCK_BINDADDR_LOCK ne s'efface pas).
+    let adresse_choisie = p.adresses.adresse_choisie || a.adresse != [0; 4];
+    let adresses = Adresses { adresse: a.adresse, source: a.adresse, adresse_choisie, ..Adresses::default() };
+    if a.port == 0 && op.bind_no_port {
+        p.adresses = adresses;
+        return Ok(());
+    }
+    let lien = Lien {
+        sorte: Sorte::Liee, adresse: a.adresse, port: a.port, distante: [0; 4], port_distant: 0, reuseaddr: op.reuseaddr,
+        reuseport: op.reuseport, uid: s.uid, par_connect: false, plage: op.local_port_range, interface: op.interface,
+    };
+    let port = match TABLE.verrouiller().as_mut() {
+        Some(t) => t.lier(p.numero, lien, Cible::Socket(s.clone()), crate::aleatoire::u32()),
+        None => return Err(-ENOBUFS),
+    };
+    // Linux pose l'adresse, puis demande le port : un port refusé l'efface (mesuré).
+    if port.is_err() {
+        (p.adresses.adresse, p.adresses.source) = ([0; 4], [0; 4]);
+    }
+    let port = port.map_err(|e| match e {
+        ports_tcp::Refus::Pris => -EADDRINUSE,
+        ports_tcp::Refus::Plein => -ENOBUFS,
+    })?;
+    p.adresses = Adresses { lie: true, port, port_choisi: a.port != 0, ..adresses };
+    p.hors_table = false;
+    Ok(())
+}
+
+/// listen (`inet_listen`) : une socket neuve (liée, ou un port éphémère),
+/// ou qui écoute déjà (le backlog change) ; une socket connectée, ou dont un `connect`
+/// n'a pas encore vu la fin (SS_CONNECTING, même refusée) : EINVAL.
+pub fn ecouter(s: &Arc<Socket>, backlog: i32) -> Result<(), i64> {
+    let backlog = (backlog.max(0) as usize).min(SOMAXCONN);
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    if p.etat_socket != EtatSocket::NonConnectee {
+        return Err(-EINVAL);
+    }
+    match &mut p.mode {
+        Mode::Ecoute { ecoute, .. } => {
+            ecoute.backlog = backlog;
+            return Ok(());
+        }
+        // Ni CLOSE ni LISTEN (`__inet_listen_sk`) ; une connexion est toujours vue d'un
+        // `connect` (SS_CONNECTING ou après), refusée plus haut.
+        Mode::Connexion(_) => return Err(-EINVAL),
+        Mode::Neuve => {}
+    }
+    // Ce que garde l'écoute (`Ecoute` : sa file, le miroir de ses options), dans le tas. Le
+    // miroir est lu sous la possession, comme à chaque changement qui le suivra
+    // (`options_changees`) : aucun ne peut passer entre deux.
+    let op = s.appels.verrouiller().options;
+    let ecoute = Box::new(Ecoute { backlog, miroir: op });
+    let p = g.donnee();
+    if !p.adresses.lie {
+        // L'adresse d'un `bind` sans port (IP_BIND_ADDRESS_NO_PORT), s'il y en a eu un.
+        let lien = Lien {
+            sorte: Sorte::Liee, adresse: p.adresses.adresse, port: 0, distante: [0; 4], port_distant: 0, reuseaddr: op.reuseaddr,
+            reuseport: op.reuseport, uid: s.uid, par_connect: false, plage: op.local_port_range, interface: op.interface,
+        };
+        let port = TABLE.verrouiller().as_mut().map(|t| t.lier(p.numero, lien, Cible::Socket(s.clone()), crate::aleatoire::u32()));
+        match port {
+            Some(Ok(port)) => p.adresses = Adresses { lie: true, port, ..p.adresses },
+            _ => return Err(-EADDRINUSE),
+        }
+    }
+    p.hors_table = false;
+    if TABLE.verrouiller().as_mut().is_none_or(|t| t.ecouter(p.numero).is_err()) {
+        return Err(-EADDRINUSE);
+    }
+    p.mode = Mode::Ecoute { filles: VecDeque::new(), ecoute };
+    g.publier(|p, c| p.rafraichir(c));
+    Ok(())
+}
+
+/// connect (`inet_stream_connect`, `tcp_v4_connect`). Une adresse trop courte
+/// pour dire sa famille : EINVAL ; puis l'état de la socket ; et l'adresse
+/// n'est lue que pour une socket neuve : un second connect rend EISCONN ou
+/// EALREADY quelle que soit la sienne.
+pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i64> {
+    if o.len() < 2 {
+        return Err(-EINVAL);
+    }
+    if socket::famille(o) == Some(socket::AF_UNSPEC) {
+        // Déconnecter : RST, et la socket redevient neuve (`tcp_disconnect`) ; un `connect`
+        // bloquant qui dort sur elle le verra (`sk_disconnects`).
+        let mut g = flux(s).posseder();
+        let p = g.donnee();
+        if let Mode::Connexion(t) = &mut p.mode {
+            t.avorter();
+            p.emettre();
+            p.redevenir_neuve(s);
+        }
+        p.deconnexions = p.deconnexions.wrapping_add(1);
+        g.publier(|p, c| p.rafraichir(c));
+        return Ok(());
+    }
+    let delai = s.appels.verrouiller().options.sndtimeo;
+    let mut g = flux(s).posseder();
+    let mut deja = false;
+    {
+        let p = g.donnee();
+        // Selon ce que les `connect` d'avant ont vu (`__inet_stream_connect`) : vue établie :
+        // EISCONN, même fermée depuis (l'erreur reste en attente, mesuré) ; une écoute :
+        // EISCONN.
+        if p.etat_socket == EtatSocket::Connectee {
+            return Err(-EISCONN);
+        }
+        match &mut p.mode {
+            Mode::Ecoute { .. } => return Err(-EISCONN),
+            Mode::Connexion(t) => {
+                // En cours (SS_CONNECTING) : EALREADY (non bloquant), ou attendre encore
+                // (bloquant, refait après un signal) ; établie depuis : 0, une fois (mesuré) ;
+                // fermée sans qu'un `connect` l'ait vu (refusée, abandonnée, ou coupée après
+                // l'établissement) : son erreur, ou ECONNABORTED si elle a déjà été lue
+                // (`sock_error`) ; la socket redevient neuve, et c'est le `connect` suivant
+                // qui repart.
+                match t.etat() {
+                    Etat::SynEnvoye | Etat::SynRecu => {
+                        if non_bloquant {
+                            return Err(-EALREADY);
+                        }
+                        // Bloquant : attendre encore (la suite), EALREADY
+                        // si le délai passe (`inet_stream_connect`).
+                        deja = true;
+                    }
+                    Etat::Fermee => {
+                        let e = t.prendre_erreur();
+                        p.voir_l_echec(s);
+                        g.publier(|p, c| p.rafraichir(c));
+                        return Err(if e != 0 { -(e as i64) } else { -ECONNABORTED });
+                    }
+                    _ => {
+                        p.etat_socket = EtatSocket::Connectee;
+                        return Ok(());
+                    }
+                }
+            }
+            Mode::Neuve => {
+                let a = adresse(o)?;
+                if a.famille != socket::AF_INET {
+                    return Err(-EAFNOSUPPORT);
+                }
+                // La route, la source, le port. La source : l'adresse de
+                // `bind` (même sans port), sauf une diffusion ou une
+                // multidiffusion (`inet_saddr` à 0 : celle de la route) ;
+                // ses contrôles et le hack de vic/vat sont ceux d'UDP
+                // (`ip_route_connect` : `ipv4::router_depuis`) ; une qui
+                // n'est pas à nous (IP_FREEBIND) : ENETUNREACH, sauf avec
+                // IP_TRANSPARENT.
+                // Une route source (`tcp_v4_connect`) : une vraie destination
+                // (EINVAL pour 0.0.0.0), gardée telle quelle ; la route va à sa
+                // première étape.
+                let ip = Ip::de(&p.options);
+                let srr = ip.options.places.route_source != 0;
+                if srr && a.adresse == fipv4::AUCUNE {
+                    return Err(-EINVAL);
+                }
+                let op = s.appels.verrouiller().options;
+                let liee = Some(p.adresses.adresse).filter(|&x| x != [0; 4] && !super::datagramme::diffusion(x));
+                // Par la liaison (`tcp_v4_connect` : `sk_bound_dev_if`, seule ;
+                // IP_UNICAST_IF ne compte pas) : une interface qui n'existe pas
+                // (SO_BINDTOIFINDEX ne le vérifie pas) : ENODEV.
+                const ENETUNREACH: i64 = 101;
+                let (chemin, routee) = match liee {
+                    Some(x) => ipv4::router_depuis(ip.vers(a.adresse), x, ip.oif, op.transparent, Portee::Univers).map(|(c, d, _)| (c, d)),
+                    None => ipv4::router(ip.vers(a.adresse), ip.oif, Portee::Univers),
+                }
+                .map_err(|e| if e == -ENETUNREACH { super::datagramme::sans_route() } else { e })?;
+                let destination = if srr { a.adresse } else { routee };
+                let source = liee.unwrap_or_else(|| chemin.source());
+                // Ni une diffusion, ni un groupe (`tcp_v4_connect` :
+                // RTCF_BROADCAST, RTCF_MULTICAST) : une route trouvée, sans
+                // OutNoRoutes.
+                if matches!(chemin, inet::routes::Chemin::Diffusion { .. } | inet::routes::Chemin::Multidiffusion { .. }) {
+                    return Err(-ENETUNREACH);
+                }
+                let place = Box::new_uninit();
+                let lien = Lien {
+                    sorte: Sorte::Liee, adresse: source, port: 0, distante: [0; 4], port_distant: 0, reuseaddr: op.reuseaddr,
+                    reuseport: op.reuseport, uid: s.uid, par_connect: false, plage: op.local_port_range, interface: op.interface,
+                };
+                let cle = cle_secrete();
+                let decalage = crypto::siphash::siphash_4u32(u32::from_ne_bytes(source), u32::from_ne_bytes(destination), a.port as u32,
+                                                             (crate::temps::ns_monotone() / 10_000_000_000) as u32, &cle);
+                let port = TABLE.verrouiller().as_mut().map(|t| {
+                    t.connecter(p.numero, source, destination, a.port, lien, Cible::Socket(s.clone()), decalage, crate::aleatoire::u32())
+                });
+                let port = match port {
+                    Some(Ok(port)) => port,
+                    Some(Err(ports_tcp::Refus::Plein)) | None => return Err(-ENOBUFS),
+                    Some(Err(_)) => return Err(-EADDRNOTAVAIL),
+                };
+                p.adresses = Adresses { lie: true, port, distante: destination, port_distant: a.port, source, ..p.adresses };
+                p.hors_table = false;
+                let iss = numero_initial(source, destination, port, a.port);
+                let mut t = tcb_de_connect(place, port, a.port, iss, mss_vers(ip.vers(destination), ip.oif), s.rcvbuf.load(Ordering::Relaxed) as usize,
+                                           s.sndbuf.load(Ordering::Relaxed) as usize);
+                t.mss_utilisateur = p.options.maxseg;
+                t.poser_options_ip(ip.options.longueur);
+                p.mode = Mode::Connexion(t);
+                p.identifiant = crate::aleatoire::u32() as u16;
+                p.etat_socket = EtatSocket::EnConnexion;
+                let _contexte = contexte::entrer();
+                p.emettre();
+                drop(_contexte);
+                g.publier(|p, c| p.rafraichir(c));
+                if non_bloquant {
+                    return Err(-EINPROGRESS);
+                }
+            }
+        }
+    }
+    // Attendre l'établissement ou l'erreur.
+    let deconnexions = g.donnee().deconnexions;
+    let echeance = delai.map(|d| crate::temps::ns_monotone().saturating_add(d));
+    let r = g.attendre(flux(s).file(), Sommeil::Interruptible, echeance, |c| !matches!(c.etat, Some(Etat::SynEnvoye | Etat::SynRecu)));
+    let p = g.donnee();
+    match r {
+        Reveil::Reveillee => {}
+        Reveil::Echeance => return Err(if deja { -EALREADY } else { -EINPROGRESS }),
+        Reveil::Signal => return Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS }),
+    }
+    // Défaite par AF_UNSPEC d'un autre fil pendant qu'on dormait : EPIPE (mesuré).
+    if p.deconnexions != deconnexions {
+        return Err(-EPIPE);
+    }
+    let Mode::Connexion(t) = &mut p.mode else { return Err(-ECONNABORTED) };
+    if t.etat() == Etat::Fermee {
+        // Un connect bloquant qui échoue remet la socket à neuf
+        // (`tcp_disconnect`) : elle peut se reconnecter, et poll ne dit
+        // plus que POLLOUT | POLLHUP. Son erreur déjà lue par un autre fil : ECONNABORTED.
+        let e = t.prendre_erreur();
+        p.voir_l_echec(s);
+        g.publier(|p, c| p.rafraichir(c));
+        return Err(if e != 0 { -(e as i64) } else { -ECONNABORTED });
+    }
+    p.etat_socket = EtatSocket::Connectee;
+    Ok(())
+}
+
+impl Possession<Partie> {
+    /// La file d'attente de la socket (lecteurs, écrivains, poll).
+    pub fn file(&self) -> &FileAttente {
+        &self.file
+    }
+}
+
+/// accept4 (`inet_accept`) : la première fille établie, devenue une
+/// socket ; rien : EAGAIN (non bloquant), ou attendre. Rend la socket
+/// neuve et l'adresse du pair.
+pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8; 4], u16), i64> {
+    // SO_RCVTIMEO de l'écoute borne l'attente. (La socket neuve, elle, prend les options de
+    // l'écoute telles qu'à la naissance de sa fille : `Heritage`.)
+    let delai = s.appels.verrouiller().options.rcvtimeo;
+    let echeance = delai.map(|d| crate::temps::ns_monotone().saturating_add(d));
+    // La socket neuve est à qui accepte, pas à qui écoute (`sock_graft` : `sk_uid` devient celui
+    // de l'inode que `do_accept` vient de faire) : un serveur qui écoute, puis change
+    // d'utilisateur. Hors d'un programme (l'autotest du démarrage) : celui de l'écoute.
+    let uid = crate::processus::essayer_avec(|p| p.identite.uid).unwrap_or(s.uid);
+    let mut g = flux(s).posseder();
+    loop {
+        let p = g.donnee();
+        let Mode::Ecoute { filles, .. } = &mut p.mode else { return Err(-EINVAL) };
+        if let Some(i) = filles.iter().position(|f| f.prete()) {
+            let f = filles.remove(i).expect("la fille");
+            let (port, distante, port_distant, locale) = (f.tcb.port_local, f.distante, f.tcb.port_distant, f.locale);
+            let (numero, h) = (f.numero, f.heritage);
+            let enfant = Socket::new(Protocole::Tcp, SOCK_STREAM as u16, IPPROTO_TCP as u16, uid);
+            let enfant = enfant.avec_numero(numero);
+            // Une fille fermée avant l'accept (un RST) a déjà quitté la
+            // table : sa lecture dira son erreur.
+            let hors_table = f.tcb.etat() == Etat::Fermee;
+            let partie = Partie {
+                numero, mode: Mode::Connexion(f.tcb),
+                adresses: Adresses {
+                    lie: true, adresse_choisie: false, adresse: locale, port, port_choisi: false, distante, port_distant, source: locale,
+                },
+                identifiant: f.identifiant, orpheline: false, hors_table,
+                // Celles de son écoute à sa naissance (`Heritage`, `Fille::naitre`).
+                options: h.tcp, etat_socket: EtatSocket::Connectee, deconnexions: 0,
+            };
+            let premier = partie.premier(0, SNDBUF_DEFAUT as usize);
+            let enfant = Arc::new(enfant.avec_flux(alloc::boxed::Box::new(Possession::new(partie, premier))));
+            // Une copie de l'écoute à sa naissance (`sk_clone_lock`) : ses tampons, et les
+            // copies de ses options que lit le réseau.
+            enfant.rcvbuf.store(h.rcvbuf, Ordering::Relaxed);
+            enfant.sndbuf.store(h.sndbuf, Ordering::Relaxed);
+            enfant.recverr.store(h.socket.recverr, Ordering::Relaxed);
+            enfant.pmtudisc.store(h.socket.pmtudisc, Ordering::Relaxed);
+            enfant.rfc4884.store(h.socket.rfc4884, Ordering::Relaxed);
+            enfant.pktinfo.store(h.socket.pktinfo, Ordering::Relaxed);
+            enfant.mc_all.store(h.mc_all, Ordering::Relaxed);
+            enfant.appels.verrouiller().options = h.socket;
+            if let Some(t) = TABLE.verrouiller().as_mut() {
+                t.changer_objet(numero, Cible::Socket(enfant.clone()));
+            }
+            g.publier(|p, c| p.rafraichir(c));
+            return Ok((enfant, distante, port_distant));
+        }
+        if non_bloquant {
+            return Err(-EAGAIN);
+        }
+        match g.attendre(flux(s).file(), Sommeil::Interruptible, echeance, |c| c.pretes > 0 || !c.ecoute) {
+            Reveil::Reveillee => {}
+            Reveil::Echeance => return Err(-EAGAIN),
+            Reveil::Signal => return Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS }),
+        }
+    }
+}
+
+/// L'adresse locale (getsockname : celle où la socket reçoit, et son port,
+/// ou le dernier qu'elle a eu, `inet_sport`) et distante (getpeername ;
+/// None : pas connectée).
+pub fn nom(s: &Socket) -> ([u8; 4], u16) {
+    let mut g = flux(s).posseder();
+    let a = g.donnee().adresses;
+    (if matches!(g.donnee().mode, Mode::Connexion(_)) { a.source } else { a.adresse }, a.port)
+}
+
+/// L'adresse où la socket reçoit (`inet_rcv_saddr` : sa source si elle
+/// est connectée, l'adresse de `bind` sinon) et son port (`inet_num` : 0
+/// sans port), pour IP_PKTOPTIONS et IP_PROTOCOL.
+pub fn nom_lie(s: &Socket) -> ([u8; 4], u16) {
+    let mut g = flux(s).posseder();
+    let a = g.donnee().adresses;
+    (if matches!(g.donnee().mode, Mode::Connexion(_)) { a.source } else { a.adresse }, if a.lie { a.port } else { 0 })
+}
+
+/// Le pair d'une connexion (getpeername, `inet_getname`) : ENOTCONN (None)
+/// en TCP_CLOSE et TCP_SYN_SENT ; une connexion en TIME_WAIT, Linux l'a
+/// déjà rendue à TCP_CLOSE pour sa socket (`tcp_time_wait`, `tcp_done`).
+pub fn pair(s: &Socket) -> Option<([u8; 4], u16)> {
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    match &p.mode {
+        Mode::Connexion(t) if !matches!(t.etat(), Etat::Fermee | Etat::SynEnvoye | Etat::TempsAttente) => {
+            Some((p.adresses.distante, p.adresses.port_distant))
+        }
+        _ => None,
+    }
+}
+
+/// Envoie `longueur` octets remplis par `remplir` (`tcp_sendmsg`) :
+/// attendre la place (sauf non bloquant : EAGAIN si rien n'a pu être
+/// écrit), SO_SNDTIMEO ; pas connectée : EPIPE (mesuré : une socket neuve
+/// ou une écoute) ou ENOTCONN pendant la poignée de main d'un non
+/// bloquant... ; l'écriture arrêtée : EPIPE (et SIGPIPE, sauf
+/// MSG_NOSIGNAL : l'appelant). `refus` : ce qu'a refusé la lecture de ses
+/// messages de contrôle (EINVAL, EPERM), que Linux garde (`sockc_err` de
+/// `tcp_sendmsg_locked`) et ne rend qu'après l'attente de la connexion : pas
+/// connectée, ou l'écriture fermée, EPIPE d'abord ; établie ou CLOSE_WAIT,
+/// lui, avant toute erreur de la connexion (mesuré). Rend ce qui a été écrit.
+pub fn envoyer(s: &Arc<Socket>, longueur: usize, non_bloquant: bool, refus: Option<i64>, mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>)
+               -> Result<usize, i64> {
+    let delai = s.appels.verrouiller().options.sndtimeo;
+    let echeance = delai.map(|d| crate::temps::ns_monotone().saturating_add(d));
+    let mut g = flux(s).posseder();
+    let mut fait = 0;
+    loop {
+        let arret = g.avec_court(|_, c| c.arret);
+        let p = g.donnee();
+        let Mode::Connexion(t) = &mut p.mode else { return Err(-EPIPE) };
+        // Établie ou CLOSE_WAIT, la poignée de main finie (`sk_stream_wait_connect`) :
+        // le refus du message de contrôle, avant l'erreur de la connexion.
+        if let Some(e) = refus
+            && arret & socket::ARRET_ECRITURE == 0
+            && matches!(t.etat(), Etat::Etablie | Etat::AttenteFermeture)
+        {
+            return Err(e);
+        }
+        let e = t.prendre_erreur();
+        if e != 0 {
+            g.publier(|p, c| p.rafraichir(c));
+            return if fait > 0 { Ok(fait) } else { Err(-(e as i64)) };
+        }
+        if arret & socket::ARRET_ECRITURE != 0 || !matches!(t.etat(), Etat::Etablie | Etat::AttenteFermeture | Etat::SynEnvoye | Etat::SynRecu) {
+            return if fait > 0 { Ok(fait) } else { Err(-EPIPE) };
+        }
+        let poignee = matches!(t.etat(), Etat::SynEnvoye | Etat::SynRecu);
+        if !poignee {
+            let mut decalage = fait;
+            let ecrit = t.ecrire(longueur - fait, |o| {
+                remplir(decalage, o)?;
+                decalage += o.len();
+                Ok::<(), i64>(())
+            });
+            // Une copie qui faute après des octets déjà écrits : ceux-là
+            // (`tcp_sendmsg_locked`).
+            let n = match ecrit {
+                Ok(n) => n,
+                Err(_) if fait > 0 => return Ok(fait),
+                Err(e) => return Err(e),
+            };
+            fait += n;
+            let _contexte = contexte::entrer();
+            p.emettre();
+            drop(_contexte);
+            g.publier(|p, c| p.rafraichir(c));
+            if fait == longueur {
+                return Ok(fait);
+            }
+        }
+        if non_bloquant {
+            return if fait > 0 { Ok(fait) } else { Err(-EAGAIN) };
+        }
+        // Pendant la poignée de main, attendre qu'elle aboutisse
+        // (`sk_stream_wait_connect`) ; ensuite, la place.
+        let r = g.attendre(flux(s).file(), Sommeil::Interruptible, echeance, |c| {
+            let vivante = matches!(c.etat, Some(Etat::Etablie | Etat::AttenteFermeture | Etat::SynEnvoye | Etat::SynRecu));
+            let fin_poignee = !matches!(c.etat, Some(Etat::SynEnvoye | Etat::SynRecu));
+            c.erreur != 0 || !vivante || if poignee { fin_poignee } else { c.place > 0 }
+        });
+        match r {
+            Reveil::Reveillee => {}
+            _ if fait > 0 => return Ok(fait),
+            Reveil::Echeance => return Err(-EAGAIN),
+            Reveil::Signal => return Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS }),
+        }
+    }
+}
+
+/// Reçoit au plus `longueur` octets par `copier` (`tcp_recvmsg`) : ce qui
+/// est en file ; rien : 0 si l'autre a fermé, l'erreur en attente,
+/// EAGAIN sans attendre, sinon attendre (SO_RCVTIMEO) ; MSG_PEEK laisse
+/// les octets ; MSG_WAITALL attend tout ; MSG_TRUNC les jette. Pas
+/// connectée : ENOTCONN.
+pub fn recevoir_programme(s: &Arc<Socket>, longueur: usize, drapeaux: u64, non_bloquant: bool,
+                          mut copier: impl FnMut(usize, &[u8]) -> Result<usize, i64>) -> Result<usize, i64> {
+    const MSG_PEEK: u64 = 2;
+    const MSG_TRUNC: u64 = 0x20;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_WAITALL: u64 = 0x100;
+    let delai = s.appels.verrouiller().options.rcvtimeo;
+    let echeance = delai.map(|d| crate::temps::ns_monotone().saturating_add(d));
+    let non_bloquant = non_bloquant || drapeaux & MSG_DONTWAIT != 0 || delai == Some(0);
+    let mut g = flux(s).posseder();
+    let mut fait = 0;
+    loop {
+        let arret = g.avec_court(|_, c| c.arret);
+        let p = g.donnee();
+        let Mode::Connexion(t) = &mut p.mode else { return Err(-ENOTCONN) };
+        if t.lisibles() > 0 {
+            let lu = if drapeaux & MSG_TRUNC != 0 {
+                Ok(t.jeter(longueur - fait))
+            } else {
+                let mut decalage = fait;
+                t.lire(longueur - fait, drapeaux & MSG_PEEK != 0, |o| {
+                    let n = copier(decalage, o)?;
+                    decalage += n;
+                    Ok::<usize, i64>(n)
+                })
+            };
+            // Une copie qui faute : ce qui a déjà été pris est rendu
+            // (`tcp_recvmsg_locked`) ; l'erreur, seulement si rien ne l'a
+            // été.
+            let (n, faute) = match lu {
+                Ok(n) => (n, None),
+                Err(e) => (0, Some(e)),
+            };
+            fait += n;
+            let _contexte = contexte::entrer();
+            t.lu();
+            p.emettre();
+            drop(_contexte);
+            g.publier(|p, c| p.rafraichir(c));
+            match faute {
+                Some(e) if fait == 0 => return Err(e),
+                Some(_) => return Ok(fait),
+                None => {}
+            }
+            if fait == longueur || drapeaux & MSG_WAITALL == 0 || drapeaux & MSG_PEEK != 0 {
+                return Ok(fait);
+            }
+            continue;
+        }
+        if fait > 0 && drapeaux & MSG_WAITALL == 0 {
+            return Ok(fait);
+        }
+        let e = t.prendre_erreur();
+        if e != 0 {
+            g.publier(|p, c| p.rafraichir(c));
+            return if fait > 0 { Ok(fait) } else { Err(-(e as i64)) };
+        }
+        if t.fin_recue() || arret & socket::ARRET_LECTURE != 0 || t.etat() == Etat::Fermee {
+            return Ok(fait);
+        }
+        if matches!(t.etat(), Etat::SynEnvoye | Etat::SynRecu) && non_bloquant {
+            return Err(-EAGAIN);
+        }
+        if non_bloquant {
+            return if fait > 0 { Ok(fait) } else { Err(-EAGAIN) };
+        }
+        let r = g.attendre(flux(s).file(), Sommeil::Interruptible, echeance, |c| {
+            c.lisibles > 0 || c.fin_recue || c.erreur != 0 || c.arret & socket::ARRET_LECTURE != 0 || c.etat == Some(Etat::Fermee)
+        });
+        match r {
+            Reveil::Reveillee => {}
+            _ if fait > 0 => return Ok(fait),
+            Reveil::Echeance => return Err(-EAGAIN),
+            Reveil::Signal => return Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS }),
+        }
+    }
+}
+
+/// shutdown (`inet_shutdown`, `tcp_shutdown`) : les drapeaux posés ;
+/// SHUT_WR d'une connexion envoie FIN. Pas connectée : ENOTCONN, mais les
+/// drapeaux posés (mesuré) ; une écoute : SHUT_RD la défait.
+pub fn arreter(s: &Arc<Socket>, arret: u8) -> Result<(), i64> {
+    let mut g = flux(s).posseder();
+    let connectee = matches!(&g.donnee().mode, Mode::Connexion(t) if !matches!(t.etat(), Etat::Fermee | Etat::SynEnvoye));
+    g.avec_court(|_, c| c.arret |= arret);
+    if arret & socket::ARRET_LECTURE != 0
+        && let Mode::Connexion(t) = &mut g.donnee().mode
+    {
+        t.fermer_lecture();
+    }
+    if arret & socket::ARRET_ECRITURE != 0 {
+        let p = g.donnee();
+        if let Mode::Connexion(t) = &mut p.mode {
+            t.fermer_envoi();
+            let _contexte = contexte::entrer();
+            p.emettre();
+        }
+    }
+    g.publier(|p, c| p.rafraichir(c));
+    flux(s).file().reveiller(0, 0);
+    if connectee { Ok(()) } else { Err(-ENOTCONN) }
+}
+
+/// Le dernier `close`, différé (socket.rs) : une écoute réinitialise ses
+/// filles ; une connexion envoie FIN, ou RST s'il reste des données non
+/// lues ou SO_LINGER 0 ; la socket devient orpheline, et la table la garde
+/// jusqu'à la fin de la connexion.
+pub fn fermer(s: &Arc<Socket>) {
+    let linger = s.appels.verrouiller().options.linger;
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    let _contexte = contexte::entrer();
+    let ip = Ip::de(&p.options);
+    match &mut p.mode {
+        Mode::Neuve => {
+            if p.adresses.lie && let Some(t) = TABLE.verrouiller().as_mut() {
+                t.retirer(p.numero);
+            }
+            p.hors_table = true;
+        }
+        Mode::Ecoute { filles, .. } => {
+            // L'écoute s'arrête (`inet_csk_listen_stop`) : les filles dont la
+            // poignée de main a abouti (la file d'accept) reçoivent un RST
+            // (`inet_child_forget`, `tcp_disconnect`) ; pas une fille encore en
+            // SYN_RECEIVED : chez Linux, une demande (`request_sock`), que
+            // l'arrêt de l'écoute ne touche pas, et qui s'en va sans rien dire
+            // à son prochain minuteur (`reqsk_timer_handler`) ; l'ACK qui
+            // arrivera trouvera le RST d'un port fermé.
+            for f in filles.iter_mut() {
+                if f.tcb.etat() != Etat::SynRecu {
+                    f.tcb.avorter();
+                    f.emettre(ip, None);
+                }
+                if let Some(t) = TABLE.verrouiller().as_mut() {
+                    t.retirer(f.numero);
+                }
+            }
+            filles.clear();
+            if let Some(t) = TABLE.verrouiller().as_mut() {
+                t.retirer(p.numero);
+            }
+            p.hors_table = true;
+        }
+        Mode::Connexion(t) => {
+            // Plus personne ne lira : des données neuves, en FIN_WAIT,
+            // couperont la connexion (inet::tcp).
+            t.fermer_lecture();
+            if t.lisibles() > 0 || (linger.0 && linger.1 == 0) {
+                t.avorter();
+            } else {
+                t.fermer_envoi();
+            }
+            if !p.hors_table {
+                p.orpheline = true;
+                ORPHELINES.fetch_add(1, Ordering::Relaxed);
+            }
+            p.emettre();
+            p.apres();
+            if t_ferme(p) && !p.hors_table {
+                if let Some(tb) = TABLE.verrouiller().as_mut() {
+                    tb.retirer(p.numero);
+                }
+                p.quitter_la_table();
+            }
+        }
+    }
+    drop(_contexte);
+    g.publier(|p, c| p.rafraichir(c));
+}
+
+/// La connexion est-elle finie ? TIME_WAIT compris : sa socket est alors déjà à TCP_CLOSE
+/// (`tcp_time_wait`, `tcp_done`).
+fn t_ferme(p: &Partie) -> bool {
+    matches!(&p.mode, Mode::Connexion(t) if matches!(t.etat(), Etat::Fermee | Etat::TempsAttente))
+}
+
+/// Ce qu'on peut faire de la socket sans attendre (`tcp_poll`).
+pub fn sonder(s: &Socket) -> u32 {
+    flux(s).court(|c| masque(c))
+}
+
+/// Le masque de `tcp_poll`, d'après le premier étage.
+fn masque(c: &Premier) -> u32 {
+    use socket::{ARRET_ECRITURE, ARRET_LECTURE, POLLRDHUP};
+    if c.ecoute {
+        return if c.pretes > 0 { POLLIN | POLLRDNORM } else { 0 };
+    }
+    let mut m = 0;
+    // TIME_WAIT est, pour le programme, une socket fermée (Linux : la
+    // connexion passée à sa petite structure, la socket en TCP_CLOSE).
+    let fermee = matches!(c.etat, None | Some(Etat::Fermee | Etat::TempsAttente));
+    let arret_total = c.arret == ARRET_LECTURE | ARRET_ECRITURE;
+    // POLLHUP : les deux sens arrêtés, ou la socket fermée (une neuve
+    // compte : mesuré, POLLOUT | POLLHUP).
+    if arret_total || fermee {
+        m |= POLLHUP;
+    }
+    // Une connexion morte (un RST, un refus, un abandon) a ses deux sens
+    // arrêtés (`tcp_done` : SHUTDOWN_MASK) ; un connect BLOQUANT qui échoue
+    // la remet neuve (`tcp_disconnect`), sans eux.
+    if c.arret & ARRET_LECTURE != 0 || c.fin_recue || c.etat == Some(Etat::Fermee) {
+        m |= POLLIN | POLLRDNORM | POLLRDHUP;
+    }
+    if !matches!(c.etat, Some(Etat::SynEnvoye | Etat::SynRecu)) {
+        if c.lisibles > 0 {
+            m |= POLLIN | POLLRDNORM;
+        }
+        if c.arret & ARRET_ECRITURE == 0 {
+            // Un tiers de SO_SNDBUF libre (`__sk_stream_is_writeable`).
+            if fermee || c.place >= c.sndbuf / 3 {
+                m |= POLLOUT | POLLWRNORM | POLLWRBAND;
+            }
+        } else {
+            m |= POLLOUT | POLLWRNORM;
+        }
+    }
+    if c.erreur != 0 {
+        m |= POLLERR;
+    }
+    m
+}
+
+/// Repose l'erreur `erreur`, que l'appel suivant rendra (recvmmsg).
+pub fn poser_erreur(s: &Socket, erreur: i32) {
+    let mut g = flux(s).posseder();
+    if let Mode::Connexion(t) = &mut g.donnee().mode {
+        t.poser_erreur(erreur);
+    }
+    g.publier(|p, c| p.rafraichir(c));
+}
+
+/// SO_ERROR : l'erreur en attente, lue et effacée.
+pub fn prendre_erreur(s: &Socket) -> i32 {
+    let mut g = flux(s).posseder();
+    let e = match &mut g.donnee().mode {
+        Mode::Connexion(t) => t.prendre_erreur(),
+        _ => 0,
+    };
+    g.publier(|p, c| p.rafraichir(c));
+    e
+}
+
+/// Les octets à lire (FIONREAD), et ceux pas encore acquittés et pas
+/// encore envoyés (SIOCOUTQ, SIOCOUTQNSD). Une écoute : EINVAL.
+pub fn files(s: &Socket) -> Result<(usize, usize, usize), i64> {
+    let mut g = flux(s).posseder();
+    match &g.donnee().mode {
+        Mode::Connexion(t) => Ok((t.lisibles(), t.non_acquittes(), t.non_envoyes())),
+        Mode::Ecoute { .. } => Err(-EINVAL),
+        Mode::Neuve => Ok((0, 0, 0)),
+    }
+}
+
+/// Lit ou change les options de SOL_TCP sous la possession.
+pub fn avec_options<R>(s: &Socket, f: impl FnOnce(&mut OptionsTcp, Option<&mut Tcb<Paquet>>) -> R) -> R {
+    posseder_les_options(s, |op, t, _| f(op, t))
+}
+
+/// Le corps d'`avec_options` et de `copies_changees` : `f` reçoit aussi le miroir
+/// d'une écoute.
+fn posseder_les_options<R>(s: &Socket,
+                           f: impl FnOnce(&mut OptionsTcp, Option<&mut Tcb<Paquet>>, Option<&mut socket::Options>) -> R)
+                           -> R {
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    let (tcb, miroir) = match &mut p.mode {
+        Mode::Connexion(t) => (Some(&mut **t), None),
+        Mode::Ecoute { ecoute, .. } => (None, Some(&mut ecoute.miroir)),
+        Mode::Neuve => (None, None),
+    };
+    f(&mut p.options, tcb, miroir)
+}
+
+/// Une option de SOL_SOCKET ou de SOL_IP dont TCP garde une copie a changé (TCP émet et
+/// reçoit sans le `Mutex` des appels) : `f` pose cette copie d'après les options de la
+/// socket `o`, lues sous la possession, qui range les changements : deux setsockopt à la
+/// fois ne peuvent pas y laisser le plus ancien (le dernier à posséder voit les deux ; Linux
+/// pose et applique sous le même `lock_sock`). Le miroir d'une écoute est pris de la même
+/// lecture, sous la même possession, où naissent aussi ses filles : chacune copie les deux
+/// d'avant ou les deux d'après. Écarté : laisser le miroir à `options_changees`, après le
+/// retour de l'option, dans une autre possession : une fille née entre les deux garderait
+/// toute sa vie la copie de TCP nouvelle et le miroir ancien ; Linux n'en a qu'une, que
+/// `sk_clone_lock` prend d'un coup.
+/// Ordre : la possession, puis le `Mutex` (celui de TCP) ; les appelants l'ont rendu.
+pub fn copies_changees(s: &Socket, f: impl FnOnce(&socket::Options, &mut OptionsTcp, Option<&mut Tcb<Paquet>>)) {
+    posseder_les_options(s, |op, t, miroir| {
+        let o = s.appels.verrouiller().options;
+        f(&o, op, t);
+        if let Some(m) = miroir {
+            *m = o;
+        }
+    });
+}
+
+/// Une option de SOL_SOCKET ou de SOL_IP a pu changer (setsockopt, appels_reseau.rs) : une
+/// écoute en garde le miroir (`Mode::Ecoute`), que copient ses filles à leur naissance (celles
+/// dont TCP garde une copie l'ont déjà mis à jour : `copies_changees`). Relu
+/// sous la possession, qui range les changements : deux setsockopt à la fois ne peuvent pas
+/// y laisser le plus ancien (chacun relit après le sien, le dernier à posséder voit les deux).
+/// Linux n'en a pas besoin : `sk_clone_lock` copie la socket elle-même, sous le verrou de
+/// l'écoute que prend aussi son setsockopt (`lock_sock`) ; nos options sont sous un `Mutex`
+/// qui dort, que le contexte du réseau ne peut pas prendre.
+pub fn options_changees(s: &Socket) {
+    let mut g = flux(s).posseder();
+    if let Mode::Ecoute { ecoute, .. } = &mut g.donnee().mode {
+        ecoute.miroir = s.appels.verrouiller().options;
+    }
+}
+
+/// La socket écoute-t-elle (SO_ACCEPTCONN) ?
+pub fn ecoute(s: &Socket) -> bool {
+    flux(s).court(|c| c.ecoute)
+}
+
+/// Quelqu'un attend-il sur une socket TCP (le détecteur d'interblocage) ?
+pub fn attentes() -> usize {
+    let mut n = 0;
+    if let Some(t) = TABLE.verrouiller().as_ref() {
+        t.pour_chaque(|_, _, o| {
+            if let Some(Cible::Socket(s)) = o
+                && let Some(f) = s.flux.as_ref()
+            {
+                n += f.file().active() as usize;
+            }
+        });
+    }
+    n
+}
+
+/// SO_BINDTODEVICE ou SO_BINDTOIFINDEX (`sock_bindtoindex_locked`), sous la
+/// possession de la socket (le `lock_sock` de Linux), puis son `Mutex` : `poser`
+/// vérifie et pose la liaison dans ses options. Puis la table l'apprend (Linux
+/// la lit sur la socket à chaque recherche et à chaque conflit, son écoute ou
+/// sa connexion comprises), et ses segments suivants partent par elle (sa
+/// copie : chacun cherche sa route).
+pub fn lier_a_une_interface(s: &Socket, poser: impl FnOnce(&mut socket::Inet) -> Result<u32, i64>) -> Result<(), i64> {
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    let k = poser(&mut s.appels.verrouiller())?;
+    if let Some(t) = TABLE.verrouiller().as_mut() {
+        t.changer_interface(p.numero, k);
+    }
+    p.options.interface = k;
+    Ok(())
+}
+
+/// SO_REUSEADDR ou SO_REUSEPORT a changé : la table le lit au moment des
+/// conflits.
+pub fn reutilisation_changee(s: &Socket, inet: &socket::Inet) {
+    if let Some(t) = TABLE.verrouiller().as_mut() {
+        t.reutiliser(s.numero, inet.options.reuseaddr, inet.options.reuseport);
+    }
+}
+
+/// SO_RCVBUF ou SO_SNDBUF a changé : la connexion en tient compte.
+pub fn tampons_changes(s: &Socket) {
+    let (r, e) = (s.rcvbuf.load(Ordering::Relaxed) as usize, s.sndbuf.load(Ordering::Relaxed) as usize);
+    avec_options(s, |_, t| {
+        if let Some(t) = t {
+            t.rcvbuf = r;
+            t.sndbuf = e;
+        }
+    });
+}

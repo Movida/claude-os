@@ -39,6 +39,8 @@ pub mod multidiffusion;
 pub mod pairs;
 pub mod reserve;
 pub mod ports;
+pub mod ports_tcp;
 pub mod routes;
 pub mod snmp;
+pub mod tcp;
 pub mod voisins;

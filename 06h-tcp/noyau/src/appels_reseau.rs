@@ -25,7 +25,7 @@ use crate::reseau::socket::{self, Protocole, Socket, AF_INET, ARRET_ECRITURE, AR
                             IPPROTO_ICMP, IPPROTO_UDP, NPROTO, RCVBUF_MIN, SNDBUF_MIN, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_MAX,
                             SOCK_NONBLOCK, SOCK_RAW, TAMPON_MAX};
 use crate::reseau::datagramme::{self, Controle};
-use crate::reseau::{filtre, ipv4, ping, udp};
+use crate::reseau::{filtre, ipv4, ping, tcp, udp};
 use crate::{processus, temps, vfs};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -54,6 +54,8 @@ const EOPNOTSUPP: i64 = 95;
 const EAFNOSUPPORT: i64 = 97;
 const ENOBUFS: i64 = 105;
 const ENOTCONN: i64 = 107;
+const EPIPE: i64 = 32;
+const EPROTO: i64 = 71;
 const EADDRNOTAVAIL: i64 = 99;
 
 const O_RDWR: u32 = 2;
@@ -86,6 +88,21 @@ const UDP_CORK: i32 = 1;
 // tous les segments d'un coup.
 const UDP_SEGMENT: i32 = 103;
 const UDP_GRO: i32 = 104;
+const SOL_TCP: i32 = 6;
+// Les options de SOL_TCP (include/uapi/linux/tcp.h).
+const TCP_NODELAY: i32 = 1;
+const TCP_MAXSEG: i32 = 2;
+const TCP_CORK: i32 = 3;
+const TCP_KEEPIDLE: i32 = 4;
+const TCP_KEEPINTVL: i32 = 5;
+const TCP_KEEPCNT: i32 = 6;
+const TCP_SYNCNT: i32 = 7;
+const TCP_LINGER2: i32 = 8;
+const TCP_DEFER_ACCEPT: i32 = 9;
+const TCP_INFO: i32 = 11;
+const TCP_QUICKACK: i32 = 12;
+const TCP_CONGESTION: i32 = 13;
+const TCP_USER_TIMEOUT: i32 = 18;
 const SO_DEBUG: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
 const SO_TYPE: i32 = 3;
@@ -133,6 +150,7 @@ const IP_ROUTER_ALERT: i32 = 5;
 const IP_RECVOPTS: i32 = 6;
 const IP_RETOPTS: i32 = 7;
 const IP_PKTINFO: i32 = 8;
+const IP_PKTOPTIONS: i32 = 9;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_RECVERR: i32 = 11;
 const IP_RECVTTL: i32 = 12;
@@ -302,6 +320,9 @@ fn choisir(famille: i32, sorte: i32, protocole: i32) -> Result<(Protocole, u16),
         (SOCK_DGRAM, IPPROTO_IP | IPPROTO_UDP) => Ok((Protocole::Udp, IPPROTO_UDP as u16)),
         (SOCK_DGRAM, IPPROTO_ICMP) => Ok((Protocole::Ping, IPPROTO_ICMP as u16)),
         (SOCK_DGRAM, _) => Err(-EPROTONOSUPPORT),
+        // TCP (6h) : le protocole par défaut de SOCK_STREAM.
+        (tcp::SOCK_STREAM, IPPROTO_IP | tcp::IPPROTO_TCP) => Ok((Protocole::Tcp, tcp::IPPROTO_TCP as u16)),
+        (tcp::SOCK_STREAM, _) => Err(-EPROTONOSUPPORT),
         (SOCK_RAW, IPPROTO_IP) => Err(-EPROTONOSUPPORT),
         (SOCK_RAW, _) => Err(-EPERM),
         // SOCK_STREAM compris.
@@ -347,21 +368,49 @@ pub fn socket(famille: u64, sorte: u64, protocole: u64) -> i64 {
         Err(e) => return e,
     };
     let identite = processus::avec(|p| p.identite);
+    let s = Socket::new(p, sorte as u16, proto, identite.uid);
+    let s = Arc::new(if p == Protocole::Tcp { s.tcp() } else { s });
+    installer(s, drapeaux)
+}
+
+/// Le fichier ouvert d'une socket neuve (`sock_alloc_file`) : son inode
+/// (S_IFSOCK 0777, sans nom : ENFILE s'il n'y en a plus), ouvert en
+/// lecture et écriture, O_NONBLOCK et FD_CLOEXEC si demandés.
+fn installer(s: Arc<Socket>, drapeaux: u64) -> i64 {
+    let identite = processus::avec(|p| p.identite);
+    match fichier_sans_socket(identite, drapeaux & SOCK_NONBLOCK != 0) {
+        Ok(mut f) => {
+            attacher(&mut f, s);
+            installer_fichier(f, drapeaux & SOCK_CLOEXEC != 0)
+        }
+        Err(e) => e,
+    }
+}
+
+/// Le fichier ouvert d'une socket, encore sans elle : `accept` le prépare
+/// AVANT de prendre la connexion, comme le `do_accept` de Linux
+/// (`sock_alloc`, `sock_alloc_file`, puis `ops->accept`) : sans inode
+/// (ENFILE), la connexion reste dans la file de l'écoute. Refusé, il se
+/// rend par `appels_fichiers::rendre_fichier`.
+fn fichier_sans_socket(identite: fichiers::Identite, non_bloquant: bool) -> Result<FichierOuvert, i64> {
     let maintenant = temps::maintenant();
-    let s = Arc::new(Socket::new(p, sorte as u16, proto, identite.uid));
     let Ok(numero) = vfs::avec(|fs, _| {
         let n = fs.creer_socket(identite, maintenant)?;
         fs.prendre(n);
         Ok::<_, fichiers::Erreur>(n)
     }) else {
-        return -ENFILE;
+        return Err(-ENFILE);
     };
     let ouvert = Ouvert { numero, cree: false, tronquer: false, ecrivain: false };
     let mut f = FichierOuvert::new(Sorte::Socket, Tenu::Tmpfs(ouvert), true, true,
-                                   O_RDWR | (drapeaux & SOCK_NONBLOCK) as u32, b"socket");
+                                   O_RDWR | if non_bloquant { O_NONBLOCK } else { 0 }, b"socket");
     f.chemin = nom(numero.0);
+    Ok(f)
+}
+
+/// Met la socket `s` dans le fichier `f`, de `fichier_sans_socket`.
+fn attacher(f: &mut FichierOuvert, s: Arc<Socket>) {
     f.prive = Prive::Socket(s);
-    installer_fichier(f, drapeaux & SOCK_CLOEXEC != 0)
 }
 
 /// Les deux numéros d'une paire, réservés et écrits dans le tableau d'`int` du
@@ -405,6 +454,7 @@ pub fn bind(fd: u64, adresse: u64, longueur: u64) -> i64 {
         let a = copier_adresse(adresse, longueur)?;
         match o.socket().protocole {
             Protocole::Udp | Protocole::Ping => datagramme::lier(o.socket(), a.octets()).map(|()| 0),
+            Protocole::Tcp => tcp::lier(o.socket(), a.octets()).map(|()| 0),
         }
     })())
 }
@@ -419,31 +469,70 @@ pub fn connect(fd: u64, adresse: u64, longueur: u64) -> i64 {
         let o = socket_de(o)?;
         match o.socket().protocole {
             Protocole::Udp | Protocole::Ping => datagramme::connecter(o.socket(), a.octets()).map(|()| 0),
+            Protocole::Tcp => tcp::connecter(o.socket(), a.octets(), non_bloquant(&o)).map(|()| 0),
         }
     })())
 }
 
 /// listen(fd, file) : EOPNOTSUPP pour une socket sans connexion
-/// (`sock_no_listen`).
-pub fn listen(fd: u64, _file: u64) -> i64 {
+/// (`sock_no_listen`) ; TCP (`inet_listen`).
+pub fn listen(fd: u64, file: u64) -> i64 {
     match tenir(fd) {
+        Ok(o) if o.socket().protocole == Protocole::Tcp => en_i64(tcp::ecouter(o.socket(), file as i32).map(|()| 0)),
         Ok(_) => -EOPNOTSUPP,
         Err(e) => e,
     }
 }
 
 /// accept4(fd, adresse, longueur, drapeaux), dans l'ordre de Linux 6.18
-/// (`__sys_accept4`, puis `__sys_accept4_file`) : le descripteur (EBADF),
-/// les drapeaux (EINVAL), puis ENOTSOCK, puis EOPNOTSUPP
-/// (`sock_no_accept`).
-pub fn accept4(fd: u64, _adresse: u64, _longueur: u64, drapeaux: u64) -> i64 {
+/// (`__sys_accept4_file`, puis `do_accept`) : le descripteur (EBADF), les
+/// drapeaux (EINVAL), puis ENOTSOCK, puis EOPNOTSUPP (`sock_no_accept`) ;
+/// puis, AVANT de prendre une connexion, le numéro du descripteur (EMFILE)
+/// et le fichier de la socket (ENFILE) : sans eux, la connexion reste dans
+/// la file de l'écoute, pour un `accept` suivant. Puis la connexion, et
+/// l'adresse du pair copiée avant d'installer le descripteur : une faute
+/// (EFAULT) ferme la connexion, et le numéro est rendu, comme chez Linux
+/// (`fput` du fichier neuf). Seule la place de la table des fichiers peut
+/// encore manquer après (ENOMEM) : la connexion est alors fermée aussi.
+pub fn accept4(fd: u64, adresse: u64, longueur: u64, drapeaux: u64) -> i64 {
     en_i64((|| {
         let o = tenir_fichier(fd)?;
-        if drapeaux as u32 as u64 & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        let drapeaux = drapeaux as u32 as u64;
+        if drapeaux & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
             return Err(-EINVAL);
         }
-        socket_de(o)?;
-        Err(-EOPNOTSUPP)
+        let o = socket_de(o)?;
+        if o.socket().protocole != Protocole::Tcp {
+            return Err(-EOPNOTSUPP);
+        }
+        let numero = appels_fichiers::reserver()?;
+        let identite = processus::avec(|p| p.identite);
+        let mut f = fichier_sans_socket(identite, drapeaux & SOCK_NONBLOCK != 0)?;
+        // La fille, devenue socket, et l'adresse de son pair.
+        let (enfant, distante, port) = match tcp::accepter(o.socket(), non_bloquant(&o)) {
+            Ok(p) => p,
+            Err(e) => {
+                appels_fichiers::rendre_fichier(f);
+                return Err(e);
+            }
+        };
+        attacher(&mut f, enfant.clone());
+        // Le fichier neuf qui n'atteint pas la table ne fermera pas la
+        // socket : elle se ferme ici, comme à son dernier `close`.
+        let abandonner = |f, e| {
+            appels_fichiers::rendre_fichier(f);
+            tcp::fermer(&enfant);
+            Err(e)
+        };
+        if adresse != 0
+            && let Err(e) = rendre_adresse(&socket::sockaddr_in(distante, port), adresse, longueur)
+        {
+            return abandonner(f, e);
+        }
+        match appels_fichiers::installer_reserve_puis(numero, f, drapeaux & SOCK_CLOEXEC != 0, |_| {}) {
+            Ok(fd) => Ok(fd as i64),
+            Err(f) => abandonner(f, -ENOMEM),
+        }
     })())
 }
 
@@ -452,7 +541,10 @@ pub fn accept4(fd: u64, _adresse: u64, _longueur: u64, drapeaux: u64) -> i64 {
 pub fn getsockname(fd: u64, adresse: u64, longueur: u64) -> i64 {
     en_i64((|| {
         let o = tenir(fd)?;
-        let (a, port) = datagramme::nom(o.socket());
+        let (a, port) = match o.socket().protocole {
+            Protocole::Tcp => tcp::nom(o.socket()),
+            _ => datagramme::nom(o.socket()),
+        };
         rendre_adresse(&socket::sockaddr_in(a, port), adresse, longueur).map(|()| 0)
     })())
 }
@@ -462,7 +554,11 @@ pub fn getsockname(fd: u64, adresse: u64, longueur: u64) -> i64 {
 pub fn getpeername(fd: u64, adresse: u64, longueur: u64) -> i64 {
     en_i64((|| {
         let o = tenir(fd)?;
-        let (a, port) = datagramme::pair(o.socket()).ok_or(-ENOTCONN)?;
+        let (a, port) = match o.socket().protocole {
+            Protocole::Tcp => tcp::pair(o.socket()),
+            _ => datagramme::pair(o.socket()),
+        }
+        .ok_or(-ENOTCONN)?;
         rendre_adresse(&socket::sockaddr_in(a, port), adresse, longueur).map(|()| 0)
     })())
 }
@@ -478,6 +574,31 @@ fn copier_vers_morceaux(morceaux: &[(u64, u64)], octets: &[u8]) -> Result<usize,
         let n = (longueur as usize).min(octets.len() - fait);
         copier_vers_utilisateur(base, &octets[fait..fait + n]).map_err(|_| -EFAULT)?;
         fait += n;
+    }
+    Ok(fait)
+}
+
+/// Copie `octets` dans les morceaux du programme à partir de l'octet
+/// `decalage` de leur suite ; rend ce qui a été copié. Une faute : EFAULT
+/// si rien n'a été copié, sinon ce qui l'a été.
+fn copier_vers_morceaux_depuis(morceaux: &[(u64, u64)], decalage: usize, octets: &[u8]) -> Result<usize, i64> {
+    let (mut saute, mut fait) = (decalage, 0);
+    for &(base, longueur) in morceaux {
+        let longueur = longueur as usize;
+        if saute >= longueur {
+            saute -= longueur;
+            continue;
+        }
+        let n = (longueur - saute).min(octets.len() - fait);
+        let c = crate::copie_utilisateur::copier_vers_utilisateur_partiel(base + saute as u64, &octets[fait..fait + n]);
+        fait += c;
+        if c < n {
+            return if fait == 0 { Err(-EFAULT) } else { Ok(fait) };
+        }
+        saute = 0;
+        if fait == octets.len() {
+            break;
+        }
     }
     Ok(fait)
 }
@@ -520,6 +641,17 @@ fn envoyer(o: &FichierTenu, nom: Option<&[u8]>, morceaux: &[(u64, u64)], mut dra
     let r = match o.socket().protocole {
         Protocole::Udp => udp::envoyer(o.socket(), nom, longueur, drapeaux, controle, remplir),
         Protocole::Ping => ping::envoyer(o.socket(), nom, longueur, drapeaux, controle, remplir),
+        // TCP : l'adresse donnée est ignorée (mesuré) ; EPIPE envoie aussi
+        // SIGPIPE, sauf MSG_NOSIGNAL (`sk_stream_error`). Un message de
+        // contrôle refusé ne se dit qu'une fois la connexion attendue
+        // (`tcp::envoyer`).
+        Protocole::Tcp => {
+            let r = tcp::envoyer(o.socket(), longueur, drapeaux & MSG_DONTWAIT != 0, controle.err(), remplir);
+            if r == Err(-EPIPE) && drapeaux & MSG_NOSIGNAL == 0 {
+                crate::signaux::au_fil_courant(13);
+            }
+            r
+        }
     };
     en_i64(r.map(|n| n as i64))
 }
@@ -553,6 +685,15 @@ fn recevoir(o: &FichierTenu, morceaux: &[(u64, u64)], drapeaux: u64) -> Result<R
         };
         let d = if recu.coupe { MSG_TRUNC } else { 0 } | MSG_ERRQUEUE as u32;
         return Ok(Reception { recu, drapeaux: d, erreur: Some(e) });
+    }
+    if o.socket().protocole == Protocole::Tcp {
+        // Un flux : les octets à la suite dans les morceaux, sans émetteur
+        // (`recvfrom` rend une adresse de longueur 0, mesuré).
+        let n = tcp::recevoir_programme(o.socket(), total(morceaux), drapeaux, non_bloquant(o), |decalage, octets| {
+            copier_vers_morceaux_depuis(morceaux, decalage, octets)
+        })?;
+        let recu = socket::Recu::sans_emetteur(n, false);
+        return Ok(Reception { recu, drapeaux: 0, erreur: None });
     }
     let recu = socket::prendre(o.socket(), total(morceaux), drapeaux, non_bloquant(o), |octets| copier_vers_morceaux(morceaux, octets))?;
     let drapeaux = if recu.coupe { MSG_TRUNC } else { 0 };
@@ -668,7 +809,8 @@ fn controle_de_udp(c: &[u8]) -> Result<(), i64> {
 /// Linux les prend) ; SOL_UDP : UDP_SEGMENT, un `u16`, sinon EINVAL ; un autre
 /// niveau est ignoré. Selon qui lit (`protocole`), comme chez Linux : UDP
 /// lit SOL_UDP (`udp_cmsg_send`), puis SOL_IP et SOL_SOCKET
-/// (`ip_cmsg_send`) ; ping, seulement ces deux-là (SOL_UDP est sauté) : un
+/// (`ip_cmsg_send`) ; ping, seulement ces deux-là (SOL_UDP est sauté) ; TCP,
+/// seulement SOL_SOCKET (`sock_cmsg_send`, dans `tcp_sendmsg_locked`) : un
 /// message d'un autre niveau, même faux, ne compte pas (mesuré).
 fn lire_controle(c: &[u8], root: bool, protocole: Protocole) -> Result<Controle, i64> {
     let mut r = Controle::default();
@@ -685,6 +827,7 @@ fn lire_controle(c: &[u8], root: bool, protocole: Protocole) -> Result<Controle,
         let sorte = i32::from_le_bytes(c[i + 12..i + 16].try_into().unwrap_or([0; 4]));
         r.ip |= niveau != SOL_UDP;
         let lu = match protocole {
+            Protocole::Tcp => niveau == SOL_SOCKET,
             Protocole::Ping => niveau != SOL_UDP,
             _ => true,
         };
@@ -702,7 +845,7 @@ fn lire_controle(c: &[u8], root: bool, protocole: Protocole) -> Result<Controle,
         match (niveau, sorte) {
             (SOL_IP, IP_RETOPTS) => {
                 let n = d.len().min(format_ipv4::OPTIONS_MAX);
-                let o = format_ipv4::options_a_envoyer(&d[..n], root, &crate::reseau::ipv4::unicast);
+                let o = format_ipv4::options_a_envoyer(&d[..n], root, &ipv4::unicast);
                 r.options = Some(o.map_err(|_| -EINVAL)?);
             }
             (SOL_IP, IP_PROTOCOL) => {
@@ -793,8 +936,11 @@ pub fn sendmsg(fd: u64, message: u64, drapeaux: u64) -> i64 {
 /// sendmmsg(fd, messages, nombre, drapeaux) (`__sys_sendmmsg`) :
 /// MSG_CMSG_COMPAT (EINVAL), le descripteur ; au plus 1024 messages ;
 /// chacun envoyé, sa longueur écrite dans son `msg_len` ; arrêté à la
-/// première erreur ; rend le nombre envoyé, ou l'erreur si aucun ne l'a
-/// été.
+/// première erreur, ou après un message parti en partie seulement (TCP, dont le
+/// tampon se remplit, ou dont la copie faute en route : `msg_data_left`) : le
+/// suivant se collerait derrière un message tronqué, et l'autre bout lirait un
+/// flux faux sans aucune erreur ; rend le nombre envoyé, ou l'erreur si aucun ne
+/// l'a été.
 pub fn sendmmsg(fd: u64, messages: u64, nombre: u64, drapeaux: u64) -> i64 {
     let drapeaux = drapeaux as u32 as u64;
     if drapeaux & MSG_CMSG_COMPAT != 0 {
@@ -809,9 +955,9 @@ pub fn sendmmsg(fd: u64, messages: u64, nombre: u64, drapeaux: u64) -> i64 {
     let mut erreur = 0;
     for k in 0..nombre {
         let entree = messages + k * 64;
-        let r = match lire_message(entree) {
-            Ok(m) => envoyer_message(&o, &m, drapeaux),
-            Err(e) => e,
+        let (r, demande) = match lire_message(entree) {
+            Ok(m) => (envoyer_message(&o, &m, drapeaux), total(&m.morceaux)),
+            Err(e) => (e, 0),
         };
         if r < 0 {
             erreur = r;
@@ -822,6 +968,9 @@ pub fn sendmmsg(fd: u64, messages: u64, nombre: u64, drapeaux: u64) -> i64 {
             break;
         }
         faits += 1;
+        if (r as usize) < demande {
+            break;
+        }
     }
     if faits > 0 { faits } else { erreur }
 }
@@ -885,7 +1034,7 @@ fn controle_ip(c: &mut ControleSortant, options: &socket::Options, ip: &socket::
         c.ecrire(SOL_IP, IP_RECVOPTS, e.options(), drapeaux);
     }
     if options.retopts && e.longueur_options != 0 {
-        match format_ipv4::options_echo(e.options(), &e.compilees, ip.source, &crate::reseau::ipv4::unicast) {
+        match format_ipv4::options_echo(e.options(), &e.compilees, ip.source, &ipv4::unicast) {
             Ok(mut d) => {
                 d.defaire();
                 c.ecrire(SOL_IP, IP_RETOPTS, d.octets(), drapeaux);
@@ -988,6 +1137,17 @@ pub fn recvmsg(fd: u64, message: u64, drapeaux: u64) -> i64 {
     })())
 }
 
+/// L'erreur en attente de `s`, prise (`sock_error`) : TCP garde la sienne avec sa
+/// connexion.
+fn prendre_erreur(s: &Socket) -> i32 {
+    if s.protocole == Protocole::Tcp { tcp::prendre_erreur(s) } else { s.prendre_erreur() }
+}
+
+/// Repose l'erreur `erreur` de `s` : l'appel suivant la rendra.
+fn poser_erreur(s: &Socket, erreur: i32) {
+    if s.protocole == Protocole::Tcp { tcp::poser_erreur(s, erreur) } else { s.reception.verrouiller().erreur = erreur }
+}
+
 /// recvmmsg(fd, messages, nombre, drapeaux, délai) (`do_recvmmsg`) :
 /// MSG_CMSG_COMPAT (EINVAL), le délai lu (EFAULT, EINVAL), le
 /// descripteur ; l'erreur en attente rendue d'abord (sauf MSG_ERRQUEUE) ; puis chaque
@@ -995,7 +1155,11 @@ pub fn recvmsg(fd: u64, message: u64, drapeaux: u64) -> i64 {
 /// attendre après le premier ; le délai n'est regardé qu'entre deux
 /// messages (une bizarrerie de Linux, que dit sa page de manuel), et ce
 /// qu'il en reste est réécrit. Une erreur après des messages est gardée
-/// pour l'appel suivant (`sk_err`), sauf EAGAIN.
+/// pour l'appel suivant (`sk_err`), sauf EAGAIN : une connexion coupée après des
+/// octets se dirait finie sinon (0). Pas la reprise d'un appel qu'un signal a
+/// interrompu non plus (ERESTARTSYS) : Linux la garde, et l'appel suivant rend au
+/// programme un errno 512 qui n'existe pas (mesuré sous 6.18.33), un accident
+/// qu'aucun programme ne peut attendre.
 pub fn recvmmsg(fd: u64, messages: u64, nombre: u64, drapeaux: u64, delai: u64) -> i64 {
     let mut drapeaux = drapeaux as u32 as u64;
     if drapeaux & MSG_CMSG_COMPAT != 0 {
@@ -1022,7 +1186,7 @@ pub fn recvmmsg(fd: u64, messages: u64, nombre: u64, drapeaux: u64, delai: u64) 
     let mut faits: i64 = 0;
     let mut erreur = 0;
     if drapeaux & MSG_ERRQUEUE == 0 {
-        let e = s.prendre_erreur();
+        let e = prendre_erreur(s);
         if e != 0 {
             return -(e as i64);
         }
@@ -1069,8 +1233,8 @@ pub fn recvmmsg(fd: u64, messages: u64, nombre: u64, drapeaux: u64, delai: u64) 
     if faits == 0 {
         return erreur;
     }
-    if erreur != -EAGAIN {
-        s.reception.verrouiller().erreur = -erreur as i32;
+    if erreur != -EAGAIN && erreur != -crate::reprise::ERESTARTSYS {
+        poser_erreur(s, -erreur as i32);
     }
     faits
 }
@@ -1090,7 +1254,6 @@ pub fn shutdown(fd: u64, comment: u64) -> i64 {
         return -EINVAL;
     }
     let s = o.socket();
-    let connecte = s.appels.verrouiller().connecte;
     let mut arret = 0;
     if comment & 1 != 0 {
         arret |= ARRET_LECTURE;
@@ -1098,6 +1261,10 @@ pub fn shutdown(fd: u64, comment: u64) -> i64 {
     if comment & 2 != 0 {
         arret |= ARRET_ECRITURE;
     }
+    if s.protocole == Protocole::Tcp {
+        return en_i64(tcp::arreter(s, arret).map(|()| 0));
+    }
+    let connecte = s.appels.verrouiller().connecte;
     s.arreter(arret);
     if connecte { 0 } else { -ENOTCONN }
 }
@@ -1158,7 +1325,7 @@ pub fn setsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
             return Err(-EINVAL);
         }
         let s = o.socket();
-        match niveau {
+        let r = match niveau {
             SOL_SOCKET => options_socket(s, option, valeur, longueur),
             // SOL_UDP n'est pas un niveau d'une socket de ping (elle va
             // droit à IP : ENOPROTOOPT sans rien lire).
@@ -1184,9 +1351,15 @@ pub fn setsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
                 _ => Err(-ENOPROTOOPT),
             },
             SOL_IP => options_ip(s, option, valeur, longueur),
+            SOL_TCP if s.protocole == Protocole::Tcp => options_tcp(s, option, valeur, longueur),
             _ => Err(-ENOPROTOOPT),
+        };
+        // Le miroir d'une écoute (ce que ses filles copient à leur naissance) suit ses
+        // options, même après un échec : certaines ont pu changer avant lui.
+        if s.protocole == Protocole::Tcp && matches!(niveau, SOL_SOCKET | SOL_IP) {
+            tcp::options_changees(s);
         }
-        .map(|()| 0)
+        r.map(|()| 0)
     })())
 }
 
@@ -1383,6 +1556,10 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
     if option == SO_DONTROUTE {
         inet.route_gardee = None;
     }
+    drop(inet);
+    if s.protocole == Protocole::Tcp && matches!(option, SO_RCVBUF | SO_SNDBUF) {
+        tcp::tampons_changes(s);
+    }
     Ok(())
 }
 
@@ -1406,23 +1583,161 @@ fn interface_nommee(valeur: u64, longueur: i32) -> Result<i32, i64> {
 /// Lie la socket à l'interface d'index `index` (0 : la délie), toute socket
 /// (`sock_bindtoindex_locked`) : changer une liaison déjà faite (même pour la
 /// même, même pour délier) demande CAP_NET_RAW, un droit de qui pose l'option
-/// (EPERM) ; la première est libre ; un index négatif : EINVAL. Puis la table
-/// de ports l'apprend (le `rehash` d'UDP), et la route gardée est oubliée
-/// (`sk_dst_reset`) : IP_MTU dit ENOTCONN jusqu'au prochain envoi sur la
-/// connexion (mesuré), qui en cherche une par la nouvelle interface.
+/// (EPERM) ; la première est libre ; un index négatif : EINVAL. Puis les
+/// tables de ports l'apprennent (le `rehash` d'UDP ; TCP lit la liaison à
+/// chaque recherche), et la route gardée est oubliée (`sk_dst_reset`) : IP_MTU
+/// dit ENOTCONN jusqu'au prochain envoi sur la connexion (mesuré), qui en
+/// cherche une par la nouvelle interface.
 fn lier_a_une_interface(s: &Socket, index: i32) -> Result<(), i64> {
     let root = socket::appelant_privilegie();
-    let mut inet = s.appels.verrouiller();
-    if inet.options.interface != 0 && !root {
-        return Err(-EPERM);
+    let poser = |inet: &mut socket::Inet| -> Result<u32, i64> {
+        if inet.options.interface != 0 && !root {
+            return Err(-EPERM);
+        }
+        if index < 0 {
+            return Err(-EINVAL);
+        }
+        inet.options.interface = index as u32;
+        inet.route_gardee = None;
+        datagramme::table::interface_changee(s, inet);
+        Ok(index as u32)
+    };
+    match s.protocole {
+        // Sous sa possession d'abord, puis le `Mutex` (l'ordre de TCP).
+        Protocole::Tcp => tcp::lier_a_une_interface(s, poser),
+        _ => poser(&mut s.appels.verrouiller()).map(|_| ()),
     }
-    if index < 0 {
-        return Err(-EINVAL);
+}
+
+/// Les options de SOL_TCP (`do_tcp_setsockopt`), sous la possession de la
+/// socket : TCP_CONGESTION, une chaîne (seul « reno » existe : ENOENT
+/// sinon) ; les autres, un entier d'au moins 4 octets (EINVAL), avec les
+/// bornes de Linux (mesurées) ; une inconnue : ENOPROTOOPT.
+fn options_tcp(s: &Arc<Socket>, option: i32, valeur: u64, longueur: i32) -> Result<(), i64> {
+    const ENOENT: i64 = 2;
+    if option == TCP_CONGESTION {
+        let mut nom = [0u8; 16];
+        let n = (longueur.max(0) as usize).min(15);
+        copier_depuis_utilisateur(&mut nom[..n], valeur).map_err(|_| -EFAULT)?;
+        let fin = nom[..n].iter().position(|&o| o == 0).unwrap_or(n);
+        return if &nom[..fin] == b"reno" { Ok(()) } else { Err(-ENOENT) };
     }
-    inet.options.interface = index as u32;
-    inet.route_gardee = None;
-    datagramme::table::interface_changee(s, &inet);
-    Ok(())
+    let v = entier(valeur, longueur)?;
+    tcp::avec_options(s, |op, tcb| {
+        match option {
+            TCP_NODELAY => op.nodelay = v != 0,
+            TCP_CORK => op.cork = v != 0,
+            TCP_MAXSEG => {
+                if v != 0 && !(88..=32767).contains(&v) {
+                    return Err(-EINVAL);
+                }
+                op.maxseg = v as u16;
+                if let Some(t) = tcb {
+                    t.mss_utilisateur = v as u16;
+                }
+            }
+            TCP_KEEPIDLE | TCP_KEEPINTVL => {
+                if !(1..=32767).contains(&v) {
+                    return Err(-EINVAL);
+                }
+                if option == TCP_KEEPIDLE { op.keepidle = v as u32 } else { op.keepintvl = v as u32 }
+            }
+            TCP_KEEPCNT | TCP_SYNCNT => {
+                if !(1..=127).contains(&v) {
+                    return Err(-EINVAL);
+                }
+                if option == TCP_KEEPCNT { op.keepcnt = v as u32 } else { op.syncnt = v as u32 }
+            }
+            // Négatif : pas d'attente en FIN_WAIT_2 (RST) ; au plus 120 s
+            // (TCP_FIN_TIMEOUT_MAX) ; 0 : celui du système (60 s).
+            TCP_LINGER2 => op.linger2 = if v < 0 { -1 } else { v.min(120) },
+            // Gardé en retransmissions de SYN-ACK, comme Linux
+            // (`secs_to_retrans`) : il se relit arrondi au délai qu'elles
+            // couvrent (5 s → 7 s). Sans effet chez nous : la fille est
+            // donnée à accept dès sa poignée de main (un écart écrit).
+            TCP_DEFER_ACCEPT => op.defer_accept = secondes_en_essais(v),
+            TCP_QUICKACK => op.quickack = v != 0,
+            TCP_USER_TIMEOUT => {
+                if v < 0 {
+                    return Err(-EINVAL);
+                }
+                op.user_timeout = v as u32;
+            }
+            _ => return Err(-ENOPROTOOPT),
+        }
+        Ok(())
+    })
+}
+
+/// La valeur d'une option de SOL_TCP (`do_tcp_getsockopt`), et sa
+/// longueur : un entier ; TCP_CONGESTION, son nom ; TCP_INFO, la
+/// `struct tcp_info` jusqu'à `tcpi_total_retrans` (104 octets : les champs
+/// que nous tenons, zéro ailleurs).
+fn lire_option_tcp(s: &Arc<Socket>, option: i32) -> Result<([u8; 104], usize), i64> {
+    let mut o = [0u8; 104];
+    let n = tcp::avec_options(s, |op, tcb| {
+        let v = match option {
+            TCP_NODELAY => op.nodelay as i32,
+            TCP_CORK => op.cork as i32,
+            TCP_MAXSEG => tcb.map_or(if op.maxseg != 0 { op.maxseg } else { inet::tcp::MSS_DEFAUT }, |t| t.mss()) as i32,
+            TCP_KEEPIDLE => op.keepidle as i32,
+            TCP_KEEPINTVL => op.keepintvl as i32,
+            TCP_KEEPCNT => op.keepcnt as i32,
+            TCP_SYNCNT => op.syncnt as i32,
+            TCP_LINGER2 => if op.linger2 == 0 { 60 } else { op.linger2 },
+            TCP_DEFER_ACCEPT => essais_en_secondes(op.defer_accept),
+            TCP_QUICKACK => op.quickack as i32,
+            TCP_USER_TIMEOUT => op.user_timeout as i32,
+            TCP_CONGESTION => {
+                o[..4].copy_from_slice(b"reno");
+                return Ok(16);
+            }
+            TCP_INFO => {
+                if let Some(t) = tcb {
+                    o[0] = t.etat().linux();
+                    // tcpi_rto et tcpi_ato (µs), tcpi_snd_mss, tcpi_rcv_mss.
+                    o[8..12].copy_from_slice(&1_000_000u32.to_le_bytes());
+                    o[16..20].copy_from_slice(&(t.mss() as u32).to_le_bytes());
+                    o[20..24].copy_from_slice(&(t.mss() as u32).to_le_bytes());
+                } else {
+                    o[0] = 7;
+                }
+                return Ok(104);
+            }
+            _ => return Err(-ENOPROTOOPT),
+        };
+        o[..4].copy_from_slice(&v.to_le_bytes());
+        Ok(4)
+    })?;
+    Ok((o, n))
+}
+
+/// TCP_DEFER_ACCEPT en retransmissions de SYN-ACK (`secs_to_retrans` : la
+/// première après 1 s, chacune doublant, au plus 120 s).
+fn secondes_en_essais(secondes: i32) -> u32 {
+    let (mut essais, mut delai, mut periode) = (0u32, 1i32, 1i32);
+    if secondes > 0 {
+        essais = 1;
+        while secondes > periode && essais < 255 {
+            essais += 1;
+            delai = (delai * 2).min(120);
+            periode += delai;
+        }
+    }
+    essais
+}
+
+/// Et en secondes (`retrans_to_secs`).
+fn essais_en_secondes(essais: u32) -> i32 {
+    let (mut periode, mut delai) = (0i32, 1i32);
+    if essais > 0 {
+        periode = 1;
+        for _ in 1..essais {
+            delai = (delai * 2).min(120);
+            periode += delai;
+        }
+    }
+    periode
 }
 
 /// Les options de SOL_IP (`do_ip_setsockopt`), dans son ordre : la valeur
@@ -1436,9 +1751,9 @@ fn lier_a_une_interface(s: &Socket, index: i32) -> Result<(), i64> {
 /// IP_XFRM_POLICY : EPERM sans root, puis ENOPROTOOPT (le `xfrm_user_policy`
 /// d'un noyau sans IPsec, CONFIG_XFRM). Celles de la multidiffusion faites
 /// de structures : `options_multidiffusion`.
-/// IP_OPTIONS : 40 octets au plus (EINVAL), copiés (EFAULT) avant de
-/// prendre le `Mutex`, vérifiés pour l'envoi (`ip_options_get` : EINVAL),
-/// aucun octet : aucune option.
+/// IP_OPTIONS : 40 octets au plus (EINVAL), copiés (EFAULT) avant de prendre
+/// le `Mutex`, vérifiés pour l'envoi (`ip_options_get` : EINVAL), aucun
+/// octet : aucune option ; TCP leur laisse leur place dans son MSS.
 fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(), i64> {
     let simple = matches!(option, IP_PKTINFO | IP_RECVTTL | IP_RECVOPTS | IP_RECVTOS | IP_RETOPTS | IP_TOS | IP_TTL
         | IP_HDRINCL | IP_MTU_DISCOVER | IP_RECVERR | IP_ROUTER_ALERT | IP_FREEBIND | IP_PASSSEC | IP_TRANSPARENT
@@ -1473,7 +1788,7 @@ fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(),
         let mut o = [0u8; format_ipv4::OPTIONS_MAX];
         let o = &mut o[..longueur as usize];
         copier_depuis_utilisateur(o, valeur).map_err(|_| -EFAULT)?;
-        Some(format_ipv4::options_a_envoyer(o, root, &crate::reseau::ipv4::unicast).map_err(|_| -EINVAL)?)
+        Some(format_ipv4::options_a_envoyer(o, root, &ipv4::unicast).map_err(|_| -EINVAL)?)
     } else {
         None
     };
@@ -1495,6 +1810,9 @@ fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(),
         IP_PASSSEC => op.passsec = oui,
         IP_RECVORIGDSTADDR => op.origdstaddr = oui,
         IP_CHECKSUM => op.checksum = oui,
+        // Des datagrammes seulement (SOCK_DGRAM ou SOCK_RAW) : un flux n'a
+        // pas de fragments à dire.
+        IP_RECVFRAGSIZE if s.protocole == Protocole::Tcp => return Err(-EINVAL),
         IP_RECVFRAGSIZE => op.recvfragsize = oui,
         // Retiré, il vide la file d'erreurs (`skb_errqueue_purge`). Sa copie
         // atomique, pour la tâche du réseau.
@@ -1522,7 +1840,7 @@ fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(),
         IP_BIND_ADDRESS_NO_PORT => op.bind_no_port = oui,
         // L'index d'une interface qui existe, dans l'ordre du réseau
         // (`ntohl`), d'une longueur de 4 seulement (même 0 : EINVAL) ; 0
-        // l'efface. Toute socket d'IPv4.
+        // l'efface. Toute socket d'IPv4 (TCP le garde sans s'en servir).
         IP_UNICAST_IF if longueur != 4 => return Err(-EINVAL),
         // Une socket liée à une interface (SO_BINDTODEVICE) ne peut pas en
         // demander une : EINVAL, même la sienne (le `midx` de Linux, l'interface
@@ -1550,15 +1868,15 @@ fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(),
             }
             op.minttl = v as u8;
         }
-        // -1 : le défaut, 1.
+        // Un flux n'envoie pas de multidiffusion ; -1 : le défaut, 1.
         IP_MULTICAST_TTL => {
             let v = if v == -1 { 1 } else { v };
-            if longueur < 1 || !(0..=255).contains(&v) {
+            if s.protocole == Protocole::Tcp || longueur < 1 || !(0..=255).contains(&v) {
                 return Err(-EINVAL);
             }
             op.mc_ttl = v as u8;
         }
-        // Toute valeur non nulle vaut 1.
+        // Toute valeur non nulle vaut 1 ; TCP accepté (mesuré).
         IP_MULTICAST_LOOP if longueur < 1 => return Err(-EINVAL),
         IP_MULTICAST_LOOP => op.mc_loop = oui,
         // 0 ou 1 seulement. Atomique : la livraison le lit (multidiffusion.rs).
@@ -1573,13 +1891,15 @@ fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(),
         }
         // La priorité ne suit que si le TOS change (`__ip_sock_set_tos`), qui
         // compare la valeur ENTIÈRE à l'ancien octet : 256 en diffère
-        // toujours, même si l'octet ne change pas. Un TOS qui change fait
-        // oublier la route gardée (`sk_dst_reset`, mesuré : IP_MTU dit
+        // toujours, même si l'octet ne change pas. Sur un flux, les deux bits
+        // d'ECN sont à TCP : le programme ne les touche pas. Un TOS qui change
+        // fait oublier la route gardée (`sk_dst_reset`, mesuré : IP_MTU dit
         // ENOTCONN, jusqu'au prochain envoi sur la connexion).
         IP_TOS => {
-            if op.tos as i32 != v {
-                op.tos = v as u8;
-                op.priority = priorite_du_tos(v as u8);
+            let val = if s.protocole == Protocole::Tcp { (v & !(ipv4::ECN as i32)) | (op.tos & ipv4::ECN) as i32 } else { v };
+            if op.tos as i32 != val {
+                op.tos = val as u8;
+                op.priority = priorite_du_tos(val as u8);
                 route_oubliee = true;
             }
         }
@@ -1598,6 +1918,26 @@ fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(),
     }
     if route_oubliee {
         inet.route_gardee = None;
+    }
+    drop(inet);
+    if s.protocole == Protocole::Tcp && matches!(option, IP_TTL | IP_TOS | IP_MINTTL | IP_OPTIONS | IP_TRANSPARENT) {
+        // TCP émet ses segments et reçoit sans le Mutex : ses copies d'IP_TTL,
+        // d'IP_TOS, d'IP_MINTTL, d'IP_OPTIONS et d'IP_TRANSPARENT, relues sous
+        // sa possession avec le miroir d'une écoute (`copies_changees`).
+        tcp::copies_changees(s, |i, o, tcb| {
+            o.ttl = i.ttl.unwrap_or(ipv4::TTL_DEFAUT);
+            o.tos = i.tos;
+            o.minttl = i.minttl;
+            o.transparent = i.transparent;
+            if option == IP_OPTIONS {
+                // Leur place dans chaque segment d'une connexion : son MSS est
+                // recalculé tout de suite (`icsk_ext_hdr_len`, `tcp_sync_mss`).
+                o.ip_options = i.ip_options;
+                if let Some(t) = tcb {
+                    t.poser_options_ip(i.ip_options.longueur);
+                }
+            }
+        });
     }
     Ok(())
 }
@@ -1631,7 +1971,9 @@ fn lisible(valeur: u64, longueur: usize) -> Result<(), i64> {
 /// dans inet::multidiffusion (et la colle, reseau/multidiffusion.rs) ; ici,
 /// la forme de chaque structure, dans l'ordre de ses refus :
 ///   - IP_MULTICAST_IF (`multicast_if`) ;
-///   - IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP : moins de 8 octets : EINVAL ; de 8 à 11, une `ip_mreq` (sans index), au-delà une
+///   - IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP : TCP (une socket « à
+///     connexions », IS_ICSK) : EPROTO, avant la longueur ; moins de 8
+///     octets : EINVAL ; de 8 à 11, une `ip_mreq` (sans index), au-delà une
 ///     `ip_mreqn` ;
 ///   - IP_BLOCK_SOURCE et IP_UNBLOCK_SOURCE (EXCLUDE), IP_ADD_SOURCE_MEMBERSHIP
 ///     et IP_DROP_SOURCE_MEMBERSHIP (INCLUDE) : une `ip_mreq_source` (le
@@ -1645,7 +1987,8 @@ fn lisible(valeur: u64, longueur: usize) -> Result<(), i64> {
 ///     place : EINVAL ;
 ///   - MCAST_JOIN_GROUP, MCAST_LEAVE_GROUP : une `group_req` (l'index, puis
 ///     le groupe dans une `sockaddr_storage`), 136 octets au moins (EINVAL ;
-///     au-delà, rien n'est lu), une autre famille qu'AF_INET : EINVAL ;
+///     au-delà, rien n'est lu), une autre famille qu'AF_INET : EINVAL ; TCP
+///     peut adhérer ainsi (mesuré) ;
 ///   - MCAST_BLOCK_SOURCE, MCAST_UNBLOCK_SOURCE, MCAST_JOIN_SOURCE_GROUP,
 ///     MCAST_LEAVE_SOURCE_GROUP : une `group_source_req` (l'index, le
 ///     groupe, la source), 264 octets exactement (EINVAL) ; une autre
@@ -1671,6 +2014,9 @@ fn options_multidiffusion(s: &Socket, option: i32, valeur: u64, longueur: i32) -
     let r = (|| match option {
         IP_MULTICAST_IF => multicast_if(s, valeur, longueur),
         IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP => {
+            if s.protocole == Protocole::Tcp {
+                return Err(-EPROTO);
+            }
             if n < 8 {
                 return Err(-EINVAL);
             }
@@ -1769,7 +2115,7 @@ fn options_multidiffusion(s: &Socket, option: i32, valeur: u64, longueur: i32) -
 }
 
 /// IP_MULTICAST_IF (`do_ip_setsockopt`) : l'interface et l'adresse des envois
-/// vers un groupe. Moins de 4 octets : EINVAL ; de 4
+/// vers un groupe. TCP (un flux) : EINVAL ; moins de 4 octets : EINVAL ; de 4
 /// à 7, une adresse ; de 8 à 11, une `ip_mreq`, dont le second champ devient
 /// l'adresse ; au-delà, une `ip_mreqn`. Sans index : l'adresse 0.0.0.0 remet
 /// tout à zéro ; sinon l'interface qui la porte (`ip_dev_find`). L'index
@@ -1779,7 +2125,7 @@ fn options_multidiffusion(s: &Socket, option: i32, valeur: u64, longueur: i32) -
 /// l'adresse sont gardés (`mc_index`, `mc_addr` : l'adresse telle quelle,
 /// même d'ailleurs avec un index, mesuré).
 fn multicast_if(s: &Socket, valeur: u64, longueur: i32) -> Result<(), i64> {
-    if longueur < 4 {
+    if s.protocole == Protocole::Tcp || longueur < 4 {
         return Err(-EINVAL);
     }
     let mut m = [0u8; 12];
@@ -1983,6 +2329,23 @@ pub fn getsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
                 copier_vers_utilisateur(valeur, &o.octets()[..n]).map_err(|_| -EFAULT)?;
                 Ok(0)
             }
+            SOL_TCP if s.protocole == Protocole::Tcp => {
+                let place = lire_longueur(&mut l)?;
+                let (v, n) = lire_option_tcp(s, option)?;
+                let n = (place as usize).min(n);
+                copier_vers_utilisateur(valeur, &v[..n]).map_err(|_| -EFAULT)?;
+                copier_vers_utilisateur(longueur, &(n as i32).to_le_bytes()).map_err(|_| -EFAULT)?;
+                Ok(0)
+            }
+            SOL_IP if option == IP_PKTOPTIONS => {
+                let place = lire_longueur(&mut l)?;
+                if s.protocole != Protocole::Tcp {
+                    return Err(-ENOPROTOOPT);
+                }
+                let n = pktoptions(s, valeur, place as usize)?;
+                copier_vers_utilisateur(longueur, &(n as i32).to_le_bytes()).map_err(|_| -EFAULT)?;
+                Ok(0)
+            }
             SOL_IP => {
                 let place = lire_longueur(&mut l)?;
                 let v = lire_option_ip(s, option)?;
@@ -2023,7 +2386,7 @@ fn lire_option_socket(s: &Socket, option: i32) -> Result<([u8; 16], usize), i64>
         SO_DONTROUTE => entier(&mut o, op.dontroute as i32),
         SO_OOBINLINE => entier(&mut o, op.oobinline as i32),
         SO_NO_CHECK => entier(&mut o, op.no_check as i32),
-        SO_ACCEPTCONN => entier(&mut o, 0),
+        SO_ACCEPTCONN => entier(&mut o, (s.protocole == Protocole::Tcp && tcp::ecoute(s)) as i32),
         SO_BSDCOMPAT => entier(&mut o, 0),
         SO_BROADCAST => entier(&mut o, op.broadcast as i32),
         SO_SNDBUF => entier(&mut o, s.sndbuf.load(Ordering::Relaxed) as i32),
@@ -2036,6 +2399,7 @@ fn lire_option_socket(s: &Socket, option: i32) -> Result<([u8; 16], usize), i64>
         SO_DOMAIN => entier(&mut o, AF_INET as i32),
         SO_BINDTOIFINDEX => entier(&mut o, op.interface as i32),
         // Lue et effacée (`sock_error`).
+        SO_ERROR if s.protocole == Protocole::Tcp => entier(&mut o, tcp::prendre_erreur(s)),
         SO_ERROR => entier(&mut o, s.prendre_erreur()),
         SO_PRIORITY => entier(&mut o, op.priority as i32),
         // Le délai en secondes, même retiré ; tronqué à 32 bits (`int
@@ -2061,15 +2425,13 @@ fn lire_option_socket(s: &Socket, option: i32) -> Result<([u8; 16], usize), i64>
 /// La valeur d'une option de SOL_IP ; une inconnue : ENOPROTOOPT ; IP_MTU
 /// d'une socket non connectée : ENOTCONN. IP_PROTOCOL : le port local
 /// (`inet_num`, 0 sans port) ; IP_HDRINCL, IP_NODEFRAG et IP_ROUTER_ALERT,
-/// qu'une socket brute seule pose : 0. IP_PKTOPTIONS, d'une socket
-/// SOCK_STREAM seulement (`do_ip_getsockopt`) : ENOPROTOOPT comme une
-/// inconnue, la longueur lue avant.
+/// qu'une socket brute seule pose : 0.
 fn lire_option_ip(s: &Socket, option: i32) -> Result<i32, i64> {
     if option == IP_MTU {
         return datagramme::mtu(s).map(|m| m as i32).ok_or(-ENOTCONN);
     }
     if option == IP_PROTOCOL {
-        let (_, port) = datagramme::nom(s);
+        let (_, port) = if s.protocole == Protocole::Tcp { tcp::nom_lie(s) } else { datagramme::nom(s) };
         return Ok(port as i32);
     }
     let op = s.appels.verrouiller().options;
@@ -2092,7 +2454,7 @@ fn lire_option_ip(s: &Socket, option: i32) -> Result<i32, i64> {
         IP_UNICAST_IF => op.unicast_if.to_be() as i32,
         IP_HDRINCL | IP_NODEFRAG | IP_ROUTER_ALERT => 0,
         IP_TOS => op.tos as i32,
-        IP_TTL => op.ttl.unwrap_or(crate::reseau::ipv4::TTL_DEFAUT) as i32,
+        IP_TTL => op.ttl.unwrap_or(ipv4::TTL_DEFAUT) as i32,
         IP_MINTTL => op.minttl as i32,
         IP_MULTICAST_TTL => op.mc_ttl as i32,
         IP_MULTICAST_LOOP => op.mc_loop as i32,
@@ -2101,6 +2463,35 @@ fn lire_option_ip(s: &Socket, option: i32) -> Result<i32, i64> {
         IP_LOCAL_PORT_RANGE => op.local_port_range as i32,
         _ => return Err(-ENOPROTOOPT),
     })
+}
+
+/// IP_PKTOPTIONS d'une socket TCP (`do_ip_getsockopt`) : les messages de
+/// contrôle qu'aurait un segment reçu, écrits à `valeur` (`place` octets)
+/// comme par `put_cmsg` (`ControleSortant` : un message coupé, ou omis
+/// sans la place de son en-tête ; une faute ignorée) : IP_PKTINFO
+/// (l'interface `mc_index`, et l'adresse locale `inet_rcv_saddr` pour les
+/// deux adresses), IP_TTL (`mc_ttl`) et IP_TOS (`rcv_tos`, un entier ici,
+/// pas l'octet d'une réception), selon IP_PKTINFO, IP_RECVTTL et
+/// IP_RECVTOS. Rend la place prise.
+fn pktoptions(s: &Socket, valeur: u64, place: usize) -> Result<usize, i64> {
+    let op = s.appels.verrouiller().options;
+    let (locale, _) = tcp::nom_lie(s);
+    let mut c = ControleSortant { adresse: valeur, place: place as u64, utilise: 0 };
+    let mut drapeaux = 0;
+    if op.pktinfo {
+        let mut info = [0u8; 12];
+        info[..4].copy_from_slice(&op.mc_index.to_le_bytes());
+        info[4..8].copy_from_slice(&locale);
+        info[8..].copy_from_slice(&locale);
+        c.ecrire(SOL_IP, IP_PKTINFO, &info, &mut drapeaux);
+    }
+    if op.recvttl {
+        c.ecrire(SOL_IP, IP_TTL, &(op.mc_ttl as i32).to_le_bytes(), &mut drapeaux);
+    }
+    if op.recvtos {
+        c.ecrire(SOL_IP, IP_TOS, &(op.rcv_tos as i32).to_le_bytes(), &mut drapeaux);
+    }
+    Ok(c.utilise as usize)
 }
 
 /// read et readv d'une socket (`sock_read_iter`) : rien à lire demandé :
@@ -2134,6 +2525,25 @@ pub fn ecrire(o: &FichierTenu, morceaux: &[(u64, u64)], sans_attente: bool, sans
 pub fn ioctl(o: &FichierTenu, requete: u64, argument: u64) -> i64 {
     const SIOCINQ: u64 = 0x541b;
     const SIOCOUTQ: u64 = 0x5411;
+    const SIOCOUTQNSD: u64 = 0x894b;
+    if o.socket().protocole == Protocole::Tcp {
+        // `tcp_ioctl` : ce qui est à lire, pas encore acquitté, pas encore
+        // envoyé ; une écoute : EINVAL.
+        let (lisibles, non_acquittes, non_envoyes) = match tcp::files(o.socket()) {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+        let v = match requete {
+            SIOCINQ => lisibles,
+            SIOCOUTQ => non_acquittes,
+            SIOCOUTQNSD => non_envoyes,
+            _ => return -ENOTTY,
+        } as i32;
+        return match copier_vers_utilisateur(argument, &v.to_le_bytes()) {
+            Ok(()) => 0,
+            Err(_) => -EFAULT,
+        };
+    }
     // Une socket de ping n'en a aucune (`ping_prot` n'a pas d'ioctl).
     if o.socket().protocole == Protocole::Ping {
         return -ENOTTY;

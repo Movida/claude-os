@@ -56,8 +56,12 @@
  *   - les messages de contrôle de la réception IP, dans l'ordre de Linux,
  *     d'un datagramme, d'une réponse de ping et d'une erreur en file ;
  *     `reseau carte`, que lance make tests-qemu (test-carte) : ceux de
- *     datagrammes envoyés par l'hôte, venus par la carte (la somme d'UDP),
- *     et SO_NO_CHECK (un datagramme sans somme, lu par le Makefile) ;
+ *     datagrammes envoyés par l'hôte, venus par la carte (la somme d'UDP) ;
+ *     puis l'écoute TCP à qui le scénario envoie des segments (le Makefile
+ *     vérifie les réponses), et deux erreurs ICMP qui portent des
+ *     extensions (RFC 4884 : IP_RECVERR_RFC4884, le `ee_data` de l'erreur
+ *     en file) ; le filtre de la carte (la trame d'un groupe qu'on n'a pas,
+ *     jetée), et SO_NO_CHECK (un datagramme sans somme, lu par le Makefile) ;
  *   - les filtres (SO_ATTACH_FILTER : le BPF classique), pour UDP et ping :
  *     ce que refusent la pose (la longueur, le programme, le verrou, la
  *     mémoire des options : le nouveau compté avant que l'ancien ne parte),
@@ -1481,6 +1485,10 @@ static void bouchon(void)
     verifier(kp == 4 && rien_parti && kg == 65508 && kc == 2 && ab && zz && eacces == EACCES,
              "MSG_PROBE : rien ne part (65 508 octets compris), il pousse le bouchon sans ses octets, n'en pose pas ; EACCES");
     close(s);
+
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    verifier(erreur(setsockopt(t, SOL_UDP, UDP_CORK, &deux, sizeof deux)) == ENOPROTOOPT, "UDP_CORK d'une socket TCP : ENOPROTOOPT");
+    close(t);
     close(ra);
     close(rb);
 }
@@ -1555,9 +1563,9 @@ static void demi_tampon(void)
 }
 
 /* Les options de SOL_IP (`do_ip_setsockopt` et `do_ip_getsockopt` de Linux
- * 6.18, mesurés option par option, UDP et ping ensemble), puis leurs effets :
- * IP_FREEBIND et la source qui n'est pas à nous, IP_BIND_ADDRESS_NO_PORT,
- * IP_LOCAL_PORT_RANGE, IP_PROTOCOL. */
+ * 6.18, mesurés option par option, UDP et ping ensemble ; TCP dans
+ * linux/tcp.c), puis leurs effets : IP_FREEBIND et la source qui n'est pas à
+ * nous, IP_BIND_ADDRESS_NO_PORT, IP_LOCAL_PORT_RANGE, IP_PROTOCOL. */
 static void sol_ip(void)
 {
     int racine = getuid() == 0;
@@ -2370,6 +2378,10 @@ static void interface_de_sortie(void)
     verifier(lu == 0 && lo == 4 && grand == htonl(1), "IP_UNICAST_IF lu dans 8 octets : 4");
     verifier(poser_ip(s, IP_UNICAST_IF, 0, 4) == 0 && lire_ip(s, IP_UNICAST_IF) == 0, "IP_UNICAST_IF 0 : efface");
     close(s);
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    verifier(poser_ip(s, IP_UNICAST_IF, htonl(1), 4) == 0 && lire_ip(s, IP_UNICAST_IF) == (int)htonl(1),
+             "IP_UNICAST_IF d'une socket TCP : pose et relu");
+    close(s);
 
     /* Le hack de vic/vat : liée à 127.0.0.1, vers 255.255.255.255, par lo. */
     s = udp(0);
@@ -2912,11 +2924,11 @@ static void multidiffusion(void)
         fclose(f);
     static char lu[4096], attendu[4096];
     uint32_t o[16];
-    int v;
+    int t = socket(AF_INET, SOCK_STREAM, 0), v;
     int ok;
 
     /* Les valeurs de départ : IP_MULTICAST_IF lu en in_addr (au plus 4
-     * octets), TTL 1, LOOP 1, ALL 1. */
+     * octets), TTL 1, LOOP 1, ALL 1 ; de même pour TCP. */
     s = udp(0);
     memset(o, 0xaa, sizeof o);
     l = 8;
@@ -2924,14 +2936,15 @@ static void multidiffusion(void)
     l = 2;
     ok = ok && getsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, o, &l) == 0 && l == 2;
     ok = ok && lire_ip(s, IP_MULTICAST_TTL) == 1 && lire_ip(s, IP_MULTICAST_LOOP) == 1 && lire_ip(s, IP_MULTICAST_ALL) == 1;
+    ok = ok && lire_ip(t, IP_MULTICAST_LOOP) == 1 && lire_ip(t, IP_MULTICAST_ALL) == 1;
     verifier(ok, "multidiffusion : IF 0.0.0.0 (au plus 4 octets), TTL 1, LOOP 1, ALL 1 au depart");
 
-    /* IP_MULTICAST_IF : moins de 4 octets : EINVAL ; une adresse, une
+    /* IP_MULTICAST_IF : TCP, moins de 4 octets : EINVAL ; une adresse, une
      * ip_mreq (le second champ), une ip_mreqn ; une adresse d'ailleurs sans
      * index : EADDRNOTAVAIL (rien ne change), avec un index : gardée ; 0
      * partout : tout à zéro. */
 #define LIRE_IF(s) (l = 4, getsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, o, &l) == 0 && l == 4 ? o[0] : 0xdeadbeef)
-    ok = mc_poser(s, IP_MULTICAST_IF, &moi, 3) == EINVAL;
+    ok = mc_poser(t, IP_MULTICAST_IF, &moi, 4) == EINVAL && mc_poser(s, IP_MULTICAST_IF, &moi, 3) == EINVAL;
     ok = ok && mc_poser(s, IP_MULTICAST_IF, &moi, 4) == 0 && LIRE_IF(s) == moi;
     ok = ok && mc_poser(s, IP_MULTICAST_IF, &ailleurs, 4) == EADDRNOTAVAIL && LIRE_IF(s) == moi;
     ok = ok && mc_mreq(s, IP_MULTICAST_IF, "0.0.0.0", 0, eth, 12) == 0 && LIRE_IF(s) == 0;
@@ -2940,7 +2953,7 @@ static void multidiffusion(void)
     ok = ok && mc_mreq(s, IP_MULTICAST_IF, "239.1.1.1", moi, 0, 8) == 0 && LIRE_IF(s) == moi;
     ok = ok && mc_mreq(s, IP_MULTICAST_IF, "239.1.1.1", boucle, 7, 10) == 0 && LIRE_IF(s) == boucle;
     ok = ok && mc_mreq(s, IP_MULTICAST_IF, "0.0.0.0", 0, 0, 12) == 0 && LIRE_IF(s) == 0;
-    verifier(ok, "IP_MULTICAST_IF : in_addr, ip_mreq, ip_mreqn ; 3 octets : EINVAL ; inconnue : EADDRNOTAVAIL");
+    verifier(ok, "IP_MULTICAST_IF : in_addr, ip_mreq, ip_mreqn ; TCP, 3 octets : EINVAL ; inconnue : EADDRNOTAVAIL");
     /* Liée à lo (SO_BINDTODEVICE, la première liaison est libre) : une
      * autre interface : EINVAL. */
     r = udp(0);
@@ -2951,7 +2964,7 @@ static void multidiffusion(void)
     close(r);
     verifier(ok, "IP_MULTICAST_IF d'une socket liee a lo : la carte, EINVAL ; lo, permis");
 
-    /* IP_MULTICAST_LOOP : non nul vaut 1, un octet lu sur 1.
+    /* IP_MULTICAST_LOOP : non nul vaut 1, un octet lu sur 1 ; TCP permis.
      * IP_MULTICAST_ALL : 0 ou 1. */
     v = 5;
     ok = mc_poser(s, IP_MULTICAST_LOOP, &v, 0) == EINVAL && mc_poser(s, IP_MULTICAST_LOOP, &v, 4) == 0 && lire_ip(s, IP_MULTICAST_LOOP) == 1;
@@ -2959,18 +2972,24 @@ static void multidiffusion(void)
     ok = ok && mc_poser(s, IP_MULTICAST_LOOP, &v, 1) == 0 && lire_ip(s, IP_MULTICAST_LOOP) == 0;
     v = -1;
     ok = ok && mc_poser(s, IP_MULTICAST_LOOP, &v, 4) == 0 && lire_ip(s, IP_MULTICAST_LOOP) == 1;
+    v = 0;
+    ok = ok && mc_poser(t, IP_MULTICAST_LOOP, &v, 4) == 0 && lire_ip(t, IP_MULTICAST_LOOP) == 0;
     v = 2;
     ok = ok && mc_poser(s, IP_MULTICAST_ALL, &v, 4) == EINVAL;
     v = 0;
     ok = ok && mc_poser(s, IP_MULTICAST_ALL, &v, 0) == EINVAL && mc_poser(s, IP_MULTICAST_ALL, &v, 4) == 0 && lire_ip(s, IP_MULTICAST_ALL) == 0;
     v = 257;
     ok = ok && mc_poser(s, IP_MULTICAST_ALL, &v, 1) == 0 && lire_ip(s, IP_MULTICAST_ALL) == 1;
-    verifier(ok, "IP_MULTICAST_LOOP (non nul : 1) et IP_MULTICAST_ALL (0 ou 1)");
+    v = 0;
+    ok = ok && mc_poser(t, IP_MULTICAST_ALL, &v, 4) == 0 && lire_ip(t, IP_MULTICAST_ALL) == 0;
+    verifier(ok, "IP_MULTICAST_LOOP (non nul : 1) et IP_MULTICAST_ALL (0 ou 1), TCP compris");
 
-    /* IP_ADD_MEMBERSHIP : moins de 8 octets, pas un groupe : EINVAL ; l'interface : l'index, sinon celle de l'adresse, sinon la
+    /* IP_ADD_MEMBERSHIP : TCP : EPROTO ; moins de 8 octets, pas un groupe :
+     * EINVAL ; l'interface : l'index, sinon celle de l'adresse, sinon la
      * route (la carte) ; déjà membre par elle : EADDRINUSE ; pas
      * d'interface : ENODEV. */
-    ok = mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.3", 0, 0, 7) == EINVAL && mc_mreq(s, IP_ADD_MEMBERSHIP, "10.0.0.1", 0, 0, 8) == EINVAL;
+    ok = mc_mreq(t, IP_ADD_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == EPROTO && mc_mreq(t, IP_DROP_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == EPROTO;
+    ok = ok && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.3", 0, 0, 7) == EINVAL && mc_mreq(s, IP_ADD_MEMBERSHIP, "10.0.0.1", 0, 0, 8) == EINVAL;
     ok = ok && mc_mreq(s, IP_ADD_MEMBERSHIP, "255.255.255.255", 0, 0, 8) == EINVAL;
     ok = ok && mc_mreq(s, IP_ADD_MEMBERSHIP, "224.0.0.1", 0, 0, 8) == 0 && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == 0;
     ok = ok && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == EADDRINUSE && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.3", 0, eth, 12) == EADDRINUSE;
@@ -2979,7 +2998,7 @@ static void multidiffusion(void)
          && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.3", htonl(0x7f000002), 0, 8) == EADDRINUSE;
     ok = ok && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.4", 0, 9999, 12) == ENODEV && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.4", ailleurs, 0, 8) == ENODEV;
     ok = ok && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.4", ailleurs, 1, 12) == 0 && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.5", 0, 0, 9) == 0;
-    verifier(ok, "IP_ADD_MEMBERSHIP : EINVAL, EADDRINUSE, ENODEV, dans l'ordre de Linux");
+    verifier(ok, "IP_ADD_MEMBERSHIP : EPROTO, EINVAL, EADDRINUSE, ENODEV, dans l'ordre de Linux");
     contenu("/proc/net/igmp", lu, sizeof lu);
     igmp_attendu(attendu, sizeof attendu, "239.1.2.4/1 239.1.2.3/1 224.0.0.1/1", eth, nom, "239.1.2.5/1 239.1.2.3/1 224.0.0.1/2");
     verifier(strcmp(lu, attendu) == 0, "/proc/net/igmp : les groupes de lo et de la carte, le plus recent d'abord");
@@ -3039,24 +3058,27 @@ static void multidiffusion(void)
     verifier(strcmp(lu, "000001/1") == 0, "close : la carte n'a plus que la MAC de 224.0.0.1");
 
     /* MCAST_JOIN_GROUP, MCAST_LEAVE_GROUP : une group_req (136 octets au
-     * moins), AF_INET ; l'index (0 : la route). */
+     * moins), AF_INET ; l'index (0 : la route) ; TCP peut adhérer. */
     s = udp(0);
     ok = mc_groupe(s, MCAST_JOIN_GROUP, eth, "239.1.2.6", AF_INET, 135) == EINVAL && mc_groupe(s, MCAST_JOIN_GROUP, eth, "239.1.2.6", AF_INET6, 136) == EINVAL;
     ok = ok && mc_groupe(s, MCAST_JOIN_GROUP, eth, "10.0.0.1", AF_INET, 136) == EINVAL && mc_groupe(s, MCAST_JOIN_GROUP, eth, "239.1.2.6", AF_INET, 136) == 0;
     ok = ok && mc_groupe(s, MCAST_JOIN_GROUP, eth, "239.1.2.6", AF_INET, 200) == EADDRINUSE && mc_groupe(s, MCAST_JOIN_GROUP, 0, "239.1.2.8", AF_INET, 136) == 0;
     ok = ok && mc_groupe(s, MCAST_JOIN_GROUP, 9999, "239.1.2.8", AF_INET, 136) == ENODEV && mc_groupe(s, MCAST_LEAVE_GROUP, 0, "239.1.2.8", AF_INET, 136) == 0;
     ok = ok && mc_groupe(s, MCAST_LEAVE_GROUP, 0, "239.1.2.8", AF_INET, 136) == EADDRNOTAVAIL && mc_groupe(s, MCAST_LEAVE_GROUP, 0, "239.1.2.8", AF_INET6, 136) == EINVAL;
+    ok = ok && mc_groupe(t, MCAST_JOIN_GROUP, eth, "239.1.2.7", AF_INET, 136) == 0;
     contenu("/proc/net/igmp", lu, sizeof lu);
-    igmp_attendu(attendu, sizeof attendu, "224.0.0.1/1", eth, nom, "239.1.2.6/1 224.0.0.1/1");
-    verifier(ok && strcmp(lu, attendu) == 0, "MCAST_JOIN_GROUP et MCAST_LEAVE_GROUP : EINVAL, EADDRINUSE, ENODEV");
+    igmp_attendu(attendu, sizeof attendu, "224.0.0.1/1", eth, nom, "239.1.2.7/1 239.1.2.6/1 224.0.0.1/1");
+    verifier(ok && strcmp(lu, attendu) == 0, "MCAST_JOIN_GROUP et MCAST_LEAVE_GROUP : EINVAL, EADDRINUSE, ENODEV ; TCP adhere");
+    ok = mc_groupe(t, MCAST_LEAVE_GROUP, eth, "239.1.2.7", AF_INET, 136) == 0;
     close(s);
+    close(t);
 
     /* Les sources (ip_mreq_source, 12 octets exactement) : EXCLUDE par
      * IP_BLOCK_SOURCE ; pas d'adhésion, pas un groupe : EINVAL ; une liste
      * dans l'autre mode : EINVAL ; une source absente, ou déjà là :
      * EADDRNOTAVAIL ; 10 au plus (ENOBUFS), ajoutées en fin de liste. */
     s = udp(0);
-    ok = mc_source(s, IP_BLOCK_SOURCE, "239.3.3.3", 0, "10.0.0.1", 12) == EINVAL && mc_source(s, IP_BLOCK_SOURCE, "239.3.3.3", 0, "10.0.0.1", 11) == EINVAL;
+    ok = ok && mc_source(s, IP_BLOCK_SOURCE, "239.3.3.3", 0, "10.0.0.1", 12) == EINVAL && mc_source(s, IP_BLOCK_SOURCE, "239.3.3.3", 0, "10.0.0.1", 11) == EINVAL;
     ok = ok && mc_source(s, IP_BLOCK_SOURCE, "239.3.3.3", 0, "10.0.0.1", 13) == EINVAL && mc_source(s, IP_BLOCK_SOURCE, "10.0.0.9", 0, "10.0.0.1", 12) == EINVAL;
     ok = ok && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.3.3.3", 0, 0, 8) == 0 && mc_source(s, IP_BLOCK_SOURCE, "239.3.3.3", ailleurs, "10.0.0.1", 12) == ENODEV;
     ok = ok && mc_source(s, IP_UNBLOCK_SOURCE, "239.3.3.3", 0, "10.0.0.1", 12) == EADDRNOTAVAIL && mc_source(s, IP_BLOCK_SOURCE, "239.3.3.3", 0, "10.0.0.1", 12) == 0;
@@ -3193,8 +3215,8 @@ static void multidiffusion(void)
  * chaque groupe qu'a l'interface (IP_MULTICAST_ALL 1), ou seulement ceux
  * de ses adhésions (0), selon les filtres de sources : le sien, et celui de
  * l'interface (qui n'entre pas n'arrive à personne). SO_DONTROUTE : pas de
- * route par défaut, ENETUNREACH sans interface. Il faut une carte : sinon,
- * sautée. */
+ * route par défaut, ENETUNREACH sans interface. TCP : connect vers un
+ * groupe ou une diffusion, ENETUNREACH. Il faut une carte : sinon, sautée. */
 static ssize_t recu_mc(int r, struct sockaddr_in *de, struct in_pktinfo *pi, int *ttl, int ms)
 {
     struct pollfd f = { .fd = r, .events = POLLIN };
@@ -3254,10 +3276,32 @@ static int envoyer_avec_ttl(int s, uint32_t vers, uint16_t port, int ttl)
     return erreur(sendmsg(s, &m, 0));
 }
 
+/* connect TCP vers `vers` (port 80), d'une socket liée à `source` (0 :
+ * non liée) et à l'interface d'index `interface` (0 : aucune) : son errno
+ * (0 : accepté ; -1 : bind ou SO_BINDTOIFINDEX refusé). */
+static int tcp_depuis(uint32_t source, int interface, uint32_t vers)
+{
+    int t = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in s = { .sin_family = AF_INET, .sin_addr.s_addr = source };
+    struct sockaddr_in d = { .sin_family = AF_INET, .sin_port = htons(80), .sin_addr.s_addr = vers };
+    int e = -1;
+    if ((interface == 0 || setsockopt(t, SOL_SOCKET, SO_BINDTOIFINDEX, &interface, sizeof interface) == 0)
+        && (source == 0 || bind(t, (struct sockaddr *)&s, sizeof s) == 0))
+        e = erreur(connect(t, (struct sockaddr *)&d, sizeof d));
+    close(t);
+    return e;
+}
+
+/* La même, non liée. */
+static int tcp_vers(uint32_t vers)
+{
+    return tcp_depuis(0, 0, vers);
+}
+
 static void multidiffusion_trafic(void)
 {
-    uint32_t passerelle;
-    if (!passerelle_par_defaut(&passerelle)) {
+    uint32_t passerelle, diffusion;
+    if (!passerelle_par_defaut(&passerelle) || !diffusion_du_reseau(&diffusion)) {
         verifier(1, "pas de carte : le trafic de la multidiffusion, saute");
         return;
     }
@@ -3397,6 +3441,24 @@ static void multidiffusion_trafic(void)
     close(r);
     close(c);
     close(s);
+
+    /* TCP : ni vers un groupe, ni vers une diffusion (de la carte, ou de
+     * lo). */
+    ok = tcp_vers(g) == ENETUNREACH && tcp_vers(diffusion) == ENETUNREACH && tcp_vers(inet_addr("127.255.255.255")) == ENETUNREACH;
+    verifier(ok, "TCP : connect vers un groupe, une diffusion : ENETUNREACH");
+
+    /* Liée à 127.0.0.1 ou 127.0.0.2, sans interface : le hack de vic et vat
+     * vaut pour TCP aussi (`ip_route_connect`), la route passe par lo, et
+     * c'est le groupe ou la diffusion qui est refusé : ENETUNREACH (pas la
+     * source de la boucle hors de lo, EINVAL, par la route par défaut).
+     * Liée aussi à la carte : pas de hack, EINVAL ; à lo : ENETUNREACH. */
+    const uint32_t lo2 = htonl(LO + 1), limitee = htonl(INADDR_BROADCAST);
+    ok = tcp_depuis(boucle, 0, g) == ENETUNREACH && tcp_depuis(boucle, 0, tous) == ENETUNREACH;
+    ok = ok && tcp_depuis(boucle, 0, limitee) == ENETUNREACH && tcp_depuis(lo2, 0, g) == ENETUNREACH;
+    ok = ok && tcp_depuis(lo2, 0, limitee) == ENETUNREACH && tcp_depuis(moi, 0, g) == ENETUNREACH;
+    ok = ok && tcp_depuis(boucle, eth, g) == EINVAL && tcp_depuis(boucle, eth, limitee) == EINVAL;
+    ok = ok && tcp_depuis(boucle, 1, g) == ENETUNREACH;
+    verifier(ok, "TCP lie a 127.0.0.1 vers un groupe ou 255.255.255.255 : par lo, ENETUNREACH ; lie aussi a la carte : EINVAL");
 }
 
 /* --- Les filtres des sockets (SO_ATTACH_FILTER : le BPF classique) --- */
@@ -4085,6 +4147,27 @@ static void reuseport_udp(void)
     close(f[1]);
 }
 
+/* Le compteur `nom` du groupe `groupe` de /proc/net/snmp (« Udp: »,
+ * « Icmp: » : deux lignes, les noms puis les valeurs) ; -1 : pas trouvé. */
+static long compteur_snmp(const char *groupe, const char *nom)
+{
+    char noms[1024], valeurs[1024];
+    size_t g = strlen(groupe);
+    long r = -1;
+    FILE *f = fopen("/proc/net/snmp", "r");
+    while (f && fgets(noms, sizeof noms, f))
+        if (strncmp(noms, groupe, g) == 0 && fgets(valeurs, sizeof valeurs, f)) {
+            char *pn, *pv, *n = strtok_r(noms + g, " \n", &pn), *v = strtok_r(valeurs + g, " \n", &pv);
+            for (; n && v; n = strtok_r(NULL, " \n", &pn), v = strtok_r(NULL, " \n", &pv))
+                if (strcmp(n, nom) == 0)
+                    r = atol(v);
+            break;
+        }
+    if (f)
+        fclose(f);
+    return r;
+}
+
 /* Un envoi d'une socket connectée vers le port 9 de la passerelle de slirp, refait tant qu'il rend
  * ECONNREFUSED : slirp relaie ce port à l'hôte, où personne n'écoute, et l'ICMP « port injoignable »
  * qu'il en renvoie peut arriver entre deux envois ; la socket connectée le rend à l'appel suivant
@@ -4095,6 +4178,22 @@ static ssize_t envoyer_refait(int s, const void *b, size_t n)
     for (int i = 0; (k = send(s, b, n, 0)) < 0 && errno == ECONNREFUSED && i < 8; i++)
         ;
     return k;
+}
+
+/* Les trames reçues par l'interface `nom` (sa colonne « packets » de
+ * réception dans /proc/net/dev) ; -1 : pas trouvée. */
+static long trames_recues(const char *nom)
+{
+    char ligne[256], n[32];
+    unsigned long long octets, paquets;
+    long r = -1;
+    FILE *f = fopen("/proc/net/dev", "r");
+    while (f && fgets(ligne, sizeof ligne, f))
+        if (sscanf(ligne, " %31[^:]: %llu %llu", n, &octets, &paquets) == 3 && strcmp(n, nom) == 0)
+            r = paquets;
+    if (f)
+        fclose(f);
+    return r;
 }
 
 /* Ce que l'hôte envoie à la machine, par la carte (make tests-qemu,
@@ -4112,7 +4211,12 @@ static ssize_t envoyer_refait(int s, const void *b, size_t n)
  *   - 1 000 octets regardés (MSG_PEEK) : pas de somme ; puis, FIONREAD
  *     l'ayant fait vérifier, regardés et lus : la somme des données ;
  *   - 1 000 octets lus dans 10 octets : coupé, la somme.
- * Pas de vérification sur l'hôte : sa carte vérifie les sommes elle-même. */
+ * Pas de vérification sur l'hôte : sa carte vérifie les sommes elle-même.
+ * Puis une écoute TCP sur le port 4001 (IP_TTL 33, IP_TOS 0x20), sans
+ * rien accepter, jusqu'à la fin des vérifications : le scénario lui envoie
+ * des segments par la carte, et regarde ce qui en sort (le TOS et le TTL
+ * des réponses, Makefile) ; elle est là dès le début, prête quand il le
+ * sera. */
 static int carte(void)
 {
     int r = udp(SOCK_NONBLOCK);
@@ -4120,6 +4224,21 @@ static int carte(void)
     if (bind(r, (struct sockaddr *)&a, sizeof a) != 0)
         return printf("[linux] reseau carte : bind : ECHEC (%s)\n", strerror(errno)), 1;
     tous_les_controles(r);
+    int e = socket(AF_INET, SOCK_STREAM, 0), ttl = 33, tos = 0x20;
+    struct sockaddr_in ea = adresse(0, 4001);
+    if (setsockopt(e, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) != 0 || setsockopt(e, IPPROTO_IP, IP_TOS, &tos, sizeof tos) != 0
+        || bind(e, (struct sockaddr *)&ea, sizeof ea) != 0 || listen(e, 4) != 0)
+        return printf("[linux] reseau carte : l'ecoute TCP : ECHEC (%s)\n", strerror(errno)), 1;
+    /* La socket qui recevra les erreurs ICMP de 10.0.2.77 (port 4002 vers
+     * son port 9) : sa file d'erreurs, et les extensions (RFC 4884). Rien
+     * n'est envoyé : une erreur ICMP trouve la socket par ses adresses et
+     * ses ports, sans qu'on vérifie qu'elle a parlé (comme sous Linux). */
+    int x = udp(0), un = 1;
+    struct sockaddr_in xa = adresse(0, 4002), xd = adresse(0x0a00024d, 9);
+    if (bind(x, (struct sockaddr *)&xa, sizeof xa) != 0 || connect(x, (struct sockaddr *)&xd, sizeof xd) != 0
+        || setsockopt(x, IPPROTO_IP, IP_RECVERR, &un, sizeof un) != 0
+        || setsockopt(x, IPPROTO_IP, IP_RECVERR_RFC4884, &un, sizeof un) != 0)
+        return printf("[linux] reseau carte : la socket des erreurs : ECHEC (%s)\n", strerror(errno)), 1;
     /* Une adhésion à 239.1.2.3 (port 4003), par la carte (la route vers les
      * groupes, que le DHCP a donnée avant le lancement) : la machine
      * l'annonce aux routeurs, deux rapports IGMPv3 TO_EX {} (le Makefile les
@@ -4129,7 +4248,6 @@ static int carte(void)
     struct ip_mreqn mr = { .imr_multiaddr.s_addr = inet_addr("239.1.2.3") };
     if (bind(m, (struct sockaddr *)&ma, sizeof ma) != 0 || setsockopt(m, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr) != 0)
         return printf("[linux] reseau carte : l'adhesion : ECHEC (%s)\n", strerror(errno)), 1;
-    double adhesion = maintenant();
     printf("[linux] reseau carte : en attente\n");
     fflush(stdout);
     static unsigned char o[4000];
@@ -4182,13 +4300,95 @@ static int carte(void)
     n = recevoir_controles(r, o, 10, 0, 512, t, sizeof t, &f, &l);
     verifier(n == 10 && f == MSG_TRUNC && strstr(t, "23:4:"), "carte, 1 000 octets lus dans 10 : coupe, la somme");
     close(r);
-    /* SO_NO_CHECK : deux datagrammes de 10 octets vers la passerelle
-     * (slirp, qui les relaie au port 9 de l'hôte), du port 4004 : sans somme
-     * (0), puis l'option retirée, avec. L'option est lue à l'envoi. Le
-     * Makefile les lit dans l'enregistrement de la carte (outils/udp.awk). */
+    /* Le scénario débranche slirp et joue 10.0.2.77 (outils/envoyer-segments) :
+     * des segments TCP vers l'écoute (le Makefile vérifie les réponses), puis
+     * deux erreurs ICMP « port injoignable » pour x, d'une copie de 128
+     * octets (la longueur que dit l'octet 5 : 32 mots), suivie d'extensions
+     * (un objet de 8 octets) : de somme juste, puis fausse. Ce que lit le
+     * programme commence après les en-têtes IPv4 et UDP de la copie : 100
+     * octets, puis les 12 des extensions. Il envoie 20 trames, et rien
+     * d'autre n'arrive : slirp a tout dit (la machine a tout lu). */
+    long avant = trames_recues("eth0");
+    long segments = compteur_snmp("Tcp: ", "InSegs"), rst = compteur_snmp("Tcp: ", "OutRsts");
+    long icmp_fautes = compteur_snmp("Icmp: ", "InErrors");
+    long ignorees = compteur_snmp("Udp: ", "IgnoredMulti"), sommes = compteur_snmp("Udp: ", "InCsumErrors"), fautes = compteur_snmp("Udp: ", "InErrors");
+    printf("[linux] reseau carte : en attente des segments\n");
+    fflush(stdout);
+    struct sock_extended_err ee[2] = { 0 };
+    struct sockaddr_in qui, nom;
+    struct in_pktinfo pi;
+    long lu[2] = { -1, -1 };
+    int ok_ext = 1;
+    static const unsigned char objet[8] = { 0, 8, 1, 1, 0xde, 0xad, 0xbe, 0xef };
+    for (int i = 0; i < 2; i++) {
+        struct pollfd px = { x, 0, 0 };
+        if (poll(&px, 1, 60000) != 1 || !(px.revents & POLLERR))
+            break;
+        lu[i] = erreur_en_file(x, (char *)o, sizeof o, &ee[i], &qui, &nom, &f, &pi);
+        ok_ext = ok_ext && lu[i] == 112 && o[0] == 'x' && o[99] == 'x' && o[100] == 0x20 && o[101] == 0
+                 && memcmp(o + 104, objet, 8) == 0 && ee[i].ee_errno == ECONNREFUSED
+                 && ee[i].ee_origin == SO_EE_ORIGIN_ICMP && ee[i].ee_type == 3 && ee[i].ee_code == 3;
+    }
+    verifier(ok_ext && ee[0].ee_data == 0x64 && ee[1].ee_data == 0x10064,
+             "carte, RFC 4884 : deux erreurs ICMP, les extensions a 100 octets (ee_data 0x64), puis de somme fausse (0x10064)");
+    if (lu[0] != 112 || lu[1] != 112 || ee[0].ee_data != 0x64 || ee[1].ee_data != 0x10064)
+        printf("[linux] reseau :   lu %ld et %ld, ee_data %#x et %#x\n", lu[0], lu[1], ee[0].ee_data, ee[1].ee_data);
+    close(x);
+    /* Avant ces erreurs, le scénario a envoyé de la multidiffusion et des
+     * requêtes d'IGMP : un datagramme de 10.0.2.77 pour 239.1.2.3 (m le
+     * reçoit), un pour 239.1.2.4 (la machine n'en est pas membre : la carte
+     * le jette) ; une requête v3 générale, puis une requête v2 (délai 0,1 s
+     * chacune) :
+     * le routeur de la carte est noté v2, et notre rapport v2 sur 239.1.2.3
+     * fait de nous le rapporteur (/proc/net/igmp ; les rapports eux-mêmes,
+     * le Makefile les lit dans l'enregistrement). */
+    char mc[16];
+    ssize_t k = recv(m, mc, sizeof mc, MSG_DONTWAIT);
+    int ok_mc = k == 6 && memcmp(mc, "xxxxxx", 6) == 0;
+    ok_mc = ok_mc && recv(m, mc, sizeof mc, MSG_DONTWAIT) < 0 && errno == EAGAIN;
+    verifier(ok_mc, "carte, multidiffusion : le datagramme pour notre groupe recu, pas celui d'un autre");
+    /* Celui d'un autre groupe, la carte l'a jeté (son filtre : la MAC de
+     * 239.1.2.4 n'est pas dans sa table) : 19 trames reçues sur 20. */
+    long apres = trames_recues("eth0");
+    verifier(avant >= 0 && apres - avant == 19, "carte, son filtre : la trame pour 239.1.2.4 jetee par la carte, 19 trames recues sur 20");
+    if (avant < 0 || apres - avant != 19)
+        printf("[linux] reseau :   %ld trames recues\n", apres - avant);
+    /* TCP : 7 segments comptés à l'arrivée (InSegs) sur 8 : celui d'une trame
+     * de diffusion est jeté avant (`tcp_v4_rcv` : PACKET_HOST seulement) ; 3
+     * RST : au SYN pour le port 23, à l'ACK pour une fille que l'écoute n'a
+     * pas, et à celui pour 10.0.2.255 (compté, sans route : sa source serait
+     * la diffusion ; le Makefile vérifie qu'il ne part pas) ; aucun au SYN
+     * pour 10.0.2.255 sans socket (`tcp_v4_send_reset` : RTN_LOCAL), ni de
+     * fille au SYN pour 10.0.2.255 vers l'écoute (`tcp_v4_conn_request`). */
+    segments = compteur_snmp("Tcp: ", "InSegs") - segments;
+    rst = compteur_snmp("Tcp: ", "OutRsts") - rst;
+    verifier(segments == 7 && rst == 3,
+             "carte, TCP : 7 segments comptes sur 8 (pas celui d'une trame de diffusion), 3 RST (dont un sans route)");
+    if (segments != 7 || rst != 3)
+        printf("[linux] reseau :   InSegs %ld, OutRsts %ld\n", segments, rst);
+    /* Deux diffusions de somme fausse, que personne n'écoute : celle de 38
+     * octets vérifiée à l'arrivée, celle de 208 jamais (IgnoredMulti). */
+    ignorees = compteur_snmp("Udp: ", "IgnoredMulti") - ignorees;
+    sommes = compteur_snmp("Udp: ", "InCsumErrors") - sommes;
+    fautes = compteur_snmp("Udp: ", "InErrors") - fautes;
+    verifier(ignorees == 1 && sommes == 1 && fautes == 1,
+             "carte, diffusions de somme fausse : 38 octets, InCsumErrors et InErrors ; 208 octets, IgnoredMulti");
+    if (ignorees != 1 || sommes != 1 || fautes != 1)
+        printf("[linux] reseau :   IgnoredMulti %ld, InCsumErrors %ld, InErrors %ld\n", ignorees, sommes, fautes);
+    /* Deux redirections qui citent un en-tête de 4 mots : UDP, qui n'y
+     * trouve pas de socket, la compte (Icmp InErrors) ; ping, non. Et une
+     * erreur qui cite le protocole 255 (`icmp_socket_deliver`). */
+    icmp_fautes = compteur_snmp("Icmp: ", "InErrors") - icmp_fautes;
+    verifier(icmp_fautes == 2, "carte, redirections d'un en-tete de 4 mots : UDP compte InErrors, ping non ; le protocole 255, oui");
+    if (icmp_fautes != 2)
+        printf("[linux] reseau :   Icmp InErrors %ld\n", icmp_fautes);
+    /* SO_NO_CHECK : deux datagrammes de 10 octets vers 10.0.2.77, port 9
+     * (la machine sait où il est), du port 4004 : sans somme (0), puis
+     * l'option retirée, avec. L'option est lue à l'envoi. Le Makefile les
+     * lit dans l'enregistrement de la carte (outils/udp.awk). */
     int nc = udp(0);
-    struct sockaddr_in na = adresse(0, 4004), nd = adresse(0x0a000202, 9);
-    int zero = 0, un = 1;
+    struct sockaddr_in na = adresse(0, 4004), nd = adresse(0x0a00024d, 9);
+    int zero = 0;
     ok = bind(nc, (struct sockaddr *)&na, sizeof na) == 0 && setsockopt(nc, SOL_SOCKET, SO_NO_CHECK, &un, sizeof un) == 0;
     ok = ok && sendto(nc, "sans somme", 10, 0, (struct sockaddr *)&nd, sizeof nd) == 10;
     ok = ok && setsockopt(nc, SOL_SOCKET, SO_NO_CHECK, &zero, sizeof zero) == 0;
@@ -4241,21 +4441,22 @@ static int carte(void)
     close(gc);
     char proc_igmp[1024];
     contenu("/proc/net/igmp", proc_igmp, sizeof proc_igmp);
-    int ok_mc = strstr(proc_igmp, "eth0      :     2      V3\n\t\t\t\t030201EF     1 0:00000000\t\t0\n") != NULL;
-    verifier(ok_mc, "carte, IGMP : aucun routeur v1 ni v2 entendu, aucun rapport v1 ni v2 fait (/proc/net/igmp)");
+    ok_mc = strstr(proc_igmp, "eth0      :     2      V2\n\t\t\t\t030201EF     1 0:00000000\t\t1\n") != NULL;
+    verifier(ok_mc, "carte, IGMP : le routeur v2 entendu, notre rapport v2 fait (/proc/net/igmp)");
     if (!ok_mc)
         printf("[linux] reseau :   %s", proc_igmp);
-    /* Le départ, en IGMPv3 : deux rapports TO_IN {}, deux jiffies après,
-     * puis au hasard dans la seconde ; les derniers messages que lit le
-     * Makefile, une fois le programme fini (le lanceur attend qu'IGMP n'ait
-     * plus rien à dire, reseau::au_repos). Le second rapport de l'adhésion
-     * part lui aussi au hasard dans la seconde : le départ attend qu'elle
-     * soit passée, sinon il le remplacerait (le groupe va dans la tombe, et
-     * ses rapports disent TO_IN : Linux de même). */
-    while (maintenant() - adhesion < 1.1)
-        usleep(10000);
+    /* Le départ : en v2, et rapporteur, la machine l'annonce tout de suite
+     * (vers 224.0.0.2 : le dernier message que lit le Makefile). */
     close(m);
     printf("[linux] reseau carte : %s\n", echecs ? "ECHEC" : "toutes les verifications : ok");
+    fflush(stdout);
+    /* L'écoute se ferme tout de suite : sa fille (le SYN du scénario) est
+     * encore en SYN_RECEIVED, une demande que la fermeture laisse partir
+     * sans rien envoyer, comme Linux (`inet_csk_listen_stop`) ;
+     * l'enregistrement, que le Makefile lit quand le programme a fini et que
+     * le réseau est au repos, n'a rien de plus. Écarté : la garder ouverte
+     * jusqu'à l'arrêt de la machine, une minute d'attente pour rien. */
+    close(e);
     return echecs != 0;
 }
 

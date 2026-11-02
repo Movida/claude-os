@@ -139,6 +139,8 @@ pub enum Protocole {
     Udp,
     /// Les sockets de ping (ping.rs) : SOCK_DGRAM et IPPROTO_ICMP.
     Ping,
+    /// TCP (tcp.rs, 6h) : SOCK_STREAM.
+    Tcp,
 }
 
 /// La règle qui accepte un datagramme en file.
@@ -368,13 +370,14 @@ pub struct Options {
     pub pktinfo: bool,
     /// IP_UNICAST_IF : l'interface des envois sans IP_PKTINFO, sauf vers une
     /// multidiffusion (le `uc_index` de Linux ; datagramme::router) ; 0 :
-    /// aucune.
+    /// aucune. TCP le garde sans s'en servir (`tcp_v4_connect` ne le lit pas).
     pub unicast_if: u32,
     /// SO_BINDTODEVICE et SO_BINDTOIFINDEX : l'interface à laquelle la socket
     /// est liée (`sk_bound_dev_if`, son index) ; 0 : aucune. Les tables de
     /// ports en gardent la copie, lue à chaque recherche et à chaque conflit
     /// (`datagramme::table::interface_changee`) ; c'est l'interface des envois
-    /// d'UDP et de ping quand IP_PKTINFO n'en donne pas (`interface_demandee`).
+    /// d'UDP et de ping quand IP_PKTINFO n'en donne pas (`interface_demandee`),
+    /// la seule de TCP (sa copie, `OptionsTcp::interface`).
     pub interface: u32,
     pub recverr: bool,
     /// IP_MTU_DISCOVER (IP_PMTUDISC_WANT, 1, par défaut).
@@ -406,16 +409,17 @@ pub struct Options {
     /// IP_BIND_ADDRESS_NO_PORT : `bind(adresse, 0)` ne prend pas de port ;
     /// il viendra au premier envoi ou au `connect`.
     pub bind_no_port: bool,
-    /// IP_MINTTL : posé et relu ; chez Linux, seul TCP s'en sert (un
-    /// segment reçu d'un TTL plus petit est jeté).
+    /// IP_MINTTL (TCP) : un segment reçu de TTL plus petit est jeté.
     pub minttl: u8,
     /// IP_LOCAL_PORT_RANGE, tel que donné (inet::ports::plage).
     pub local_port_range: u32,
-    /// IP_MULTICAST_TTL : le TTL des paquets de multidiffusion (`mc_ttl`, 1).
+    /// Le TTL des paquets de multidiffusion (`mc_ttl`, 1), l'index de leur
+    /// interface (`mc_index`, 0), et le TOS reçu (`rcv_tos`) : une fille de
+    /// TCP prend les trois du dernier segment de sa poignée de main
+    /// (`tcp_v4_syn_recv_sock`), que rend IP_PKTOPTIONS.
     pub mc_ttl: u8,
-    /// IP_MULTICAST_IF : l'index de l'interface des envois vers un groupe
-    /// (`mc_index`, 0 : aucune, celle de leur route).
     pub mc_index: u32,
+    pub rcv_tos: u8,
     /// IP_MULTICAST_IF : l'adresse demandée avec l'interface (`mc_addr`), la
     /// source d'un envoi vers un groupe qui n'en a pas d'autre ; et
     /// IP_MULTICAST_LOOP (`MC_LOOP`, 1) : un envoi vers un groupe de la
@@ -451,20 +455,20 @@ pub const OPTMEM_MAX: usize = 131_072;
 /// `ns_capable` dans `inet_bind`), pas de qui a créé la socket : une
 /// socket passée à un autre processus (SCM_RIGHTS), ou gardée après un
 /// changement d'identité, suit les droits de son nouvel utilisateur.
-/// `Socket::uid`, lui, reste celui du créateur (`sk_uid`), que compare
-/// SO_REUSEPORT.
+/// `Socket::uid`, lui, reste celui de qui l'a créée ou acceptée (`sk_uid`),
+/// que compare SO_REUSEPORT.
 pub fn appelant_privilegie() -> bool {
     crate::processus::avec(|p| p.identite).root()
 }
 
 impl Options {
-    const DEFAUT: Options = Options {
+    pub const DEFAUT: Options = Options {
         reuseaddr: false, reuseport: false, broadcast: false, keepalive: false, debug: false, dontroute: false,
         oobinline: false, no_check: false, priority: 0, linger: (false, 0), rcvlowat: 1,
         rcvtimeo: None, sndtimeo: None, tos: 0, ttl: None, pktinfo: false, unicast_if: 0, interface: 0, recverr: false, pmtudisc: 1,
         udp_cork: false, gso_size: 0, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
         origdstaddr: false, checksum: false, recvfragsize: false, rfc4884: false, freebind: false, transparent: false,
-        bind_no_port: false, minttl: 0, local_port_range: 0, mc_ttl: 1, mc_index: 0, mc_addr: [0; 4], mc_loop: true,
+        bind_no_port: false, minttl: 0, local_port_range: 0, mc_ttl: 1, mc_index: 0, rcv_tos: 0, mc_addr: [0; 4], mc_loop: true,
         ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE, lock_filter: false,
     };
 }
@@ -504,7 +508,7 @@ pub struct Socket {
     /// La sorte et le protocole demandés (SO_TYPE, SO_PROTOCOL).
     pub sorte: u16,
     pub proto: u16,
-    /// L'utilisateur qui l'a créée (`sk_uid` : SO_REUSEPORT) ;
+    /// L'utilisateur qui l'a créée ou acceptée (`sk_uid` : SO_REUSEPORT) ;
     /// pas ses droits (`appelant_privilegie`).
     pub uid: u32,
     /// Qui attend : `recv`, un envoi, `poll`, epoll (le `sk_wq`). Dans un
@@ -527,7 +531,8 @@ pub struct Socket {
     /// IP_RECVERR_RFC4884, lu par la tâche du réseau quand elle met une
     /// erreur ICMP en file (un bit atomique de Linux, `inet_test_bit`, lu à
     /// ce moment-là : le poser ensuite ne change pas les erreurs déjà en
-    /// file). UDP et ping.
+    /// file). UDP et ping seulement : TCP n'a pas de file d'erreurs
+    /// (`tcp_v4_err` n'appelle pas `ip_icmp_error`).
     pub rfc4884: AtomicBool,
     /// IP_PKTINFO, lu par la tâche du réseau à l'arrivée d'un datagramme UDP,
     /// qu'il fait préparer (`ipv4_pktinfo_prepare`, un bit de Linux lu à ce
@@ -543,7 +548,8 @@ pub struct Socket {
     /// la socket le reçoit-elle (multidiffusion.rs, `permet`) ?
     pub mc_all: AtomicBool,
     /// Ses adhésions à des groupes (inet::multidiffusion), sous leur verrou :
-    /// la livraison les lit sans le `Mutex`, qui dort.
+    /// la livraison les lit sans le `Mutex`, qui dort. Une fille de TCP n'en
+    /// hérite pas.
     pub adhesions: Verrou<inet::multidiffusion::Adhesions>,
     /// Un envoi a manqué de place dans SO_SNDBUF (le bit SOCK_NOSPACE de
     /// Linux, tel que le voit une socket de datagrammes : posé par
@@ -567,6 +573,8 @@ pub struct Socket {
     /// La suivante des sockets qu'une tâche a à fermer (sa liste
     /// `Tache::fermetures`, voir `fichier_ferme`).
     suivante: Verrou<Option<Arc<Socket>>>,
+    /// Le flux d'une socket TCP (tcp.rs) : sa possession et sa connexion.
+    pub flux: Option<alloc::boxed::Box<crate::attente::Possession<super::tcp::Partie>>>,
 }
 
 impl Socket {
@@ -605,7 +613,32 @@ impl Socket {
             hachage: AtomicU32::new(0),
             filtre: Verrou::new(None),
             suivante: Verrou::new(None),
+            flux: None,
         }
+    }
+
+    /// Une socket TCP : son flux, et ses tampons de départ (`tcp_rmem[1]`,
+    /// `tcp_wmem[1]`).
+    pub fn tcp(mut self) -> Socket {
+        self.flux = Some(alloc::boxed::Box::new(super::tcp::nouvelle(self.numero)));
+        self.rcvbuf.store(super::tcp::RCVBUF_DEFAUT, Ordering::Relaxed);
+        self.sndbuf.store(super::tcp::SNDBUF_DEFAUT, Ordering::Relaxed);
+        self
+    }
+
+    /// La même, avec un flux déjà fait (la fille d'une écoute, à
+    /// `accept`).
+    pub fn avec_flux(mut self, f: alloc::boxed::Box<crate::attente::Possession<super::tcp::Partie>>) -> Socket {
+        self.flux = Some(f);
+        self.rcvbuf.store(super::tcp::RCVBUF_DEFAUT, Ordering::Relaxed);
+        self.sndbuf.store(super::tcp::SNDBUF_DEFAUT, Ordering::Relaxed);
+        self
+    }
+
+    /// La même, avec le numéro `n` (celui de la fille, déjà dans la table).
+    pub fn avec_numero(mut self, n: u64) -> Socket {
+        self.numero = n;
+        self
     }
 
     /// Dépose un datagramme reçu (dans la tâche du réseau), si la règle
@@ -737,6 +770,10 @@ impl Socket {
     /// datagramme en file (POLLIN), et l'écriture si moins de la moitié de
     /// SO_SNDBUF est en route (`sock_writeable`).
     pub fn sonder(&self, table: &mut Table, tenu: &FichierTenu) -> u32 {
+        if let Some(f) = &self.flux {
+            table.attendre(&f.file, tenu);
+            return super::tcp::sonder(self);
+        }
         table.attendre(&self.attente, tenu);
         let mut m = if self.envois.ecriture_possible() { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
         let mut r = self.reception.verrouiller();
@@ -843,8 +880,7 @@ pub struct Recu {
 }
 
 impl Recu {
-    /// Rien de reçu (la lecture arrêtée) : ni émetteur, ni messages de
-    /// contrôle IP.
+    /// Rien de reçu, ou un flux : ni émetteur, ni messages de contrôle IP.
     pub fn sans_emetteur(longueur: usize, coupe: bool) -> Recu {
         Recu { vide: true, longueur, source: [0; 4], port: 0, destination: [0; 4], pktinfo: (0, [0; 4]), coupe, gso: 0, ip: None }
     }
@@ -1003,10 +1039,16 @@ pub fn fermer_les_differees() {
         // D'abord ses adhésions (`inet_release` : `ip_mc_drop_socket`).
         super::multidiffusion::fermer(&s);
         match s.protocole {
+            Protocole::Tcp => super::tcp::fermer(&s),
             Protocole::Udp => super::udp::fermer(&s),
             Protocole::Ping => super::ping::fermer(&s),
         }
     }
+}
+
+/// Un numéro de socket neuf (la fille d'une écoute en prend un).
+pub fn nouveau_numero() -> u64 {
+    NUMEROS.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Une socket qui disparaît rend sa réserve d'UDP à la mémoire de la machine

@@ -1107,30 +1107,31 @@ pub fn installer_paire(a: FichierOuvert, b: FichierOuvert, fermer_a_l_exec: bool
 /// est dans la table, avant que son descripteur n'existe (personne ne peut
 /// encore s'en servir) : un epoll y apprend sa case.
 pub fn installer_fichier_puis(f: FichierOuvert, fermer_a_l_exec: bool, range: impl FnOnce(Fichier)) -> i64 {
-    // Refusé, le fichier rend son inode s'il en tient un du tmpfs (celui
-    // d'une socket : 6g).
-    let rendre = |f: FichierOuvert| {
-        if let Tenu::Tmpfs(o) = f.tenu {
-            vfs::avec(|fs, cadres| fs.fermer(&o, cadres));
-        }
-    };
     let fd = match reserver() {
         Ok(fd) => fd,
         Err(e) => {
-            rendre(f);
+            rendre_fichier(f);
             return e;
         }
     };
-    match vfs::avec_systeme(|s, _| s.ouverts.ajouter(f)) {
-        Ok(fichier) => {
-            range(fichier);
-            fd.installer(fichier, fermer_a_l_exec) as i64
-        }
+    match installer_reserve_puis(fd, f, fermer_a_l_exec, range) {
+        Ok(fd) => fd as i64,
         Err(f) => {
-            rendre(f);
+            rendre_fichier(f);
             -ENOMEM
         }
     }
+}
+
+/// Range le fichier ouvert neuf `f` dans la table, puis l'installe au
+/// numéro réservé `fd` (le `fd_install`), en appelant `range` entre les deux
+/// (voir `installer_fichier_puis`) : le numéro ; sans place dans la table
+/// (ENOMEM), le fichier est rendu à l'appelant, et le numéro libéré.
+pub fn installer_reserve_puis(fd: NumeroReserve, f: FichierOuvert, fermer_a_l_exec: bool, range: impl FnOnce(Fichier))
+    -> Result<u64, FichierOuvert> {
+    let fichier = vfs::avec_systeme(|s, _| s.ouverts.ajouter(f))?;
+    range(fichier);
+    Ok(fd.installer(fichier, fermer_a_l_exec))
 }
 
 /// Un fichier ouvert neuf rangé dans la table, avec un numéro réservé, mais
@@ -1170,12 +1171,24 @@ impl Drop for Prepare {
 /// réservé (`reserver` : EMFILE), sans l'installer (`Prepare`). Le numéro
 /// est réservé AVANT que le fichier soit fait, comme dans `pidfd_prepare`
 /// (`get_unused_fd`, puis `pidfs_alloc_file`) : sans numéro ni mémoire,
-/// EMFILE. En cas d'échec, le fichier est lâché (un pidfd rend son inode de
-/// pidfs, pidfd.rs), et le numéro libéré.
+/// EMFILE. En cas d'échec, le fichier est rendu, et le numéro libéré.
 pub fn preparer_fichier(numero: NumeroReserve, f: FichierOuvert) -> Result<Prepare, i64> {
     match vfs::avec_systeme(|s, _| s.ouverts.ajouter(f)) {
         Ok(fichier) => Ok(Prepare { numero: Some(numero), fichier }),
-        Err(_) => Err(-ENOMEM),
+        Err(f) => {
+            rendre_fichier(f);
+            Err(-ENOMEM)
+        }
+    }
+}
+
+/// Un fichier ouvert neuf qui n'entrera pas dans la table : il rend son
+/// inode s'il en tient un du tmpfs (celui d'une socket, 6g). Son objet du
+/// noyau, lui, est à l'appelant (une socket se ferme comme à son dernier
+/// `close`).
+pub fn rendre_fichier(f: FichierOuvert) {
+    if let Tenu::Tmpfs(o) = f.tenu {
+        vfs::avec(|fs, cadres| fs.fermer(&o, cadres));
     }
 }
 

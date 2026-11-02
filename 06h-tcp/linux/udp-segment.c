@@ -2,8 +2,8 @@
  * UDP_SEGMENT et UDP_GRO : un seul envoi de plusieurs segments, comme sous Linux 6.18
  * (mesuré sur l'hôte et sous le Linux de référence, identiques).
  *   - l'option : SOL_UDP/UDP_SEGMENT, un entier de 0 à 65 535 (EINVAL en dehors, la valeur
- *     reste ; moins de 4 octets : EINVAL), relue sur 4 octets au plus ; ping : ENOPROTOOPT
- *     à la pose (SOL_UDP n'est pas son niveau, `ip_setsockopt`), EOPNOTSUPP à la lecture
+ *     reste ; moins de 4 octets : EINVAL), relue sur 4 octets au plus ; TCP et ping : ENOPROTOOPT
+ *     à la pose (SOL_UDP n'est pas leur niveau, `ip_setsockopt`), EOPNOTSUPP à la lecture
  *     (`ip_getsockopt`) ; le message de contrôle de sendmsg, un `u16` (EINVAL sinon, comme tout
  *     autre message de SOL_UDP), qui remplace l'option pour cet envoi, 0 compris ;
  *   - la découpe : un datagramme plus long que `gso_size` arrive en un datagramme par
@@ -255,10 +255,17 @@ static void option(void)
     verifier(ok, "UDP_SEGMENT relu : au plus 4 octets, l'octet de poids faible dans un seul");
     verifier(poser(r, UDP_GRO, 5) == 0 && lire_entier(r, UDP_GRO) == 1, "UDP_GRO : toute valeur non nulle vaut 1");
     verifier(poser(r, UDP_GRO, 0) == 0 && lire_entier(r, UDP_GRO) == 0, "UDP_GRO : 0 le retire");
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    int v = 1000;
+    ok = setsockopt(t, SOL_UDP, UDP_SEGMENT, &v, sizeof v) == -1 && errno == ENOPROTOOPT;
+    socklen_t lv = sizeof v;
+    ok &= getsockopt(t, SOL_UDP, UDP_SEGMENT, &v, &lv) == -1 && errno == EOPNOTSUPP;
+    ok &= setsockopt(t, SOL_UDP, UDP_GRO, &v, sizeof v) == -1 && errno == ENOPROTOOPT;
+    verifier(ok, "TCP : UDP_SEGMENT et UDP_GRO, ENOPROTOOPT a la pose, EOPNOTSUPP a la lecture");
+    close(t);
     int p = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
     if (p >= 0) {
-        int v = 1000;
-        socklen_t lv = sizeof v;
+        v = 1000;
         ok = setsockopt(p, SOL_UDP, UDP_SEGMENT, &v, sizeof v) == -1 && errno == ENOPROTOOPT;
         ok &= getsockopt(p, SOL_UDP, UDP_SEGMENT, &v, &lv) == -1 && errno == EOPNOTSUPP;
         verifier(ok, "ping : UDP_SEGMENT, ENOPROTOOPT a la pose, EOPNOTSUPP a la lecture");

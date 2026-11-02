@@ -15,6 +15,7 @@ use super::{Erreur, adresse, mot16, plier, somme};
 pub const ENTETE: usize = 20;
 /// Les protocoles.
 pub const ICMP: u8 = 1;
+pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
 /// IGMP (RFC 3376), les adhésions aux groupes de multidiffusion.
 pub const IGMP: u8 = 2;

@@ -60,7 +60,8 @@
 //! émettre (OutRequests : `__ip_local_out`), chaque paquet confié à une
 //! interface (OutTransmits : `ip_finish_output2`) ; rien n'est découpé
 //! (FragOKs, FragFails et FragCreates restent à zéro). OutNoRoutes et
-//! OutDiscards sont comptés par qui envoie (datagramme.rs, icmp.rs).
+//! OutDiscards sont comptés par qui envoie (datagramme.rs, icmp.rs,
+//! tcp.rs).
 //!
 //! LA SORTIE (`ip_queue_xmit`, `ip_make_skb`) : la route (`router`), puis
 //! l'en-tête, avec les options de l'envoi (IP_OPTIONS, IP_RETOPTS, l'écho de
@@ -96,6 +97,10 @@ const ENETUNREACH: i64 = 101;
 /// Le TTL d'un paquet sans IP_TTL (le réglage `ip_default_ttl`, que
 /// montrent /proc/sys/net et /proc/net/snmp).
 pub const TTL_DEFAUT: u8 = 64;
+
+/// Les deux bits ECN du TOS (`INET_ECN_MASK`, RFC 3168) : ceux de la
+/// congestion, que tient TCP ; le reste est le DSCP.
+pub const ECN: u8 = 3;
 
 /// Les adresses et les routes ; faites au démarrage.
 static TABLE: Verrou<Option<Table>> = Verrou::new(None);
@@ -409,9 +414,8 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
         }
         super::icmp::envoyer_erreur(icmp::INJOIGNABLE, code, 0, p.donnees(), &compilees, i.boucle(), true, trame_diffusee);
     };
-    // Livré, même jeté ensuite par le protocole (`ip_protocol_deliver_rcu`) ;
-    // un protocole que nous n'avons pas (TCP compris) : InUnknownProtos.
-    MIB.ip(if matches!(h.protocole, ipv4::UDP | ipv4::ICMP | ipv4::IGMP) { Ip::InDelivers } else { Ip::InUnknownProtos });
+    // Livré, même jeté ensuite par le protocole (`ip_protocol_deliver_rcu`).
+    MIB.ip(if matches!(h.protocole, ipv4::UDP | ipv4::ICMP | ipv4::TCP | ipv4::IGMP) { Ip::InDelivers } else { Ip::InUnknownProtos });
     match h.protocole {
         ipv4::UDP => {
             // Ce que préparera IP_PKTINFO : l'adresse par laquelle l'émetteur
@@ -432,6 +436,16 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
         ipv4::ICMP => super::icmp::recevoir(i, interface, &h, &entete, diffusion, p),
         // Par l'interface qui l'a reçu (le `skb->dev` d'`igmp_rcv`).
         ipv4::IGMP => super::multidiffusion::recevoir(i.index, p.donnees(), de_nous, trame_diffusee),
+        // TCP : jamais d'une trame pour plusieurs machines, que `tcp_v4_rcv`
+        // jette avant même InSegs (`pkt_type != PACKET_HOST` : une trame de
+        // diffusion ou de groupe, qu'IP livre pourtant, et qu'UDP reçoit).
+        // Une destination de diffusion ou de groupe dans une trame pour nous
+        // seuls passe (Linux trie la trame, pas l'adresse) : TCP la compte,
+        // et sait qu'elle n'ouvre rien (`diffusion`). (La copie d'une
+        // diffusion que nous envoyons, PACKET_LOOPBACK chez Linux, n'est
+        // jamais de TCP : `connect` refuse une diffusion ou un groupe.)
+        ipv4::TCP if trame_diffusee => {}
+        ipv4::TCP => super::tcp::recevoir(&h, &entete, i, interface, diffusion, p),
         _ => injoignable(icmp::PROTOCOLE, p),
     }
 }
@@ -489,8 +503,9 @@ pub fn router(destination: [u8; 4], oif: u32, portee: Portee) -> Result<(Chemin,
 }
 
 /// Le même, pour un envoi qui part d'une source demandée, `source` (celle de
-/// `bind`, d'IP_PKTINFO ou d'IP_MULTICAST_IF, pour UDP et ping), dans
-/// l'ordre d'`ip_route_output_key_hash_rcu` : une source de groupe ou la diffusion
+/// `bind`, d'IP_PKTINFO ou d'IP_MULTICAST_IF pour UDP et ping, celle d'une
+/// connexion TCP et de chacun de ses segments), dans l'ordre
+/// d'`ip_route_output_key_hash_rcu` : une source de groupe ou la diffusion
 /// limitée n'a jamais de route (EINVAL), même pour `toute_source` ; sans
 /// interface demandée (`oif` 0), vers un groupe ou la diffusion limitée,
 /// l'envoi part par l'interface de la source, qui doit être à nous, même
@@ -510,10 +525,11 @@ pub fn router(destination: [u8; 4], oif: u32, portee: Portee) -> Result<(Chemin,
 /// après le hack (le `flowi4_oif` que Linux y change), que garde la route
 /// d'une socket UDP connectée.
 ///
-/// Un seul chemin pour UDP et ping, comme chez Linux, où les deux passent
-/// par `ip_route_output_flow` : les règles de la source ne sont plus chez
-/// l'appelant (`datagramme::router`), qui la regardait sous un autre verrou
-/// que la route.
+/// Un seul chemin pour UDP, ping et TCP, comme chez Linux, où
+/// `ip_route_connect` de TCP passe par la même fonction : ainsi TCP lié à
+/// 127.0.0.1 a aussi le hack, et `connect` vers un groupe y trouve une
+/// route par lo, qu'il refuse ensuite comme groupe (ENETUNREACH), pas la
+/// route par défaut et une source de la boucle hors de lo (EINVAL).
 pub fn router_depuis(destination: [u8; 4], source: [u8; 4], oif: u32, toute_source: bool, portee: Portee)
                      -> Result<(Chemin, [u8; 4], u32), i64> {
     const ENODEV: i64 = 19;

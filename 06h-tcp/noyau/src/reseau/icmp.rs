@@ -234,9 +234,9 @@ fn erreur_recue(i: &'static Interface, iif: u32, h: &format_ipv4::Ipv4, ip: &ipv
         // Moins que l'en-tête cité et 8 octets : refusée. Une redirection qui
         // cite un en-tête de moins de 5 mots, Linux la passe au protocole cité,
         // qui lit ses « ports » dans l'en-tête lui-même et n'y trouve aucune
-        // socket : UDP le compte (`__udp4_lib_err` : InErrors), ping et les
-        // protocoles que nous n'avons pas non.
-        if donnees.len() < entete + 8 || donnees.get(9) == Some(&format_ipv4::UDP) {
+        // socket : UDP et TCP le comptent (`__udp4_lib_err`, `tcp_v4_err` :
+        // InErrors), ping et les autres non.
+        if donnees.len() < entete + 8 || matches!(donnees.get(9), Some(&format_ipv4::UDP | &format_ipv4::TCP)) {
             refuse();
         }
         return;
@@ -247,6 +247,7 @@ fn erreur_recue(i: &'static Interface, iif: u32, h: &format_ipv4::Ipv4, ip: &ipv
     };
     match interne.protocole {
         format_ipv4::UDP => super::udp::erreur(&e),
+        format_ipv4::TCP => super::tcp::erreur(&e),
         format_ipv4::ICMP => super::ping::erreur(&e),
         // IPPROTO_RAW, le numéro d'une socket brute, d'aucun protocole (`icmp_socket_deliver`).
         255 => refuse(),

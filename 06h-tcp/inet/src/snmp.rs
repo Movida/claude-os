@@ -21,10 +21,8 @@
 //! Les 512 compteurs d'IcmpMsg sont globaux chez Linux aussi
 //! (`atomic_long_t`).
 //!
-//! Pas encore de TCP : son groupe montre ses noms, ses quatre valeurs fixes
-//! et des zéros, comme celui d'UDP-Lite (Linux montre les deux groupes
-//! quoi qu'il arrive : TCP y est toujours compilé, et UDP-Lite n'a pas de
-//! socket à attendre).
+//! CurrEstab est une jauge (les connexions établies) : un compteur qu'on
+//! décrémente aussi (`TCP_DEC_STATS`, `tcp_retirer`).
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -70,7 +68,7 @@ compteurs! {
 
 compteurs! {
     /// La MIB de TCP (`snmp4_tcp_list`), sans les quatre valeurs fixes du
-    /// début (voir `ecrire`) : ses noms seulement, des zéros pour l'instant.
+    /// début (voir `ecrire`).
     Tcp {
         ActiveOpens, PassiveOpens, AttemptFails, EstabResets, CurrEstab, InSegs, OutSegs, RetransSegs,
         InErrs, OutRsts, InCsumErrors,
@@ -106,6 +104,7 @@ pub struct Mib {
     ip: [AtomicU64; Ip::NOMBRE],
     icmp: [AtomicU64; Icmp::NOMBRE],
     icmp_msg: [AtomicU64; MESSAGES],
+    tcp: [AtomicU64; Tcp::NOMBRE],
     udp: [AtomicU64; Udp::NOMBRE],
 }
 
@@ -124,6 +123,7 @@ impl Mib {
             ip: [const { AtomicU64::new(0) }; Ip::NOMBRE],
             icmp: [const { AtomicU64::new(0) }; Icmp::NOMBRE],
             icmp_msg: [const { AtomicU64::new(0) }; MESSAGES],
+            tcp: [const { AtomicU64::new(0) }; Tcp::NOMBRE],
             udp: [const { AtomicU64::new(0) }; Udp::NOMBRE],
         }
     }
@@ -148,6 +148,15 @@ impl Mib {
         self.icmp(Icmp::OutMsgs);
     }
 
+    pub fn tcp(&self, c: Tcp) {
+        plus(&self.tcp[c as usize]);
+    }
+
+    /// La jauge CurrEstab redescend (`TCP_DEC_STATS`).
+    pub fn tcp_retirer(&self, c: Tcp) {
+        self.tcp[c as usize].fetch_sub(1, Ordering::Relaxed);
+    }
+
     pub fn udp(&self, c: Udp) {
         plus(&self.udp[c as usize]);
     }
@@ -170,6 +179,10 @@ impl Mib {
     /// `sortie` : les messages envoyés de ce genre, sinon les reçus.
     pub fn valeur_icmp_msg(&self, genre: u8, sortie: bool) -> u64 {
         lire(&self.icmp_msg[if sortie { SORTIE } else { 0 } | genre as usize])
+    }
+
+    pub fn valeur_tcp(&self, c: Tcp) -> u64 {
+        lire(&self.tcp[c as usize])
     }
 
     pub fn valeur_udp(&self, c: Udp) -> u64 {
@@ -214,14 +227,11 @@ impl Mib {
         // (« autre » : ni constant, ni l'algorithme de la RFC 793, ni celui
         // de Van Jacobson seul), les bornes du RTO de Linux en millisecondes
         // (TCP_RTO_MIN et TCP_RTO_MAX : 200 ms et 120 s), MaxConn -1 (pas de
-        // limite fixe : RFC 2012, le seul compteur signé). Puis des zéros :
-        // pas encore de TCP.
+        // limite fixe : RFC 2012, le seul compteur signé).
         t.write_str("\nTcp: RtoAlgorithm RtoMin RtoMax MaxConn")?;
         noms(t, Tcp::NOMS)?;
         t.write_str("\nTcp: 1 200 120000 -1")?;
-        for _ in 0..Tcp::NOMBRE {
-            t.write_str(" 0")?;
-        }
+        valeurs(t, &self.tcp)?;
 
         t.write_str("\nUdp:")?;
         noms(t, Udp::NOMS)?;

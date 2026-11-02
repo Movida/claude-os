@@ -1030,8 +1030,8 @@ pub fn erreur(e: &ErreurRecue) {
     let Some((port_source, port_destination)) = formats::reseau::icmp::ports(e.origine, &e.interne) else { return };
     let i = &e.interne;
     // La socket d'une erreur : cherchée par l'interface qui l'a reçue (le
-    // `skb->dev` d'`__udp4_lib_err`), pas par celle de sa route (ping prend
-    // celle-là).
+    // `skb->dev` d'`__udp4_lib_err`), pas par celle de sa route (TCP et ping
+    // prennent celle-là).
     // Sans le paquet (`__udp4_lib_err` : `skb` nul) : le programme d'un groupe
     // n'est pas passé, le hachage choisit.
     let (locale, distante) = (i.source, i.destination);

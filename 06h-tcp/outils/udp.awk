@@ -3,7 +3,7 @@
 # enregistrement de QEMU (`-object filter-dump` : un fichier pcap, le
 # format est dit dans erreurs-icmp.awk), lu octet par octet, pour
 # test-carte (make tests-qemu) :
-#   od -An -v -tu1 FICHIER | awk -v vers=10.0.2.2 -f udp.awk
+#   od -An -v -tu1 FICHIER | awk -v vers=10.0.2.77 -f udp.awk
 # Une ligne par datagramme : ses adresses et ses ports, sa longueur, puis
 # sa somme : nulle (0 : pas de somme, SO_NO_CHECK), juste ou fausse (sur
 # le pseudo-en-tête et tout le datagramme, RFC 768).

@@ -44,6 +44,8 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::inscrire(s, inet, port),
             Protocole::Ping => ping::inscrire(s, inet, port),
+            // TCP a sa propre table (tcp.rs).
+            Protocole::Tcp => Ok(()),
         }
     }
 
@@ -52,6 +54,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::connecter(s, inet),
             Protocole::Ping => ping::changer(s, inet),
+            Protocole::Tcp => {}
         }
     }
 
@@ -65,6 +68,7 @@ pub mod table {
                 ping::changer(s, inet);
                 ping::interface_changee(s, inet.options.interface);
             }
+            Protocole::Tcp => {}
         }
     }
 
@@ -72,6 +76,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::liberer(s),
             Protocole::Ping => ping::liberer(s),
+            Protocole::Tcp => {}
         }
     }
 
@@ -80,6 +85,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::attacher_programme(s, inet, f),
             Protocole::Ping => ping::attacher_programme(s, inet, f),
+            Protocole::Tcp => Err(Refus::Invalide),
         }
     }
 
@@ -88,6 +94,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::detacher_programme(s, inet),
             Protocole::Ping => ping::detacher_programme(s, inet),
+            Protocole::Tcp => Err(Refus::Invalide),
         }
     }
 
@@ -95,16 +102,19 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::reutilisation_changee(s, inet),
             Protocole::Ping => ping::reutilisation_changee(s, inet),
+            Protocole::Tcp => super::super::tcp::reutilisation_changee(s, inet),
         }
     }
 
     /// La liaison à une interface (SO_BINDTODEVICE) a changé : la table de la
-    /// socket la saura à sa prochaine recherche.
+    /// socket la saura à sa prochaine recherche. (TCP la change lui-même,
+    /// avec sa copie, sous sa possession : tcp::lier_a_une_interface.)
     pub fn interface_changee(s: &Socket, inet: &Inet) {
         let k = inet.options.interface;
         match s.protocole {
             Protocole::Udp => udp::interface_changee(s, k),
             Protocole::Ping => ping::interface_changee(s, k),
+            Protocole::Tcp => {}
         }
     }
 }
@@ -122,7 +132,8 @@ pub fn diffusion(a: [u8; 4]) -> bool {
 /// 0.0.0.0, une adresse à nous, une diffusion ou une multidiffusion, ou
 /// toute adresse avec IP_FREEBIND ou IP_TRANSPARENT (`nonlocale`) ? Une
 /// socket de ping (`ping_check_bind_addr`) refuse les diffusions et les
-/// multidiffusions, même avec IP_FREEBIND.
+/// multidiffusions, même avec IP_FREEBIND. Partagée avec TCP, qui suit
+/// `__inet_bind` comme UDP.
 pub fn adresse_de_bind(a: [u8; 4], nonlocale: bool, ping: bool) -> bool {
     if a == format_ipv4::AUCUNE {
         return true;
@@ -662,7 +673,7 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
 }
 
 /// Pas de route : ENETUNREACH, compté (OutNoRoutes).
-fn sans_route() -> i64 {
+pub(super) fn sans_route() -> i64 {
     const ENETUNREACH: i64 = 101;
     MIB.ip(Ip::OutNoRoutes);
     -ENETUNREACH

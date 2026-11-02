@@ -5,7 +5,10 @@
 # interruptions, la gigue ; getrandom, /dev/random, linux/aleatoire.c),
 # et virtio-rng, le générateur matériel de QEMU (noyau/src/virtio_rng.rs) ;
 # les échéances du réseau (inet/src/echeances.rs), le contexte réseau
-# (noyau/src/reseau/contexte.rs) et la fermeture différée des sockets.
+# (noyau/src/reseau/contexte.rs) et la fermeture différée des sockets ;
+# TCP (inet/src/tcp.rs, la machine à états, et inet/src/ports_tcp.rs ;
+# noyau/src/reseau/tcp.rs, et la possession d'une socket dans
+# noyau/src/attente.rs ; linux/tcp.c), jusqu'à l'API pour claude -p.
 # De 6g : le réseau. Le bus PCI (formats/src/pci.rs et
 # noyau/src/pci.rs), les vecteurs d'interruption à la demande et MSI-X,
 # virtio (noyau/src/virtio.rs, virtqueue.rs) et la carte virtio-net, ses
@@ -54,8 +57,9 @@
 #                  une carte sans MSI-X laissée éteinte ; le câble
 #                  débranché puis rebranché, vu ; un réseau sans DHCP ;
 #                  et make claude-p
-#   make claude-p -> le jalon de 6f et de 6g, dans une image à part :
-#                  claude -p bonjour jusqu'à la connexion à l'API
+#   make claude-p -> le jalon de 6f à 6h, dans une image à part :
+#                  claude -p bonjour jusqu'à l'API (6h : TLS par Bun
+#                  sur notre TCP, et la réponse de l'API à une fausse clé)
 #                  (claude-p-attendu.txt)
 #   make tests-hote -> les tests sur la machine hôte : ceux de la
 #                  bibliothèque des formats (formats/ : archive cpio,
@@ -66,8 +70,8 @@
 #                  système de fichiers (fichiers/ : une règle de Linux par
 #                  cas, puis des milliers d'opérations au hasard comparées
 #                  à un modèle naïf) ; ceux de la pile d'IPv4 (inet/ :
-#                  les routes, le client DHCP, les échéances, à
-#                  l'horloge simulée) ; ceux
+#                  les routes, le client DHCP, les échéances, TCP et ses
+#                  ports, à l'horloge simulée) ; ceux
 #                  de la bibliothèque crypto (crypto/ : ChaCha20, BLAKE2s
 #                  et SipHash, contre les vecteurs officiels, et les règles
 #                  du générateur de Linux) ; puis
@@ -92,7 +96,8 @@
 #                  linux/reseau (les sockets UDP et ICMP, sur lo) et
 #                  linux/dns (getaddrinfo, par un DNS du programme),
 #                  linux/snmp (les compteurs de /proc/net/snmp, sur lo),
-#                  linux/aleatoire (getrandom, /dev/random)
+#                  linux/aleatoire (getrandom, /dev/random) et
+#                  linux/tcp (les sockets TCP, sur lo)
 #   make suite  -> seulement télécharger et convertir la suite
 #   make clean  -> supprime les fichiers générés, la suite, wabt et la compilation
 #
@@ -269,9 +274,12 @@ boot.bin: programmes.cpio FORCE
 #     /etc/hosts) ; sur l'hôte aussi ;
 #   - snmp : gcc -static, les compteurs de /proc/net/snmp, sur lo : le
 #     texte, un datagramme UDP vers soi, une lecture qui faute, un port
-#     fermé et son erreur ICMP, le ping ; chaque scénario rejoué jusqu'à un
-#     tour sans autre trafic ;
-#     sur l'hôte aussi ;
+#     fermé et son erreur ICMP, le ping, un connect TCP refusé, une
+#     connexion TCP acceptée puis coupée (SO_LINGER) ; chaque scénario
+#     rejoué jusqu'à un tour sans autre trafic ; sur l'hôte aussi ;
+#   - tcp : gcc -static, les sockets TCP sur lo (les appels et leurs refus,
+#     les options, l'écoute et sa file, les fermetures, epoll par front,
+#     1 Mio en aller-retour entre deux fils) ; sur l'hôte aussi ;
 #   - aleatoire : gcc -static, le générateur (getrandom et ses refus,
 #     /dev/random, /dev/urandom, /proc/sys/kernel/random) ; sur l'hôte
 #     aussi ;
@@ -431,6 +439,10 @@ $(LINUX)/udp-segment: linux/udp-segment.c $(LINUX)/.chaine
 $(LINUX)/dns: linux/dns.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/tcp: linux/tcp.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/aleatoire: linux/aleatoire.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
@@ -826,7 +838,7 @@ $(CLAUDE):
 # programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
 # remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
 # de bonjour-c le rendrait trop grand pour être lu).
-programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/passerelle \
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/passerelle \
               racine/etc/hosts racine/etc/nsswitch.conf FORCE
 	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
 	cd bonjour && cargo build --release
@@ -837,7 +849,7 @@ programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/
 	cat programmes-1.cpio programmes-2.cpio > $@
 	rm -f programmes-1.cpio programmes-2.cpio
 
-# L'archive du jalon de 6f et de 6g : celle de l'étape, dont /etc/demarrage
+# L'archive du jalon de 6f à 6h : celle de l'étape, dont /etc/demarrage
 # ne lance que claude -p (racine/etc/demarrage-claude-p), puis la liste de
 # HOME.
 claude-p.cpio: programmes.cpio racine/etc/demarrage-claude-p
@@ -872,12 +884,16 @@ claude-p.bin: claude-p.cpio FORCE
 DUREE_CLAUDE_P = 240
 
 # claude -p bonjour, dans notre noyau : il doit aller jusqu'à l'appel de
-# l'API, trouver son adresse par le DNS, et dire que la connexion est
-# refusée (pas de TCP avant 6h). Sa ligne de fin ne dit pas « memoire
-# rendue : ok » : Claude laisse dans HOME sa configuration (.claude.json et
-# ses copies) et la télémétrie qu'il n'a pas pu envoyer (environ 300 Kio),
-# que le tmpfs garde, à raison. Le contrôle ne sait pas les distinguer
-# d'une fuite ; `arbre` les montre, et sa propre mémoire, elle, est rendue.
+# l'API, trouver son adresse par le DNS, s'y connecter par notre TCP, et
+# rapporter ce que l'API répond à une fausse clé, par TLS (« Invalid API
+# key », claude-p-attendu.txt). Sa ligne de fin ne dit pas « memoire
+# rendue : ok » : Claude laisse dans HOME sa configuration (.claude.json,
+# quelque 85 Kio, et sa copie) et la transcription de la session, en tout
+# environ 200 Kio (de 45 à 52 pages selon les essais ; la télémétrie, qu'il
+# envoie désormais, n'y reste plus), que le tmpfs garde, à raison. Le
+# contrôle ne sait pas les distinguer d'une fuite ; `arbre` les montre, et
+# les effacer après lui rend exactement ces pages (mesuré) : sa propre
+# mémoire, elle, est rendue.
 claude-p: claude-p.bin
 	rm -f claude-p.log; \
 	timeout $(DUREE_CLAUDE_P) $(QEMU_TEST) -drive format=raw,file=claude-p.bin,if=$(QEMU_DISQUE) $(QEMU_OPTIONS) \
@@ -886,7 +902,7 @@ claude-p: claude-p.bin
 	  grep -qF -- "arbre : termine" claude-p.log 2>/dev/null && break; kill -0 $$q 2>/dev/null || break; sleep 0.1; \
 	done; \
 	kill $$q 2>/dev/null; wait $$q 2>/dev/null; \
-	grep -E "API Error|claude : termine" claude-p.log; \
+	grep -E "API Error|API key|claude : termine" claude-p.log; \
 	while IFS= read -r ligne; do \
 	  grep -qF -- "$$ligne" claude-p.log || { echo "claude -p : manque « $$ligne »"; exit 1; }; \
 	done < claude-p-attendu.txt
@@ -1000,7 +1016,7 @@ SHELL = /bin/bash
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
             $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
-            $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire
+            $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -1049,6 +1065,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	timeout 60 ./$(LINUX)/snmp | tee /dev/stderr | grep -q "snmp : toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/udp-segment | tee /dev/stderr | grep -q "udp-segment : toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/aleatoire | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 120 ./$(LINUX)/tcp | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	rm -rf /tmp/ajout; \
 	  ./$(LINUX)/ajout ecrire a 500 & a=$$!; ./$(LINUX)/ajout ecrire b 500 & b=$$!; \
 	  ./$(LINUX)/ajout verifier 500 | tee /dev/stderr | (! grep -q ECHEC); r=$$?; wait $$a $$b; exit $$r
@@ -1140,6 +1157,16 @@ $(WAST2JSON):
 #     datagramme venu par une carte (IP_CHECKSUM : faite à l'arrivée pour un
 #     petit, à la lecture qui coupe ou regarde pour un grand) ; ni lo, ni la
 #     carte de l'hôte (qui vérifie les sommes elle-même) ne la montrent (6g) ;
+#     puis, dans la même machine, slirp débranché (set_link), des segments
+#     TCP d'une machine que joue l'hôte (outils/envoyer-segments, par une
+#     socket UDP de QEMU, `-netdev dgram`, qu'un concentrateur relie à la
+#     carte et à slirp) vers un port fermé et vers une écoute : les
+#     réponses sans socket (le RST d'un port fermé, celui de l'écoute, l'ACK
+#     d'une fille à un segment hors de sa fenêtre) ont le TOS du segment
+#     sans ses bits ECN, le TTL 64 et l'écho de ses options, pas ce qu'a
+#     demandé l'écoute (IP_TOS, IP_TTL), qu'a son SYN-ACK ; ce qui sort de
+#     la carte est lu dans l'enregistrement de QEMU (outils/segments-tcp.awk)
+#     (6h) ;
 #   - une carte sur un réseau sans serveur DHCP (-netdev hubport, un
 #     concentrateur relié à rien) : le DHCP abandonne au bout de 12 à 17 s,
 #     et le démarrage continue (6g) ;
@@ -1216,12 +1243,14 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	done; \
 	[ "$$n" = 6 ] || { echo "ICMP par machine : $${n:-aucune mesure,} erreurs pour 20 datagrammes (6 attendues) : ECHEC"; exit 1; }; \
 	echo "ICMP par machine : 6 erreurs pour 20 datagrammes : ok"
-	rm -f test-carte.log test-carte.pcap; fin=; igmp=; udp=; \
+	rm -f test-carte.log test-carte.pcap $(MON_TESTS); segments=; fin=; tcp=; igmp=; udp=; \
 	for essai in 1 2 3 4 5; do \
 	  port=$$(( 20000 + ($$$$ * 37 + essai * 7907) % 40000 )); \
-	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:4000 -device virtio-net-pci,netdev=n0 $(QEMU_ALEA) \
-	    -object filter-dump,id=f0,netdev=n0,file=test-carte.pcap \
-	    -drive format=raw,file=carte.bin -serial file:test-carte.log & q=$$!; \
+	  $(QEMU_TEST) -netdev user,id=u0,hostfwd=udp:127.0.0.1:$$port-:4000 -netdev hubport,id=h0,hubid=0,netdev=u0 \
+	    -netdev dgram,id=d0,local.type=inet,local.host=127.0.0.1,local.port=$$(( port + 1 )),remote.type=inet,remote.host=127.0.0.1,remote.port=$$(( port + 2 )) \
+	    -netdev hubport,id=h1,hubid=0,netdev=d0 -netdev hubport,id=h2,hubid=0 -device virtio-net-pci,netdev=h2,mac=52:54:00:12:34:56 \
+	    -object filter-dump,id=f0,netdev=h2,file=test-carte.pcap $(QEMU_ALEA) \
+	    -drive format=raw,file=carte.bin -serial file:test-carte.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	  etat=mort; for i in $$(seq $$(( $(DUREE) * 10 ))); do \
 	    grep -qF "[reseau] eth0 : 10.0.2.15/24" test-carte.log 2>/dev/null && grep -qF "reseau carte : en attente" test-carte.log && { etat=pret; break; }; \
 	    kill -0 $$q 2>/dev/null || { etat=mort; break; }; etat=lent; sleep 0.1; done; \
@@ -1229,34 +1258,42 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	  [ $$etat = pret ] && { bash -c 'exec 3>/dev/udp/127.0.0.1/'$$port'; printf "petit datagramme de la carte" >&3; \
 	    for i in 1 2 3; do yes "claude-os, la carte " | head -c 1000 | dd bs=1000 count=1 iflag=fullblock status=none >&3; done'; \
 	    for i in $$(seq $$(( $(DUREE) * 10 ))); do \
-	      grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; \
+	      grep -qF "reseau carte : en attente des segments" test-carte.log && { segments=1; break; }; sleep 0.1; done; \
+	    [ -n "$$segments" ] && echo "set_link u0 off" | nc -U -q1 $(MON_TESTS) >/dev/null && bash outils/envoyer-segments $$(( port + 1 )) && \
+	      for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	        grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; \
 	    [ -n "$$fin" ] && for i in $$(seq $$(( $(DUREE) * 10 ))); do \
-	      grep -qF "[noyau] reseau : termine" test-carte.log && { igmp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/igmp.awk); \
-	        udp=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4004 -f outils/udp.awk); \
-	        gso_do=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4005 -v detail=1 -f outils/udp.awk); \
-	        gso_defaut=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4006 -v detail=2 -f outils/udp.awk); \
-	        gso_connectee=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4007 -v detail=2 -f outils/udp.awk); break; }; \
+	      grep -qF "[noyau] reseau : termine" test-carte.log && { tcp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/segments-tcp.awk | LC_ALL=C sort -u); \
+	        igmp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/igmp.awk); \
+	        udp=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.77 -v sport=4004 -f outils/udp.awk); \
+	        gso_do=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.77 -v sport=4005 -v detail=1 -f outils/udp.awk); \
+	        gso_defaut=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.77 -v sport=4006 -v detail=2 -f outils/udp.awk); \
+	        gso_connectee=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.77 -v sport=4007 -v detail=2 -f outils/udp.awk); break; }; \
 	      sleep 0.1; done; }; \
 	  kill $$q 2>/dev/null; wait $$q 2>/dev/null; break; \
 	done; \
 	grep -F "[linux] reseau" test-carte.log; \
 	[ -n "$$fin" ] && grep -qF "[linux] reseau carte : toutes les verifications : ok" test-carte.log || { echo "la carte : ECHEC"; exit 1; }; \
+	attendu="23 40000 14 10 64 20|4001 40001 04 10 64 28|4001 40001 10 10 64 20|4001 40001 12 20 33 20"; \
+	[ "$$(echo "$$tcp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les reponses TCP de la carte :"; echo "$$tcp"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, les reponses TCP : ECHEC"; exit 1; }; \
+	echo "la carte, les reponses TCP (le TOS du segment sans ECN, le TTL 64, l'echo de ses options) : ok"; \
 	v3="01:00:5e:00:00:16 10.0.2.15>224.0.0.22 tos c0 ttl 1 df 1 id 0 ihl 24 opt 94 04 00 00 v3"; \
-	attendu="$$v3 {4 239.1.2.3} somme juste|$$v3 {4 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste"; \
+	attendu="$$v3 {4 239.1.2.3} somme juste|$$v3 {4 239.1.2.3} somme juste|$$v3 {2 239.1.2.3} somme juste|01:00:5e:01:02:03 10.0.2.15>239.1.2.3 tos c0 ttl 1 df 1 id 0 ihl 24 opt 94 04 00 00 type 16 groupe 239.1.2.3 somme juste|01:00:5e:00:00:02 10.0.2.15>224.0.0.2 tos c0 ttl 1 df 1 id 0 ihl 24 opt 94 04 00 00 type 17 groupe 239.1.2.3 somme juste"; \
 	[ "$$(echo "$$igmp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les messages IGMP de la carte :"; echo "$$igmp"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, IGMP : ECHEC"; exit 1; }; \
-	echo "la carte, IGMP (deux TO_EX a l'adhesion, deux TO_IN au depart) : ok"; \
-	attendu="10.0.2.15:4004>10.0.2.2:9 longueur 18 somme nulle|10.0.2.15:4004>10.0.2.2:9 longueur 18 somme juste"; \
+	echo "la carte, IGMP (deux TO_EX a l'adhesion, IS_EX a la requete v3, le rapport v2 a la requete v2, le depart v2) : ok"; \
+	attendu="10.0.2.15:4004>10.0.2.77:9 longueur 18 somme nulle|10.0.2.15:4004>10.0.2.77:9 longueur 18 somme juste"; \
 	[ "$$(echo "$$udp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes UDP de la carte :"; echo "$$udp"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, SO_NO_CHECK : ECHEC"; exit 1; }; \
 	echo "la carte, SO_NO_CHECK (un datagramme sans somme, puis un avec) : ok"; \
-	attendu="10.0.2.15:4005>10.0.2.2:9 longueur 1008 somme juste df 1 id 0|10.0.2.15:4005>10.0.2.2:9 longueur 1008 somme juste df 1 id 1|10.0.2.15:4005>10.0.2.2:9 longueur 508 somme juste df 1 id 2"; \
+	attendu="10.0.2.15:4005>10.0.2.77:9 longueur 1008 somme juste df 1 id 0|10.0.2.15:4005>10.0.2.77:9 longueur 1008 somme juste df 1 id 1|10.0.2.15:4005>10.0.2.77:9 longueur 508 somme juste df 1 id 2"; \
 	[ "$$(echo "$$gso_do" | tr '\n' '|')" = "$$attendu|" ] || { echo "les segments d'UDP_SEGMENT de la carte (IP_PMTUDISC_DO) :"; echo "$$gso_do"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT, DO : ECHEC"; exit 1; }; \
-	attendu="10.0.2.15:4006>10.0.2.2:9 longueur 1008 somme juste df 0 id +0|10.0.2.15:4006>10.0.2.2:9 longueur 1008 somme juste df 0 id +1|10.0.2.15:4006>10.0.2.2:9 longueur 508 somme juste df 0 id +2"; \
+	attendu="10.0.2.15:4006>10.0.2.77:9 longueur 1008 somme juste df 0 id +0|10.0.2.15:4006>10.0.2.77:9 longueur 1008 somme juste df 0 id +1|10.0.2.15:4006>10.0.2.77:9 longueur 508 somme juste df 0 id +2"; \
 	[ "$$(echo "$$gso_defaut" | tr '\n' '|')" = "$$attendu|" ] || { echo "les segments d'UDP_SEGMENT de la carte :"; echo "$$gso_defaut"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT : ECHEC"; exit 1; }; \
-	c="10.0.2.15:4007>10.0.2.2:9 longueur"; \
+	c="10.0.2.15:4007>10.0.2.77:9 longueur"; \
 	attendu="$$c 13 somme juste df 1 id +0|$$c 1008 somme juste df 0 id +2|$$c 1008 somme juste df 0 id +3|$$c 508 somme juste df 0 id +4|$$c 13 somme juste df 1 id +3"; \
 	[ "$$(echo "$$gso_connectee" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes de la socket connectee de la carte :"; echo "$$gso_connectee"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT, socket connectee : ECHEC"; exit 1; }; \

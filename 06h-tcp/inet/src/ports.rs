@@ -94,10 +94,14 @@ pub const PRIVILEGIE: u16 = 1024;
 /// le haut dans les hauts ; 0 : aucun) : chaque borne n'est prise que si elle
 /// tombe dans celle du système, le bas d'abord, le haut ensuite comparé au
 /// bas déjà pris (une borne hors plage est ignorée, sans erreur : mesuré,
-/// 1000-2000 donne toute la plage, 0-32770 donne 32768-32770). Rend le bas
-/// et le haut.
-pub fn plage(reglage: u32) -> (u32, u32) {
+/// 1000-2000 donne toute la plage, 0-32770 donne 32768-32770). Rend le bas,
+/// le haut, et si la socket a sa plage à elle (TCP en change sa façon de
+/// chercher : `__inet_hash_connect`). Partagée avec la table de TCP.
+pub fn plage(reglage: u32) -> (u32, u32, bool) {
     let (mut bas, mut haut) = (EPHEMERE_MIN as u32, EPHEMERE_MAX as u32);
+    if reglage == 0 {
+        return (bas, haut, false);
+    }
     let (b, h) = (reglage & 0xFFFF, reglage >> 16);
     if (bas..=haut).contains(&b) {
         bas = b;
@@ -105,7 +109,7 @@ pub fn plage(reglage: u32) -> (u32, u32) {
     if (bas..=haut).contains(&h) {
         haut = h;
     }
-    (bas, haut)
+    (bas, haut, true)
 }
 
 /// Où est liée une socket.
@@ -170,14 +174,15 @@ fn conflit(a: &Lien, b: &Lien, a_groupe: bool) -> bool {
 }
 
 /// Deux liaisons à une interface peuvent-elles voir les mêmes paquets ?
-/// Oui, sauf si chacune est liée à la sienne.
+/// Oui, sauf si chacune est liée à la sienne (les tables de TCP font de même,
+/// `inet_bind_conflict`).
 pub fn memes_interfaces(a: u32, b: u32) -> bool {
     a == 0 || b == 0 || a == b
 }
 
 /// Une socket liée à l'interface `liee` (0 : aucune) voit-elle un paquet
 /// arrivé par `iif` (`inet_bound_dev_eq`, sans VRF) ? Partagée avec les
-/// identifiants de ping (`idents`).
+/// identifiants de ping (`idents`) et TCP.
 pub fn voit(liee: u32, iif: u32) -> bool {
     liee == 0 || liee == iif
 }
@@ -238,7 +243,7 @@ impl<T: Clone, P> Table<T, P> {
 
     /// Le choix d'un port éphémère de `udp_lib_get_port` (voir plus haut).
     fn ephemere(&self, numero: u64, lien: &Lien, hasard: u32) -> Option<u16> {
-        let (bas, haut) = plage(lien.plage);
+        let (bas, haut, _) = plage(lien.plage);
         let restant = haut - bas + 1;
         // Le `reciprocal_scale` de Linux : le hasard ramené à [0, restant[.
         let mut premier = ((hasard as u64 * restant as u64) >> 32) as u32 + bas;
