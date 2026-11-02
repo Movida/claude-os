@@ -49,8 +49,6 @@ mod compteur;
 #[allow(unsafe_code)]
 mod cpu;
 #[allow(unsafe_code)]
-mod demarrage;
-#[allow(unsafe_code)]
 mod gdt;
 #[allow(unsafe_code)]
 mod horloge;
@@ -58,8 +56,6 @@ mod horloge;
 mod interruptions;
 #[allow(unsafe_code)]
 mod ioapic;
-#[allow(unsafe_code)]
-mod linux;
 #[allow(unsafe_code)]
 mod msix;
 #[allow(unsafe_code)]
@@ -89,6 +85,8 @@ mod virtqueue;
 #[allow(unsafe_code)]
 mod cadres;
 #[allow(unsafe_code)]
+mod demarrage;
+#[allow(unsafe_code)]
 mod espace_utilisateur;
 #[allow(unsafe_code)]
 mod faillible;
@@ -97,11 +95,10 @@ mod pages;
 #[allow(unsafe_code)]
 mod pagination;
 #[allow(unsafe_code)]
-mod programmes;
-#[allow(unsafe_code)]
 mod tas;
-#[allow(unsafe_code)]
-mod tube;
+// vfs.rs : les pages des fichiers, que le tmpfs désigne par leur numéro de
+// cadre ; un type qui les possède les sortira d'ici, avec la couche VFS de
+// 6m (« Reste à faire »).
 #[allow(unsafe_code)]
 mod vfs;
 // Les grands blocs du tas : `rendre` a le contrat de `dealloc`.
@@ -116,6 +113,9 @@ mod copie_utilisateur;
 // liées (des listes intrusives), les valeurs partagées.
 #[allow(unsafe_code)]
 mod attente;
+// epoll.rs et sondage.rs : leurs entrées de rappel dans les files
+// d'attente ; une interface sûre dans attente.rs les sortira d'ici, avec
+// 6j (« Reste à faire »).
 #[allow(unsafe_code)]
 mod epoll;
 #[allow(unsafe_code)]
@@ -147,25 +147,28 @@ mod espace;
 mod evenements;
 mod faute_de_page;
 mod failles_du_processeur;
-mod futex;
 mod fil;
+mod futex;
 mod identification;
+mod linux;
 mod memoire;
 mod minuteurs;
 mod alarmes;
 mod minuteurs_posix;
 mod pile;
-mod procfs;
 mod processus;
+mod procfs;
 mod inodes_du_noyau;
-mod reseau;
+mod programmes;
 mod reprise;
+mod reseau;
 mod rusage;
 mod signaux;
 mod pidfd;
 mod signalfd;
 mod statistiques;
 mod sysfs;
+mod tube;
 mod timerfd;
 mod verrous_de_fichiers;
 mod wasi;
