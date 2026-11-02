@@ -207,14 +207,14 @@ const HPET_TAILLE: u64 = 4096;
 
 /// Lit un registre de 32 bits du HPET, à l'adresse virtuelle `base`.
 fn hpet_lire(base: u64, registre: u64) -> u32 {
-    // SAFETY : `base` est la projection sans cache des registres du HPET
+    // SAFETY: `base` est la projection sans cache des registres du HPET
     // (`initialiser`), gardée pour toujours ; un accès de 32 bits aligné, ce
     // que permet toute version du HPET.
     unsafe { ((base + registre) as *const u32).read_volatile() }
 }
 
 fn hpet_ecrire(base: u64, registre: u64, valeur: u32) {
-    // SAFETY : comme `hpet_lire`.
+    // SAFETY: comme `hpet_lire`.
     unsafe { ((base + registre) as *mut u32).write_volatile(valeur) }
 }
 
@@ -223,7 +223,7 @@ fn hpet_ecrire(base: u64, registre: u64, valeur: u32) {
 /// plus haut ; `port::lire32`, lui, le permet).
 fn lire_port32(port: u16) -> u32 {
     let valeur: u32;
-    // SAFETY : lire un port du PM timer ne change rien (acpi.rs en donne le
+    // SAFETY: lire un port du PM timer ne change rien (acpi.rs en donne le
     // numéro, et `initialiser` l'a vérifié en le mesurant).
     unsafe { asm!("in eax, dx", in("dx") port, out("eax") valeur, options(nostack, preserves_flags)) };
     valeur

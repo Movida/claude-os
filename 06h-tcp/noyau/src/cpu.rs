@@ -19,7 +19,7 @@ use core::arch::asm;
 /// RFLAGS qu'en l'empilant (pushfq).
 pub fn couper_interruptions() -> bool {
     let rflags: u64;
-    // SAFETY : pushfq/pop lisent RFLAGS ; cli ne fait que masquer les
+    // SAFETY: pushfq/pop lisent RFLAGS ; cli ne fait que masquer les
     // interruptions.
     unsafe { asm!("pushfq", "pop {}", "cli", out(reg) rflags) };
     rflags & (1 << 9) != 0
@@ -28,13 +28,13 @@ pub fn couper_interruptions() -> bool {
 /// Les interruptions sont-elles actives (IF) ?
 pub fn interruptions_actives() -> bool {
     let rflags: u64;
-    // SAFETY : pushfq/pop ne font que lire RFLAGS.
+    // SAFETY: pushfq/pop ne font que lire RFLAGS.
     unsafe { asm!("pushfq", "pop {}", out(reg) rflags) };
     rflags & (1 << 9) != 0
 }
 
 pub fn activer_interruptions() {
-    // SAFETY : l'IDT est en place (interruptions::initialiser) avant tout
+    // SAFETY: l'IDT est en place (interruptions::initialiser) avant tout
     // appel ; une interruption trouvera son gestionnaire.
     unsafe { asm!("sti", options(nostack)) };
 }
@@ -49,7 +49,7 @@ pub fn activer_interruptions() {
 /// interruptions, vérifie s'il a quelque chose à faire, et sinon appelle
 /// cette fonction : c'est la boucle d'attente de Linux (safe_halt).
 pub fn attendre_interruption() {
-    // SAFETY : comme activer_interruptions ; hlt ne fait qu'attendre.
+    // SAFETY: comme activer_interruptions ; hlt ne fait qu'attendre.
     unsafe { asm!("sti", "hlt", options(nostack)) };
 }
 
@@ -58,7 +58,7 @@ pub fn attendre_interruption() {
 /// réveille.
 pub fn arreter() -> ! {
     loop {
-        // SAFETY : cli et hlt n'ont pas d'autre effet que d'arrêter le
+        // SAFETY: cli et hlt n'ont pas d'autre effet que d'arrêter le
         // processeur, ce qu'on veut ici.
         unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
     }
@@ -108,7 +108,7 @@ pub fn bogue_sysret_ss() -> bool {
 /// tâche qui reviendra au programme par `sysretq` part alors d'un SS valide.
 pub fn ss_du_noyau() {
     let ss: u16;
-    // SAFETY : lire SS n'a aucun effet ; y charger le sélecteur des données
+    // SAFETY: lire SS n'a aucun effet ; y charger le sélecteur des données
     // du noyau (présent, écrivable, DPL 0, dans la GDT du processeur) est ce
     // que fait toute entrée dans le noyau, et ne change rien à la pile.
     unsafe {
@@ -144,7 +144,7 @@ pub fn bits_physiques() -> u32 {
 
 /// Fixe la base de FS du programme en cours.
 pub fn ecrire_base_fs(base: u64) {
-    // SAFETY : le MSR existe sur tout processeur 64 bits ; le noyau ne se
+    // SAFETY: le MSR existe sur tout processeur 64 bits ; le noyau ne se
     // sert pas de FS. L'appelant vérifie que `base` est une adresse
     // canonique (sinon wrmsr fait une faute de protection générale).
     unsafe {
@@ -160,7 +160,7 @@ pub fn ecrire_base_fs(base: u64) {
 /// générale).
 pub unsafe fn lire_msr(msr: u32) -> u64 {
     let (bas, haut): (u32, u32);
-    // SAFETY : garanti par l'appelant.
+    // SAFETY: garanti par l'appelant.
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") bas, out("edx") haut, options(nomem, nostack, preserves_flags)) };
     (haut as u64) << 32 | bas as u64
 }
@@ -170,7 +170,7 @@ pub unsafe fn lire_msr(msr: u32) -> u64 {
 /// # Safety
 /// `msr` doit exister, et `valeur` y avoir un sens.
 pub unsafe fn ecrire_msr(msr: u32, valeur: u64) {
-    // SAFETY : garanti par l'appelant.
+    // SAFETY: garanti par l'appelant.
     unsafe {
         asm!("wrmsr", in("ecx") msr, in("eax") valeur as u32, in("edx") (valeur >> 32) as u32,
              options(nostack, preserves_flags));
@@ -233,7 +233,7 @@ unsafe extern "C" {
 /// sans paramètre libre (voir `ecrire_msr_protege`).
 pub fn lire_msr_protege(msr: u32) -> Option<u64> {
     let mut valeur = 0;
-    // SAFETY : rdmsr ne fait que lire ; s'il est refusé, la table
+    // SAFETY: rdmsr ne fait que lire ; s'il est refusé, la table
     // d'exceptions reprend à l'étiquette 2 sans rien écrire. `valeur` est à
     // nous.
     (unsafe { rdmsr_protege(msr, &mut valeur) } == 0).then_some(valeur)
@@ -250,7 +250,7 @@ pub fn lire_msr_protege(msr: u32) -> Option<u64> {
 /// (Option écartée : une fonction sûre `ecrire_msr_protege(msr, valeur)` que
 /// tout module sans `unsafe` aurait pu appeler pour n'importe quel MSR).
 unsafe fn ecrire_msr_protege(msr: u32, valeur: u64) -> bool {
-    // SAFETY : la garantie est celle de l'appelant ; un refus (MSR absent) est
+    // SAFETY: la garantie est celle de l'appelant ; un refus (MSR absent) est
     // repris à l'étiquette 4 de `wrmsr_protege`.
     unsafe { wrmsr_protege(msr, valeur) == 0 }
 }
@@ -262,7 +262,7 @@ pub fn ouvrir_les_feuilles_de_cpuid() -> bool {
     const MISC_ENABLE: u32 = 0x1A0;
     const LIMITE_CPUID: u64 = 1 << 22;
     let Some(m) = lire_msr_protege(MISC_ENABLE) else { return false };
-    // SAFETY : la valeur lue, avec le seul bit de la limite effacé : Linux fait
+    // SAFETY: la valeur lue, avec le seul bit de la limite effacé : Linux fait
     // de même au même endroit, sur un Intel qui a ce registre (l'appelant le
     // vérifie par son modèle, et un refus est repris).
     m & LIMITE_CPUID != 0 && unsafe { ecrire_msr_protege(MISC_ENABLE, m & !LIMITE_CPUID) }
@@ -275,7 +275,7 @@ pub fn ouvrir_les_feuilles_de_cpuid() -> bool {
 pub fn verrouiller_le_controle_des_fonctions() {
     const FEAT_CTL: u32 = 0x3A;
     const VERROUILLE: u64 = 1;
-    // SAFETY : 1 seul bit, « verrouillé », sans activer aucune fonction : la
+    // SAFETY: 1 seul bit, « verrouillé », sans activer aucune fonction : la
     // valeur que Linux écrit quand ni KVM ni SGX ne servent.
     unsafe { ecrire_msr_protege(FEAT_CTL, VERROUILLE) };
 }
@@ -288,7 +288,7 @@ pub fn verrouiller_le_controle_des_fonctions() {
 /// ce processeur.
 unsafe fn modifier_msr_protege(msr: u32, poser: u64, effacer: u64) -> bool {
     let Some(m) = lire_msr_protege(msr) else { return false };
-    // SAFETY : garantie de l'appelant.
+    // SAFETY: garantie de l'appelant.
     unsafe { ecrire_msr_protege(msr, (m | poser) & !effacer) }
 }
 
@@ -298,7 +298,7 @@ unsafe fn modifier_msr_protege(msr: u32, poser: u64, effacer: u64) -> bool {
 /// IA32_ARCH_CAPABILITIES dit qu'il a ce registre (l'appelant le vérifie).
 pub fn couper_tsx() -> bool {
     const TSX_CTRL: u32 = 0x122;
-    // SAFETY : les deux bits qu'écrit `tsx_disable` de Linux, sur un registre
+    // SAFETY: les deux bits qu'écrit `tsx_disable` de Linux, sur un registre
     // que le processeur dit avoir ; un refus est repris.
     unsafe { modifier_msr_protege(TSX_CTRL, 0b11, 0) }
 }
@@ -310,7 +310,7 @@ pub fn cacher_tsx_a_cpuid(par_force_abort: bool) -> bool {
     const TSX_FORCE_ABORT: u32 = 0x10F;
     const TSX_CTRL: u32 = 0x122;
     let msr = if par_force_abort { TSX_FORCE_ABORT } else { TSX_CTRL };
-    // SAFETY : le seul bit CPUID_CLEAR de l'un ou l'autre registre, présent
+    // SAFETY: le seul bit CPUID_CLEAR de l'un ou l'autre registre, présent
     // d'après ce que CPUID et IA32_ARCH_CAPABILITIES disent (l'appelant) ;
     // un refus est repris.
     unsafe { modifier_msr_protege(msr, 1 << 1, 0) }
@@ -323,7 +323,7 @@ pub fn fermer_le_mode_de_developpement_de_tsx() -> bool {
     const MCU_OPT_CTRL: u32 = 0x123;
     const RTM_ALLOW: u64 = 1 << 1;
     let Some(m) = lire_msr_protege(MCU_OPT_CTRL) else { return false };
-    // SAFETY : le seul bit RTM_ALLOW, que l'appelant ne touche que si le
+    // SAFETY: le seul bit RTM_ALLOW, que l'appelant ne touche que si le
     // processeur a IA32_TSX_CTRL et SRBDS_CTRL (l'écriture de Linux) ; un
     // refus est repris.
     m & RTM_ALLOW != 0 && unsafe { ecrire_msr_protege(MCU_OPT_CTRL, m & !RTM_ALLOW) }
@@ -335,7 +335,7 @@ pub fn fermer_le_mode_de_developpement_de_tsx() -> bool {
 /// s'en serve non plus.
 pub fn cacher_rdseed_a_cpuid() {
     const CPUID_FN_7: u32 = 0xC001_1002;
-    // SAFETY : le seul bit 18, celui de RDSEED dans CPUID 7 : ce que Linux
+    // SAFETY: le seul bit 18, celui de RDSEED dans CPUID 7 : ce que Linux
     // efface au même endroit ; un refus (MSR absent d'un hyperviseur) est
     // repris.
     unsafe { modifier_msr_protege(CPUID_FN_7, 0, 1 << 18) };
@@ -347,7 +347,7 @@ pub fn cacher_rdseed_a_cpuid() {
 pub fn barriere_sbpb() -> bool {
     const PRED_CMD: u32 = 0x49;
     const SBPB: u64 = 1 << 7;
-    // SAFETY : PRED_CMD est un registre de commande, en écriture seule : écrire
+    // SAFETY: PRED_CMD est un registre de commande, en écriture seule : écrire
     // un seul bit connu (une barrière) ne laisse aucun état ; un refus est
     // repris.
     unsafe { ecrire_msr_protege(PRED_CMD, SBPB) }
@@ -358,7 +358,7 @@ pub fn barriere_sbpb() -> bool {
 /// le demande), on la lit dans la moitié haute.
 pub fn revision_du_microcode_intel() -> u32 {
     const UCODE_REV: u32 = 0x8B;
-    // SAFETY : remettre à zéro IA32_UCODE_REV est ce que demande le manuel
+    // SAFETY: remettre à zéro IA32_UCODE_REV est ce que demande le manuel
     // d'Intel avant de relire la révision ; un refus est repris.
     if !unsafe { ecrire_msr_protege(UCODE_REV, 0) } {
         return 0;
@@ -374,7 +374,7 @@ pub fn revision_du_microcode_intel() -> u32 {
 /// interruptions coupées, que rien ne voie FS entre-temps.
 pub fn selecteur_nul_efface_la_base() -> bool {
     let interruptions = couper_interruptions();
-    // SAFETY : FS_BASE existe sur tout processeur 64 bits ; le noyau ne se
+    // SAFETY: FS_BASE existe sur tout processeur 64 bits ; le noyau ne se
     // sert pas de FS, et la base d'avant est remise avant de rétablir les
     // interruptions. Le sélecteur nul se charge toujours dans FS.
     let apres = unsafe {
@@ -396,7 +396,7 @@ pub fn selecteur_nul_efface_la_base() -> bool {
 /// lui, un sélecteur chargé avant par le programme resterait, et `mov %fs`
 /// le lui rendrait). Même condition sur `base` que pour `ecrire_base_fs`.
 pub fn definir_fs(base: u64) {
-    // SAFETY : le sélecteur nul se charge toujours dans FS en mode 64 bits,
+    // SAFETY: le sélecteur nul se charge toujours dans FS en mode 64 bits,
     // sans faute ; le noyau ne se sert pas de FS.
     unsafe { asm!("mov fs, {0:x}", in(reg) 0u16, options(nostack, preserves_flags)) };
     ecrire_base_fs(base);
@@ -405,14 +405,14 @@ pub fn definir_fs(base: u64) {
 /// La base de FS du programme en cours.
 pub fn lire_base_fs() -> u64 {
     let (bas, haut): (u32, u32);
-    // SAFETY : lecture d'un MSR qui existe, sans effet.
+    // SAFETY: lecture d'un MSR qui existe, sans effet.
     unsafe { asm!("rdmsr", in("ecx") FS_BASE, out("eax") bas, out("edx") haut, options(nomem, nostack, preserves_flags)) };
     (haut as u64) << 32 | bas as u64
 }
 
 /// Fixe la base de GS du programme en cours.
 pub fn ecrire_base_gs(base: u64) {
-    // SAFETY : le MSR existe sur tout processeur 64 bits ; le noyau ne se
+    // SAFETY: le MSR existe sur tout processeur 64 bits ; le noyau ne se
     // sert pas de GS. L'appelant vérifie que `base` est une adresse
     // canonique (sinon wrmsr fait une faute de protection générale).
     unsafe {
@@ -428,7 +428,7 @@ pub fn ecrire_base_gs(base: u64) {
 /// nul (tache.rs le sauve) ; la base écrite ensuite l'est sur le
 /// processeur où l'on est alors.
 pub fn definir_gs(base: u64) {
-    // SAFETY : le sélecteur nul se charge toujours dans GS en mode 64 bits,
+    // SAFETY: le sélecteur nul se charge toujours dans GS en mode 64 bits,
     // sans faute ; le noyau ne se sert pas de GS.
     unsafe { asm!("mov gs, {0:x}", in(reg) 0u16, options(nostack, preserves_flags)) };
     ecrire_base_gs(base);
@@ -437,7 +437,7 @@ pub fn definir_gs(base: u64) {
 /// La base de GS du programme en cours.
 pub fn lire_base_gs() -> u64 {
     let (bas, haut): (u32, u32);
-    // SAFETY : lecture d'un MSR qui existe, sans effet.
+    // SAFETY: lecture d'un MSR qui existe, sans effet.
     unsafe { asm!("rdmsr", in("ecx") GS_BASE, out("eax") bas, out("edx") haut, options(nomem, nostack, preserves_flags)) };
     (haut as u64) << 32 | bas as u64
 }

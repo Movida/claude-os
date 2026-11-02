@@ -101,7 +101,7 @@ static DECALAGE: AtomicI64 = AtomicI64::new(0);
 /// Linux, qui choisit LFENCE sur Intel comme sur AMD).
 pub fn lire() -> u64 {
     let (bas, haut): (u32, u32);
-    // SAFETY : LFENCE et RDTSC ne font que lire ; RDTSC est permis en
+    // SAFETY: LFENCE et RDTSC ne font que lire ; RDTSC est permis en
     // anneau 0 quel que soit CR4.TSD.
     unsafe { asm!("lfence", "rdtsc", out("eax") bas, out("edx") haut, options(nomem, nostack, preserves_flags)) };
     (haut as u64) << 32 | bas as u64
@@ -138,7 +138,7 @@ const PORTE: u16 = 0x61;
 /// compteurs de la carte mère (compteur.rs).
 fn preparer_canal2(ms: u64) -> u8 {
     let decompte = (crate::horloge::FREQUENCE_PIT as u64 * ms / 1000) as u16;
-    // SAFETY : registres documentés du PIT et de sa porte.
+    // SAFETY: registres documentés du PIT et de sa porte.
     unsafe {
         port::ecrire(PORTE, (port::lire(PORTE) & !0x02) | 0x01);
         port::ecrire(PIT_COMMANDE, 0xB0);
@@ -149,13 +149,13 @@ fn preparer_canal2(ms: u64) -> u8 {
 
 /// Écrit le second octet du décompte : le canal 2 compte.
 fn lancer_canal2(haut: u8) {
-    // SAFETY : le canal 2, préparé par `preparer_canal2`.
+    // SAFETY: le canal 2, préparé par `preparer_canal2`.
     unsafe { port::ecrire(PIT_CANAL2, haut) };
 }
 
 /// La sortie du canal 2 est-elle montée (le compte est fini) ?
 fn canal2_fini() -> bool {
-    // SAFETY : lire la porte ne change rien.
+    // SAFETY: lire la porte ne change rien.
     let porte = unsafe { port::lire(PORTE) };
     porte & 0x20 != 0
 }
