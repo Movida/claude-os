@@ -29,11 +29,12 @@
 //!
 //! La socket vit tant qu'on la tient : son fichier ouvert, un appel en
 //! cours, la table des ports. Son DERNIER `close` (le fichier ouvert rendu,
-//! `fichier_ferme`) la retire de la table des ports : elle ne reçoit plus
-//! rien, et ce qui restait dans sa file (et le bouchon d'UDP, udp.rs) est
-//! rendu avec elle. Un `recv` qui dort dans un autre fil n'est pas réveillé
-//! (Linux non plus, mesuré) : il tient la socket (le `fdget` de 6e)
-//! jusqu'à ce qu'un datagramme arrive.
+//! `fichier_ferme`) l'accroche à la tâche, et la sortie de l'appel la
+//! retire de la table des ports (6h : la fermeture différée de Linux,
+//! `fermer_les_differees`) : elle ne reçoit plus rien, et ce qui restait
+//! dans sa file est rendu avec elle. Un `recv` qui
+//! dort dans un autre fil n'est pas réveillé (Linux non plus, mesuré) : il
+//! tient la socket (le `fdget` de 6e) jusqu'à ce qu'un datagramme arrive.
 
 use super::ipv4::EnteteRecu;
 use super::paquet::{Paquet, Retenue};
@@ -563,6 +564,9 @@ pub struct Socket {
     /// ici, sous un verrou court, le temps d'en prendre une référence (l'`Arc`) : le
     /// programme tourne hors de lui, et un nouveau filtre peut se poser pendant ce temps.
     pub filtre: Verrou<Option<Arc<super::filtre::Filtre>>>,
+    /// La suivante des sockets qu'une tâche a à fermer (sa liste
+    /// `Tache::fermetures`, voir `fichier_ferme`).
+    suivante: Verrou<Option<Arc<Socket>>>,
 }
 
 impl Socket {
@@ -600,6 +604,7 @@ impl Socket {
             adhesions: Verrou::new(inet::multidiffusion::Adhesions::new()),
             hachage: AtomicU32::new(0),
             filtre: Verrou::new(None),
+            suivante: Verrou::new(None),
         }
     }
 
@@ -963,16 +968,43 @@ fn somme_lue(somme: Somme, donnees: &[u8]) -> Option<u32> {
 }
 
 /// Le dernier `close` d'un fichier ouvert : s'il tenait une socket, elle
-/// rend ses adhésions, puis quitte la table des ports (le `sock_close`,
-/// puis `udp_lib_unhash`). Sous le verrou des fichiers : ne dort pas (les
-/// groupes, les adhésions et la table des ports ont un `Verrou`).
+/// est accrochée à la tâche courante, et sera fermée à la sortie de son
+/// appel (`fermer_les_differees`). Le `__fput` de Linux, remis par
+/// `task_work_add` au retour vers l'anneau 3 : le dernier `close` se fait
+/// sous le verrou des fichiers (vfs.rs), où l'on ne peut ni dormir ni
+/// prendre la possession d'une socket, ce que demandera la fermeture d'une
+/// socket TCP (envoyer FIN, attendre SO_LINGER) ; une socket UDP s'en
+/// passerait, mais toutes suivent le même chemin, comme chez Linux. Sans
+/// allocation : la liste est chaînée par les sockets elles-mêmes.
 pub fn fichier_ferme(ferme: &FichierOuvert) {
     if let Prive::Socket(s) = &ferme.prive {
+        let t = tache::courante();
+        let mut tete = t.fermetures.verrouiller();
+        *s.suivante.verrouiller() = tete.take();
+        *tete = Some(s.clone());
+    }
+}
+
+/// Ferme les sockets dont la tâche courante a fait le dernier `close` (le
+/// `task_work_run`) : à la sortie de chaque appel système et de chaque
+/// appel WASI, et à la fin de la tâche. Sans verrou tenu. Une socket
+/// quitte alors sa table des ports (le `sock_close`, puis
+/// `udp_lib_unhash`) : elle ne reçoit plus rien, et ce qui restait dans sa
+/// file est rendu avec elle.
+pub fn fermer_les_differees() {
+    let t = tache::courante();
+    loop {
+        let s = {
+            let mut tete = t.fermetures.verrouiller();
+            let Some(s) = tete.take() else { return };
+            *tete = s.suivante.verrouiller().take();
+            s
+        };
         // D'abord ses adhésions (`inet_release` : `ip_mc_drop_socket`).
-        super::multidiffusion::fermer(s);
+        super::multidiffusion::fermer(&s);
         match s.protocole {
-            Protocole::Udp => super::udp::fermer(s),
-            Protocole::Ping => super::ping::fermer(s),
+            Protocole::Udp => super::udp::fermer(&s),
+            Protocole::Ping => super::ping::fermer(&s),
         }
     }
 }

@@ -279,11 +279,6 @@ pub fn interface_changee(s: &Socket, interface: u32) {
 /// bouché, attente de la place et copie comprises (un autre fil qui envoie
 /// attend son tour, et ajoute derrière). Son paquet compte dans SO_SNDBUF
 /// (mesuré : SIOCOUTQ le voit grandir de chaque ajout, POLLOUT aussi).
-/// Le dernier close le perd (mesuré : rien ne part) : plus personne ne
-/// peut le pousser, et il est rendu avec la socket, comme sa file de
-/// réception (socket.rs). Linux le vide dès ce close (`udp_destroy_sock`) ;
-/// nous ne pouvons pas prendre le `Mutex` sous le verrou des fichiers, où
-/// le dernier close retire la socket de la table des ports.
 ///
 /// Un écart voulu, avec une route source (IP_OPTIONS) : bouché, Linux
 /// adresse le datagramme à sa destination finale (le `flowi4` du bouchon
@@ -558,9 +553,12 @@ pub fn boucher(s: &Socket, oui: bool) {
     }
 }
 
-/// Le dernier close (`udp_destroy_sock`) : la socket quitte la table des
-/// ports, et son groupe SO_REUSEPORT même sans port (`sk_destruct`).
+/// Le dernier close (`udp_destroy_sock`) : le bouchon est perdu, et la
+/// socket quitte la table des ports, et son groupe SO_REUSEPORT même sans
+/// port (`sk_destruct`).
 pub fn fermer(s: &Socket) {
+    let bouchon = s.appels.verrouiller().bouchon.take();
+    drop(bouchon);
     if let Some(t) = PORTS.verrouiller().as_mut() {
         t.oublier(s.numero);
     }

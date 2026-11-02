@@ -15,11 +15,12 @@
 //! table de routage d'abord, seule (`trouver` la lit et la lâche), ou la
 //! file de contrôle de la carte (un verrou qui dort, tenu par la tâche du
 //! réseau pendant qu'elle refait le filtre : virtio_net.rs), puis
-//! `GROUPES`, puis les adhésions d'une socket ; à la livraison, la table
-//! des ports d'UDP, puis les adhésions. Jamais l'inverse. Un rapport part
-//! une fois `GROUPES` lâché (`finir`) : l'envoi prend la table, les MTU, la
-//! carte ; et la copie d'un rapport v2 vers un de nos groupes revient
-//! (boucle.rs) jusqu'à `recevoir`, qui le reprend.
+//! `GROUPES`, puis les adhésions d'une socket, ou les échéances de la tâche
+//! du réseau (`tache::inscrire`, qui ne prend rien d'autre) ; à la
+//! livraison, la table des ports d'UDP, puis les adhésions. Jamais
+//! l'inverse. Un rapport part une fois `GROUPES` lâché (`finir`) : l'envoi
+//! prend la table, les MTU, la carte ; et la copie d'un rapport v2 vers un
+//! de nos groupes revient (boucle.rs) jusqu'à `recevoir`, qui le reprend.
 //!
 //! LES ÉCARTS VOULUS. Pas d'IPv6, ni ses groupes. Pas de routage de la
 //! multidiffusion (MRT_*, refusés : EOPNOTSUPP). Une interface ne descend
@@ -69,26 +70,24 @@ fn groupes() -> Garde<'static, Groupes> {
     g
 }
 
-/// Après une opération sur les groupes : si IGMP a une échéance (un rapport
-/// à faire), la tâche du réseau la recalcule (`tache::IGMP`, qui ne prend
-/// que son propre verrou) ; puis, le verrou lâché, le filtre de la carte à
-/// refaire si les adresses MAC des groupes ont changé (`__dev_set_rx_mode`,
-/// qui confie la commande à une tâche : la tâche du réseau, ici, qui relira
-/// la liste telle qu'elle sera alors), et les rapports prêts.
-fn finir(g: Garde<'static, Groupes>) {
-    let echeance = g.prochaine_echeance().is_some();
-    envoyer(g);
-    if echeance {
-        tache::signaler(tache::IGMP);
-    }
-}
-
-/// Le filtre de la carte, s'il est à refaire, puis les rapports prêts, le
-/// verrou lâché.
-fn envoyer(mut g: Garde<'static, Groupes>) {
+/// Après une opération sur les groupes : la prochaine échéance d'IGMP dans
+/// la tâche du réseau (sous le verrou des groupes : calculée sous lui puis
+/// inscrite après, une plus ancienne pourrait écraser une plus neuve, une
+/// autre tâche passant entre les deux ; comme celle des voisins, arp.rs),
+/// réveillée s'il y a un rapport à faire ; puis, le verrou lâché, le
+/// filtre de la carte à refaire si les adresses MAC des groupes ont changé
+/// (`__dev_set_rx_mode`, qui confie la commande à une tâche : la tâche du
+/// réseau, ici, qui relira la liste telle qu'elle sera alors), et les
+/// rapports prêts.
+fn finir(mut g: Garde<'static, Groupes>) {
     let envois = g.prendre_les_envois();
     let filtre = g.prendre_les_macs_touchees();
+    let echeance = g.prochaine_echeance();
+    tache::inscrire(tache::OBJET_IGMP, echeance);
     drop(g);
+    if echeance.is_some() {
+        tache::reveiller();
+    }
     if filtre {
         tache::signaler(tache::FILTRE);
     }
@@ -154,14 +153,12 @@ pub fn au_repos() -> bool {
     GROUPES.verrouiller().prochaine_echeance().is_none()
 }
 
-/// Les minuteurs d'IGMP (la tâche du réseau, à chaque tour) : ceux qui sont
-/// échus font leurs rapports ; rend la prochaine échéance.
-pub fn temps() -> Option<u64> {
+/// L'échéance d'IGMP est passée (la tâche du réseau) : les minuteurs échus
+/// font leurs rapports.
+pub fn temps() {
     let mut g = groupes();
     g.temps();
-    let echeance = g.prochaine_echeance();
-    envoyer(g);
-    echeance
+    finir(g);
 }
 
 /// Un message d'IGMP (`o` : ce que porte le paquet) arrivé par l'interface

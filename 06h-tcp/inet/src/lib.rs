@@ -9,8 +9,10 @@
 //! qu'on sait de chaque voisin du réseau local et quand le redemander
 //! (voisins.rs), à quelle socket UDP va un datagramme et quels ports une
 //! socket peut prendre (ports.rs), et de même pour les sockets de ping et
-//! leurs identifiants (idents.rs), combien d'erreurs ICMP envoyer à chaque
-//! machine (pairs.rs) ; et les compteurs de /proc/net/snmp (snmp.rs) ;
+//! leurs identifiants (idents.rs) ; et quand la tâche du réseau doit
+//! se réveiller, et pour qui (echeances.rs, 6h), combien d'erreurs
+//! ICMP envoyer à chaque machine (pairs.rs) ; et les compteurs de
+//! /proc/net/snmp (snmp.rs) ;
 //! les groupes de multidiffusion de chaque socket et de chaque interface,
 //! et leurs filtres de sources (multidiffusion.rs) ; les filtres des
 //! sockets, le BPF classique de SO_ATTACH_FILTER (filtre.rs) ; les groupes
@@ -29,6 +31,7 @@ extern crate alloc;
 
 pub mod assemblage;
 pub mod dhcp;
+pub mod echeances;
 pub mod filtre;
 pub mod groupes;
 pub mod idents;
