@@ -1,48 +1,75 @@
 # Reste à faire
 
-**Dans le noyau**
+Deux listes, depuis la relecture globale (`historique/relecture-globale.md`) : les **dettes**, à rembourser, chacune avec l'étape qui le fera, ou ce qui la déclenchera ; puis les **écarts voulus avec Linux**, permanents, chacun justifié.
 
-- **Allocations faillibles, dans les bibliothèques.** Le noyau n'en a plus aucune qui panique (6h : `faillible.rs`, notre `Arc`, et `cargo clippy` qui le vérifie). Les bibliothèques qu'il embarque en gardent : `wasm` (plus d'une centaine d'appels, et le module d'un programme dans l'`Arc` de `alloc`), `fichiers` (environ 70), `formats` (environ 35), `inet` et `zones` (une dizaine chacune). Le même passage, et la même règle de clippy pour chacune.
-- **Les mémoires WebAssembly**, avec le compilateur (« Plus tard ») : 4 Gio d'adresses suivies de pages de garde (comme wasmtime), ce qui supprimera aussi le contrôle des bornes ; jusque-là, un bloc du tas (en pages éparses au-delà de 4 Mio), dans un budget de 16 Mio par programme.
-- **Console non bloquante.** Le port série fait attendre activement (87 µs par octet sur du vrai matériel) : un pilote à interruptions et une file d'attente, comme le tty de Linux.
-- **Pages globales** (CR4.PGE) pour le noyau, maintenant qu'il y a un espace d'adressage par programme ; KPTI et PCID : en 6n.
-- **La carte des zones et la réserve** : la carte d'un programme vient du tas du noyau, qui peut puiser dans la réserve (3 Mio au plus, 5 le temps de l'agrandir) ; Linux prend ses `vm_area_struct` au-dessus du seuil. Avec les allocations faillibles.
-- **Le verrou du processus coupe les interruptions** : un munmap ou la fin d'un programme qui a touché des centaines de Mio rend ses cadres d'un trait, et des tics d'horloge se perdent ; il sérialise aussi les fautes de page de tous les fils. Un verrou qui dort, en lecture et écriture (le `mmap_lock` de Linux) : en 6i.
-- **MAP_SHARED d'un fichier** reste refusé : il faudra écrire les pages dans le fichier, et les retrouver dans chaque processus qui le projette (la carte inverse `i_mmap`, 6l). Pour la même raison, raccourcir un fichier ne retire ses pages que des projections du processus en cours : un autre programme qui le projette (`&`) y lit l'ancien contenu au lieu d'un SIGBUS.
-- **Le tueur OOM** tue le programme qui faute, pas le plus gros : avec plusieurs programmes à la fois, un petit peut payer pour un gros.
-- **/proc** (6f) : fabriqué à la demande, avec ce que demandent nos programmes et `claude` (maps, statm, comm, exe, task, fd), et ce que lisent les outils de Linux (stat, status, /proc/version, /proc/net/snmp, igmp, mcfilter et dev_mcast) ; pas `ns/`, que `claude -p` cherche et dont il se passe. Le texte d'un lien de fd/ et de maps garde le chemin de l'ouverture, et « (deleted) » se décide par le nombre de liens de l'inode : Linux suit le nom ouvert (son dentry), qui montre un renommage, et « (deleted) » pour un nom effacé dont un autre lien physique garde l'inode ; il faudrait au tmpfs ce dentry.
-- **Les fils** : CLOSE_RANGE_UNSHARE refusé avec plusieurs fils (la table est au processus) ; set_tid, CLONE_INTO_CGROUP, CLONE_CLEAR_SIGHAND, un processus neuf (fork, vfork : 6l) rendent ENOSYS, un espace de noms EPERM (CLONE_NEWUSER compris, que Linux permet).
-- **Préempter en rendant un verrou** (Linux le fait) : chez nous, un réveil fait dans le noyau ne prend effet qu'au retour vers l'anneau 3 ou au tic suivant.
-- **Le test « lignes »** ne peut pas prouver le verrou des écritures de la console sous QEMU sans accélération (TCG ne livre l'horloge qu'entre deux blocs traduits) ; à revoir sur un vrai processeur ou avec le multiprocesseur.
-- **Les limites de ressources** : RLIMIT_NPROC avec `fork`, RLIMIT_CORE avec les fichiers core ; les autres sont appliquées (AS, DATA, STACK, FSIZE, CPU, NOFILE, SIGPENDING).
-- **Un seul utilisateur** (1000, root pour le noyau), sans groupes supplémentaires ni setuid : `protected_symlinks` et `protected_regular` ne sont pas suivis, ils ne protégeraient de rien.
-- **RENAME_WHITEOUT** : refusé (EINVAL) ; il ne sert qu'à overlayfs.
-- **La recherche d'un nom dans un dossier** parcourt ses entrées ; une table de hachage (le dcache de Linux) si une mesure le demande.
-- **Écarts voulus avec Linux**, écrits en commentaire : un interpréteur passe par toutes les vérifications du programme (Linux ne vérifie son genre et ses segments qu'après le point de non-retour, et tue le processus), et un interpréteur qui chevauche le programme est refusé (Linux le pose par-dessus) ; MAP_FIXED est refusé à une zone du maximum même quand les fusions l'auraient fait tenir (défaire un retrait ne sert qu'à 65 530 zones) ; une zone anonyme jamais écrite qui perd l'écriture perd sa promesse (VM_ACCOUNT) et la reprend ensuite (Linux la garde tant que la zone a un `anon_vma`, que nous n'avons pas).
-- **La console écrit au plus 1024 octets par appel**, et ld-linux ne reprend pas une écriture courte (`ld.so --help` est coupé ; stdio et Bun reprennent). Linux n'écrit jamais court sur un terminal, mais il peut attendre et être interrompu ; notre port série fait attendre activement : le terminal à interruptions et sa file (6k).
-- **Le lanceur `/etc/demarrage`** cède la place à un vrai `/init` et à un shell avec `fork` et `execve` (6l) ; son dossier courant est `/`, que l'utilisateur 1000 ne peut pas écrire (à revoir pour `claude`, 6i). Une limite de temps : le programme la pose (setrlimit), et le shell aura `ulimit -t` (6l).
-- **Le vecteur auxiliaire** n'a pas AT_SYSINFO_EHDR (le vDSO, 6n), AT_RSEQ_* ; `rseq` rend ENOSYS : la glibc a un repli pour chacun.
-- **`unsafe` encore hors des modules d'abstraction** : `vfs.rs` lit et écrit les pages des fichiers par leur numéro de cadre (celui que donne le tmpfs) : un type qui les possède, avec la couche VFS (6m). `epoll.rs` et `sondage.rs` inscrivent leurs entrées de rappel dans les files d'attente : une interface sûre dans `attente.rs`, une entrée qui garde sa file et se retire d'elle-même quand on la lâche (celles d'epoll ne gardent pas leur fichier, comme chez Linux : il les retire en fermant), avec le multiprocesseur (6j), qui reprend `attente.rs`.
-- **Le multiprocesseur** (6j) : tout ce que disent les lignes `UNIPROCESSEUR` du code, dont les listes par processeur du tas, et un ordre total des verrous des fichiers et des processus (deux ordres coexistent depuis /proc à la demande, 6f, sans danger sur un seul processeur : vfs.rs).
-- **Les signaux** (6f) : livrés à leurs gestionnaires, mais un programme qui devrait s'arrêter (SIGSTOP, SIGTSTP) est terminé, faute de contrôle des tâches pour lui envoyer SIGCONT (6k, 6l) ; pas de fichier core ; le pid 1 n'a pas le statut à part de Linux. Une attente que rien ne finira (plus aucune tâche prête ni minuterie) arrête les programmes qui dorment, par SIGKILL et en le disant, faute de terminal pour les interrompre.
-- **/proc et /sys** (6d) : root ne peut pas changer les droits de la racine de /proc ni d'un nœud de sysfs (Linux le permet).
-- **Ce que `claude -p` demande encore** : TCP (`socket(AF_INET, SOCK_STREAM)` rend ESOCKTNOSUPPORT jusqu'à 6h), et `socketpair`, `copy_file_range`, `sendfile`, `fadvise64`, `inotify_init1`, qui rendent ENOSYS et dont il se passe (copies par read et write, pas de surveillance des fichiers). Sa vérification « memoire rendue » (`make claude-p`) échoue, à raison : les fichiers qu'il laisse dans HOME restent dans le tmpfs.
+## Les dettes
 
-**Le réseau** (6g)
+**6h** (en cours)
 
 - **L'identifiant IP** d'un paquet d'une socket non connectée (sauf IP_PMTUDISC_DO et PROBE) et de chaque réponse ou erreur ICMP vient d'un compteur global : un tiers peut y compter, par deux pings, les ICMP que la machine envoie aux autres. Linux hache la destination avec une clé secrète (`__ip_select_ident`) : avec le générateur ChaCha20 de 6h, qui servira aussi aux numéros de séquence de TCP.
-- **Ni fragmentation ni réassemblage** : un datagramme plus grand que la MTU du chemin rend EMSGSIZE (Linux le fragmente avec IP_PMTUDISC_WANT, le réglage par défaut), un fragment reçu est jeté. Une « fragmentation nécessaire » reçue n'est pas retenue pour la route (la MTU du chemin).
 - **Le détecteur d'interblocage** épargne un programme bloqué pour toujours dès qu'une de ses sockets est dans un epoll, même que personne n'attend (épargner trop rejoint Linux, qui ne tue jamais personne) : à revoir en 6h si la boucle de Bun le montre.
-- **Pas d'espaces de noms réseau** : /proc/net est un dossier fixe (Linux : un lien vers self/net). Pas d'IPv6, pas d'AF_UNIX (6h) ni d'AF_NETLINK : la glibc s'en passe.
+- **AF_UNIX** (6h).
 
-**Pour le vrai matériel**
+**6i** (`claude -p`)
 
-- **PCI** : seul le premier pont hôte est parcouru ; les bus d'un autre (un serveur à plusieurs complexes racines, l'expandeur `pxb` de QEMU) se trouvent par l'ACPI (l'AML de chaque pont hôte), et l'espace de configuration de PCI Express par ECAM (la table MCFG) : avec le vrai matériel.
+- **Le verrou du processus coupe les interruptions** : un munmap ou la fin d'un programme qui a touché des centaines de Mio rend ses cadres d'un trait, et des tics d'horloge se perdent ; il sérialise aussi les fautes de page de tous les fils. Un verrou qui dort, en lecture et écriture (le `mmap_lock` de Linux).
+- **Ce que `claude -p` demande encore** : `socketpair`, `copy_file_range`, `sendfile`, `fadvise64`, `inotify_init1`, qui rendent ENOSYS et dont il se passe (copies par read et write, pas de surveillance des fichiers). Sa vérification « memoire rendue » (`make claude-p`) échoue, à raison : les fichiers qu'il laisse dans HOME restent dans le tmpfs ; mieux : faire lister par `arbre` ce qu'il y laisse, et vérifier que l'écart de mémoire correspond exactement.
+- **Le dossier courant du lanceur** est `/`, que l'utilisateur 1000 ne peut pas écrire (à revoir pour `claude`).
+
+**6j** (le multiprocesseur)
+
+- **Tout ce que disent les lignes `UNIPROCESSEUR`** du code, dont les listes par processeur du tas, et un ordre total des verrous des fichiers et des processus (deux ordres coexistent depuis /proc à la demande, 6f, sans danger sur un seul processeur : vfs.rs).
+- **Préempter en rendant un verrou** (Linux le fait) : chez nous, un réveil fait dans le noyau ne prend effet qu'au retour vers l'anneau 3 ou au tic suivant. Avec le compte de préemption que demandera le multiprocesseur.
+- **Le test « lignes »** ne peut pas prouver le verrou des écritures de la console sous QEMU sans accélération (TCG ne livre l'horloge qu'entre deux blocs traduits) : avec plusieurs processeurs, ou sur un vrai processeur.
+- **`unsafe` dans epoll.rs et sondage.rs**, pour inscrire leurs entrées de rappel dans les files d'attente : une interface sûre dans `attente.rs`, une entrée qui garde sa file et se retire d'elle-même quand on la lâche (celles d'epoll ne gardent pas leur fichier, comme chez Linux : il les retire en fermant), avec la reprise d'`attente.rs`.
+
+**6k** (le terminal)
+
+- **Console non bloquante.** Le port série fait attendre activement (87 µs par octet sur du vrai matériel) : un pilote à interruptions et une file d'attente, comme le tty de Linux.
+- **La console écrit au plus 1024 octets par appel**, et ld-linux ne reprend pas une écriture courte (`ld.so --help` est coupé ; stdio et Bun reprennent). Linux n'écrit jamais court sur un terminal, mais il peut attendre et être interrompu.
+- **Les signaux** (6f) : un programme qui devrait s'arrêter (SIGSTOP, SIGTSTP) est terminé, faute de contrôle des tâches pour lui envoyer SIGCONT (6k, 6l) ; une attente que rien ne finira (plus aucune tâche prête ni minuterie) arrête les programmes qui dorment, par SIGKILL et en le disant, faute de terminal pour les interrompre.
+
+**6l** (`fork`, `execve`, un shell)
+
+- **Le lanceur `/etc/demarrage`** cède la place à un vrai `/init` et à un shell avec `fork` et `execve`. Une limite de temps : le programme la pose (setrlimit), et le shell aura `ulimit -t`.
+- **Les fils** : un processus neuf (fork, vfork), set_tid, CLONE_INTO_CGROUP, CLONE_CLEAR_SIGHAND rendent ENOSYS, un espace de noms EPERM (CLONE_NEWUSER compris, que Linux permet) ; CLOSE_RANGE_UNSHARE est refusé avec plusieurs fils (la table est au processus).
+- **MAP_SHARED d'un fichier** reste refusé : il faudra écrire les pages dans le fichier, et les retrouver dans chaque processus qui le projette (la carte inverse `i_mmap`). Pour la même raison, raccourcir un fichier ne retire ses pages que des projections du processus en cours : un autre programme qui le projette (`&`) y lit l'ancien contenu au lieu d'un SIGBUS.
+- **Le tueur OOM** tue le programme qui faute, pas le plus gros : avec plusieurs programmes à la fois, un petit peut payer pour un gros.
+- **Les limites de ressources** : RLIMIT_NPROC avec `fork`, RLIMIT_CORE avec les fichiers core ; les autres sont appliquées (AS, DATA, STACK, FSIZE, CPU, NOFILE, SIGPENDING).
+- **Les signaux**, le reste : pas de fichier core ; le pid 1 n'a pas le statut à part de Linux.
+
+**6m** (le disque)
+
+- **Une couche VFS**, avec des opérations par système de fichiers (le trait `Arbre`/`Monte` couvre la résolution, pas les données), que demandera ext2 ; et un dentry au tmpfs : le texte d'un lien de /proc/<pid>/fd et de maps garde le chemin de l'ouverture, et « (deleted) » se décide par le nombre de liens de l'inode, quand Linux suit le nom ouvert (un renommage s'y voit, et « (deleted) » pour un nom effacé dont un autre lien physique garde l'inode).
+- **`unsafe` dans vfs.rs**, qui lit et écrit les pages des fichiers par leur numéro de cadre (celui que donne le tmpfs) : un type qui les possède, avec cette couche.
+
+**6n** (le durcissement)
+
+- **Pages globales** (CR4.PGE), KPTI, PCID ; **le vecteur auxiliaire** n'a pas AT_SYSINFO_EHDR (le vDSO), ni AT_RSEQ_* ; `rseq` rend ENOSYS : la glibc a un repli pour chacun.
+- **Les allocations des bibliothèques.** Le noyau n'en a plus aucune qui panique (6h : `faillible.rs`, notre `Arc`, et `cargo clippy` qui le vérifie). Les bibliothèques qu'il embarque en gardent : `wasm` (plus d'une centaine d'appels, et le module d'un programme dans l'`Arc` de `alloc`), `fichiers` (environ 70), `formats` (environ 35), `inet` et `zones` (une dizaine chacune). Le même passage, et la même règle de clippy pour chacune, `fichiers` et `inet` d'abord (un programme ou un client du dehors peut les faire allouer).
+- **La carte des zones et la réserve** : la carte d'un programme vient du tas du noyau, qui peut puiser dans la réserve (3 Mio au plus, 5 le temps de l'agrandir) ; Linux prend ses `vm_area_struct` au-dessus du seuil. Avec les allocations de `zones`.
+
+**Avec les pilotes du vrai matériel** (« Plus tard »)
+
+- **PCI** : seul le premier pont hôte est parcouru ; les bus d'un autre (un serveur à plusieurs complexes racines, l'expandeur `pxb` de QEMU) se trouvent par l'ACPI (l'AML de chaque pont hôte), et l'espace de configuration de PCI Express par ECAM (la table MCFG).
 - **virtio-net** veut deux entrées MSI-X (la configuration, les deux files ensemble) ; une carte qui en a moins reste éteinte, là où Linux se replie sur INTx (dont la ligne se lit dans la table `_PRT` de l'ACPI). Aucune carte de QEMU n'en a moins, sauf demandé.
 - **L'APIC n'est vérifié que sous QEMU**, en xAPIC ; x2APIC (que TCG n'imite pas) fait revenir au 8259. Le BPB factice, le NMI masqué pendant les passages en mode protégé, SYSRET sur AMD et MAXPHYADDR sont faits et vérifiés sous QEMU : à revoir sur le vrai matériel.
 
-**Écarts voulus avec Linux, écrits en commentaire**
+**Si une mesure ou un programme le demande**
 
+- **Les mémoires WebAssembly**, avec le compilateur (« Plus tard ») : 4 Gio d'adresses suivies de pages de garde (comme wasmtime), ce qui supprimera aussi le contrôle des bornes ; jusque-là, un bloc du tas (en pages éparses au-delà de 4 Mio), dans un budget de 16 Mio par programme.
+- **La recherche d'un nom dans un dossier** parcourt ses entrées ; une table de hachage (le dcache de Linux) si une mesure le demande.
+- **RENAME_WHITEOUT** : refusé (EINVAL) ; il ne sert qu'à overlayfs.
+- **/proc** (6f) : fabriqué à la demande, avec ce que demandent nos programmes et `claude` (maps, statm, comm, exe, task, fd), et ce que lisent les outils de Linux (stat, status, /proc/version, /proc/net/snmp, igmp, mcfilter et dev_mcast) ; pas `ns/`, que `claude -p` cherche et dont il se passe. **/proc et /sys** (6d) : root ne peut pas changer les droits de la racine de /proc ni d'un nœud de sysfs (Linux le permet).
+- **Ni fragmentation ni réassemblage** : un datagramme plus grand que la MTU du chemin rend EMSGSIZE (Linux le fragmente avec IP_PMTUDISC_WANT, le réglage par défaut), un fragment reçu est jeté. Une « fragmentation nécessaire » reçue n'est pas retenue pour la route (la MTU du chemin). Slirp n'en envoie pas.
+
+## Les écarts voulus avec Linux
+
+- **Les programmes** : un interpréteur passe par toutes les vérifications du programme (Linux ne vérifie son genre et ses segments qu'après le point de non-retour, et tue le processus), et un interpréteur qui chevauche le programme est refusé (Linux le pose par-dessus). Écrits en commentaire.
+- **La mémoire** : MAP_FIXED est refusé à une zone du maximum même quand les fusions l'auraient fait tenir (défaire un retrait ne sert qu'à 65 530 zones) ; une zone anonyme jamais écrite qui perd l'écriture perd sa promesse (VM_ACCOUNT) et la reprend ensuite (Linux la garde tant que la zone a un `anon_vma`, que nous n'avons pas). Écrits en commentaire.
+- **Un seul utilisateur** (1000, root pour le noyau), sans groupes supplémentaires ni setuid : `protected_symlinks` et `protected_regular` ne sont pas suivis, ils ne protégeraient de rien.
+- **Pas d'espaces de noms réseau** : /proc/net est un dossier fixe (Linux : un lien vers self/net). Pas d'IPv6, ni d'AF_NETLINK : la glibc s'en passe.
+- **Le DHCP est dans le noyau**, comme l'`ipconfig.c` de Linux, qui ne sert chez lui qu'à démarrer sur le réseau (d'habitude, c'est un programme qui le fait) : faute de shell avant 6l. Il pourra passer dans un programme ensuite.
 - **Les archives cpio** : une archive dont la fin manque est refusée (Linux démarre sur ce qu'il a lu) ; les archives compressées ne sont pas lues (la nôtre vient d'`archive.sh`). Écrits en tête de `formats/src/cpio.rs`.
 - **Le temps de calcul sans TSC fiable** avance par tics : Linux garde pour `sched_clock` le TSC même non constant, recalé à chaque tic, ce que nous n'avons pas (`clock_getres` dit 1 ns, comme lui). Écrit dans `noyau/src/temps.rs`.
 - **/proc/<pid>/fd d'un processus parti** rend EACCES (ses fichiers sont à root, comme ceux d'un zombie) ; Linux rend ENOENT à son propriétaire. Écrit en commentaire.
