@@ -2,7 +2,8 @@
 # bibliothèque crypto/ (ChaCha20, BLAKE2s, SipHash), rejouée par le noyau
 # au démarrage ; le générateur de Linux (crypto/src/alea.rs et
 # noyau/src/aleatoire.rs : le réservoir, RDSEED et RDRAND, les
-# interruptions, la gigue ; getrandom, /dev/random, linux/aleatoire.c).
+# interruptions, la gigue ; getrandom, /dev/random, linux/aleatoire.c),
+# et virtio-rng, le générateur matériel de QEMU (noyau/src/virtio_rng.rs).
 # De 6g : le réseau. Le bus PCI (formats/src/pci.rs et
 # noyau/src/pci.rs), les vecteurs d'interruption à la demande et MSI-X,
 # virtio (noyau/src/virtio.rs, virtqueue.rs) et la carte virtio-net, ses
@@ -113,7 +114,15 @@
 # une carte sans MSI-X (vectors = 0, mesuré avec QEMU 8.2).
 QEMU_DISQUE = virtio
 QEMU_RESEAU = -netdev user,id=n0 -device virtio-net-pci,netdev=n0
-QEMU_OPTIONS = -cpu Nehalem -m 2G $(QEMU_RESEAU)
+#
+# Le générateur matériel (6h) : virtio-rng, l'aléa de l'hôte, comme Linux
+# l'emploie dans une machine virtuelle ; sans lui, et sans RDRAND (Nehalem
+# n'en a pas), le générateur du noyau attend la gigue. Chaque machine de
+# l'étape l'a, sauf celle des programmes de test (QEMU_PROGRAMMES) : avec
+# -cpu qemu64, elle passe par la gigue, le chemin de la machine sans
+# générateur.
+QEMU_ALEA = -device virtio-rng-pci
+QEMU_OPTIONS = -cpu Nehalem -m 2G $(QEMU_RESEAU) $(QEMU_ALEA)
 QEMU = qemu-system-x86_64 -drive format=raw,file=boot.bin,if=$(QEMU_DISQUE) $(QEMU_OPTIONS)
 MON  = /tmp/qemu-mon-os.sock
 # cargo pour le noyau, avec les sources de la bibliothèque standard toujours
@@ -1162,22 +1171,23 @@ QEMU_PROGRAMMES = timeout 60 qemu-system-x86_64 -display none -no-reboot $(QEMU_
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -drive format=raw,file=test-programmes.bin
 
 tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin sans-reseau.bin carte.bin claude-p
-	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
-	$(call attendre,$(QEMU_TEST) -cpu EPYC -m 2G $(QEMU_RESEAU) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-sans-tsc.log,test-sans-tsc.log,"[noyau] Compteur d'horloge : HPET et PM timer$(,) ",sleep 1)
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
+	$(call attendre,$(QEMU_TEST) -cpu EPYC -m 2G $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-sans-tsc.log,test-sans-tsc.log,"[noyau] Compteur d'horloge : HPET et PM timer$(,) ",sleep 1)
 	grep -F "[noyau] TSC non fiable (le processeur ne le dit pas constant) : pas d'heure par lui." test-sans-tsc.log
 	grep -F "[noyau] Compteur d'horloge : HPET a " test-sans-tsc.log
 	grep -F "[noyau] Compteur d'horloge : HPET et PM timer, " test-sans-tsc.log | grep -F " : ok."
 	! grep -E "ECHEC|PANIQUE" test-sans-tsc.log
-	$(call attendre,$(QEMU_TEST) -machine pc$(,)hpet=off -cpu Nehalem -m 2G $(QEMU_RESEAU) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-pm.log,test-pm.log,"[noyau] Compteur d'horloge : PM timer et TSC$(,) ",sleep 1)
+	$(call attendre,$(QEMU_TEST) -machine pc$(,)hpet=off -cpu Nehalem -m 2G $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-pm.log,test-pm.log,"[noyau] Compteur d'horloge : PM timer et TSC$(,) ",sleep 1)
 	! grep -F "[noyau] Pas de compteur d'horloge" test-pm.log
 	grep -F "[noyau] Compteur d'horloge : PM timer a 3.579 MHz" test-pm.log
 	grep -F "[noyau] Compteur d'horloge : PM timer et TSC, " test-pm.log | grep -F " : ok."
 	! grep -E "ECHEC|PANIQUE" test-pm.log
-	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -machine pc$(,)acpi=off -drive format=raw$(,)file=vide.bin -serial file:test-sans-acpi.log,test-sans-acpi.log,"Clavier PS/2 pret",:)
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -machine pc$(,)acpi=off -drive format=raw$(,)file=vide.bin -serial file:test-sans-acpi.log,test-sans-acpi.log,"generateur laisse eteint.",:)
 	grep -F "PIC 8259 (pas de tables ACPI) remappe sur les vecteurs 32-47" test-sans-acpi.log
 	grep -F "MSI-X de 00:03.0 : pas d'APIC local : pas de MSI-X." test-sans-acpi.log
+	grep -F "generateur laisse eteint." test-sans-acpi.log
 	grep -F "[noyau] Pas de compteur d'horloge (HPET : pas de table HPET ; PM timer : pas de port dans la FADT) : sans TSC, l'heure au tic." test-sans-acpi.log
-	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw$(,)file=test-gros.bin -serial file:test-gros.log,test-gros.log,"chaque secteur a sa place : ok",:)
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-gros.bin -serial file:test-gros.log,test-gros.log,"chaque secteur a sa place : ok",:)
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -device pci-bridge$(,)id=pont$(,)chassis_nr=1 -netdev user$(,)id=n1 \
 	  -device virtio-net-pci$(,)netdev=n1$(,)bus=pont$(,)addr=1 -drive format=raw$(,)file=vide.bin -serial file:test-pont.log,test-pont.log,"[pci] 01:01.0 1af4:1000 Ethernet",:)
 	grep -F "[pci] 00:04.0 1b36:0001 pont PCI, bus 1-1" test-pont.log
@@ -1206,7 +1216,7 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	rm -f test-carte.log test-carte.pcap; fin=; igmp=; udp=; \
 	for essai in 1 2 3 4 5; do \
 	  port=$$(( 20000 + ($$$$ * 37 + essai * 7907) % 40000 )); \
-	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:4000 -device virtio-net-pci,netdev=n0 \
+	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:4000 -device virtio-net-pci,netdev=n0 $(QEMU_ALEA) \
 	    -object filter-dump,id=f0,netdev=n0,file=test-carte.pcap \
 	    -drive format=raw,file=carte.bin -serial file:test-carte.log & q=$$!; \
 	  etat=mort; for i in $$(seq $$(( $(DUREE) * 10 ))); do \
@@ -1248,10 +1258,10 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	[ "$$(echo "$$gso_connectee" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes de la socket connectee de la carte :"; echo "$$gso_connectee"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT, socket connectee : ECHEC"; exit 1; }; \
 	echo "la carte, UDP_SEGMENT (un datagramme par segment : sa longueur, sa somme entiere, DF et des identifiants qui se suivent comme Linux, d'un seul par envoi pour une socket connectee) : ok"
-	$(call attendre,$(QEMU_TEST) -m 2G -nic none -drive format=raw$(,)file=sans-reseau.bin -serial file:test-sans-reseau.log,test-sans-reseau.log,"[noyau] passerelle : termine",:)
+	$(call attendre,$(QEMU_TEST) -m 2G -nic none $(QEMU_ALEA) -drive format=raw$(,)file=sans-reseau.bin -serial file:test-sans-reseau.log,test-sans-reseau.log,"[noyau] passerelle : termine",:)
 	grep -F "[linux] passerelle : toutes les verifications (sans reseau) : ok" test-sans-reseau.log
 	rm -f test-lien.log $(MON_TESTS); \
-	$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
+	$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-lien.log 2>/dev/null && return 0; \
 	  kill -0 $$q 2>/dev/null || return 1; sleep 0.1; done; return 1; }; \
 	ligne "eth0 : virtio-net" && echo "set_link n0 off" | nc -U -q1 $(MON_TESTS) >/dev/null && \
@@ -1259,7 +1269,7 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	ligne "eth0 : lien retabli"; r=$$?; kill $$q 2>/dev/null; wait $$q 2>/dev/null; \
 	grep -F "eth0 : " test-lien.log; exit $$r
 	rm -f test-porteuse.log $(MON_TESTS); \
-	$(QEMU_TEST) -S -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -drive format=raw,file=vide.bin \
+	$(QEMU_TEST) -S -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(QEMU_ALEA) -drive format=raw,file=vide.bin \
 	  -serial file:test-porteuse.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	for i in $$(seq 50); do [ -S $(MON_TESTS) ] && break; sleep 0.1; done; \
 	printf 'set_link n0 off\ncont\n' | nc -U -q1 $(MON_TESTS) >/dev/null; \
