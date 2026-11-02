@@ -227,9 +227,7 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
     s.connectee.store(true, Ordering::Relaxed);
     // Jamais 0 (`net_tx_rndhash`), qui dirait « pas de hachage ».
     s.hachage.store(crate::aleatoire::u32().max(1), Ordering::Relaxed);
-    let mut h = [0u8; 2];
-    crate::aleatoire::remplir(&mut h);
-    inet.identifiant = u16::from_le_bytes(h);
+    inet.identifiant = crate::aleatoire::u32() as u16;
     table::connecter(s, &inet);
     Ok(())
 }
@@ -447,7 +445,7 @@ impl Depart {
         } else if matches!(pmtudisc, 2 | 3) {
             0
         } else {
-            ipv4::identifiant()
+            ipv4::identifiant(self.destination, self.source, protocole)
         };
         ipv4::Envoi {
             source: self.source, destination: self.destination, protocole,

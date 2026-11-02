@@ -1382,9 +1382,12 @@ fn identifier(c: &mut Contexte, apic: Option<u32>) {
         c.f.nom = nom.octets;
         c.f.longueur_du_nom = nom.longueur;
     }
-    // `x86_init_rdrand` (un RDRAND qui rend toujours la même valeur, des
-    // AMD après une mise en veille, est ôté, RDSEED avec) : avec le
-    // générateur de Linux (6h), qui fait le même test pour lui.
+    // `x86_init_rdrand` : un RDRAND qui rend toujours la même valeur (des
+    // AMD après une mise en veille) est ôté, RDSEED avec.
+    if c.a(d::RDRAND) && !crate::aleatoire::rdrand_fiable() {
+        c.effacer(d::RDRAND);
+        c.effacer(d::RDSEED);
+    }
     c.appliquer();
     if !c.premier {
         // Les défauts du premier valent pour tous.

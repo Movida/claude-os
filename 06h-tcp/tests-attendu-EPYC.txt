@@ -1,5 +1,5 @@
 [noyau] Processeur AMD : SS recharge a chaque bascule, pour sysretq (X86_BUG_SYSRET_SS_ATTRS).
-[noyau] Alea des programmes (AT_RANDOM) : RDRAND.
+[alea] pret (RDSEED).
 [noyau] Protections contre les programmes : SMEP oui, SMAP oui, UMIP non (absent du processeur).
 [noyau] SMAP verifie : une lecture directe de la memoire d'un programme fait faute.
 [linux] sgdt permis : le processeur n'a pas UMIP.

@@ -116,9 +116,7 @@ fn permis() -> bool {
 /// (`icmp_global_consume`), pour qu'on ne devine pas ce qu'envoient les
 /// autres ; le crédit peut devenir négatif.
 fn consommer() {
-    let mut h = [0u8; 1];
-    crate::aleatoire::remplir(&mut h);
-    CREDIT.verrouiller().credit -= (h[0] % 3) as i32;
+    CREDIT.verrouiller().credit -= crate::aleatoire::u32_sous(3) as i32;
 }
 
 /// Les millisecondes depuis minuit, temps universel (`inet_current_timestamp`) :
@@ -283,7 +281,7 @@ fn repondre(h: &format_ipv4::Ipv4, entete: &ipv4::EnteteRecu, reponse: &Icmp, mo
     icmp::ecrire(o, reponse);
     let envoi = Envoi {
         source: h.destination, destination, protocole: format_ipv4::ICMP, ttl: ipv4::TTL_DEFAUT, tos: h.tos,
-        identifiant: ipv4::identifiant(), ne_pas_fragmenter: false, confirmer: false,
+        identifiant: ipv4::identifiant(destination, h.destination, format_ipv4::ICMP), ne_pas_fragmenter: false, confirmer: false,
         options, destination_finale: h.source, boucle_mc: true,
     };
     // Son `sk_buff` chez Linux (`icmp_push_reply`, par `ip_append_data`) : sa taille
@@ -373,7 +371,7 @@ pub fn envoyer_erreur(genre: u8, code: u8, info: u32, origine: &[u8], options: &
     // « contrôle de l'Internet » (`IPTOS_PREC_INTERNETCONTROL`).
     let envoi = Envoi {
         source, destination, protocole: format_ipv4::ICMP, ttl: ipv4::TTL_DEFAUT, tos: (h.tos & 0x1E) | 0xC0,
-        identifiant: ipv4::identifiant(), ne_pas_fragmenter: false, confirmer: false,
+        identifiant: ipv4::identifiant(destination, source, format_ipv4::ICMP), ne_pas_fragmenter: false, confirmer: false,
         options: echo, destination_finale: h.source, boucle_mc: true,
     };
     p.poser_assemblage(&assemblage(&chemin, &envoi, icmp::ENTETE + n));
