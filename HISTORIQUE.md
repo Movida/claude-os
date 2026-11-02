@@ -9,7 +9,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
 3. Noyau Rust : interruptions, horloge, clavier, mémoire physique (fait) → [le récit](historique/03.md), [`03-noyau-rust/`](03-noyau-rust/LISEZMOI.md)
 4. Interpréteur WebAssembly dans le noyau (d'abord une bibliothèque testée sur l'hôte avec la suite de tests officielle de Wasm), puis WASI minimal (`fd_write`, `proc_exit`) (fait) → [le récit](historique/04.md), [`04-wasm/`](04-wasm/LISEZMOI.md)
 5. Chargeur ELF et premiers appels système Linux : un programme C compilé par `gcc -static` tourne dans l'anneau 3 (fait) → [le récit](historique/05.md), [`05-elf/`](05-elf/LISEZMOI.md), [le plan](plans/05-elf/)
-6. Jusqu'à Claude Code, en treize sous-étapes (le découpage et le plan de chacune : `plans/06a-memoire/plan.md`) :
+6. Jusqu'à Claude Code, en quatorze sous-étapes (le découpage et le plan de chacune : `plans/06a-memoire/plan.md` ; le multiprocesseur, 6j, ajouté par la relecture globale du 2 novembre 2026, qui a décalé les lettres suivantes, voir `historique/relecture-globale.md`) :
    - 6a. Mémoire virtuelle à la demande : zones, fautes de page servies, page de zéros, pile qui grandit, surengagement et OOM, mmap/munmap/mprotect/madvise anonymes (fait) → [le récit](historique/06a.md), [`06a-memoire/`](06a-memoire/LISEZMOI.md), [le plan](plans/06a-memoire/)
    - 6b. Système de fichiers en mémoire, descripteurs, cache des pages, mmap de fichiers (fait) → [le récit](historique/06b.md), [`06b-fichiers/`](06b-fichiers/LISEZMOI.md), [le plan](plans/06b-fichiers/)
    - 6c. Programmes dynamiques : ET_DYN, PT_INTERP, ld-linux et la glibc partagée, un lanceur (`/etc/demarrage`) (fait) → [le récit](historique/06c.md), [`06c-dynamique/`](06c-dynamique/LISEZMOI.md), [le plan](plans/06c-dynamique/)
@@ -18,18 +18,24 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
    - 6f. Signaux, `epoll`, `eventfd`, tubes (fait) → [le récit](historique/06f.md), [`06f-signaux/`](06f-signaux/LISEZMOI.md), [le plan](plans/06f-signaux/)
    - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS (fait) → [le récit](historique/06g.md), [`06g-reseau/`](06g-reseau/LISEZMOI.md), [le plan](plans/06g-reseau/)
    - 6h. TCP, sockets, générateur aléatoire (ChaCha20) → [le plan](plans/06h-tcp/)
-   - 6i. `claude -p "bonjour"` : la première réponse de Claude
-   - 6j. Le port série devient un vrai terminal (termios, `/dev/tty`)
-   - 6k. `fork`, `execve`, un shell : l'outil Bash de Claude Code
-   - 6l. virtio-blk et un système de fichiers persistant
-   - 6m. Durcissement : KPTI, PCID, pages globales, ASLR, vDSO
+   - 6i. `claude -p "bonjour"` : la première réponse de Claude ; le verrou du processus devient un verrou qui dort (le `mmap_lock` de Linux)
+   - 6j. Le multiprocesseur : les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur ; la liste de ce qui suppose un seul processeur : `grep -rn UNIPROCESSEUR`
+   - 6k. Le port série devient un vrai terminal (termios, `/dev/tty`)
+   - 6l. `fork`, `execve`, un shell : l'outil Bash de Claude Code
+   - 6m. virtio-blk et un système de fichiers persistant (avec une couche VFS : des opérations par système de fichiers, que demandera ext2)
+   - 6n. Durcissement : KPTI, PCID, pages globales, ASLR, vDSO
 
-Plus tard : un chargeur UEFI, nécessaire pour démarrer sur les PC récents sans mode Legacy/CSM.
+Plus tard :
+
+- un chargeur UEFI, nécessaire pour démarrer sur les PC récents sans mode Legacy/CSM ;
+- un compilateur WebAssembly vers x86_64 dans le noyau (du code compilé en anneau 0, isolé par des pages de garde : ce qui fait la force de Nebulet), puis les flottants du processeur, dans une section « FPU du noyau » (le `kernel_fpu_begin` de Linux), à la place des flottants en arithmétique entière de l'interpréteur ;
+- les pilotes du vrai matériel : un disque (AHCI ou NVMe), une carte réseau (e1000e ou Realtek), le clavier USB (xHCI), PCI Express par ECAM et l'AML de l'ACPI ; puis le démarrage sur une vraie clé USB.
 
 ## Les décisions
 
 - [Le début](historique/debut.md) : d'où vient le projet, l'architecture hybride, le choix de Rust, la façon de travailler.
 - [Tous les choix de conception](DECISIONS.md), étape par étape, une ligne chacun.
+- [La relecture globale](historique/relecture-globale.md) (2 novembre 2026) : le projet face à ses volontés de départ, pendant 6h.
 - [Les plans et les relectures](plans/LISEZMOI.md), écrits avant et après chaque étape.
 
 ## Ce qui reste à faire

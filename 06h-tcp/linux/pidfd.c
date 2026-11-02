@@ -1,5 +1,5 @@
 /* Les pidfd (6f). Sur l'hôte, sous le Linux de référence (Yama à 1, comme
- * Ubuntu), comme chez nous ; sans fork (6k) : un processus, puis deux (a et
+ * Ubuntu), comme chez nous ; sans fork (6l) : un processus, puis deux (a et
  * b, lancés ensemble), qui se parlent par des fichiers témoins dans DOSSIER
  * (un tmpfs : /dev/shm sur l'hôte, /tmp chez nous).
  *

@@ -63,7 +63,7 @@
 //! interruption entre sa lecture et son calcul) mêlerait une lecture d'avant
 //! le tic à des mots d'après, et verrait le compteur reculer de presque un
 //! tour. Écarté : couper les interruptions le temps d'une lecture, qui
-//! suffirait avec un seul processeur, pas avec plusieurs ; et un verrou
+//! suffirait avec un seul processeur, pas avec plusieurs (6j) ; et un verrou
 //! pour les lecteurs, pour une lecture qui sert partout.
 //!
 //! LA CONTINUITÉ. À l'initialisation, l'origine est l'heure du moment

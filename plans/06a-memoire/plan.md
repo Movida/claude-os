@@ -25,7 +25,7 @@ Deux conséquences pour tout le découpage :
 
 ---
 
-## 2. Le découpage : treize sous-étapes
+## 2. Le découpage : quatorze sous-étapes
 
 Comme l'étape 2 (02a, 02b), chaque sous-étape a son dossier, son tag (`etape-06a`, `etape-06b`…), sa relecture `fin-d-etape` avant le premier push, et son propre fil de discussion (le contexte de l'étape 5 était déjà lourd). Dossiers `06a-memoire/`, `06b-fichiers/`… : la lettre dans le nom garde l'ordre alphabétique égal à l'ordre des sous-étapes (à l'étape 2, `02-mode-long` se range avant `02-mode-protege`). Chacun est une copie du précédent, faite dans son premier commit, comme jusqu'ici.
 
@@ -41,19 +41,21 @@ Seul le plan de 6a est détaillé ici. Le plan de chaque sous-étape suivante se
 | **6f** | `06f-signaux/` | Signaux délivrés (cadre de signal, `rt_sigreturn`, `sigaltstack`, `SA_RESTART`, le `bad_iret` de Linux) : JavaScriptCore envoie des signaux à ses propres fils (pour les suspendre, ou interrompre le code compilé), et Bun installe ses gestionnaires de SIGSEGV dès le démarrage. Attente d'événements : `epoll`, `eventfd`, `poll`, tubes. | `claude -p` démarre, va jusqu'à essayer le réseau, et le dit. |
 | **6g** | `06g-reseau/` | Bus PCI, pilote virtio-net et ses interruptions MSI-X (une par file, livrées à l'APIC local), Ethernet, ARP, IPv4, ICMP, UDP ; la configuration du réseau utilisateur de QEMU ; DNS par la glibc (`/etc/resolv.conf`). | `ping` de la passerelle, adresse de api.anthropic.com résolue. |
 | **6h** | `06h-tcp/` | TCP, les sockets (`AF_INET`, `AF_UNIX`, refus propre d'`AF_NETLINK` et d'`AF_INET6`), un vrai générateur aléatoire (ChaCha20, comme `random.c` de Linux), avant toute clé TLS. | Un programme C télécharge une page HTTP. |
-| **6i** | `06i-claude-p/` | `claude -p "bonjour"` : TLS par Bun, connexion avec l'abonnement par un jeton longue durée (`claude setup-token`, variable `CLAUDE_CODE_OAUTH_TOKEN`), sans stockage persistant ni interface. Version figée, mises à jour automatiques coupées (`DISABLE_AUTOUPDATER=1`). | **La première réponse de Claude, sur notre OS.** |
-| **6j** | `06j-terminal/` | Le port série devient un vrai terminal : pilote à interruptions et files (la « console non bloquante » de « Reste à faire »), discipline de ligne (mode canonique ou brut, écho, ^C), `termios`, taille de fenêtre, `/dev/tty`, session et terminal de contrôle. | L'interface plein écran de Claude Code, dans le terminal de l'hôte (`make run`). |
-| **6k** | `06k-processus/` | `fork` (copie à l'écriture), `vfork`/`posix_spawn`, `execve`, `wait4`, tubes, un shell et ses commandes : l'outil Bash de Claude Code. | Claude Code exécute `ls` et en lit le résultat. |
-| **6l** | `06l-disque/` | virtio-blk et un système de fichiers persistant (ext2, lisible depuis l'hôte). | `~/.claude` survit à un redémarrage. |
-| **6m** | `06m-durcissement/` | KPTI et PCID (Meltdown touche les Intel d'avant 2018, Nehalem compris), pages globales, ASLR (pile, `mmap`, `brk`, ET_DYN), vDSO. | Les mêmes jalons, durcis. |
+| **6i** | `06i-claude-p/` | `claude -p "bonjour"` : TLS par Bun, connexion avec l'abonnement par un jeton longue durée (`claude setup-token`, variable `CLAUDE_CODE_OAUTH_TOKEN`), sans stockage persistant ni interface. Version figée, mises à jour automatiques coupées (`DISABLE_AUTOUPDATER=1`). Le verrou du processus devient un verrou qui dort (le `mmap_lock` de Linux : ajouté par la relecture globale). | **La première réponse de Claude, sur notre OS.** |
+| **6j** | `06j-multiprocesseur/` | Le multiprocesseur (ajouté le 2 novembre 2026, par la relecture globale du projet) : les processeurs secondaires éveillés par INIT-SIPI-SIPI, une zone par processeur et `swapgs`, des verrous qui attendent vraiment (et les sortes de Linux : `spin_lock`, `_irqsave`, `mutex`), le vidage des TLB par interruption entre processeurs, une file des prêtes par processeur ; tout ce que disent les lignes `UNIPROCESSEUR` du code. | Les fils de `claude` sur plusieurs cœurs (`-smp 4`). |
+| **6k** | `06k-terminal/` | Le port série devient un vrai terminal : pilote à interruptions et files (la « console non bloquante » de « Reste à faire »), discipline de ligne (mode canonique ou brut, écho, ^C), `termios`, taille de fenêtre, `/dev/tty`, session et terminal de contrôle. | L'interface plein écran de Claude Code, dans le terminal de l'hôte (`make run`). |
+| **6l** | `06l-processus/` | `fork` (copie à l'écriture), `vfork`/`posix_spawn`, `execve`, `wait4`, tubes, un shell et ses commandes : l'outil Bash de Claude Code. | Claude Code exécute `ls` et en lit le résultat. |
+| **6m** | `06m-disque/` | virtio-blk et un système de fichiers persistant (ext2, lisible depuis l'hôte). | `~/.claude` survit à un redémarrage. |
+| **6n** | `06n-durcissement/` | KPTI et PCID (Meltdown touche les Intel d'avant 2018, Nehalem compris), pages globales, ASLR (pile, `mmap`, `brk`, ET_DYN), vDSO. | Les mêmes jalons, durcis. |
 
 **Pourquoi cet ordre**
 - 6a à 6d d'abord : la preuve la plus rapide que le vrai binaire tourne, sans fils, ni réseau, ni terminal.
-- Le réseau (6g à 6i) avant le terminal (6j) : `claude -p` répond sans terminal, et c'est le vrai but. L'interface plein écran vient juste après.
+- Le réseau (6g à 6i) avant le terminal (6k) : `claude -p` répond sans terminal, et c'est le vrai but. L'interface plein écran vient juste après.
 - Processus et disque ensuite : ils servent aux outils de Claude Code et au confort, pas à la première réponse.
+- Le multiprocesseur (6j) juste après la première réponse, avant le terminal, `fork` et le disque, qui ajouteront beaucoup de code synchronisé : plus on écrit de code pour un seul processeur, plus le retour coûte (Linux a mis quinze ans à se défaire de son grand verrou).
 - Le durcissement à la fin, sauf ce qui coûte moins à faire tout de suite : les adresses restent fixes pendant qu'on mettra au point ld-linux et `claude` (c'est ce que font les développeurs de Linux, avec `setarch -R`). 6a calcule déjà toute la disposition (pile, `mmap`, tas) en un seul endroit, où l'aléa viendra se brancher.
 
-**Hors de l'étape 6, voulu** : un seul processeur (les 13 fils de `claude` se partagent le cœur ; `swapgs` et la zone par processeur viendront avec le multiprocesseur, comme le prévoit déjà l'entrée des appels système) ; et des pilotes pour QEMU seulement (virtio n'existe qu'en VM : sur un vrai PC, il faudra un pilote de carte réseau et de disque réels, avec le chargeur UEFI).
+**Hors de l'étape 6, voulu** : des pilotes pour QEMU seulement (virtio n'existe qu'en VM : sur un vrai PC, il faudra un pilote de carte réseau et de disque réels, avec le chargeur UEFI).
 
 **Côté WebAssembly**, format natif de l'OS : chaque service rejoint WASI quand il apparaît (fichiers en 6b, tâches en 6e, sockets en 6h). La ligne principale reste `claude`.
 
@@ -78,12 +80,12 @@ Les segments ELF restent copiés au chargement (le cache des fichiers est l'affa
 
 | Point | Verdict | Pourquoi |
 |---|---|---|
-| Page de zéros, ou une page neuve à chaque faute de lecture | **Page de zéros** | C'est le comportement de Linux, il économise la mémoire des zones lues avant d'être écrites, et surtout il met en place dès 6a la **copie à l'écriture** (une écriture sur une page en lecture seule partagée) : c'est le même mécanisme que pour les fichiers projetés en privé (6b) et `fork` (6k). Rangée dans `.rodata` du noyau : le W^X de l'étape 4 la rend inaltérable, même pour le noyau, y compris par la projection directe. Jamais rendue à l'allocateur. |
+| Page de zéros, ou une page neuve à chaque faute de lecture | **Page de zéros** | C'est le comportement de Linux, il économise la mémoire des zones lues avant d'être écrites, et surtout il met en place dès 6a la **copie à l'écriture** (une écriture sur une page en lecture seule partagée) : c'est le même mécanisme que pour les fichiers projetés en privé (6b) et `fork` (6l). Rangée dans `.rodata` du noyau : le W^X de l'étape 4 la rend inaltérable, même pour le noyau, y compris par la projection directe. Jamais rendue à l'allocateur. |
 | Carte des zones : tableau trié, arbre rouge-noir, ou arbre d'érable (maple tree, Linux depuis 6.1) | **Tableau trié** (`Vec`, recherche par dichotomie) | 78 zones mesurées pour `claude` à l'accueil : la dichotomie fait 7 comparaisons, l'insertion déplace quelques Kio. Un `Vec` sait échouer proprement (`try_reserve`), alors que `BTreeMap` de `alloc` panique quand la mémoire manque. Linux a vécu longtemps avec une liste plus un arbre ; on changera si une mesure le demande. Borné à 65 530 zones (`vm.max_map_count` de Linux) : ENOMEM au-delà. |
 | Budget fixe par programme (aujourd'hui 256 Mio ou la moitié de la mémoire libre), ou la politique de Linux | **La politique de Linux** | `claude` occupe 169 Mo résidents à l'accueil et réserve 9 Gio : un budget fixe le bloquerait. Linux ne plafonne pas un processus ; il refuse une demande manifestement impossible (`mmap` ou `brk` plus grand que toute la mémoire, l'heuristique `OVERCOMMIT_GUESS`), garde une réserve pour le noyau (`min_free_kbytes`) et tue le processus fautif quand une page manque à la faute. Les tables de pages viennent de la même réserve et sont comptées (le `pgtables_bytes` de Linux). |
-| Fautes de page servies interruptions coupées | **Oui, pour l'instant** | Servir une faute, c'est trouver la zone et mettre une page à zéro : une microseconde. Linux rouvre les interruptions parce qu'une faute peut attendre un disque ; ce sera le cas avec 6l, pas avant. Le noyau lit CR2 en tout premier, avant toute chose qui pourrait faire une autre faute. |
+| Fautes de page servies interruptions coupées | **Oui, pour l'instant** | Servir une faute, c'est trouver la zone et mettre une page à zéro : une microseconde. Linux rouvre les interruptions parce qu'une faute peut attendre un disque ; ce sera le cas avec 6m, pas avant. Le noyau lit CR2 en tout premier, avant toute chose qui pourrait faire une autre faute. |
 | `mprotect` sur une plage avec un trou | **Tout ou rien** (rien n'est changé, ENOMEM) | Linux change les zones qui précèdent le trou, puis rend ENOMEM. POSIX ne dit rien de l'état après l'erreur ; tout ou rien est plus simple à garantir, et aucun programme ne dépend de l'état partiel. L'écart est écrit en commentaire. `madvise`, lui, fait comme Linux (il s'applique aux parties projetées et rend ENOMEM à la fin) : c'est ce que vérifie la sonde. |
-| L'ASLR maintenant | **Non (6m)** | Des adresses fixes pendant qu'on met au point ld-linux et `claude`. Mais la disposition (sommet de pile, `mmap_base`, début du tas) est calculée par une seule fonction, l'`arch_pick_mmap_layout` de Linux, où l'aléa viendra se brancher. |
+| L'ASLR maintenant | **Non (6n)** | Des adresses fixes pendant qu'on met au point ld-linux et `claude`. Mais la disposition (sommet de pile, `mmap_base`, début du tas) est calculée par une seule fonction, l'`arch_pick_mmap_layout` de Linux, où l'aléa viendra se brancher. |
 | Grandes pages (THP) | **Non** | Des pages de 4 Kio seulement. `MADV_HUGEPAGE` et `MADV_NOHUGEPAGE` sont acceptés et sans effet, comme un Linux sans THP. |
 | PT_GNU_STACK exécutable : refuser ou accepter | **Accepter, comme Linux** | Linux rend alors la pile exécutable. C'est un point de « Reste à faire » : aujourd'hui, la demande est ignorée et le programme plante sans explication. |
 | Les segments ELF à la demande dès 6a | **Non (6b)** | Il faut le cache des fichiers et un compteur de références par cadre. En 6a, ils restent copiés au chargement ; seul leur .bss au-delà du fichier devient paresseux. |
@@ -211,7 +213,7 @@ Relu contre le code de `05-elf/`, les manuels d'Intel et ce que fait Linux (sond
 
 - **6d : le binaire `claude` dans la CI.** Le télécharger depuis la distribution officielle, à une version figée et vérifiée par SHA-256 (comme wabt), ou ne lancer les tests de `claude` que dans le devcontainer. Le binaire n'est jamais commité (« All rights reserved »). Il faudra l'accord écrit de David pour qu'une session le télécharge et l'exécute.
 - **6i : le jeton de l'abonnement.** `claude setup-token` donne un jeton longue durée ; il ira dans l'archive de démarrage construite sur la machine de David, jamais dans le dépôt ni la CI.
-- **6l : le système de fichiers du disque** (ext2, ou le nôtre).
+- **6m : le système de fichiers du disque** (ext2, ou le nôtre).
 
 ---
 

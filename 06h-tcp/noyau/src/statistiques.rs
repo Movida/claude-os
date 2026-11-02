@@ -14,7 +14,7 @@
 //!     travaux ne tient la place d'un softirq ; toujours 0. nice (l'anneau
 //!     3 d'une tâche de priorité abaissée) attend setpriority, que nous
 //!     n'avons pas (ordonnanceur.rs) : toujours 0, comme iowait (aucune
-//!     tâche n'attend un disque avant virtio-blk, 6l), steal (le temps que
+//!     tâche n'attend un disque avant virtio-blk, 6m), steal (le temps que
 //!     l'hyperviseur prend : son horloge paravirtuelle n'est pas lue) et les
 //!     deux parts d'un invité (nous ne faisons tourner aucune machine) ;
 //!   - le repos (idle) : MESURÉ, comme NO_HZ_IDLE (`tick_nohz_start_idle`,

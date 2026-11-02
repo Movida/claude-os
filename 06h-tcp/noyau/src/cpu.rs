@@ -72,8 +72,8 @@ const FS_BASE: u32 = 0xC000_0100;
 
 /// Le MSR de la base du segment GS : même usage que FS_BASE, et la glibc
 /// le laisse au programme (Wine y met son TEB, d'autres moteurs leur état
-/// par fil). Sans `swapgs` (le multiprocesseur le prendra pour la zone de
-/// chaque processeur), le noyau ne s'en sert pas : c'est la base du programme.
+/// par fil). Sans `swapgs` (l'étape 6j le prendra pour la zone de chaque
+/// processeur), le noyau ne s'en sert pas : c'est la base du programme.
 const GS_BASE: u32 = 0xC000_0101;
 
 /// Le processeur a-t-il le défaut de SYSRET des AMD (et des Hygon, leurs

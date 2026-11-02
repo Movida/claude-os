@@ -762,11 +762,11 @@ static void fils(void)
 /* /proc/cpuinfo : Bun le lit pour os.cpus() (« model name », « cpu MHz »).
  * Chaque bloc est confronté à CPUID, que le programme exécute lui-même sur
  * le processeur du bloc (sched_setaffinity ; chez nous, un seul processeur
- * et pas encore sched_setaffinity : CPUID est le sien) ; sous les
+ * et pas encore sched_setaffinity, 6j : CPUID est le sien) ; sous les
  * processeurs que QEMU imite pour nos machines, aux lignes mesurées sous
  * Linux 6.18.33 (le Linux de référence en -cpu Nehalem, EPYC et max, quatre
  * processeurs) ; chez nous sans ce qui dit ce que fait Linux et pas notre
- * noyau : pti (la séparation des tables du noyau, 6m), ospke (PKE n'est pas
+ * noyau : pti (la séparation des tables du noyau, 6n), ospke (PKE n'est pas
  * dans CR4), mpx (pas dans XCR0). « ht » et « cmp_legacy » suivent CPUID
  * (QEMU ne les met qu'avec plusieurs processeurs). */
 static const struct modele_qemu {
@@ -2240,7 +2240,7 @@ static void comptes_du_noyau(void)
     }
 
     /* Une tâche créée, un processus puis un fil (`total_forks`) ; chez
-     * nous, fork attend 6k. */
+     * nous, fork attend 6l. */
     pid_t f = fork();
     if (f == 0)
         _exit(0);

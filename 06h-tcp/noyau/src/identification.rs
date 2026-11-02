@@ -1,7 +1,7 @@
 //! L'identification du processeur : sa fiche (le `struct cpuinfo_x86` de
 //! Linux), faite au démarrage par le processeur sur lui-même
-//! (`identify_cpu` ; un seul en 6d, chaque secondaire fera la sienne avec
-//! plusieurs processeurs), et /proc/cpuinfo qui la montre (`show_cpuinfo`,
+//! (`identify_cpu` ; un seul en 6d, chaque secondaire fera la sienne en
+//! 6j), et /proc/cpuinfo qui la montre (`show_cpuinfo`,
 //! arch/x86/kernel/cpu/proc.c).
 //!
 //! La fiche dit qui est le processeur (fabricant, famille, modèle, pas,
@@ -34,7 +34,7 @@
 //! - « flags » montre ce que le processeur sait faire, déduit par les règles
 //!   de Linux, comme Linux le montre ; les drapeaux qui disent ce que fait
 //!   le noyau seulement quand c'est vrai chez nous : pas de pti (la
-//!   séparation des tables du noyau, 6m), ni user_shstk (les piles
+//!   séparation des tables du noyau, 6n), ni user_shstk (les piles
 //!   fantômes des programmes), ni split_lock_detect, ni tsc_known_freq (le
 //!   TSC est mesuré contre le PIT, pas lu dans CPUID ni donné par un
 //!   hyperviseur), ni ring3mwait (Linux le met en service sur les Xeon Phi :
@@ -44,7 +44,7 @@
 //!   cachent (Linux l'y allume par un MSR). Les autres MSR qu'écrit Linux
 //!   en identifiant (les contournements d'erreurs des Zen, Zenbleed
 //!   compris) ne changent aucun drapeau : ce sont des parades, qui iront
-//!   avec celles de 6m (le durcissement), lisant les défauts d'ici. Quand
+//!   avec celles de 6n (le durcissement), lisant les défauts d'ici. Quand
 //!   Linux efface une capacité parce que lui ne s'en sert pas, la même
 //!   règle avec notre état : la57 (quatre niveaux de tables), VMX
 //!   verrouillé hors service comme le fait un Linux sans KVM ; et, à part, les capacités dont XCR0 ne sauve pas l'état (AVX-512, AMX,
@@ -255,8 +255,8 @@ static COMMUNS: Verrou<Communs> = Verrou::new(Communs {
     tsx: EtatTsx::PasPrisEnCharge,
 });
 
-/// La fiche du processeur (un seul en 6d ; une par processeur en service
-/// quand il y en aura plusieurs).
+/// La fiche du processeur (un seul en 6d ; une par processeur en service en
+/// 6j).
 static FICHE: Verrou<Option<Fiche>> = Verrou::new(None);
 
 /// L'identification en cours : la fiche, les règles communes, et si c'est
@@ -1512,8 +1512,8 @@ const PUISSANCE: [&str; 13] = [
 ];
 
 /// Le bloc de /proc/cpuinfo du processeur `n` (`show_cpuinfo`), s'il est en
-/// service et identifié : le seul, le 0 (pas encore de secondaires). Seul
-/// dans son paquet : un frère (lui-même), un cœur.
+/// service et identifié : le seul, le 0 (les secondaires, 6j). Seul dans
+/// son paquet : un frère (lui-même), un cœur.
 pub fn ecrire_cpuinfo(t: &mut impl Write, n: usize) -> Option<fmt::Result> {
     let f = (*FICHE.verrouiller()).filter(|_| n == 0)?;
     Some(ecrire_le_bloc(t, &f, 1, 1))

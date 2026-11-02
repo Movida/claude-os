@@ -8,7 +8,7 @@
 //! processeur dit de lui-même dans IA32_ARCH_CAPABILITIES (les bits
 //! « *_NO » : « pas touché par... ») et par CPUID. Un défaut ne dit pas
 //! qu'une parade est en place : il dit que le processeur en a besoin. Les
-//! parades (KPTI pour cpu_meltdown, les barrières...) viendront avec 6m, et
+//! parades (KPTI pour cpu_meltdown, les barrières...) viendront avec 6n, et
 //! liront ces défauts, comme celles de Linux (bugs.c).
 //!
 //! Les tables sont celles de Linux 6.18.33, dans le même ordre (la première

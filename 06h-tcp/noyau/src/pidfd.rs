@@ -49,7 +49,7 @@
 //! `__ptrace_may_access`, en PTRACE_MODE_ATTACH_REALCREDS), puis celui de
 //! Yama (security/yama/yama_lsm.c), dans le réglage d'Ubuntu, qui est celui
 //! du Linux de référence : ptrace_scope à 1, « relationnel ». Un processus
-//! n'accède qu'à lui-même, à ses descendants (aucun avant fork, 6k : tous
+//! n'accède qu'à lui-même, à ses descendants (aucun avant fork, 6l : tous
 //! nos programmes sont enfants de l'init), et à qui l'a nommé par
 //! prctl(PR_SET_PTRACER) ; root, à tous. Écartés : ptrace_scope à 0 (le
 //! défaut de Linux sans Ubuntu ; nos tests sur l'hôte diraient autre

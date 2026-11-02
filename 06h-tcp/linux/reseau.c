@@ -3665,7 +3665,7 @@ static unsigned hachage_udp(int tx, int rx, struct sockaddr_in *a)
 /* Ce que fait un filtre d'un datagramme UDP, et ce qu'il en voit. Le
  * processus est épinglé à son processeur, que lit SKF_AD_CPU (lo livre sur
  * le processeur de l'envoi) : sur l'hôte seulement, chez nous il n'y en a
- * qu'un (le 0, et pas encore de sched_setaffinity). */
+ * qu'un (le 0, et pas de sched_setaffinity avant 6j). */
 static void filtres_udp(void)
 {
     cpu_set_t avant, un_seul;
@@ -4026,8 +4026,8 @@ static void reuseport_udp(void)
              && rp_attacher(s[0], charge, 3) == 0 && rp_qui(s, 4, LO, port) == 2,
              "SO_REUSEPORT udp : le programme voit la charge, les en-tetes, la longueur, SKF_AD_PAY_OFFSET");
     /* Le processeur qui cherche (SKF_AD_CPU) : épinglé à chacun des quatre premiers,
-     * s'il y en a plus d'un (l'hôte ; ici, le 0 seul, et pas encore de
-     * sched_setaffinity). */
+     * s'il y en a plus d'un (l'hôte ; ici, le 0 seul, et pas de sched_setaffinity
+     * avant 6j). */
     cpu_set_t avant, un_seul;
     int n = sched_getaffinity(0, sizeof avant, &avant) == 0 && CPU_COUNT(&avant) > 1 ? CPU_COUNT(&avant) < 4 ? CPU_COUNT(&avant) : 4 : 1;
     ok = rp_attacher(s[0], cpu, 2) == 0;
