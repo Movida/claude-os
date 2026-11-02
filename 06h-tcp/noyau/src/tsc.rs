@@ -88,10 +88,10 @@ static MULT: AtomicU64 = AtomicU64::new(0);
 /// Le TSC à l'instant pris pour origine, et l'heure du noyau à cette
 /// origine : le DÉCALAGE, 0 à l'étalonnage, l'heure de l'instant où la
 /// fréquence a été affinée ensuite. Publiés ensemble par l'affinage, une
-/// seule fois, interruptions coupées : un seul processeur, et personne
-/// d'autre à lire l'heure à ce moment du démarrage (avant le premier
-/// programme) ; plusieurs processeurs demanderont de les publier sous un
-/// seqlock (le `tk_core.seq` de Linux).
+/// seule fois, interruptions coupées.
+/// UNIPROCESSEUR : personne d'autre ne lit l'heure à ce moment du
+/// démarrage (avant le premier programme) ; avec plusieurs processeurs,
+/// les publier sous un seqlock (le `tk_core.seq` de Linux).
 static ORIGINE: AtomicU64 = AtomicU64::new(0);
 static DECALAGE: AtomicI64 = AtomicI64::new(0);
 

@@ -41,20 +41,24 @@
 //! interrompu le noyau, si les interruptions y étaient actives (le
 //! `PREEMPT` de Linux). Un programme WebAssembly s'exécute dans
 //! l'interpréteur du noyau : sans préemption du noyau, il ne céderait
-//! jamais le processeur. Sur un seul processeur, avec des verrous qui
-//! coupent tous les interruptions, « les interruptions étaient actives »
-//! garantit qu'aucun verrou n'était tenu. Une SECTION SANS PRÉEMPTION
-//! (`sans_preemption`, le `preempt_disable` de Linux) garde le processeur
-//! à la tâche courante, interruptions actives : un tic qui y tombe ne fait
-//! que lever « besoin de céder », et la tâche cède en sortant de la section
-//! (le `preempt_enable` de Linux). Elle sert au vidage de la file de `lo`
-//! (reseau/boucle.rs), qui ne se préempte pas plus que le softirq de Linux.
-//! La règle qui reste, vérifiée : ne jamais céder le processeur verrou tenu
-//! ni dans une section sans préemption (`ordonnancer` panique, comme le
-//! « scheduling while atomic » de Linux). Écart avec Linux : il préempte
-//! aussi en rendant un verrou ; chez nous, un réveil fait dans le noyau ne
-//! prend effet qu'au retour vers l'anneau 3, au tic suivant, ou à la fin
-//! d'une section sans préemption.
+//! jamais le processeur.
+//! UNIPROCESSEUR : avec des verrous qui coupent tous les interruptions,
+//! « les interruptions étaient actives » garantit qu'aucun verrou n'était
+//! tenu ; avec plusieurs processeurs (et des verrous qui ne les coupent
+//! pas tous), il faudra lire les comptes eux-mêmes (les verrous tenus, les
+//! sections sans préemption), un par processeur : le `preempt_count` de
+//! Linux.
+//! Une SECTION SANS PRÉEMPTION (`sans_preemption`, le `preempt_disable` de
+//! Linux) garde le processeur à la tâche courante, interruptions actives :
+//! un tic qui y tombe ne fait que lever « besoin de céder », et la tâche
+//! cède en sortant de la section (le `preempt_enable` de Linux). Elle sert
+//! au vidage de la file de `lo` (reseau/boucle.rs), qui ne se préempte pas
+//! plus que le softirq de Linux. La règle qui reste, vérifiée : ne jamais
+//! céder le processeur verrou tenu ni dans une section sans préemption
+//! (`ordonnancer` panique, comme le « scheduling while atomic » de Linux).
+//! Écart avec Linux : il préempte aussi en rendant un verrou ; chez nous,
+//! un réveil fait dans le noyau ne prend effet qu'au retour vers l'anneau
+//! 3, au tic suivant, ou à la fin d'une section sans préemption.
 
 use crate::faillible::VecFaillible;
 use crate::partage::Arc;
@@ -93,6 +97,8 @@ struct File {
     zero: u64,
 }
 
+// UNIPROCESSEUR : une seule file des prêtes ; une par processeur avec
+// plusieurs (la `rq` de Linux), et l'équilibrage des charges entre elles.
 static FILE: Verrou<File> = Verrou::new(File { entites: Vec::new(), depuis: 0, zero: 0 });
 /// La tâche courante a fini sa tranche, ou une tâche réveillée devrait
 /// passer avant elle (le TIF_NEED_RESCHED de Linux).
@@ -101,6 +107,8 @@ static BESOIN_DE_CEDER: AtomicBool = AtomicBool::new(false);
 /// `preempt_count` de Linux qu'écrit `preempt_disable` (celle des verrous
 /// est `verrou::tenus`). Un compte pour le processeur, comme celui des
 /// verrous : la tâche qui l'a monté le garde jusqu'à l'avoir redescendu.
+/// UNIPROCESSEUR : un seul compte ; un par processeur avec plusieurs, comme
+/// celui des verrous (le `__preempt_count` de Linux est par processeur).
 static SANS_PREEMPTION: AtomicU32 = AtomicU32::new(0);
 /// Le nombre de bascules d'une tâche à une autre (le `nr_switches` de
 /// Linux) : pour les tests, et la ligne « ctxt » de /proc/stat

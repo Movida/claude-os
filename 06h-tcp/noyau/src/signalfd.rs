@@ -155,8 +155,10 @@ fn prendre(s: &SignalFd, non_bloquant: bool) -> Result<Info, i64> {
     let file = processus::avec(|p| p.signaux.file_signalfd.clone());
     // Sans réveil perdu : un signal mis en attente réveille la file (sous le
     // verrou du processus) ; les interruptions restent coupées de la prise
-    // manquée jusqu'au sommeil, et rien ne s'intercale sur notre seul
-    // processeur, ni un autre fil, ni le tic d'un minuteur. Un autre lecteur
+    // manquée jusqu'au sommeil.
+    // UNIPROCESSEUR : rien ne s'intercale sur notre seul processeur, ni un
+    // autre fil, ni le tic d'un minuteur ; avec plusieurs, l'état du
+    // sommeil posé avant de revoir les signaux. Un autre lecteur
     // peut prendre le signal entre notre réveil et notre prise : on attend
     // de nouveau.
     let interruptions = cpu::couper_interruptions();

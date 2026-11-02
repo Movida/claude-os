@@ -381,14 +381,16 @@ fn rendre_plage(debut: u64, fin: u64) {
 // Rendre un bloc : chaque page est retirée de la région, sa traduction
 // oubliée, PUIS son cadre rendu, comme pour une pile (`Pile::drop`) : sans
 // cela, une écriture par une traduction restée dans le TLB irait dans un
-// cadre donné à quelqu'un d'autre. Il n'y a qu'un processeur : oublier la
-// traduction (`invalider`) est un geste local, qui se fait sur place, où
-// qu'on rende le bloc (le tas rend les siens de partout, sous un verrou
-// court ou non). Linux rend de même les pages aussitôt (`vfree`) et ne
-// diffère que le réemploi des ADRESSES, derrière un vidage groupé des TLB
-// de tous les processeurs (`__purge_vmap_area_lazy`) ; le nôtre rendra ses
-// adresses aussitôt, ce qui ne coûte rien tant qu'un seul processeur les
-// voit. Un bloc d'un grand nombre de pages ne vide pas plus : chaque page
+// cadre donné à quelqu'un d'autre. Linux rend de même les pages aussitôt
+// (`vfree`) et ne diffère que le réemploi des ADRESSES, derrière un vidage
+// groupé des TLB de tous les processeurs (`__purge_vmap_area_lazy`).
+// UNIPROCESSEUR : oublier la traduction (`invalider`) est un geste local,
+// qui se fait sur place, où qu'on rende le bloc (le tas rend les siens de
+// partout, sous un verrou court ou non), et le nôtre rend ses adresses
+// aussitôt ; avec plusieurs, tous doivent l'oublier, ce qui ne se fait
+// pas d'où le tas rend ses blocs : les rendre plus tard, par un vidage
+// groupé.
+// Un bloc d'un grand nombre de pages ne vide pas plus : chaque page
 // a son `invlpg`, quelques milliers au plus (Linux, lui, vide tout le TLB
 // au-delà de 33 pages) ; un programme n'en rend que quelques-uns.
 //

@@ -159,6 +159,9 @@ impl ParProcesseur {
 }
 
 /// Ceux de notre seul processeur.
+/// UNIPROCESSEUR : un seul jeu de compteurs ; avec plusieurs, un par
+/// processeur, que /proc/stat montre chacun et dont il fait la somme (les
+/// lignes « cpu » et « intr »), comme /proc/uptime celle des repos.
 static PROCESSEUR: ParProcesseur = ParProcesseur::new();
 
 /// Les IRQ ISA, par numéro ; les vecteurs donnés à la demande (irq.rs), par
@@ -277,6 +280,8 @@ fn nombre_d_irq(gsi_top: u64, processeurs: u64, plus_haute: u64) -> u64 {
 /// l'écrit en entier à la première lecture (`single_open_size`). La ligne
 /// « cpu » (la machine) et « cpu0 » (notre seul processeur) ont les mêmes
 /// temps.
+/// UNIPROCESSEUR : avec plusieurs, une ligne par processeur, « cpu » leur
+/// somme, et `nombre_d_irq` compte les processeurs possibles (ici un).
 pub fn ecrire_stat(t: &mut impl Write) -> fmt::Result {
     let centiemes = |ns: u64| ns / NS_PAR_USER_HZ;
     let temps = temps();

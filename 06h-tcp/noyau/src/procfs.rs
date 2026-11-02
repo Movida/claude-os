@@ -78,9 +78,10 @@
 //! faute de page d'une projection, et ici `ligne_maps` (le chemin du
 //! fichier d'une zone). Aucun de ces endroits ne résout de chemin ni
 //! n'entre dans une vue de /proc : le verrou d'un processus n'est jamais
-//! pris deux fois, et sur un seul processeur (un `Verrou` coupe les
-//! interruptions) ces deux ordres ne peuvent pas s'interbloquer. Avec
-//! plusieurs processeurs, il faudra un ordre total (vfs.rs).
+//! pris deux fois.
+//! UNIPROCESSEUR : un `Verrou` coupe les interruptions, ces deux ordres ne
+//! peuvent donc pas s'interbloquer ; avec plusieurs processeurs, il faudra
+//! un ordre total (vfs.rs).
 //!
 //! Le contenu d'un fichier est fabriqué à la lecture, par une « source » :
 //! `maps` ligne par ligne (le parcours reprend à l'adresse de fin de la
@@ -1434,9 +1435,10 @@ fn status(n: u32) -> Result<Vec<u8>, Erreur> {
         writeln!(e, "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}", 0, effectives, effectives,
                  TOUTES, 0)?;
         writeln!(e, "NoNewPrivs:\t0\nSpeculation_Store_Bypass:\tunknown\nSpeculationIndirectBranch:\tunsupported")?;
-        // Un seul processeur, le 0, que toute tâche peut prendre (le masque
-        // de sched_getaffinity) : au format `%*pb` de Linux sur
-        // `nr_cpu_ids` bits, « 1 », et sa liste, « 0 ».
+        // UNIPROCESSEUR : un seul processeur, le 0, que toute tâche peut
+        // prendre (le masque de sched_getaffinity) : au format `%*pb` de
+        // Linux sur `nr_cpu_ids` bits, « 1 », et sa liste, « 0 » ; avec
+        // plusieurs, le masque de la tâche, comme sched_getaffinity.
         writeln!(e, "Cpus_allowed:\t1\nCpus_allowed_list:\t0")?;
         let (volontaires, forcees) = t.usage().lire().bascules();
         writeln!(e, "voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}", volontaires, forcees)

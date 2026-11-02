@@ -133,10 +133,12 @@ pub struct Proprietaire {
 
 impl Proprietaire {
     /// Le paquet est libéré (`sock_wfree`) : sa place rendue, et qui
-    /// l'attend réveillé. Sur un seul processeur, sans perte : qui attend la
-    /// place la revoit interruptions coupées avant de s'inscrire et de
-    /// dormir (datagramme::attendre_place), et la file d'attente est lue ici
-    /// sous son verrou, après la place rendue.
+    /// l'attend réveillé.
+    /// UNIPROCESSEUR : sans perte, qui attend la place la revoyant
+    /// interruptions coupées avant de s'inscrire et de dormir
+    /// (datagramme::attendre_place), et la file d'attente étant lue ici sous
+    /// son verrou, après la place rendue ; avec plusieurs, il faudra l'ordre
+    /// du sommeil posé avant la condition (datagramme::attendre_place).
     pub fn rendre(self) {
         self.retenue.octets.fetch_sub(self.taille, Ordering::Relaxed);
         self.retenue.reveiller_les_ecrivains();

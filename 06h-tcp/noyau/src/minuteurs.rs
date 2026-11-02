@@ -43,12 +43,13 @@
 //! second pour ranger l'échéance. Le tic, lui, ne tient jamais les deux :
 //! il sort une échéance passée de la table, la rend, puis prend son
 //! minuteur (le `__run_hrtimer` de Linux, qui rend le verrou de sa base
-//! pendant le rappel). Rien ne s'intercale entre les deux : le tic tourne
-//! interruptions coupées, et notre seul processeur ne fait rien d'autre ;
-//! l'échéance sortie est bien celle de l'armement en cours (à plusieurs
-//! processeurs, un autre pourrait la réarmer ou la désarmer entre-temps,
-//! et il faudrait de quoi la reconnaître périmée). Ce qu'il fait à
-//! l'échéance (réveiller une file) se fait hors des deux verrous : le
+//! pendant le rappel).
+//! UNIPROCESSEUR : rien ne s'intercale entre les deux, le tic tourne
+//! interruptions coupées et notre seul processeur ne fait rien d'autre :
+//! l'échéance sortie est bien celle de l'armement en cours ; avec
+//! plusieurs, un autre pourrait la réarmer ou la désarmer entre-temps, et
+//! il faudra de quoi la reconnaître périmée (une génération par armement).
+//! Ce qu'il fait à l'échéance (réveiller une file) se fait hors des deux verrous : le
 //! réveil prend celui de la file, puis ceux des epoll qui y sont inscrits,
 //! qu'on n'imbrique pas sous celui du minuteur.
 //!

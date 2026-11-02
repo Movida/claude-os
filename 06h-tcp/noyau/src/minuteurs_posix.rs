@@ -276,9 +276,11 @@ fn echu(p: &mut Processus, i: usize) {
 /// L'échéance du minuteur `id` du processus `pid`, dans le tic
 /// (minuteurs.rs), hors de tout verrou : `servir` prend le verrou du
 /// minuteur et marque l'échéance servie, sous le verrou du processus (comme
-/// une alarme, alarmes.rs). L'armement sorti de la table est bien le sien :
-/// le tic, interruptions coupées, ne laisse rien s'intercaler sur notre
-/// seul processeur (minuteurs.rs, l'en-tête). Un minuteur détruit
+/// une alarme, alarmes.rs).
+/// UNIPROCESSEUR : l'armement sorti de la table est bien le sien, le tic,
+/// interruptions coupées, ne laissant rien s'intercaler sur notre seul
+/// processeur (minuteurs.rs, l'en-tête, dit ce qu'il faudra changer).
+/// Un minuteur détruit
 /// (timer_delete) quitte la liste avant d'être désarmé, hors du verrou :
 /// une échéance sortie entre-temps ne le trouve plus.
 pub fn sonner(pid: u32, id: i32, servir: impl FnOnce()) {

@@ -974,9 +974,10 @@ pub fn mettre_en_file_prealloue(p: &mut Processus, a: Destinataire, info: Info) 
 /// Linux) ? Il ne le bloque pas, sa fin n'est pas prévue (PF_EXITING) ; et,
 /// sauf pour SIGKILL, il s'exécute en ce moment, ou n'a pas déjà un signal
 /// à prendre (TIF_SIGPENDING) : un fil occupé à en prendre un n'en reçoit
-/// pas un second, un autre s'en charge. Sur un seul processeur, le fil qui
-/// s'exécute est la tâche courante (le `task_curr` de Linux), celle qui
-/// envoie le signal ou que le tic a interrompue.
+/// pas un second, un autre s'en charge.
+/// UNIPROCESSEUR : le fil qui s'exécute est la tâche courante (le
+/// `task_curr` de Linux), celle qui envoie le signal ou que le tic a
+/// interrompue ; avec plusieurs, celle de n'importe quel processeur.
 fn veut(f: &fil::Fil, sig: u64) -> Option<Arc<Tache>> {
     let s = &f.signaux;
     if s.bloques & bit(sig) != 0 {

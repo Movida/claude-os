@@ -626,8 +626,10 @@ pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_blo
 /// L'attente n'est pas exclusive (`sock_wait_for_wmem`) : la place rendue
 /// réveille tous ceux qui l'attendent, et chacun revoit s'il en reste.
 /// Chaque tour se fait interruptions coupées, de ce qu'on voit jusqu'au
-/// sommeil, comme `Socket::attendre_lecture` : la place ne peut pas être
-/// rendue entre les deux sans réveiller (un seul processeur).
+/// sommeil, comme `Socket::attendre_lecture`.
+/// UNIPROCESSEUR : la place ne peut pas être rendue entre les deux sans
+/// réveiller ; avec plusieurs, l'état du sommeil posé avant de revoir la
+/// place (le `prepare_to_wait` de Linux), que le réveil défait.
 /// Chaque erreur jette le paquet (OutDiscards).
 pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
     attendre_la_place(s, non_bloquant, delai).map_err(jete)
