@@ -84,32 +84,35 @@ impl Charge for Octets {
 
 type C = Tcb<Octets>;
 
-/// Ce que `c` envoie : les en-têtes, et ce que chacun compte.
-fn sortis(c: &mut C) -> Vec<(Entete, Compte)> {
+/// L'heure des essais : une connexion prend 0 pour « aucune heure ».
+const T0: u64 = 7_000_000_000;
+
+/// Ce que `c` envoie à l'heure `t` : les en-têtes, et ce que chacun compte.
+fn sortis(c: &mut C, t: u64) -> Vec<(Entete, Compte)> {
     let mut s: Vec<Sortant> = Vec::new();
-    c.emettre(|x| s.push(x));
+    c.emettre(t, |x| s.push(x));
     s.into_iter().map(|x| (x.entete, x.compte)).collect()
 }
 
-fn recevoir(c: &mut C, h: &Entete) {
-    c.recevoir(h, Octets(Vec::new()));
+fn recevoir(c: &mut C, h: &Entete, t: u64) {
+    c.recevoir(h, Octets(Vec::new()), t);
 }
 
 /// Un client en SYN_SENT et la fille qu'il fait naître, établis tous deux.
 fn poignee(m: &'static Mib) -> (C, C) {
     let mut c = C::connecter(m, 40000, 80, 1000, 1460, 131_072, 16_384);
-    let s = sortis(&mut c);
+    let s = sortis(&mut c, T0);
     assert_eq!(s.len(), 1);
     assert_eq!(s[0].1, Compte::Neuf);
     let mut f = C::depuis_syn(m, &s[0].0, 7000, 1460, 131_072, 16_384);
-    let s = sortis(&mut f);
+    let s = sortis(&mut f, T0);
     assert_eq!(s.len(), 1);
     assert_eq!(s[0].1, Compte::SynAck { renvoi: false });
-    recevoir(&mut c, &s[0].0);
+    recevoir(&mut c, &s[0].0, T0);
     assert_eq!(c.etat(), Etat::Etablie);
-    let s = sortis(&mut c);
+    let s = sortis(&mut c, T0);
     assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
-    recevoir(&mut f, &s[0].0);
+    recevoir(&mut f, &s[0].0, T0);
     assert_eq!(f.etat(), Etat::Etablie);
     (c, f)
 }
@@ -123,10 +126,10 @@ fn tcp(m: &Mib) -> [u64; 4] {
 fn connexion_refusee() {
     static M: Mib = Mib::new();
     let mut c = C::connecter(&M, 40000, 81, 5, 1460, 131_072, 16_384);
-    let s = sortis(&mut c);
+    let s = sortis(&mut c, T0);
     let rst = Entete { seq: 0, ack: s[0].0.seq + 1, drapeaux: ftcp::RST | ftcp::ACK, ..s[0].0 };
     let rst = Entete { source: s[0].0.destination, destination: s[0].0.source, options: Default::default(), ..rst };
-    recevoir(&mut c, &rst);
+    recevoir(&mut c, &rst, T0);
     assert_eq!(c.etat(), Etat::Fermee);
     assert_eq!(tcp(&M), [1, 0, 1, 0]);
     assert_eq!(M.valeur_tcp(Tcp::CurrEstab), 0);
@@ -142,9 +145,9 @@ fn etablies_puis_coupees() {
     assert_eq!(M.valeur_tcp(Tcp::CurrEstab), 2);
     c.avorter();
     assert_eq!(M.valeur_tcp(Tcp::CurrEstab), 1);
-    let s = sortis(&mut c);
+    let s = sortis(&mut c, T0);
     assert_eq!((s.len(), s[0].1), (1, Compte::Coupure));
-    recevoir(&mut f, &s[0].0);
+    recevoir(&mut f, &s[0].0, T0);
     assert_eq!(f.etat(), Etat::Fermee);
     assert_eq!(tcp(&M), [1, 1, 0, 2]);
     assert_eq!(M.valeur_tcp(Tcp::CurrEstab), 0);
@@ -161,9 +164,28 @@ fn rendue_etablie() {
     assert_eq!(M.valeur_tcp(Tcp::CurrEstab), 0);
 }
 
-/// Un SYN dans une connexion établie : l'ACK de défi, et une erreur reçue.
+/// Le SYN renvoyé à l'échéance du RTO compte dans RetransSegs, et pas dans
+/// OutSegs ; un SYN-ACK renvoyé, dans les deux (`tcp_rtx_synack`).
 #[test]
-fn defi() {
+fn renvois_du_syn() {
+    static M: Mib = Mib::new();
+    let mut c = C::connecter(&M, 40000, 80, 1000, 1460, 131_072, 16_384);
+    let s = sortis(&mut c, T0);
+    let t = c.echeance().unwrap();
+    c.minuteur(t);
+    assert_eq!(sortis(&mut c, t).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Renvoi]);
+
+    let mut f = C::depuis_syn(&M, &s[0].0, 7000, 1460, 131_072, 16_384);
+    assert_eq!(sortis(&mut f, T0)[0].1, Compte::SynAck { renvoi: false });
+    let t = f.echeance().unwrap();
+    f.minuteur(t);
+    assert_eq!(sortis(&mut f, t).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::SynAck { renvoi: true }]);
+}
+
+/// Des données renvoyées par le RTO : Renvoi ; un SYN dans une connexion
+/// établie : l'ACK de défi, et une erreur reçue.
+#[test]
+fn renvoi_et_defi() {
     static M: Mib = Mib::new();
     let (mut c, mut f) = poignee(&M);
     c.ecrire::<()>(100, |d| {
@@ -171,23 +193,40 @@ fn defi() {
         Ok(())
     })
     .unwrap();
-    let s = sortis(&mut c);
+    let s = sortis(&mut c, T0);
     assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
+    let t = c.echeance().unwrap();
+    c.minuteur(t);
+    assert_eq!(sortis(&mut c, t).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Renvoi]);
+
     let syn = Entete { drapeaux: ftcp::SYN, ack: 0, ..s[0].0 };
-    recevoir(&mut f, &syn);
+    recevoir(&mut f, &syn, t);
     assert_eq!(M.valeur_tcp(Tcp::InErrs), 1);
-    assert_eq!(sortis(&mut f).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
+    assert_eq!(sortis(&mut f, t).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
 }
 
-/// Une fille qui meurt en SYN_RECEIVED par un RST dans sa fenêtre : une
-/// ouverture ratée (`tcp_check_req`).
+/// Une fille qui meurt en SYN_RECEIVED : ses SYN-ACK épuisés, sans ouverture ratée
+/// (`reqsk_timer_handler` : une simple demande, qui meurt en silence) ; un RST dans sa
+/// fenêtre, une (`tcp_check_req`).
 #[test]
 fn filles_qui_meurent() {
     static M: Mib = Mib::new();
     let syn = Entete { source: 40000, destination: 80, seq: 1000, drapeaux: ftcp::SYN, fenetre: 65535, ..Entete::default() };
     let mut f = C::depuis_syn(&M, &syn, 7000, 1460, 131_072, 16_384);
-    sortis(&mut f);
-    recevoir(&mut f, &Entete { seq: 1001, drapeaux: ftcp::RST, ..syn });
+    sortis(&mut f, T0);
+    for _ in 0..20 {
+        let t = f.echeance().unwrap();
+        f.minuteur(t);
+        sortis(&mut f, t);
+        if f.etat() != Etat::SynRecu {
+            break;
+        }
+    }
+    assert_eq!(f.etat(), Etat::Fermee);
+    assert_eq!(tcp(&M), [0, 0, 0, 0]);
+    let mut f = C::depuis_syn(&M, &syn, 7000, 1460, 131_072, 16_384);
+    sortis(&mut f, T0);
+    recevoir(&mut f, &Entete { seq: 1001, drapeaux: ftcp::RST, ..syn }, T0);
     assert_eq!(f.etat(), Etat::Fermee);
     assert_eq!(tcp(&M), [0, 0, 1, 0]);
 }
@@ -199,31 +238,38 @@ fn defi_hors_d_etablie() {
     static M: Mib = Mib::new();
     let (mut c, mut f) = poignee(&M);
     c.fermer_envoi();
-    let fin = sortis(&mut c);
-    recevoir(&mut f, &fin[0].0);
+    let fin = sortis(&mut c, T0);
+    recevoir(&mut f, &fin[0].0, T0);
     assert_eq!(f.etat(), Etat::AttenteFermeture);
-    let ack = sortis(&mut f);
-    recevoir(&mut c, &ack[0].0);
+    // L'ACK du FIN attend (le mode « ping-pong » de `tcp_fin`) : son échéance.
+    assert!(sortis(&mut f, T0).is_empty());
+    let t = f.echeance().unwrap();
+    f.minuteur(t);
+    let ack = sortis(&mut f, t);
+    recevoir(&mut c, &ack[0].0, t);
     assert_eq!(c.etat(), Etat::FinAttente2);
-    recevoir(&mut f, &Entete { drapeaux: ftcp::SYN, ack: 0, ..fin[0].0 });
-    assert_eq!(sortis(&mut f).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
-    recevoir(&mut c, &Entete { drapeaux: ftcp::SYN, ack: 0, ..ack[0].0 });
-    assert_eq!(sortis(&mut c).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
+    recevoir(&mut f, &Entete { drapeaux: ftcp::SYN, ack: 0, ..fin[0].0 }, t + 1000);
+    assert_eq!(sortis(&mut f, t + 1000).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
+    recevoir(&mut c, &Entete { drapeaux: ftcp::SYN, ack: 0, ..ack[0].0 }, t + 1000);
+    assert_eq!(sortis(&mut c, t + 1000).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);
     assert_eq!(M.valeur_tcp(Tcp::InErrs), 0);
 }
 
 /// L'ouverture simultanée : le premier SYN-ACK ne compte nulle part (SND.NXT
-/// l'a déjà dépassé).
+/// l'a déjà dépassé), celui que renvoie le RTO dans RetransSegs.
 #[test]
 fn ouverture_simultanee() {
     static M: Mib = Mib::new();
     let mut a = C::connecter(&M, 1, 2, 100, 1460, 131_072, 16_384);
     let mut b = C::connecter(&M, 2, 1, 900, 1460, 131_072, 16_384);
-    let sa = sortis(&mut a);
-    let _ = sortis(&mut b);
-    recevoir(&mut b, &sa[0].0);
+    let sa = sortis(&mut a, T0);
+    let _ = sortis(&mut b, T0);
+    recevoir(&mut b, &sa[0].0, T0);
     assert_eq!(b.etat(), Etat::SynRecu);
-    assert_eq!(sortis(&mut b).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Aucun]);
+    assert_eq!(sortis(&mut b, T0).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Aucun]);
+    let t = b.echeance().unwrap();
+    b.minuteur(t);
+    assert_eq!(sortis(&mut b, t).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Renvoi]);
 }
 
 /// Ce que chaque chemin compte, selon la route et la mémoire.

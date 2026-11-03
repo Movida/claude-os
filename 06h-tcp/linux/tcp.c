@@ -18,7 +18,8 @@
  *   - la file d'écoute (listen(0) : un client établi, listen(2) : trois) ;
  *   - un connect vers une écoute dont la file est pleine (un « trou noir »
  *     sur lo : chaque SYN y est jeté) : SO_SNDTIMEO de 300 ms, EINPROGRESS,
- *     puis EALREADY ;
+ *     puis EALREADY ; TCP_SYNCNT 1 : ETIMEDOUT vers 3 s (trois SYN, à 0, 1
+ *     et 2 s : Linux 6.x ne double pas les premiers délais d'un SYN) ;
  *   - la socket vue comme fichier (fstat) ; UDP et TCP sur le même port ;
  *   - un connect non bloquant suivi par epoll en déclenchement par front,
  *     comme Bun ; deux fils qui s'échangent 1 Mio en aller-retour ;
@@ -480,6 +481,17 @@ static void file_d_ecoute(void)
     if (!selinux())
         verifier(erreur(connect(c, (void *)&x, 5)) == EALREADY, "connect en cours, mauvaise adresse : EALREADY");
     close(c);
+    /* Les SYN sans réponse, dans le même trou noir : avec TCP_SYNCNT 1,
+     * trois SYN puis ETIMEDOUT, vers 3 s (Linux 6.18 : 3,06 s). */
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    int un = 1;
+    setsockopt(d, IPPROTO_TCP, TCP_SYNCNT, &un, sizeof un);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = erreur(connect(d, (void *)&x, sizeof x));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    verifier(r == ETIMEDOUT && ms >= 2900 && ms < 4000, "TCP_SYNCNT 1, sans reponse : ETIMEDOUT vers 3 s");
+    close(d);
     close(c1);
     close(l);
 }
@@ -982,7 +994,7 @@ static int paire_libre(void)
  * IP_RECVFRAGSIZE et IP_MULTICAST_TTL refusées (un flux) ; IP_PKTOPTIONS, les messages de
  * contrôle qu'aurait un segment reçu (le client : interface 0, TTL 1, TOS 0 ; la fille :
  * ceux du dernier segment de sa poignée de main) ; IP_MINTTL, qui jette les SYN et les
- * segments d'un TTL plus petit (sans retransmission, ils ne reviennent pas) ; IP_FREEBIND, IP_BIND_ADDRESS_NO_PORT, une adresse de
+ * segments d'un TTL plus petit ; IP_FREEBIND, IP_BIND_ADDRESS_NO_PORT, une adresse de
  * diffusion liée (`connect` prend la source de sa route) ; IP_LOCAL_PORT_RANGE et
  * IP_PROTOCOL. */
 static void sol_ip(void)
@@ -1028,25 +1040,26 @@ static void sol_ip(void)
              "trop court : rien ; IP_PROTOCOL : le port");
 
     /* IP_MINTTL de la fille (héritée de l'écoute, posée après) : un segment de TTL 40 est
-     * jeté. */
+     * jeté ; repris à TTL 255, il passe. */
     poser(f, IP_MINTTL, 255);
     send(c, "x", 1, 0);
     struct pollfd p = { f, POLLIN, 0 };
-    verifier(poll(&p, 1, 300) == 0 && option(f, IPPROTO_IP, IP_MINTTL) == 255, "IP_MINTTL 255 : un segment de TTL 40 jete");
-    /* Sans retransmission, le segment jeté ne revient pas : les deux connexions resteraient
-     * orphelines bien après la fin du programme. La fille est donc coupée (SO_LINGER 0) : son
-     * RST passe chez le client (celui du client, de TTL 40, serait jeté). */
-    struct linger g = { 1, 0 };
-    setsockopt(f, SOL_SOCKET, SO_LINGER, &g, sizeof g);
-    close(f);
+    ok = poll(&p, 1, 300) == 0;
+    poser(c, IP_TTL, 255);
+    verifier(ok && poll(&p, 1, 3000) == 1 && option(f, IPPROTO_IP, IP_MINTTL) == 255,
+             "IP_MINTTL 255 : un segment de TTL 40 jete, sa reprise a TTL 255 passe");
     close(c);
+    close(f);
     /* Celle de l'écoute : ses SYN. */
     poser(l, IP_MINTTL, 255);
     c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     poser(c, IP_TTL, 64);
     connect(c, (void *)&x, sizeof x);
     p = (struct pollfd) { c, POLLOUT, 0 };
-    verifier(poll(&p, 1, 300) == 0, "IP_MINTTL 255 d'une ecoute : un SYN de TTL 64 jete");
+    ok = poll(&p, 1, 300) == 0;
+    poser(c, IP_TTL, 255);
+    verifier(ok && poll(&p, 1, 3000) == 1 && option(c, SOL_SOCKET, SO_ERROR) == 0,
+             "IP_MINTTL 255 d'une ecoute : un SYN de TTL 64 jete, sa reprise a TTL 255 passe");
     close(c);
     close(l);
 

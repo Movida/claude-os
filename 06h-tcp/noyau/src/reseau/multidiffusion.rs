@@ -73,8 +73,8 @@ fn groupes() -> Garde<'static, Groupes> {
 /// Après une opération sur les groupes : la prochaine échéance d'IGMP dans
 /// la tâche du réseau (sous le verrou des groupes : calculée sous lui puis
 /// inscrite après, une plus ancienne pourrait écraser une plus neuve, une
-/// autre tâche passant entre les deux ; comme celle des voisins, arp.rs),
-/// réveillée s'il y a un rapport à faire ; puis, le verrou lâché, le
+/// autre tâche passant entre les deux ; comme celle des voisins, arp.rs) ;
+/// puis, le verrou lâché, le
 /// filtre de la carte à refaire si les adresses MAC des groupes ont changé
 /// (`__dev_set_rx_mode`, qui confie la commande à une tâche : la tâche du
 /// réseau, ici, qui relira la liste telle qu'elle sera alors), et les
@@ -82,10 +82,9 @@ fn groupes() -> Garde<'static, Groupes> {
 fn finir(mut g: Garde<'static, Groupes>) {
     let envois = g.prendre_les_envois();
     let filtre = g.prendre_les_macs_touchees();
-    let echeance = g.prochaine_echeance();
-    tache::inscrire(tache::OBJET_IGMP, echeance);
+    let (_, plus_tot) = tache::inscrire(tache::OBJET_IGMP, g.prochaine_echeance());
     drop(g);
-    if echeance.is_some() {
+    if plus_tot {
         tache::reveiller();
     }
     if filtre {

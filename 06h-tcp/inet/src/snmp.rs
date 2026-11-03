@@ -225,12 +225,11 @@ impl Mib {
 
         // Les quatre valeurs fixes (`tcp_mib_init`) : RtoAlgorithm 1
         // (« autre » : ni constant, ni l'algorithme de la RFC 793, ni celui
-        // de Van Jacobson seul), les bornes du RTO de Linux en millisecondes
-        // (TCP_RTO_MIN et TCP_RTO_MAX : 200 ms et 120 s), MaxConn -1 (pas de
-        // limite fixe : RFC 2012, le seul compteur signé).
+        // de Van Jacobson seul), les bornes du RTO en millisecondes, MaxConn
+        // -1 (pas de limite fixe : RFC 2012, le seul compteur signé).
         t.write_str("\nTcp: RtoAlgorithm RtoMin RtoMax MaxConn")?;
         noms(t, Tcp::NOMS)?;
-        t.write_str("\nTcp: 1 200 120000 -1")?;
+        write!(t, "\nTcp: 1 {} {} -1", crate::tcp::RTO_MIN / 1_000_000, crate::tcp::RTO_MAX / 1_000_000)?;
         valeurs(t, &self.tcp)?;
 
         t.write_str("\nUdp:")?;
