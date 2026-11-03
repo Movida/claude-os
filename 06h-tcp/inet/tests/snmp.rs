@@ -177,6 +177,9 @@ fn renvois_du_syn() {
 
     let mut f = C::depuis_syn(&M, &s[0].0, 7000, 1460, 131_072, 16_384, 7);
     assert_eq!(sortis(&mut f, T0)[0].1, Compte::SynAck { renvoi: false });
+    // Le même SYN revient : le SYN-ACK s'est perdu.
+    recevoir(&mut f, &s[0].0, T0 + 1000);
+    assert_eq!(sortis(&mut f, T0 + 1000).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::SynAck { renvoi: true }]);
     let t = f.echeance().unwrap();
     f.minuteur(t);
     assert_eq!(sortis(&mut f, t).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::SynAck { renvoi: true }]);
