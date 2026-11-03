@@ -258,6 +258,12 @@ pub fn maintenant() -> Temps {
     date(ns_monotone())
 }
 
+/// La date en nanosecondes depuis 1970 (`ktime_get_real_ns`).
+pub fn ns_calendrier() -> u64 {
+    let t = maintenant();
+    t.secondes as u64 * 1_000_000_000 + t.nanosecondes as u64
+}
+
 /// L'écart fixe entre la date (CLOCK_REALTIME, CLOCK_TAI) et le temps
 /// monotone, en nanosecondes : la date vaut le temps monotone plus lui. Il
 /// ne change pas tant que la date ne se règle pas (pas de clock_settime).
