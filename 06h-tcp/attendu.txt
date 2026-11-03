@@ -59,8 +59,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 58, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 61 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 59, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 62 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -181,10 +181,10 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
+[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] ajout a : 300 lignes ecrites : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
+~ [linux] ajout a : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
 [linux] clone : toutes les verifications : ok
 [noyau] clone : termine, code de sortie 0 ; memoire rendue : ok.
@@ -210,10 +210,10 @@
 [noyau] unix : termine, code de sortie 0 ; memoire rendue : ok.
 ~ [wasm] bonjour-tcp : ecoute pre-ouverte en 3 : SOCKET_STREAM, non bloquante, pas un dossier : ok
 ~ [wasm] bonjour-tcp : connexion 1 (poll_oneoff, sock_recv, sock_send, sock_shutdown) : recu 'bonjour', rendu 'ruojnob', puis 'merci' apres sock_shutdown : ok
-~ [wasm] bonjour-tcp : connexion 2 (accept bloquant, fd_read, fd_write) : recu 'Claude Code', rendu 'edoC edualC' : ok
 [linux] client-tcp : echange 1 avec bonjour-tcp.wasm : envoye 'bonjour', recu 'ruojnob' : ok
 [linux] client-tcp : echange 2 avec bonjour-tcp.wasm : envoye 'Claude Code', recu 'edoC edualC' : ok
 [linux] client-tcp : les deux echanges : ok
+~ [wasm] bonjour-tcp : connexion 2 (accept bloquant, fd_read, fd_write) : recu 'Claude Code', rendu 'edoC edualC' : ok
 [noyau] client-tcp : termine, code de sortie 0.
 ~ [wasm] bonjour-tcp : sans client : EAGAIN, et poll_oneoff ne publie que l'horloge : ok
 ~ [wasm] bonjour-tcp : refus : ENOTCONN, ESPIPE, ENOTSOCK, EINVAL : ok
@@ -233,6 +233,11 @@
 [linux] passerelle : nexistepas-claude-os.anthropic.com : EAI_NONAME : ok
 [linux] passerelle : toutes les verifications : ok
 [noyau] passerelle : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] telecharger : GET /page : 200, Content-Length 4194304 : ok
+[linux] telecharger : page de 4194304 octets, chacun a sa place, puis la fin de la connexion : ok
+[linux] telecharger : GET /absente : 404, sans corps : ok
+[linux] telecharger : toutes les verifications : ok
+[noyau] telecharger : termine, code de sortie 0 ; memoire rendue : ok.
 [noyau] claude : programme Linux (ELF ET_EXEC), 291638640 octets, point d'entree 0x1be7900, segments :
 2.1.310 (Claude Code)
 [noyau] claude : termine, code de sortie 0 ; memoire rendue : ok.
