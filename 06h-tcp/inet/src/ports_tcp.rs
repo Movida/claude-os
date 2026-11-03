@@ -466,6 +466,14 @@ impl<T: Clone> Table<T> {
                 None => Destinataire::TempsAttente(e.numero),
             });
         }
+        self.ecoute(destination, port, iif).map(Destinataire::Ecoute)
+    }
+
+    /// L'écoute de `destination`:`port`, ou de 0.0.0.0:`port`
+    /// (`__inet_lookup_listener`), pour un segment arrivé par `iif` : dans
+    /// chaque passe, la mieux notée (`compute_score` : liée à `iif`, 2 ; non
+    /// liée, 1 ; liée à une autre, jamais), la première à égalité.
+    pub fn ecoute(&self, destination: [u8; 4], port: u16, iif: u32) -> Option<T> {
         for locale in [destination, [0; 4]] {
             let mut meilleure: Option<(u32, &Entree<T>)> = None;
             for e in &self.entrees {
@@ -479,7 +487,7 @@ impl<T: Clone> Table<T> {
                 }
             }
             if let Some((_, e)) = meilleure {
-                return e.objet.clone().map(Destinataire::Ecoute);
+                return e.objet.clone();
             }
         }
         None
