@@ -1308,8 +1308,9 @@ impl Partie {
         let rcvbuf = moi.rcvbuf.load(Ordering::Relaxed) as usize;
         let echelle = itcp::echelle(rcvbuf, self.options.rcvbuf_fixe, reception_max());
         let mut tcb = tcb_de_syn(place, &h, iss, mss, rcvbuf, moi.sndbuf.load(Ordering::Relaxed) as usize, echelle);
-        tcb.mss_utilisateur = self.options.maxseg;
+        tcb.poser_mss_utilisateur(self.options.maxseg);
         tcb.poser_options_ip(options.longueur);
+        tcb.decalage_horodatages(decalage_horodatages(s.destination, s.source, h.destination, h.source));
         tcb.reglages = self.options.reglages(false);
         tcb.sndbuf_fixe = self.options.sndbuf_fixe;
         tcb.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
@@ -1372,10 +1373,28 @@ fn tcb_de_connect(place: Box<MaybeUninit<Tcb<Paquet>>>, port: u16, port_distant:
 /// recouvrent pas). Le calendrier plutôt que le temps depuis le démarrage :
 /// c'est celle de Linux, et elle ne repart pas de zéro avec la machine.
 pub fn numero_initial(locale: [u8; 4], distante: [u8; 4], port: u16, port_distant: u16) -> u32 {
-    let cle = cle_secrete();
-    let h = crypto::siphash::siphash_3u32(u32::from_ne_bytes(locale), u32::from_ne_bytes(distante),
-                                          (port as u32) << 16 | port_distant as u32, &cle);
-    (h as u32).wrapping_add((crate::temps::ns_calendrier() >> 6) as u32)
+    (hachage_du_quadruplet(locale, distante, port, port_distant) as u32).wrapping_add((crate::temps::ns_calendrier() >> 6) as u32)
+}
+
+/// Le décalage des horodatages d'une connexion : les 32 bits hauts du même
+/// SipHash que son numéro initial (`secure_tcp_seq_and_ts_off`), les ports
+/// compris. Notre heure de démarrage reste cachée, et une connexion ne dit
+/// rien des autres. Écarté : un décalage par couple d'adresses, sous une clé
+/// à part (`ts_secret`) : la règle de Linux tant que PAWS supposait une seule
+/// horloge par machine distante (`tcp_tw_recycle`, retiré en 2017), dont la
+/// série stable de 6.18 (notre référence, 6.18.33) est revenue : le décalage
+/// commun à toutes les connexions de deux machines laissait un tiers trouver,
+/// par les SYN cookies, le port source d'une connexion qu'il ne voit pas.
+fn decalage_horodatages(locale: [u8; 4], distante: [u8; 4], port: u16, port_distant: u16) -> u32 {
+    (hachage_du_quadruplet(locale, distante, port, port_distant) >> 32) as u32
+}
+
+/// SipHash du quadruplet sous la clé secrète : un seul calcul donne le
+/// numéro initial (ses 32 bits bas) et le décalage des horodatages (ses 32
+/// bits hauts), comme l'union `tcp_seq_and_ts_off` de Linux.
+fn hachage_du_quadruplet(locale: [u8; 4], distante: [u8; 4], port: u16, port_distant: u16) -> u64 {
+    crypto::siphash::siphash_3u32(u32::from_ne_bytes(locale), u32::from_ne_bytes(distante),
+                                  (port as u32) << 16 | port_distant as u32, &cle_secrete())
 }
 
 /// La clé secrète des numéros de séquence et des ports (`net_secret`),
@@ -1517,7 +1536,7 @@ fn temps_attente(n: u64, s: Segment) {
 /// gardé par l'entrée (`tw_tos`), sans les bits ECN s'il répond à un
 /// segment `hors_fenetre` (`TCP_TW_ACK_OOW`) ; par sa liaison.
 fn envoyer_ack_tw(e: &TempsAttente, recu: &ipv4::EnteteRecu, hors_fenetre: bool) {
-    let r = e.regles.entete_ack();
+    let r = e.regles.entete_ack(crate::temps::ns_monotone());
     let tos = if hors_fenetre { e.tos & !ipv4::ECN } else { e.tos };
     let Some(ip) = Ip::reponse(recu, e.distante, tos, e.interface, e.transparent) else {
         return Compte::Reponse { rst: false }.compter(&MIB, false, false);
@@ -1852,8 +1871,20 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 let cle = cle_secrete();
                 let decalage = crypto::siphash::siphash_4u32(u32::from_ne_bytes(source), u32::from_ne_bytes(destination), a.port as u32,
                                                              (crate::temps::ns_monotone() / 10_000_000_000) as u32, &cle);
+                // Une entrée de TIME_WAIT du quadruplet peut être reprise
+                // (`tcp_twsk_unique`) : ses règles le disent ; la neuve part de
+                // son numéro et de ses horodatages.
+                let boucle = fipv4::boucle(source) || fipv4::boucle(destination);
+                let heure = maintenant();
+                let mut reprise = None;
                 let port = TABLE.verrouiller().as_mut().map(|t| {
-                    t.connecter(p.numero, source, destination, a.port, lien, Cible::Socket(s.clone()), decalage, crate::aleatoire::u32())
+                    t.connecter(p.numero, source, destination, a.port, lien, Cible::Socket(s.clone()), decalage, crate::aleatoire::u32(), |n, lie| {
+                        let r = TW.verrouiller().iter().find(|e| e.numero == n).and_then(|e| e.regles.reprise(lie, boucle, heure));
+                        if r.is_some() {
+                            reprise = r.map(|(isn, ts)| (n, isn, ts));
+                        }
+                        r.is_some()
+                    })
                 });
                 let port = match port {
                     Some(Ok(port)) => port,
@@ -1862,7 +1893,11 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 };
                 p.adresses = Adresses { lie: true, port, distante: destination, port_distant: a.port, source, ..p.adresses };
                 p.hors_table = false;
-                let iss = numero_initial(source, destination, port, a.port);
+                let iss = reprise.map_or_else(|| numero_initial(source, destination, port, a.port), |(_, isn, _)| isn);
+                if let Some((n, _, _)) = reprise {
+                    TW.verrouiller().retain(|e| e.numero != n);
+                    super::tache::armer(n, None);
+                }
                 let rcvbuf = s.rcvbuf.load(Ordering::Relaxed) as usize;
                 let echelle = itcp::echelle(rcvbuf, p.options.rcvbuf_fixe, reception_max());
                 let mut t = tcb_de_connect(place, port, a.port, iss, mss_vers(ip.vers(destination), ip.oif, ip.portee), rcvbuf,
@@ -1873,6 +1908,10 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 t.sndbuf_fixe = p.options.sndbuf_fixe;
                 t.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
                 t.memoire = niveau_memoire();
+                t.proposer_horodatages(decalage_horodatages(source, destination, port, a.port));
+                if let Some((_, _, ts)) = reprise {
+                    t.reprendre_horodatages(ts);
+                }
                 p.mode = Mode::Connexion(t);
                 p.identifiant = crate::aleatoire::u32() as u16;
                 p.etat_socket = EtatSocket::EnConnexion;

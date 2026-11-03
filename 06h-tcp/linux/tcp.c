@@ -30,6 +30,8 @@
  *     /proc/net/tcp (l'écoute, comme la lisent ss et netstat) ; 64 Mio
  *     d'un fil à l'autre, la somme vérifiée (le débit affiché, sans être
  *     comparé) ;
+ *   - les horodatages sur lo (advmss 65 483), TCP_MAXSEG dans le SYN, et
+ *     un `connect` qui reprend le quadruplet d'un TIME_WAIT ;
  *   - IP_OPTIONS : leur place dans le MSS, la fille et l'écho de son SYN, le
  *     RST d'un port fermé, une route source ;
  *   - les options de SOL_IP : IP_PKTOPTIONS, IP_MINTTL, IP_FREEBIND,
@@ -745,15 +747,13 @@ static int options_ip_de(int s, char *t)
 
 /* IP_OPTIONS sur TCP (mesuré) : la place des options dans chaque segment
  * (`icsk_ext_hdr_len`) est ôtée du MSS, recalculé tout de suite
- * (`tcp_sync_mss`). En SYN_SENT, 12 octets de moins avec RR, retrouvés
- * quand elles sont retirées ; la valeur elle-même (536, ou TCP_MAXSEG)
- * dépend de la configuration de Linux (ses horodatages en ôtent 12 de
- * plus), d'où la différence. Une connexion dont le client note la route
- * (RR) : les données passent ; la fille relit l'écho des options de son
- * SYN (les deux adresses notées), pas celles de son écoute. Le RST d'un
- * port fermé revient avec l'écho. Une route source : EINVAL vers
- * 0.0.0.0 ; vers une adresse, le SYN part à la première étape, et lo le
- * jette (`accept_source_route`) : SYN_SENT, sans réponse. */
+ * (`tcp_sync_mss`). En SYN_SENT, 512 au lieu de 524, 976 au lieu de 988.
+ * Une connexion dont le client note la route (RR) : les données passent ;
+ * la fille relit l'écho des options de son SYN (les deux adresses notées),
+ * pas celles de son écoute. Le RST d'un port fermé revient avec l'écho. Une
+ * route source : EINVAL vers 0.0.0.0 ; vers une adresse, le SYN part à la
+ * première étape, et lo le jette (`accept_source_route`) : SYN_SENT, sans
+ * réponse. */
 static void options_ip(void)
 {
     unsigned char rr[12] = {7, 11, 4};
@@ -763,7 +763,7 @@ static void options_ip(void)
     /* SYN_SENT, face à une file d'acceptation pleine. */
     int c1 = socket(AF_INET, SOCK_STREAM, 0);
     connect(c1, (void *)&x, sizeof x);
-    int mss[2][2];
+    int mss[3];
     for (int k = 0; k < 2; k++) {
         int c = socket(AF_INET, SOCK_STREAM, 0);
         fcntl(c, F_SETFL, O_NONBLOCK);
@@ -772,13 +772,12 @@ static void options_ip(void)
         setsockopt(c, IPPROTO_IP, IP_OPTIONS, rr, sizeof rr);
         connect(c, (void *)&x, sizeof x);
         attendre_ms(50);
-        mss[k][0] = option(c, IPPROTO_TCP, TCP_MAXSEG);
+        mss[k] = option(c, IPPROTO_TCP, TCP_MAXSEG);
         setsockopt(c, IPPROTO_IP, IP_OPTIONS, rr, 0);
-        mss[k][1] = option(c, IPPROTO_TCP, TCP_MAXSEG);
+        mss[2] = option(c, IPPROTO_TCP, TCP_MAXSEG);
         close(c);
     }
-    verifier(mss[0][0] == mss[0][1] - 12 && mss[1][0] == mss[1][1] - 12 && mss[1][1] - mss[0][1] == 1000 - 536,
-             "IP_OPTIONS en SYN_SENT : 12 de moins, retrouves une fois retirees (536, ou TCP_MAXSEG 1000)");
+    verifier(mss[0] == 512 && mss[1] == 976 && mss[2] == 988, "IP_OPTIONS en SYN_SENT : 512, 976 avec TCP_MAXSEG 1000 ; retirees, 988");
     close(c1);
     close(l);
     /* Une connexion avec RR, et une écoute avec RR. */
@@ -1194,6 +1193,75 @@ static void echelle(void)
         close(c);
         close(l);
     }
+}
+
+/* Les horodatages sur lo (mesuré sur l'hôte) : TCPI_OPT_TIMESTAMPS, et 12
+ * octets de moins à ce qu'on dit pouvoir recevoir (advmss 65 483, sa MTU 65 535
+ * reste) ; le MSS lu vaut au plus advmss. TCP_MAXSEG borne le MSS d'un côté
+ * et de l'autre (`tcp_mss_clamp` : l'option du SYN). */
+static void horodatages(void)
+{
+    int port, l = ecoute(&port, 1);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in x = lo(port);
+    connect(c, (void *)&x, sizeof x);
+    int a = accept(l, NULL, NULL);
+    struct tcp_info i, j;
+    socklen_t li = sizeof i;
+    getsockopt(c, IPPROTO_TCP, TCP_INFO, &i, &li);
+    getsockopt(a, IPPROTO_TCP, TCP_INFO, &j, &li);
+    verifier((i.tcpi_options & TCPI_OPT_TIMESTAMPS) && (j.tcpi_options & TCPI_OPT_TIMESTAMPS), "lo : les horodatages en service, des deux cotes");
+    verifier(i.tcpi_advmss == 65483 && j.tcpi_advmss == 65483 && i.tcpi_pmtu == 65535, "lo : advmss 65 483 (12 octets pour l'option), MTU 65 535");
+    verifier(option(c, IPPROTO_TCP, TCP_MAXSEG) <= 65483 && option(a, IPPROTO_TCP, TCP_MAXSEG) <= 65483, "lo : TCP_MAXSEG au plus 65 483");
+    close(a);
+    close(c);
+    int v = 1000;
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(c, IPPROTO_TCP, TCP_MAXSEG, &v, sizeof v);
+    connect(c, (void *)&x, sizeof x);
+    a = accept(l, NULL, NULL);
+    verifier(option(c, IPPROTO_TCP, TCP_MAXSEG) == 988 && option(a, IPPROTO_TCP, TCP_MAXSEG) == 988,
+             "TCP_MAXSEG 1000 avant connect : annonce dans le SYN ; 988 lu des deux cotes, sans l'option");
+    close(a);
+    close(c);
+    close(l);
+}
+
+/* Reprendre le quadruplet d'un TIME_WAIT (`tcp_twsk_unique`) : un `connect`
+ * d'une socket liée par `bind` au même port, avec SO_REUSEADDR ici et sur
+ * l'ancienne, passe tout de suite (les horodatages protègent la neuve ; sans
+ * délai, et sans `tcp_tw_reuse`, pour un port déjà lié) ; d'une socket sans
+ * SO_REUSEADDR, `bind` refuse. */
+static void reprise_time_wait(void)
+{
+    int port, l = ecoute(&port, 4), v = 1;
+    struct sockaddr_in x = lo(port), moi = lo(0);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(c, SOL_SOCKET, SO_REUSEADDR, &v, sizeof v);
+    bind(c, (void *)&moi, sizeof moi);
+    socklen_t lm = sizeof moi;
+    getsockname(c, (void *)&moi, &lm);
+    connect(c, (void *)&x, sizeof x);
+    int a = accept(l, NULL, NULL);
+    /* Le client ferme le premier : TIME_WAIT de son côté. */
+    close(c);
+    attendre_ms(20);
+    close(a);
+    attendre_ms(20);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    verifier(erreur(bind(c, (void *)&moi, sizeof moi)) == EADDRINUSE, "le port d'un TIME_WAIT, sans SO_REUSEADDR : EADDRINUSE");
+    close(c);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(c, SOL_SOCKET, SO_REUSEADDR, &v, sizeof v);
+    verifier(bind(c, (void *)&moi, sizeof moi) == 0, "le port d'un TIME_WAIT, avec SO_REUSEADDR : bind passe");
+    verifier(connect(c, (void *)&x, sizeof x) == 0, "le meme quadruplet que le TIME_WAIT : connect le reprend, tout de suite");
+    a = accept(l, NULL, NULL);
+    verifier(a >= 0 && write(c, "x", 1) == 1, "et la connexion neuve marche");
+    char o;
+    verifier(read(a, &o, 1) == 1 && o == 'x', "et ce qu'elle envoie arrive");
+    close(a);
+    close(c);
+    close(l);
 }
 
 /* Les messages de contrôle qu'IP_PKTOPTIONS doit rendre (`put_cmsg`, 80 octets) : IP_PKTINFO
@@ -1891,7 +1959,9 @@ int main(void)
     seuil();
     info_en_time_wait();
     echelle();
+    horodatages();
     options_ip();
+    reprise_time_wait();
     sol_ip();
     nom_apres_la_fin();
     lier_apres_la_fin();
