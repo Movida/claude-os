@@ -1133,8 +1133,8 @@ impl Partie {
     /// injoignable » forgé) ne la touche pas.
     fn erreur_icmp(&mut self, errno: i32, injoignable: bool, seq: u32, fille: Option<u64>, recverr: bool, abandon: bool) {
         let en_vol = |t: &Tcb<Paquet>| {
-            let (una, max, _) = t.numeros();
-            !itcp::avant(seq, una) && itcp::avant(seq, max)
+            let (una, nxt, _) = t.numeros();
+            !itcp::avant(seq, una) && !itcp::apres(seq, nxt)
         };
         match (&mut self.mode, fille) {
             (Mode::Connexion(t), None) if en_vol(t) => {
@@ -2707,7 +2707,7 @@ fn ligne_connexion(l: &mut LigneProc, t: &Tcb<Paquet>, maintenant: u64, uid: u32
     };
     let ssthresh = if i.demarrage_lent { -1 } else { i.ssthresh as i64 };
     write!(l, "{:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {} {} {} {} {}",
-           i.etat, t.non_acquittes(), t.en_reception(), minuteur, clock_t(quand), i.retransmissions, uid, i.sondes, inode, 1, 0,
+           i.etat, t.a_acquitter(), t.en_reception(), minuteur, clock_t(quand), i.retransmissions, uid, i.sondes, inode, 1, 0,
            clock_t(i.rto as u64 * 1000), clock_t(i.ato as u64 * 1000), i.ack_rapides << 1 | u32::from(i.pingpong), i.cwnd, ssthresh)
 }
 
