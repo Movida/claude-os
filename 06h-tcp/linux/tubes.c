@@ -11,8 +11,8 @@
  * SA_RESTART qui la reprend), le non bloquant (ENXIO, POLLHUP seulement
  * après un écrivain), un tube qui naît et meurt avec ses bouts, le tube
  * d'un pipe2 refait par un O_PATH ; et les autres sortes de mknod (fichier,
- * « whiteout », périphériques refusés sans être root) avec leur type dans
- * un dossier. Sur l'hôte comme chez nous.
+ * socket, « whiteout », périphériques refusés sans être root) avec leur
+ * type dans un dossier. Sur l'hôte comme chez nous.
  * `tubes sigpipe` écrit dans un tube sans lecteur, SIGPIPE à son action par
  * défaut : il doit mourir avec le code 141 (128 + 13).
  */
@@ -28,10 +28,12 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static int echecs;
@@ -523,6 +525,19 @@ static void nommes(void)
     close(r);
     close(o);
 
+    /* Une socket par mknod : un nom sans socket. */
+    snprintf(chemin, sizeof chemin, "%s/s", dossier);
+    verifier(mknod(chemin, S_IFSOCK | 0777, 0) == 0 && stat(chemin, &st) == 0 && st.st_mode == (S_IFSOCK | 0755),
+             "mknod(S_IFSOCK)");
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    strcpy(a.sun_path, chemin);
+    errno = 0;
+    verifier(connect(s, (struct sockaddr *)&a, sizeof a) == -1 && errno == ECONNREFUSED, "connect : ECONNREFUSED");
+    close(s);
+    errno = 0;
+    verifier(open(chemin, O_RDONLY) == -1 && errno == ENXIO, "open : ENXIO");
+
     /* Le « whiteout » (caractères 0:0) se crée sans être root ; pas les
      * autres périphériques. */
     snprintf(chemin, sizeof chemin, "%s/w", dossier);
@@ -543,12 +558,13 @@ static void nommes(void)
     int types = 0;
     while ((de = readdir(dir)) != NULL) {
         types += strcmp(de->d_name, "f") == 0 && de->d_type == DT_FIFO;
+        types += strcmp(de->d_name, "s") == 0 && de->d_type == DT_SOCK;
         types += strcmp(de->d_name, "w") == 0 && de->d_type == DT_CHR;
         types += strcmp(de->d_name, "r") == 0 && de->d_type == DT_REG;
     }
-    verifier(types == 3, "d_type : DT_FIFO, DT_CHR, DT_REG");
+    verifier(types == 4, "d_type : DT_FIFO, DT_SOCK, DT_CHR, DT_REG");
     closedir(dir);
-    for (const char *n = "fwr"; *n; n++) {
+    for (const char *n = "fswr"; *n; n++) {
         snprintf(chemin, sizeof chemin, "%s/%c", dossier, *n);
         unlink(chemin);
     }

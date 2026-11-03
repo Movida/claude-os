@@ -141,6 +141,8 @@ pub enum Protocole {
     Ping,
     /// TCP (tcp.rs, 6h) : SOCK_STREAM.
     Tcp,
+    /// AF_UNIX (unix.rs, 6h) : les trois sortes.
+    Unix,
 }
 
 /// La règle qui accepte un datagramme en file.
@@ -377,7 +379,8 @@ pub struct Options {
     /// ports en gardent la copie, lue à chaque recherche et à chaque conflit
     /// (`datagramme::table::interface_changee`) ; c'est l'interface des envois
     /// d'UDP et de ping quand IP_PKTINFO n'en donne pas (`interface_demandee`),
-    /// la seule de TCP (sa copie, `OptionsTcp::interface`).
+    /// la seule de TCP (sa copie, `OptionsTcp::interface`). AF_UNIX la garde
+    /// sans s'en servir, comme Linux.
     pub interface: u32,
     pub recverr: bool,
     /// IP_MTU_DISCOVER (IP_PMTUDISC_WANT, 1, par défaut).
@@ -579,6 +582,8 @@ pub struct Socket {
     suivante: Verrou<Option<Arc<Socket>>>,
     /// Le flux d'une socket TCP (tcp.rs) : sa possession et sa connexion.
     pub flux: Option<alloc::boxed::Box<crate::attente::Possession<super::tcp::Partie>>>,
+    /// La partie d'une socket AF_UNIX (unix.rs).
+    pub unix: Option<alloc::boxed::Box<super::unix::Unix>>,
 }
 
 impl Socket {
@@ -620,7 +625,14 @@ impl Socket {
             inode: AtomicU32::new(0),
             suivante: Verrou::new(None),
             flux: None,
+            unix: None,
         })
+    }
+
+    /// Une socket AF_UNIX de sorte `sorte`. None : plus de mémoire.
+    pub fn unix(mut self, sorte: super::unix::Sorte) -> Option<Socket> {
+        self.unix = Some(faillible::boite(super::unix::Unix::new(sorte)?).ok()?);
+        Some(self)
     }
 
     /// Une socket TCP : son flux, et ses tampons de départ (`tcp_rmem[1]`,
@@ -780,6 +792,10 @@ impl Socket {
         if let Some(f) = &self.flux {
             table.attendre(&f.file, tenu);
             return super::tcp::sonder(self);
+        }
+        if self.unix.is_some() {
+            table.attendre(&self.attente, tenu);
+            return super::unix::sonder(self);
         }
         table.attendre(&self.attente, tenu);
         let mut m = if self.envois.ecriture_possible() { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
@@ -1042,9 +1058,12 @@ pub fn fermer_les_differees() {
             s
         };
         // D'abord ses adhésions (`inet_release` : `ip_mc_drop_socket`).
-        super::multidiffusion::fermer(&s);
+        if s.protocole != Protocole::Unix {
+            super::multidiffusion::fermer(&s);
+        }
         match s.protocole {
             Protocole::Tcp => super::tcp::fermer(&s),
+            Protocole::Unix => super::unix::fermer(&s),
             Protocole::Udp => super::udp::fermer(&s),
             Protocole::Ping => super::ping::fermer(&s),
         }

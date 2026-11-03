@@ -98,8 +98,9 @@
 #                  linux/reseau (les sockets UDP et ICMP, sur lo) et
 #                  linux/dns (getaddrinfo, par un DNS du programme),
 #                  linux/snmp (les compteurs de /proc/net/snmp, sur lo),
-#                  linux/aleatoire (getrandom, /dev/random) et
-#                  linux/tcp (les sockets TCP, sur lo)
+#                  linux/aleatoire (getrandom, /dev/random),
+#                  linux/tcp (les sockets TCP, sur lo) et
+#                  linux/unix (les sockets AF_UNIX)
 #   make suite  -> seulement télécharger et convertir la suite
 #   make clean  -> supprime les fichiers générés, la suite, wabt et la compilation
 #
@@ -286,6 +287,9 @@ boot.bin: programmes.cpio FORCE
 #   - tcp : gcc -static, les sockets TCP sur lo (les appels et leurs refus,
 #     les options, l'écoute et sa file, les fermetures, epoll par front,
 #     1 Mio en aller-retour entre deux fils) ; sur l'hôte aussi ;
+#   - unix : gcc -static, les sockets AF_UNIX (les trois sortes, les noms,
+#     les connexions et leurs fermetures, socketpair, /proc/net/unix, un
+#     serveur et trois clients en fils) ; sur l'hôte aussi ;
 #   - aleatoire : gcc -static, le générateur (getrandom et ses refus,
 #     /dev/random, /dev/urandom, /proc/sys/kernel/random) ; sur l'hôte
 #     aussi ;
@@ -447,6 +451,10 @@ $(LINUX)/dns: linux/dns.c $(LINUX)/.chaine
 	$(CC) $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/tcp: linux/tcp.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/unix: linux/unix.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
@@ -844,7 +852,7 @@ $(CLAUDE):
 # programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
 # remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
 # de bonjour-c le rendrait trop grand pour être lu).
-programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/passerelle \
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/passerelle \
               racine/etc/hosts racine/etc/nsswitch.conf FORCE
 	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
 	cd bonjour && cargo build --release
@@ -934,10 +942,10 @@ texte: boot.bin
 # en tout, mesurées sur une machine tranquille, et le double. En 6h, les
 # temps d'attente de tcp (le SYN sans réponse, 3 s ; le keepalive, 2,5 s ;
 # SO_LINGER, 1 s ; le SYN sans route, 1,3 s) et ses 64 Mio (1,2 s) : 50,2 s
-# en tout avec le débit et les options de TCP, mesurées, et le double.
-# verifier.sh le demande par `make duree` ; ne pas le lancer sur une machine
-# saturée.
-DUREE = 100
+# en tout avec le débit et les options de TCP, mesurées, et le double ;
+# avec AF_UNIX (unix, 2 s), 50,9 s : d'où 120, plus du double. verifier.sh
+# le demande par `make duree` ; ne pas le lancer sur une machine saturée.
+DUREE = 120
 
 duree:
 	@echo $(DUREE)
@@ -1026,7 +1034,7 @@ SHELL = /bin/bash
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
             $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
-            $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp
+            $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -1076,6 +1084,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	timeout 60 ./$(LINUX)/udp-segment | tee /dev/stderr | grep -q "udp-segment : toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/aleatoire | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 120 ./$(LINUX)/tcp | tee /dev/stderr | grep -q "toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/unix | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	rm -rf /tmp/ajout; \
 	  ./$(LINUX)/ajout ecrire a 500 & a=$$!; ./$(LINUX)/ajout ecrire b 500 & b=$$!; \
 	  ./$(LINUX)/ajout verifier 500 | tee /dev/stderr | (! grep -q ECHEC); r=$$?; wait $$a $$b; exit $$r

@@ -56,7 +56,7 @@ use fichiers::montages::{Interne, Monte, Objet, Vue};
 use fichiers::noyaufs::NoyauFs;
 use fichiers::tmpfs::Attributs;
 use fichiers::tmpfs::{Cadres, Horodatage, Limites, Numero, Tmpfs};
-use fichiers::{Erreur, Identite, PAGE, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Temps};
+use fichiers::{Erreur, Identite, PAGE, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Temps};
 
 /// Les pages des fichiers : des cadres de la mémoire, pris au-dessus de la
 /// réserve du noyau, lus et écrits par la projection directe.
@@ -621,14 +621,10 @@ fn deballer_entree(entree: &formats::cpio::Entree, chemin: &[u8], d: &mut Deball
     let root = Identite::ROOT;
     let maintenant = temps::maintenant();
     let genre = entree.mode & S_IFMT;
-    // Les types que notre tmpfs sait créer : un fichier, un dossier, un lien
-    // symbolique, un périphérique (caractères ou blocs), un tube nommé.
-    // Linux crée aussi les sockets (`do_name`), qui n'ont pas d'inode chez
-    // nous : leur entrée est refusée, dite, et la suite continue. Les types
-    // que Linux ne crée pas, le lecteur de l'archive les a déjà refusés
-    // (cpio.rs, avant de rien déballer) : ceci ne garde que d'une entrée
-    // faite ailleurs.
-    if !matches!(genre, S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO) {
+    // Les types que Linux crée (`do_name`) ; il passe les autres sans rien
+    // dire, et le lecteur de l'archive les a déjà refusés (cpio.rs, avant
+    // de rien déballer) : ceci ne garde que d'une entrée faite ailleurs.
+    if !matches!(genre, S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK) {
         return Err(Erreur::EINVAL);
     }
     // Les liens physiques (`maybe_link`) : tout ce qui n'est ni un dossier

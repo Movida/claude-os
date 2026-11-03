@@ -160,6 +160,7 @@ const NET_ROUTE: u32 = 21;
 const NET_DEV: u32 = 22;
 const NET_ARP: u32 = 23;
 const NET_TCP: u32 = 24;
+const NET_UNIX: u32 = 25;
 /// /proc/net/snmp (reseau/snmp.rs).
 const NET_SNMP: u32 = 26;
 /// /proc/net/igmp, mcfilter et dev_mcast (reseau/multidiffusion.rs).
@@ -227,6 +228,7 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     p.ajouter(net, b"route", 0o444, (0, 0), net_fichier(NET_ROUTE), maintenant)?;
     p.ajouter(net, b"snmp", 0o444, (0, 0), net_fichier(NET_SNMP), maintenant)?;
     p.ajouter(net, b"tcp", 0o444, (0, 0), net_fichier(NET_TCP), maintenant)?;
+    p.ajouter(net, b"unix", 0o444, (0, 0), net_fichier(NET_UNIX), maintenant)?;
     p.ajouter(racine, b"stat", 0o444, (0, 0), Contenu::Fichier { source: STAT_NOYAU, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"uptime", 0o444, (0, 0), Contenu::Fichier { source: UPTIME, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, maintenant)?;
@@ -916,7 +918,8 @@ pub fn lecture(source: u32) -> Lecture {
         OVERCOMMIT_MEMORY | MMAP_MIN_ADDR | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | PIPE_USER_PAGES_HARD | RANDOM_BOOT_ID
         | RANDOM_UUID | RANDOM_ENTROPY_AVAIL | RANDOM_POOLSIZE | RANDOM_WAKEUP | RANDOM_RESEED | YAMA_PTRACE_SCOPE => Lecture::Valeur,
         MAPS | MAPS_SANS_MEMOIRE | STATM | COMM | STAT | STAT_FIL | STATUS | FDINFO | BANNIERE | STAT_NOYAU | UPTIME | CPUINFO | NET_PNP
-        | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => Lecture::Sequence,
+        | NET_ROUTE
+        | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_UNIX | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => Lecture::Sequence,
         // Nommées une à une, sans cas par défaut : une source que cette liste
         // ne connaît pas est une erreur du noyau, pas un attribut.
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
@@ -1173,13 +1176,14 @@ fn produire(source: u32, argument: u64, curseur: u64) -> Result<Enregistrement, 
                 None => Ok(None),
             }
         }
-        NET_PNP | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => {
+        NET_PNP | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_UNIX | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => {
             let f = match source {
                 NET_PNP => crate::reseau::proc::Fichier::Pnp,
                 NET_ROUTE => crate::reseau::proc::Fichier::Route,
                 NET_DEV => crate::reseau::proc::Fichier::Dev,
                 NET_SNMP => crate::reseau::proc::Fichier::Snmp,
                 NET_TCP => crate::reseau::proc::Fichier::Tcp,
+                NET_UNIX => crate::reseau::proc::Fichier::Unix,
                 NET_IGMP => crate::reseau::proc::Fichier::Igmp,
                 NET_MCFILTER => crate::reseau::proc::Fichier::Mcfilter,
                 NET_DEV_MCAST => crate::reseau::proc::Fichier::DevMcast,

@@ -1396,6 +1396,9 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(syscall(SYS_preadv, so, &un, 1, 0L, 0L), ESPIPE) && ERREUR(v2(so, 0, lu, 1, -1, V_NOWAIT), EAGAIN)
              && ERREUR(v2(so, 1, "z", 1, -1, V_NOWAIT | V_NOSIGNAL), EDESTADDRREQ),
              "socket UDP : preadv, ESPIPE ; RWF_NOWAIT, EAGAIN ; RWF_NOSIGNAL permis (sans destination : EDESTADDRREQ)");
+    int sp[2];
+    verifier(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0 && ERREUR(v2(sp[0], 0, lu, 1, -1, V_NOWAIT), EAGAIN),
+             "socket AF_UNIX bloquante : RWF_NOWAIT, EAGAIN");
     uint64_t compte = 1;
     int ev = eventfd(0, 0);
     verifier(ERREUR(v2(ev, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(ev, 1, &compte, 8, -1, V_DSYNC), EOPNOTSUPP)
@@ -1449,9 +1452,13 @@ static void vecteurs_a_une_position(void)
     sigpipes = 0;
     verifier(ERREUR(v2(p[1], 1, "z", 1, -1, V_NOSIGNAL), EPIPE) && sigpipes == 0 && ERREUR(v2(p[1], 1, "z", 1, -1, 0), EPIPE) && sigpipes == 1,
              "tube sans lecteur : RWF_NOSIGNAL, EPIPE sans SIGPIPE");
+    close(sp[1]);
+    sigpipes = 0;
+    verifier(ERREUR(v2(sp[0], 1, "z", 1, -1, V_NOSIGNAL), EPIPE) && sigpipes == 0 && ERREUR(v2(sp[0], 1, "z", 1, -1, 0), EPIPE)
+             && sigpipes == 1, "socket sans pair : de meme");
     sigaction(SIGPIPE, &ancien, NULL);
     sigprocmask(SIG_SETMASK, &avant, NULL);
-    int tous[] = {fd, ro, aj, d, nul, plein, p[1], fi, so, ev, tf, sf, ep, ma, ve, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, p[1], fi, so, sp[0], ev, tf, sf, ep, ma, ve, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0 && unlink(f) == 0, "preadv : effacer le fichier et le tube nomme");

@@ -2423,14 +2423,14 @@ static void interface_de_sortie(void)
 }
 
 /* Les sockets liées à une interface (SO_BINDTODEVICE, SO_BINDTOIFINDEX ;
- * mesuré sous Linux 6.18) : les options ; la route gardée d'une socket
- * connectée, oubliée par la liaison ; l'interface des envois (IP_PKTINFO,
- * puis la liaison, puis IP_UNICAST_IF) ; la réception (une socket liée ne
- * voit que ce qui arrive par son interface, celle de la route du paquet :
- * notre adresse arrive par la carte, même par lo) ; les conflits de `bind`
- * (deux liaisons différentes ne se gênent pas). Changer une liaison déjà
- * faite demande CAP_NET_RAW : les tests tournent en utilisateur sur l'hôte,
- * en root dans le noyau. */
+ * mesuré sous Linux 6.18) : les options, toute socket (AF_UNIX comprise) ;
+ * la route gardée d'une socket connectée, oubliée par la liaison ;
+ * l'interface des envois (IP_PKTINFO, puis la liaison, puis IP_UNICAST_IF) ;
+ * la réception (une socket liée ne voit que ce qui arrive par son
+ * interface, celle de la route du paquet : notre adresse arrive par la
+ * carte, même par lo) ; les conflits de `bind` (deux liaisons différentes
+ * ne se gênent pas). Changer une liaison déjà faite demande CAP_NET_RAW :
+ * les tests tournent en utilisateur sur l'hôte, en root dans le noyau. */
 static int poser_nom(int s, const char *nom, socklen_t l)
 {
     return erreur(setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, nom, l));
@@ -2505,6 +2505,10 @@ static void liees(void)
     s = udp(0);
     verifier(poser_ip(s, IP_UNICAST_IF, htonl(1), 4) == 0 && poser_nom(s, "lo", 3) == 0 && lire_ip(s, IP_UNICAST_IF) == (int)htonl(1),
              "IP_UNICAST_IF puis SO_BINDTODEVICE : permis, les deux gardes");
+    close(s);
+    s = socket(AF_UNIX, SOCK_STREAM, 0);
+    verifier(poser_nom(s, "lo", 3) == 0 && lire_nom(s, nom, 16, &l) == 0 && strcmp(nom, "lo") == 0,
+             "AF_UNIX : SO_BINDTODEVICE pose et relu");
     close(s);
 
     /* La route gardée d'une socket connectée : oubliée par la liaison (même

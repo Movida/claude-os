@@ -44,8 +44,8 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::inscrire(s, inet, port),
             Protocole::Ping => ping::inscrire(s, inet, port),
-            // TCP a sa propre table (tcp.rs).
-            Protocole::Tcp => Ok(()),
+            // TCP a sa propre table (tcp.rs) ; AF_UNIX, ses noms (unix.rs).
+            Protocole::Tcp | Protocole::Unix => Ok(()),
         }
     }
 
@@ -54,7 +54,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::connecter(s, inet),
             Protocole::Ping => ping::changer(s, inet),
-            Protocole::Tcp => {}
+            Protocole::Tcp | Protocole::Unix => {}
         }
     }
 
@@ -68,7 +68,7 @@ pub mod table {
                 ping::changer(s, inet);
                 ping::interface_changee(s, inet.options.interface);
             }
-            Protocole::Tcp => {}
+            Protocole::Tcp | Protocole::Unix => {}
         }
     }
 
@@ -76,7 +76,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::liberer(s),
             Protocole::Ping => ping::liberer(s),
-            Protocole::Tcp => {}
+            Protocole::Tcp | Protocole::Unix => {}
         }
     }
 
@@ -85,7 +85,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::attacher_programme(s, inet, f),
             Protocole::Ping => ping::attacher_programme(s, inet, f),
-            Protocole::Tcp => Err(Refus::Invalide),
+            Protocole::Tcp | Protocole::Unix => Err(Refus::Invalide),
         }
     }
 
@@ -94,7 +94,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::detacher_programme(s, inet),
             Protocole::Ping => ping::detacher_programme(s, inet),
-            Protocole::Tcp => Err(Refus::Invalide),
+            Protocole::Tcp | Protocole::Unix => Err(Refus::Invalide),
         }
     }
 
@@ -103,6 +103,7 @@ pub mod table {
             Protocole::Udp => udp::reutilisation_changee(s, inet),
             Protocole::Ping => ping::reutilisation_changee(s, inet),
             Protocole::Tcp => super::super::tcp::reutilisation_changee(s, inet),
+            Protocole::Unix => {}
         }
     }
 
@@ -114,7 +115,7 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::interface_changee(s, k),
             Protocole::Ping => ping::interface_changee(s, k),
-            Protocole::Tcp => {}
+            Protocole::Tcp | Protocole::Unix => {}
         }
     }
 }
@@ -306,6 +307,9 @@ pub struct Controle {
     pub tos: Option<u8>,
     pub source: Option<[u8; 4]>,
     pub interface: Option<u32>,
+    /// SCM_RIGHTS ou SCM_CREDENTIALS (qu'UDP ignore, et qu'AF_UNIX refuse
+    /// jusqu'à 6l).
+    pub droits: bool,
     /// IP_RETOPTS : les options de cet envoi, à la place de celles de la
     /// socket (IP_OPTIONS), même vides (l'`ipc.opt` de Linux, alors posé).
     pub options: Option<format_ipv4::OptionsSortantes>,

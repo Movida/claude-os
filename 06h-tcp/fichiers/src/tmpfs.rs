@@ -625,9 +625,12 @@ impl Tmpfs {
     ///     d'overlayfs, que Linux laisse créer à tous depuis 5.8 : il ne
     ///     mène à aucun pilote) ;
     ///   - plus d'inode (ENOSPC), plus de mémoire (ENOMEM).
-    /// Un tube nommé (S_IFIFO, mknod) : un inode sans contenu ; son tube
-    /// n'existe que tant qu'un bout est ouvert, et c'est le noyau qui le
-    /// tient (tube.rs, le `i_pipe` de Linux), pas l'inode.
+    /// Une socket (S_IFSOCK, 6h) : le nom d'une socket AF_UNIX liée à un
+    /// chemin (le `vfs_mknod` d'`unix_bind`), ou fait par mknod, un inode
+    /// sans contenu ; le rouvrir rend ENXIO (le noyau le dit). Un tube nommé
+    /// (S_IFIFO, mknod) : un inode sans contenu lui aussi ; son tube n'existe
+    /// que tant qu'un bout est ouvert, et c'est le noyau qui le tient
+    /// (tube.rs, le `i_pipe` de Linux), pas l'inode.
     /// Le nouvel inode appartient à `qui` ; son groupe est celui du dossier
     /// si le dossier a le bit S_ISGID (et un sous-dossier en hérite), comme
     /// Linux. Un fichier créé là, setgid et exécutable par le groupe, par
@@ -662,7 +665,7 @@ impl Tmpfs {
             }
             S_IFLNK => Contenu::Lien(copie(cible)?),
             S_IFCHR | crate::S_IFBLK if !qui.root() && (genre, rdev) != (S_IFCHR, (0, 0)) => return Err(Erreur::EPERM),
-            S_IFCHR | crate::S_IFBLK | crate::S_IFIFO => Contenu::Rien,
+            S_IFCHR | crate::S_IFBLK | crate::S_IFSOCK | crate::S_IFIFO => Contenu::Rien,
             _ => return Err(Erreur::EINVAL),
         };
         let (gid, mode) = self.heritage(qui, fin.dossier, mode);
@@ -2345,10 +2348,10 @@ mod tests {
         }).unwrap();
         assert_eq!(types[1], (b"..".to_vec(), tmp, DT_DIR));
         // Ceux des autres sortes d'inodes : DT_FIFO (1), DT_CHR (2), DT_BLK
-        // (6).
+        // (6), DT_SOCK (12).
         let sous = t.trouver(b"/tmp/sous").unwrap();
         for (nom, genre, rdev) in [(&b"/tmp/sous/t"[..], crate::S_IFIFO, (0, 0)), (b"/tmp/sous/c", S_IFCHR, (1, 3)),
-                                   (b"/tmp/sous/b", crate::S_IFBLK, (7, 0))] {
+                                   (b"/tmp/sous/b", crate::S_IFBLK, (7, 0)), (b"/tmp/sous/s", crate::S_IFSOCK, (0, 0))] {
             let f = t.fin(nom, Suivre::Jamais).unwrap();
             t.fs.creer(Identite::ROOT, &f, genre | 0o644, rdev, &[], T0).unwrap();
         }
@@ -2358,7 +2361,7 @@ mod tests {
             true
         }).unwrap();
         types.sort();
-        assert_eq!(types, [(b"b".to_vec(), 6), (b"c".to_vec(), DT_CHR), (b"t".to_vec(), 1)]);
+        assert_eq!(types, [(b"b".to_vec(), 6), (b"c".to_vec(), DT_CHR), (b"s".to_vec(), 12), (b"t".to_vec(), 1)]);
     }
 
     #[test]

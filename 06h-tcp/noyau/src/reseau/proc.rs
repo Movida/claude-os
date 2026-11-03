@@ -10,6 +10,7 @@
 //!   - `snmp` : les compteurs d'IP, d'ICMP, de TCP et d'UDP (le
 //!     `snmp_seq_show` de proc.c), en une fois ;
 //!   - `tcp` : les sockets TCP (le `tcp4_seq_show` de tcp_ipv4.c, 6h) ;
+//!   - `unix` : les sockets AF_UNIX (le `unix_seq_show` d'af_unix.c, 6h) ;
 //!   - `igmp`, `mcfilter` et `dev_mcast` : les groupes de multidiffusion de
 //!     chaque interface, leurs sources, et les adresses MAC de groupe des
 //!     cartes (multidiffusion.rs).
@@ -33,6 +34,7 @@ pub enum Fichier {
     Arp,
     Snmp,
     Tcp,
+    Unix,
     Igmp,
     Mcfilter,
     DevMcast,
@@ -67,6 +69,7 @@ pub fn ligne(f: Fichier, n: u64) -> Result<Option<(Vec<u8>, u64)>, ()> {
         Fichier::Arp => super::arp::ligne_proc(n, &mut t).map(apres),
         Fichier::Snmp => snmp(&mut t, n).map(apres),
         Fichier::Tcp => super::tcp::ligne_proc(n, &mut t),
+        Fichier::Unix => super::unix::ligne_proc(n, &mut t),
         Fichier::Igmp => super::multidiffusion::ligne_igmp(n, &mut t).map(apres),
         Fichier::Mcfilter => super::multidiffusion::ligne_mcfilter(n, &mut t).map(apres),
         Fichier::DevMcast => super::multidiffusion::ligne_dev_mcast(n, &mut t).map(apres),

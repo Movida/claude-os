@@ -700,6 +700,118 @@ pub fn detecter_interblocage() -> bool {
     trouve
 }
 
+/// Ce qui porte une file d'attente qu'un `Relais` peut écouter.
+pub trait PorteFile {
+    fn file_ecoutee(&self) -> &FileAttente;
+}
+
+/// Un relais (le `peer_wake` de la `unix_sock` de Linux, et
+/// `unix_dgram_peer_wake_relay`) : une entrée de rappel qu'un objet inscrit
+/// dans la file d'un AUTRE objet ; réveillée, elle réveille une file de son
+/// propre objet (sa « cible »). Ainsi une socket AF_UNIX DGRAM qui attend
+/// dans `poll` que la file pleine de son pair se vide est réveillée quand le
+/// pair lit, sans que le pair la connaisse.
+///
+/// Épinglé dans sa boîte (`nouveau` le rend ainsi) : la file le désigne par
+/// son adresse. Inscrit dans une seule file à la fois ; l'objet de cette
+/// file est tenu (son Arc) tant qu'il y est : il ne peut pas disparaître
+/// sous lui. La cible aussi est tenue, par un Arc (la file de l'objet qui
+/// contient le relais vit dans un Arc, reseau/socket.rs) : elle ne peut pas
+/// être rendue sous le rappel, et `inscrire` est sûr au sens de Rust. Un
+/// pointeur brut vers elle aurait demandé à chaque appelant de promettre
+/// qu'elle vit autant que le relais, ce que le compilateur ne vérifie pas.
+/// Retiré à sa destruction. La file écoutée ne doit contenir QUE des
+/// relais (la `peer_wait` de Linux, à part de la file de l'objet) : un
+/// relais qui réveillerait une file où d'autres relais sont inscrits
+/// pourrait boucler.
+///
+/// Les verrous, toujours dans cet ordre : `chez`, celui de la file écoutée,
+/// puis `cible` (le rappel la lit sous le verrou de la file qui le
+/// réveille ; `inscrire` et `retirer` la changent sous `chez`).
+pub struct Relais<T: PorteFile + 'static> {
+    entree: EntreeAttente,
+    /// La cible, posée à l'inscription (elle n'existe pas encore quand le
+    /// relais naît, dans l'objet même dont elle est la file). Sous un verrou
+    /// court, à elle : `chez` ne la garde pas du rappel, qui ne le prend
+    /// pas ; le verrou de la file écoutée ne la garde pas d'`inscrire`, qui
+    /// la pose avant d'y entrer. Ainsi ni `Sync` ni `Send` ne s'écrivent à la
+    /// main (un `UnsafeCell` les aurait demandés, justifiés par l'ordre des
+    /// verrous, ce que le compilateur ne vérifie pas non plus).
+    cible: Verrou<Option<Arc<FileAttente>>>,
+    chez: Verrou<Option<Arc<T>>>,
+}
+
+impl<T: PorteFile + 'static> Relais<T> {
+    /// Un relais neuf, pas inscrit, dans sa boîte ; None : plus de mémoire.
+    pub fn nouveau() -> Option<Pin<alloc::boxed::Box<Relais<T>>>> {
+        let r = Relais { entree: EntreeAttente::new(), cible: Verrou::new(None), chez: Verrou::new(None) };
+        crate::faillible::boite(r).ok().map(alloc::boxed::Box::into_pin)
+    }
+
+    /// Inscrit le relais dans la file de `chez`, pour réveiller `cible`
+    /// (une file de l'objet qui contient le relais, tenue tant qu'il y est
+    /// inscrit). Déjà inscrit chez lui : rien ; ailleurs : retiré d'abord.
+    pub fn inscrire(self: Pin<&Self>, chez: &Arc<T>, cible: &Arc<FileAttente>) {
+        let (ancien, ancienne_cible) = {
+            let mut c = self.chez.verrouiller();
+            if c.as_ref().is_some_and(|a| Arc::ptr_eq(a, chez)) {
+                return;
+            }
+            let ancien = c.take();
+            if let Some(a) = &ancien {
+                a.file_ecoutee().enlever(&self.entree);
+            }
+            // Posée avant d'entrer dans la file : le premier rappel la voit.
+            let ancienne_cible = self.cible.verrouiller().replace(cible.clone());
+            let qui: *const dyn Rappel = &*self;
+            // SAFETY: le relais est épinglé (il ne bougera pas), et il se
+            // retire de la file avant d'être détruit (`Drop`).
+            unsafe { self.entree.preparer_rappel(qui, false) };
+            // SAFETY: le relais est épinglé (`self: Pin<&Self>`).
+            chez.file_ecoutee().ajouter(unsafe { Pin::new_unchecked(&self.entree) });
+            *c = Some(chez.clone());
+            (ancien, ancienne_cible)
+        };
+        // Rendus hors des verrous (le dernier Arc de l'un ou de l'autre
+        // pourrait le détruire).
+        drop((ancien, ancienne_cible));
+    }
+
+    /// Retire le relais de la file où il est inscrit, s'il l'est.
+    pub fn retirer(&self) {
+        let (ancien, cible) = {
+            let mut c = self.chez.verrouiller();
+            let ancien = c.take();
+            if let Some(a) = &ancien {
+                a.file_ecoutee().enlever(&self.entree);
+            }
+            // La cible prise sous `chez` aussi, comme `inscrire` la pose :
+            // hors de lui, un `inscrire` venu entre-temps verrait sa cible
+            // effacée, et le relais resterait inscrit sans elle, son réveil
+            // perdu pour toujours.
+            (ancien, self.cible.verrouiller().take())
+        };
+        drop((ancien, cible));
+    }
+}
+
+impl<T: PorteFile + 'static> Rappel for Relais<T> {
+    /// La file écoutée est réveillée : la cible l'est à son tour, avec la
+    /// même clé.
+    fn rappel(&self, cle: u32) -> bool {
+        if let Some(c) = self.cible.verrouiller().as_ref() {
+            c.reveiller(cle, 0);
+        }
+        false
+    }
+}
+
+impl<T: PorteFile + 'static> Drop for Relais<T> {
+    fn drop(&mut self) {
+        self.retirer();
+    }
+}
+
 /// Un verrou qui DORT (le `mutex` de Linux) : une tâche qui le trouve pris
 /// s'endort au lieu de boucler, et celui qui le rend réveille la première
 /// qui attend. Pour ce qui peut durer (écrire une ligne sur le port série),
