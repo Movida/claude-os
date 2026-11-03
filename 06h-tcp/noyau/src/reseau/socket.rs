@@ -1057,16 +1057,23 @@ pub fn fermer_les_differees() {
             *tete = s.suivante.verrouiller().take();
             s
         };
-        // D'abord ses adhésions (`inet_release` : `ip_mc_drop_socket`).
-        if s.protocole != Protocole::Unix {
-            super::multidiffusion::fermer(&s);
-        }
-        match s.protocole {
-            Protocole::Tcp => super::tcp::fermer(&s),
-            Protocole::Unix => super::unix::fermer(&s),
-            Protocole::Udp => super::udp::fermer(&s),
-            Protocole::Ping => super::ping::fermer(&s),
-        }
+        fermer(&s);
+    }
+}
+
+/// Ferme la socket `s` (le `sock_close`) : à son dernier `close`, ou quand
+/// elle n'a jamais eu de fichier (un `sock_accept` de WASI qui échoue après
+/// avoir pris la connexion, wasi.rs). Sans verrou tenu.
+pub fn fermer(s: &Arc<Socket>) {
+    // D'abord ses adhésions (`inet_release` : `ip_mc_drop_socket`).
+    if s.protocole != Protocole::Unix {
+        super::multidiffusion::fermer(s);
+    }
+    match s.protocole {
+        Protocole::Tcp => super::tcp::fermer(s),
+        Protocole::Unix => super::unix::fermer(s),
+        Protocole::Udp => super::udp::fermer(s),
+        Protocole::Ping => super::ping::fermer(s),
     }
 }
 
