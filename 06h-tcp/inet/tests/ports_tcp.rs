@@ -149,6 +149,51 @@ fn recherche_d_un_segment() {
     assert_eq!(t.trouver([9, 9, 9, 9], 1, [10, 0, 2, 15], 80, 1), Some(Destinataire::Ecoute(10)));
 }
 
+/// Une lecture de /proc/net/tcp faite ligne par ligne (`suivante`), pendant
+/// que d'autres connexions s'en vont : aucune des entrées qui restent n'est
+/// sautée, aucune n'est montrée deux fois, et une socket liée sans plus
+/// n'y est pas.
+#[test]
+fn lue_pendant_qu_elle_change() {
+    let mut t = table();
+    for n in 1..=9 {
+        t.lier(n, lien(LO, 100 + n as u16), n as u32, 0).unwrap();
+        if n != 5 {
+            t.ecouter(n).unwrap();
+        }
+    }
+    let mut lues = Vec::new();
+    let mut rang = 0;
+    while let Some((r, numero, l, objet)) = t.suivante(rang) {
+        assert_eq!((numero as u16 + 100, objet), (l.port, Some(&(numero as u32))));
+        lues.push(numero);
+        rang = r + 1;
+        match numero {
+            // Deux entrées déjà lues s'en vont, puis une à lire.
+            3 => {
+                t.retirer(1);
+                t.retirer(2);
+            }
+            6 => t.retirer(7),
+            // Une nouvelle, vue à la fin.
+            8 => t.lier(10, lien(LO, 110), 10, 0).and_then(|_| t.ecouter(10)).unwrap(),
+            _ => {}
+        }
+    }
+    assert_eq!(lues, [1, 2, 3, 4, 6, 8, 9, 10]);
+    // Une connexion passe en TIME_WAIT une fois lue : son entrée garde son
+    // rang, elle n'est pas montrée une deuxième fois.
+    let mut t = table();
+    let fille = |port| Lien { sorte: Sorte::Connectee, adresse: LO, distante: LO, port_distant: port, ..lien(LO, 80) };
+    t.ajouter_fille(1, fille(5000), 1).unwrap();
+    t.ajouter_fille(2, fille(5001), 2).unwrap();
+    let (rang, numero, ..) = t.suivante(0).unwrap();
+    assert_eq!(numero, 1);
+    t.temps_attente(1, 100);
+    assert_eq!(t.suivante(rang).map(|e| (e.0, e.1)), Some((rang, 100)));
+    assert_eq!(t.suivante(rang + 1).map(|e| e.1), Some(2));
+}
+
 /// SO_BINDTODEVICE (mesuré sous Linux 6.18, `interface-suite.txt` des
 /// sondes) : deux écoutes du même port liées à lo et à eth0 coexistent, une
 /// troisième non liée est refusée ; chacune ne voit que les connexions qui

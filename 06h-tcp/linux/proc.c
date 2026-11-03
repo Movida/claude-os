@@ -453,7 +453,7 @@ static void arborescence(void)
      * processus ; dans le dossier d'un processus, celui du tableau de Linux
      * (`tgid_base_stuff`) ; dans /proc/sys, par les octets (`namecmp`). */
     verifier(DANS_L_ORDRE("/proc", "net", "sys", "stat", "uptime", "cpuinfo", "version", "self", "thread-self", moi)
-             && DANS_L_ORDRE("/proc/net", "arp", "dev", "pnp", "route")
+             && DANS_L_ORDRE("/proc/net", "arp", "dev", "pnp", "tcp", "route")
              && DANS_L_ORDRE("/proc/self", "task", "fd", "fdinfo", "status", "comm", "stat", "statm", "maps", "exe")
              && DANS_L_ORDRE("/proc/sys", "fs", "kernel", "vm")
              && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")

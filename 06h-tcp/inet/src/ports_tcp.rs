@@ -115,6 +115,10 @@ pub enum Destinataire<T> {
 }
 
 struct Entree<T> {
+    /// Son rang d'entrée dans la table : il croît d'une entrée à la suivante,
+    /// n'est jamais redonné, et reste le sien quand elle passe en TIME_WAIT.
+    /// Une lecture de /proc/net/tcp reprend par lui (`suivante`).
+    rang: u64,
     numero: u64,
     lien: Lien,
     objet: Option<T>,
@@ -122,7 +126,10 @@ struct Entree<T> {
 
 /// La table.
 pub struct Table<T> {
+    /// Les entrées, par rang croissant.
     entrees: Vec<Entree<T>>,
+    /// Le rang de la prochaine entrée.
+    rang: u64,
     max: usize,
     perturbation: [u32; PERTURBATION],
 }
@@ -153,7 +160,14 @@ impl<T: Clone> Table<T> {
     pub fn new(max: usize, mut hasard: impl FnMut() -> u32) -> Option<Table<T>> {
         let mut entrees = Vec::new();
         entrees.try_reserve_exact(max).ok()?;
-        Some(Table { entrees, max, perturbation: core::array::from_fn(|_| hasard()) })
+        Some(Table { entrees, rang: 0, max, perturbation: core::array::from_fn(|_| hasard()) })
+    }
+
+    /// Une entrée de plus, à la fin de la table, au rang suivant. La place est réservée (`new`) :
+    /// l'appelant a vérifié qu'il en reste.
+    fn ajouter(&mut self, numero: u64, lien: Lien, objet: T) {
+        self.entrees.push(Entree { rang: self.rang, numero, lien, objet: Some(objet) });
+        self.rang += 1;
     }
 
     fn entree(&mut self, numero: u64) -> Option<&mut Entree<T>> {
@@ -190,7 +204,7 @@ impl<T: Clone> Table<T> {
         } else {
             self.ephemere_de_bind(numero, &lien, hasard).ok_or(Refus::Pris)?
         };
-        self.entrees.push(Entree { numero, lien: Lien { port, ..lien }, objet: Some(objet) });
+        self.ajouter(numero, Lien { port, ..lien }, objet);
         Ok(port)
     }
 
@@ -345,11 +359,8 @@ impl<T: Clone> Table<T> {
                 // prochain départ ne se devine pas.
                 let saut = essai_i.max((hasard % 8) * pas) + pas;
                 self.perturbation[index] = self.perturbation[index].wrapping_add(saut);
-                self.entrees.push(Entree {
-                    numero,
-                    lien: Lien { sorte: Sorte::Connectee, adresse: locale, port: essai, distante, port_distant, par_connect: true, ..lien },
-                    objet: Some(objet),
-                });
+                let lien = Lien { sorte: Sorte::Connectee, adresse: locale, port: essai, distante, port_distant, par_connect: true, ..lien };
+                self.ajouter(numero, lien, objet);
                 return Ok(essai);
             }
             // Les impairs, une seule fois (sans plage à elle).
@@ -373,7 +384,7 @@ impl<T: Clone> Table<T> {
         if self.entrees.len() >= self.max {
             return Err(Refus::Plein);
         }
-        self.entrees.push(Entree { numero, lien: Lien { sorte: Sorte::Connectee, ..lien }, objet: Some(objet) });
+        self.ajouter(numero, Lien { sorte: Sorte::Connectee, ..lien }, objet);
         Ok(())
     }
 
@@ -474,7 +485,23 @@ impl<T: Clone> Table<T> {
         None
     }
 
-    /// Chaque entrée de la table (/proc/net/tcp).
+    /// Pour /proc/net/tcp : la première entrée de rang `rang` ou plus qui
+    /// écoute, est connectée ou en TIME_WAIT (une socket liée, sans plus,
+    /// n'y est pas), avec son rang et son numéro.
+    ///
+    /// Le fichier se fabrique ligne par ligne, la table lâchée entre deux :
+    /// la lecture reprend donc par le rang, pas en recomptant les entrées.
+    /// Un compte sauterait une ligne à chaque entrée d'avant qui part
+    /// entre-temps (un TIME_WAIT qui expire suffit), et une socket bien
+    /// vivante manquerait au fichier. Linux reprend au seau de sa table de
+    /// hachage, et ne compte que dans ce seau (`tcp_seek_last_pos`) : le même
+    /// remède, à un seau près.
+    pub fn suivante(&self, rang: u64) -> Option<(u64, u64, Lien, Option<&T>)> {
+        let debut = self.entrees.partition_point(|e| e.rang < rang);
+        self.entrees[debut..].iter().find(|e| e.lien.sorte != Sorte::Liee).map(|e| (e.rang, e.numero, e.lien, e.objet.as_ref()))
+    }
+
+    /// Chaque entrée de la table.
     pub fn pour_chaque(&self, mut f: impl FnMut(u64, &Lien, Option<&T>)) {
         for e in &self.entrees {
             f(e.numero, &e.lien, e.objet.as_ref());

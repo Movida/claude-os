@@ -508,7 +508,7 @@ pub struct Socket {
     /// La sorte et le protocole demandés (SO_TYPE, SO_PROTOCOL).
     pub sorte: u16,
     pub proto: u16,
-    /// L'utilisateur qui l'a créée ou acceptée (`sk_uid` : SO_REUSEPORT) ;
+    /// L'utilisateur qui l'a créée ou acceptée (`sk_uid` : SO_REUSEPORT, /proc/net) ;
     /// pas ses droits (`appelant_privilegie`).
     pub uid: u32,
     /// Qui attend : `recv`, un envoi, `poll`, epoll (le `sk_wq`). Dans un
@@ -570,6 +570,10 @@ pub struct Socket {
     /// ici, sous un verrou court, le temps d'en prendre une référence (l'`Arc`) : le
     /// programme tourne hors de lui, et un nouveau filtre peut se poser pendant ce temps.
     pub filtre: Verrou<Option<Arc<super::filtre::Filtre>>>,
+    /// Le numéro de son inode (/proc/net/tcp le montre), posé quand son
+    /// fichier est fait ; 0 avant (une fille d'une écoute pas encore
+    /// acceptée n'en a pas, chez Linux non plus).
+    pub inode: AtomicU32,
     /// La suivante des sockets qu'une tâche a à fermer (sa liste
     /// `Tache::fermetures`, voir `fichier_ferme`).
     suivante: Verrou<Option<Arc<Socket>>>,
@@ -613,6 +617,7 @@ impl Socket {
             adhesions: Verrou::new(inet::multidiffusion::Adhesions::new()),
             hachage: AtomicU32::new(0),
             filtre: Verrou::new(None),
+            inode: AtomicU32::new(0),
             suivante: Verrou::new(None),
             flux: None,
         })

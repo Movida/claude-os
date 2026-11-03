@@ -9,6 +9,7 @@
 //!   - `arp` : la table des voisins (le `arp_seq_show` d'arp.c) ;
 //!   - `snmp` : les compteurs d'IP, d'ICMP, de TCP et d'UDP (le
 //!     `snmp_seq_show` de proc.c), en une fois ;
+//!   - `tcp` : les sockets TCP (le `tcp4_seq_show` de tcp_ipv4.c, 6h) ;
 //!   - `igmp`, `mcfilter` et `dev_mcast` : les groupes de multidiffusion de
 //!     chaque interface, leurs sources, et les adresses MAC de groupe des
 //!     cartes (multidiffusion.rs).
@@ -31,6 +32,7 @@ pub enum Fichier {
     Dev,
     Arp,
     Snmp,
+    Tcp,
     Igmp,
     Mcfilter,
     DevMcast,
@@ -50,24 +52,27 @@ fn hexa(a: [u8; 4]) -> u32 {
     u32::from_le_bytes(a)
 }
 
-/// La ligne `n` (à partir de 0) du fichier `f`, sans le dernier saut de
-/// ligne pour `route` (ajouté avec le bourrage) ; None : il n'y en a plus.
-/// Err : plus de mémoire.
-pub fn ligne(f: Fichier, n: u64) -> Result<Option<Vec<u8>>, ()> {
+/// La ligne du fichier `f` où en est le curseur `n` (0 au début), et le
+/// curseur de la suivante ; None : il n'y en a plus. Err : plus de mémoire.
+/// Pour la plupart, le curseur est le numéro de la ligne ; quand les
+/// entrées vont et viennent sans cesse, il dit laquelle vient ensuite
+/// (`tcp::ligne_proc`).
+pub fn ligne(f: Fichier, n: u64) -> Result<Option<(Vec<u8>, u64)>, ()> {
     let mut t = Texte(Vec::new());
-    let ecrite = match f {
-        Fichier::Pnp => pnp(&mut t, n),
-        Fichier::Route => route(&mut t, n),
-        Fichier::Dev => dev(&mut t, n),
-        Fichier::Arp => super::arp::ligne_proc(n, &mut t),
-        Fichier::Snmp => snmp(&mut t, n),
-        Fichier::Igmp => super::multidiffusion::ligne_igmp(n, &mut t),
-        Fichier::Mcfilter => super::multidiffusion::ligne_mcfilter(n, &mut t),
-        Fichier::DevMcast => super::multidiffusion::ligne_dev_mcast(n, &mut t),
+    let apres = |ecrite: bool| ecrite.then_some(n + 1);
+    let suivant = match f {
+        Fichier::Pnp => pnp(&mut t, n).map(apres),
+        Fichier::Route => route(&mut t, n).map(apres),
+        Fichier::Dev => dev(&mut t, n).map(apres),
+        Fichier::Arp => super::arp::ligne_proc(n, &mut t).map(apres),
+        Fichier::Snmp => snmp(&mut t, n).map(apres),
+        Fichier::Tcp => super::tcp::ligne_proc(n, &mut t),
+        Fichier::Igmp => super::multidiffusion::ligne_igmp(n, &mut t).map(apres),
+        Fichier::Mcfilter => super::multidiffusion::ligne_mcfilter(n, &mut t).map(apres),
+        Fichier::DevMcast => super::multidiffusion::ligne_dev_mcast(n, &mut t).map(apres),
     };
-    match ecrite {
-        Ok(true) => Ok(Some(t.0)),
-        Ok(false) => Ok(None),
+    match suivant {
+        Ok(s) => Ok(s.map(|s| (t.0, s))),
         Err(fmt::Error) => Err(()),
     }
 }

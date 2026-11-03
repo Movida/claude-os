@@ -159,6 +159,7 @@ const NET_PNP: u32 = 20;
 const NET_ROUTE: u32 = 21;
 const NET_DEV: u32 = 22;
 const NET_ARP: u32 = 23;
+const NET_TCP: u32 = 24;
 /// /proc/net/snmp (reseau/snmp.rs).
 const NET_SNMP: u32 = 26;
 /// /proc/net/igmp, mcfilter et dev_mcast (reseau/multidiffusion.rs).
@@ -225,6 +226,7 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     p.ajouter(net, b"pnp", 0o444, (0, 0), net_fichier(NET_PNP), maintenant)?;
     p.ajouter(net, b"route", 0o444, (0, 0), net_fichier(NET_ROUTE), maintenant)?;
     p.ajouter(net, b"snmp", 0o444, (0, 0), net_fichier(NET_SNMP), maintenant)?;
+    p.ajouter(net, b"tcp", 0o444, (0, 0), net_fichier(NET_TCP), maintenant)?;
     p.ajouter(racine, b"stat", 0o444, (0, 0), Contenu::Fichier { source: STAT_NOYAU, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"uptime", 0o444, (0, 0), Contenu::Fichier { source: UPTIME, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, maintenant)?;
@@ -522,8 +524,8 @@ impl<'a> ProcVue<'a> {
     /// Le numéro d'inode (st_ino, d_ino) de l'objet `i` : celui de son
     /// instance pour une entrée fabriquée et dans /proc/sys (Linux donne à
     /// chacun de ces inodes un numéro neuf, `get_next_ino`) ; la base pour le
-    /// reste de la partie fixe (`proc_get_inode` reprend `de->low_ino` : un
-    /// fichier de la partie fixe garde son numéro d'une recherche à l'autre).
+    /// reste de la partie fixe (`proc_get_inode` reprend `de->low_ino` :
+    /// /proc/net/tcp garde son numéro d'une recherche à l'autre, mesuré).
     fn numero_d_inode(&self, i: u64) -> u64 {
         let b = base(i);
         if i >> 56 != 0 || (self.fixe.proprietes(b).dans_proc_sys && self.fixe.parent(b) != self.fixe.racine()) { i } else { b }
@@ -914,7 +916,7 @@ pub fn lecture(source: u32) -> Lecture {
         OVERCOMMIT_MEMORY | MMAP_MIN_ADDR | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | PIPE_USER_PAGES_HARD | RANDOM_BOOT_ID
         | RANDOM_UUID | RANDOM_ENTROPY_AVAIL | RANDOM_POOLSIZE | RANDOM_WAKEUP | RANDOM_RESEED | YAMA_PTRACE_SCOPE => Lecture::Valeur,
         MAPS | MAPS_SANS_MEMOIRE | STATM | COMM | STAT | STAT_FIL | STATUS | FDINFO | BANNIERE | STAT_NOYAU | UPTIME | CPUINFO | NET_PNP
-        | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => Lecture::Sequence,
+        | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => Lecture::Sequence,
         // Nommées une à une, sans cas par défaut : une source que cette liste
         // ne connaît pas est une erreur du noyau, pas un attribut.
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
@@ -1171,21 +1173,19 @@ fn produire(source: u32, argument: u64, curseur: u64) -> Result<Enregistrement, 
                 None => Ok(None),
             }
         }
-        NET_PNP | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => {
+        NET_PNP | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => {
             let f = match source {
                 NET_PNP => crate::reseau::proc::Fichier::Pnp,
                 NET_ROUTE => crate::reseau::proc::Fichier::Route,
                 NET_DEV => crate::reseau::proc::Fichier::Dev,
                 NET_SNMP => crate::reseau::proc::Fichier::Snmp,
+                NET_TCP => crate::reseau::proc::Fichier::Tcp,
                 NET_IGMP => crate::reseau::proc::Fichier::Igmp,
                 NET_MCFILTER => crate::reseau::proc::Fichier::Mcfilter,
                 NET_DEV_MCAST => crate::reseau::proc::Fichier::DevMcast,
                 _ => crate::reseau::proc::Fichier::Arp,
             };
-            match crate::reseau::proc::ligne(f, curseur) {
-                Ok(l) => Ok(l.map(|l| (l, curseur + 1))),
-                Err(()) => Err(Erreur::ENOMEM),
-            }
+            crate::reseau::proc::ligne(f, curseur).map_err(|()| Erreur::ENOMEM)
         }
         _ => Ok(None),
     }

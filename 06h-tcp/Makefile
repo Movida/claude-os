@@ -931,9 +931,13 @@ texte: boot.bin
 # se partageaient les 12 cœurs de la
 # machine : d'où la marge. En 6g, les tests de l'étape et des précédentes
 # (pidfd, les signaux ; reseau, dont les attentes de SO_SNDBUF) : 30,4 s
-# en tout, mesurées sur une machine tranquille, et le double. verifier.sh
-# le demande par `make duree` ; ne pas le lancer sur une machine saturée.
-DUREE = 60
+# en tout, mesurées sur une machine tranquille, et le double. En 6h, les
+# temps d'attente de tcp (le SYN sans réponse, 3 s ; le keepalive, 2,5 s ;
+# SO_LINGER, 1 s ; le SYN sans route, 1,3 s) et ses 64 Mio (1,2 s) : 50,2 s
+# en tout avec le débit et les options de TCP, mesurées, et le double.
+# verifier.sh le demande par `make duree` ; ne pas le lancer sur une machine
+# saturée.
+DUREE = 100
 
 duree:
 	@echo $(DUREE)

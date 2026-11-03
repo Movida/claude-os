@@ -100,11 +100,11 @@ fn recevoir(c: &mut C, h: &Entete, t: u64) {
 
 /// Un client en SYN_SENT et la fille qu'il fait naître, établis tous deux.
 fn poignee(m: &'static Mib) -> (C, C) {
-    let mut c = C::connecter(m, 40000, 80, 1000, 1460, 131_072, 16_384);
+    let mut c = C::connecter(m, 40000, 80, 1000, 1460, 131_072, 16_384, 7);
     let s = sortis(&mut c, T0);
     assert_eq!(s.len(), 1);
     assert_eq!(s[0].1, Compte::Neuf);
-    let mut f = C::depuis_syn(m, &s[0].0, 7000, 1460, 131_072, 16_384);
+    let mut f = C::depuis_syn(m, &s[0].0, 7000, 1460, 131_072, 16_384, 7);
     let s = sortis(&mut f, T0);
     assert_eq!(s.len(), 1);
     assert_eq!(s[0].1, Compte::SynAck { renvoi: false });
@@ -125,7 +125,7 @@ fn tcp(m: &Mib) -> [u64; 4] {
 #[test]
 fn connexion_refusee() {
     static M: Mib = Mib::new();
-    let mut c = C::connecter(&M, 40000, 81, 5, 1460, 131_072, 16_384);
+    let mut c = C::connecter(&M, 40000, 81, 5, 1460, 131_072, 16_384, 7);
     let s = sortis(&mut c, T0);
     let rst = Entete { seq: 0, ack: s[0].0.seq + 1, drapeaux: ftcp::RST | ftcp::ACK, ..s[0].0 };
     let rst = Entete { source: s[0].0.destination, destination: s[0].0.source, options: Default::default(), ..rst };
@@ -169,13 +169,13 @@ fn rendue_etablie() {
 #[test]
 fn renvois_du_syn() {
     static M: Mib = Mib::new();
-    let mut c = C::connecter(&M, 40000, 80, 1000, 1460, 131_072, 16_384);
+    let mut c = C::connecter(&M, 40000, 80, 1000, 1460, 131_072, 16_384, 7);
     let s = sortis(&mut c, T0);
     let t = c.echeance().unwrap();
     c.minuteur(t);
     assert_eq!(sortis(&mut c, t).iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Renvoi]);
 
-    let mut f = C::depuis_syn(&M, &s[0].0, 7000, 1460, 131_072, 16_384);
+    let mut f = C::depuis_syn(&M, &s[0].0, 7000, 1460, 131_072, 16_384, 7);
     assert_eq!(sortis(&mut f, T0)[0].1, Compte::SynAck { renvoi: false });
     let t = f.echeance().unwrap();
     f.minuteur(t);
@@ -212,7 +212,7 @@ fn renvoi_et_defi() {
 fn filles_qui_meurent() {
     static M: Mib = Mib::new();
     let syn = Entete { source: 40000, destination: 80, seq: 1000, drapeaux: ftcp::SYN, fenetre: 65535, ..Entete::default() };
-    let mut f = C::depuis_syn(&M, &syn, 7000, 1460, 131_072, 16_384);
+    let mut f = C::depuis_syn(&M, &syn, 7000, 1460, 131_072, 16_384, 7);
     sortis(&mut f, T0);
     for _ in 0..20 {
         let t = f.echeance().unwrap();
@@ -224,7 +224,7 @@ fn filles_qui_meurent() {
     }
     assert_eq!(f.etat(), Etat::Fermee);
     assert_eq!(tcp(&M), [0, 0, 0, 0]);
-    let mut f = C::depuis_syn(&M, &syn, 7000, 1460, 131_072, 16_384);
+    let mut f = C::depuis_syn(&M, &syn, 7000, 1460, 131_072, 16_384, 7);
     sortis(&mut f, T0);
     recevoir(&mut f, &Entete { seq: 1001, drapeaux: ftcp::RST, ..syn }, T0);
     assert_eq!(f.etat(), Etat::Fermee);
@@ -260,8 +260,8 @@ fn defi_hors_d_etablie() {
 #[test]
 fn ouverture_simultanee() {
     static M: Mib = Mib::new();
-    let mut a = C::connecter(&M, 1, 2, 100, 1460, 131_072, 16_384);
-    let mut b = C::connecter(&M, 2, 1, 900, 1460, 131_072, 16_384);
+    let mut a = C::connecter(&M, 1, 2, 100, 1460, 131_072, 16_384, 7);
+    let mut b = C::connecter(&M, 2, 1, 900, 1460, 131_072, 16_384, 7);
     let sa = sortis(&mut a, T0);
     let _ = sortis(&mut b, T0);
     recevoir(&mut b, &sa[0].0, T0);
