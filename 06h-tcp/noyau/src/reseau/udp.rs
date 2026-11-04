@@ -972,7 +972,7 @@ pub fn decouper_gso(p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
     }
     if let Some(r) = p.retenue() {
         for s in &mut segments {
-            s.attacher(r);
+            s.attacher(r, 0);
         }
     }
     Some(segments)

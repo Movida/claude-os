@@ -52,7 +52,7 @@
 
 use super::contexte;
 use super::ipv4;
-use super::paquet::Paquet;
+use super::paquet::{Paquet, Retenue};
 use super::snmp::MIB;
 use super::socket::{self, Protocole, Socket};
 use crate::attente::{FileAttente, Possede, Possession, Sommeil};
@@ -404,7 +404,7 @@ impl Fille {
     /// Émet ce qu'elle a à envoyer (`emettre_tcb`), avec `ecoute` (voir `ip`).
     fn emettre(&mut self, ecoute: Ip, recu: Option<&ipv4::EnteteRecu>) {
         let ip = self.ip(ecoute);
-        emettre_tcb(&mut self.tcb, self.locale, self.distante, &mut self.identifiant, ip, recu);
+        emettre_tcb(&mut self.tcb, self.locale, self.distante, &mut self.identifiant, ip, recu, None);
     }
 
     /// Prête pour `accept` (`inet_csk_listen_poll` : la file d'acceptation
@@ -499,6 +499,8 @@ pub struct Partie {
     echeance_armee: Option<u64>,
     /// La mémoire que la socket a comptée dans celle de TCP (`MEMOIRE`).
     memoire_comptee: usize,
+    /// Ce que la carte a encore d'elle (`sk_wmem_alloc`, TSQ).
+    retenue: Arc<Retenue>,
 }
 
 /// Les options de SOL_TCP.
@@ -702,7 +704,7 @@ impl Partie {
     /// auquel peut répondre la connexion (un RST).
     fn emettre_apres(&mut self, recu: Option<&ipv4::EnteteRecu>) {
         let Mode::Connexion(t) = &mut self.mode else { return };
-        emettre_tcb(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, Ip::de(&self.options), recu);
+        emettre_tcb(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, Ip::de(&self.options), recu, Some(&self.retenue));
     }
 
     /// Après un événement : ce que devient la connexion (`apres_l_etat`),
@@ -837,6 +839,9 @@ impl Partie {
             Mode::Ecoute { filles, .. } => filles.iter().filter_map(|f| f.tcb.echeance()).min(),
             Mode::Neuve => None,
         };
+        // Une fin d'émission a rappelé la socket, sans passer par ici : son échéance à
+        // elle (tout de suite) tient jusqu'à ce qu'elle tombe.
+        let e = if self.retenue.a_pousser() { Some(0) } else { e };
         if e == self.echeance_armee {
             return;
         }
@@ -1015,7 +1020,14 @@ impl Ip {
 /// segment qu'elle vient de recevoir, s'il y en a un, dont ses réponses
 /// prennent le leur. Leur route est cherchée une fois, avant (la même pour
 /// tous : `ip_route_output_ports`) ; une réponse cherche la sienne.
-fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>) {
+/// `retenue` : ce que la carte a encore de la socket (TSQ ; ni une fille, ni
+/// une réponse sans socket), que la connexion lit avant d'émettre, et que
+/// tient chaque segment numéroté jusqu'à la fin d'émission.
+fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
+               retenue: Option<&Arc<Retenue>>) {
+    if let Some(r) = retenue {
+        t.poser_en_file(r.octets(), r.rendu());
+    }
     let route = route_de_segment(&ip, source, distante, false);
     let mut a_envoyer: Vec<itcp::Sortant> = Vec::new();
     t.emettre_route(maintenant(), route.is_some(), |s| {
@@ -1046,7 +1058,14 @@ fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifi
             },
             _ => (ip, route),
         };
-        envoyer_segment(&s.entete, s.compte, source, distante, identifiant, ip, sa_route, s.longueur, |o| t.copier_envoi(s.debut, o));
+        // Un ACK pur, un RST ne tiennent pas la socket (`skb_is_tcp_pure_ack`).
+        let suivi = retenue.filter(|_| s.numero != 0).map(|r| (r, s.numero));
+        envoyer_segment(&s.entete, s.compte, source, distante, identifiant, ip, sa_route, s.longueur, suivi, |o| t.copier_envoi(s.debut, o));
+    }
+    if t.prendre_etrangle()
+        && let Some(r) = retenue
+    {
+        r.etrangler();
     }
 }
 
@@ -1070,14 +1089,22 @@ fn route_de_segment(ip: &Ip, source: [u8; 4], distante: [u8; 4], reponse: bool) 
 /// (`tcp_v4_send_check` : `inet_daddr`), et l'en-tête IPv4 va à la première
 /// étape d'une route source. Un segment qui ne part pas (plus de mémoire,
 /// pas de route) est perdu, comme sur un câble. Il compte dans
-/// /proc/net/snmp ce que dit `compte`.
+/// /proc/net/snmp ce que dit `compte`. `suivi` : la `Retenue` de sa socket
+/// et le numéro de son envoi, qu'il tient jusqu'à la fin d'émission (TSQ).
 #[allow(clippy::too_many_arguments)]
 fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip,
-                   route: Option<(inet::routes::Chemin, [u8; 4])>, longueur: usize, remplir: impl FnOnce(&mut [u8])) {
+                   route: Option<(inet::routes::Chemin, [u8; 4])>, longueur: usize, suivi: Option<(&Arc<Retenue>, u64)>,
+                   remplir: impl FnOnce(&mut [u8])) {
     let n = ftcp::longueur_entete(&h.options);
     let paquet = Paquet::vide(n + longueur);
     compte.compter(&MIB, route.is_some(), paquet.is_some());
-    let (Some((chemin, destination)), Some(mut p)) = (route, paquet) else { return };
+    let (Some((chemin, destination)), Some(mut p)) = (route, paquet) else {
+        // Il ne partira pas : personne ne le rendra.
+        if let Some((r, numero)) = suivi {
+            r.envoi_perdu(numero);
+        }
+        return;
+    };
     let Some(o) = p.ajouter_fin(n + longueur) else { return };
     remplir(&mut o[n..]);
     let finale = if ip.options.places.route_source != 0 { distante } else { destination };
@@ -1088,6 +1115,9 @@ fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], 
     // toujours (`ip_send_unicast_reply`).
     let complete = !ipv4::par_lo(&chemin) || matches!(compte, Compte::Reponse { .. });
     ftcp::ecrire(o, h, source, finale, complete);
+    if let Some((r, numero)) = suivi {
+        p.attacher(r, numero);
+    }
     *identifiant = identifiant.wrapping_add(1);
     let envoi = ipv4::Envoi {
         source, destination, protocole: fipv4::TCP, ttl: ip.ttl, tos: ip.tos, identifiant: *identifiant,
@@ -1114,7 +1144,7 @@ fn repondre_rst(h: &Tcp, longueur_charge: usize, locale: [u8; 4], distante: [u8;
         };
         let mut id = crate::aleatoire::u32() as u16;
         let route = route_de_segment(&ip, locale, distante, true);
-        envoyer_segment(&r, Compte::Reponse { rst: true }, locale, distante, &mut id, ip, route, 0, |_| {});
+        envoyer_segment(&r, Compte::Reponse { rst: true }, locale, distante, &mut id, ip, route, 0, None, |_| {});
     }
 }
 
@@ -1147,9 +1177,13 @@ impl Possede for Partie {
         self.oublier_echeance();
         let maintenant = maintenant();
         let ip = Ip::de(&self.options);
+        let pousse = self.retenue.pousse();
         match &mut self.mode {
             Mode::Connexion(t) => {
                 t.minuteur(maintenant);
+                if pousse {
+                    t.fin_d_emission();
+                }
             }
             Mode::Ecoute { filles, .. } => {
                 for f in filles.iter_mut() {
@@ -1388,6 +1422,7 @@ impl Partie {
         tcb.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
         tcb.memoire = niveau_memoire();
         tcb.poser_controle(self.options.controle);
+        tcb.sans_file = sans_carte(vers, ip.oif, ip.portee);
         let lien = Lien {
             sorte: Sorte::Connectee, adresse: s.destination, port: h.destination, distante: s.source, port_distant: h.source,
             reuseaddr: false, reuseport: false, uid: 0, par_connect: false, plage: 0, interface: ip.oif,
@@ -1479,6 +1514,13 @@ fn cle_secrete() -> crypto::siphash::Cle {
     }
     let c = [crate::aleatoire::u64(), crate::aleatoire::u64()];
     *CLE.verrouiller().get_or_insert(c)
+}
+
+/// Vers cette adresse, un paquet n'attend-il dans aucune carte (`lo`) ?
+/// (Par l'interface `oif`, la liaison de la socket, et de la portée de ses
+/// routes, comme ses segments.)
+fn sans_carte(distante: [u8; 4], oif: u32, portee: Portee) -> bool {
+    ipv4::router(distante, oif, portee).is_ok_and(|(c, _)| ipv4::par_lo(&c))
 }
 
 /// Le MSS qu'on annonce pour parler à `distante` par l'interface `oif` (0 :
@@ -1616,7 +1658,7 @@ fn envoyer_ack_tw(e: &TempsAttente, recu: &ipv4::EnteteRecu, hors_fenetre: bool)
     };
     let mut id = crate::aleatoire::u32() as u16;
     let route = route_de_segment(&ip, e.locale, e.distante, true);
-    envoyer_segment(&r, Compte::Reponse { rst: false }, e.locale, e.distante, &mut id, ip, route, 0, |_| {});
+    envoyer_segment(&r, Compte::Reponse { rst: false }, e.locale, e.distante, &mut id, ip, route, 0, None, |_| {});
 }
 
 fn effacer_temps_attente(n: u64) {
@@ -1686,14 +1728,15 @@ pub fn recevoir(ip: &fipv4::Ipv4, recu: &ipv4::EnteteRecu, i: &super::interface:
 
 /// Une socket TCP neuve (`tcp_v4_init_sock`) : SO_RCVBUF et SO_SNDBUF de
 /// TCP, son flux.
-pub fn nouvelle(numero: u64) -> Possession<Partie> {
+pub fn nouvelle(numero: u64) -> Option<Possession<Partie>> {
+    let retenue = Arc::new(Retenue::new(numero)).ok()?;
     SOCKETS.fetch_add(1, Ordering::Relaxed);
     let partie = Partie {
         numero, mode: Mode::Neuve, adresses: Adresses::default(), identifiant: 0, orpheline: false, hors_table: false,
-        options: OptionsTcp::DEFAUT, etat_socket: EtatSocket::NonConnectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0,
+        options: OptionsTcp::DEFAUT, etat_socket: EtatSocket::NonConnectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, retenue,
     };
     let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
-    Possession::new(partie, premier)
+    Some(Possession::new(partie, premier))
 }
 
 fn flux(s: &Socket) -> &Possession<Partie> {
@@ -1995,6 +2038,7 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 t.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
                 t.memoire = niveau_memoire();
                 t.poser_controle(p.options.controle);
+                t.sans_file = sans_carte(ip.vers(destination), ip.oif, ip.portee);
                 t.proposer_horodatages(decalage_horodatages(source, destination, port, a.port));
                 t.proposer_sack();
                 if let Some((_, _, ts)) = reprise {
@@ -2069,8 +2113,9 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             // La place de la socket neuve d'abord : sans mémoire, la fille
             // reste dans la file, pour un prochain accept (ENFILE, comme le
             // `sock_alloc` de `do_accept`).
-            let (Ok(place_flux), Ok(place_socket), Some(enfant)) =
-                (faillible::boite_vide(), ArcVide::new(), Socket::new(Protocole::Tcp, SOCK_STREAM as u16, IPPROTO_TCP as u16, uid))
+            let (Ok(place_flux), Ok(place_socket), Ok(retenue), Some(enfant)) =
+                (faillible::boite_vide(), ArcVide::new(), Arc::new(Retenue::new(filles[i].numero)),
+                 Socket::new(Protocole::Tcp, SOCK_STREAM as u16, IPPROTO_TCP as u16, uid))
             else { return Err(-ENFILE) };
             let f = filles.remove(i).expect("la fille");
             let (port, distante, port_distant, locale) = (f.tcb.port_local, f.distante, f.tcb.port_distant, f.locale);
@@ -2084,12 +2129,16 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             SOCKETS.fetch_add(1, Ordering::Relaxed);
             let partie = Partie {
                 numero, mode: Mode::Connexion(tcb),
-                adresses: Adresses {
-                    lie: true, adresse_choisie: false, adresse: locale, port, port_choisi: false, distante, port_distant, source: locale,
-                },
+                // Ses verrous de `bind` sont ceux de son écoute (`sk_userlocks`, recopié), sauf
+                // celui du port (`sk_clone_lock` : `& ~SOCK_BINDPORT_LOCK`) : déconnectée (AF_UNSPEC,
+                // un RST, la fin), elle garde l'adresse que `bind` a nommée, mais rend le port,
+                // que l'écoute tient (mesuré : l'écoute fermée, un `bind` de ce port est permis,
+                // la fille ouverte). Écarté : le lui laisser tenir : un serveur relancé ne
+                // retrouverait pas son port tant qu'une connexion finie garde son descripteur.
+                adresses: Adresses { lie: true, port, distante, port_distant, source: locale, port_choisi: false, ..p.adresses },
                 identifiant: f.identifiant, orpheline: false, hors_table,
                 // Celles de son écoute à sa naissance (`Heritage`, `Fille::naitre`).
-                options: h.tcp, etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0,
+                options: h.tcp, etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, retenue,
             };
             let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
             let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));

@@ -126,6 +126,7 @@ pub fn emettre(i: &Interface, mut p: Paquet) {
 /// a jetées en réception (`netif_rx`, `enqueue_to_backlog` :
 /// `dev_core_stats_rx_dropped_inc` de la carte de la copie).
 pub fn rendre_la_diffusion(i: &'static Interface, mut p: Paquet) {
+    p.orpheliner();
     // PACKET_LOOPBACK : ce que dit d'elle SKF_AD_PKTTYPE (paquet.rs, `Contexte`).
     p.poser_contexte(Contexte { genre: super::paquet::BOUCLE, ..p.contexte() });
     if deposer(Trame { paquet: p, copie_de: Some(i) }) {

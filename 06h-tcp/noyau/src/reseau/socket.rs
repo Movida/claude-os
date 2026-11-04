@@ -560,9 +560,10 @@ pub struct Socket {
     /// touche pas) : toute erreur d'un envoi UDP compte alors un
     /// SndbufErrors (udp.rs).
     pub place_manquee: AtomicBool,
-    /// Ce que ses datagrammes en route tiennent, borné par SO_SNDBUF (le
-    /// `sk_wmem_alloc`, paquet.rs).
-    pub envois: Arc<Retenue>,
+    /// Ce qu'une socket de datagrammes (UDP, ping) a encore en route, borné par
+    /// SO_SNDBUF (le `sk_wmem_alloc`, paquet.rs). TCP a la sienne, dans son flux ;
+    /// AF_UNIX, ce qu'elle a envoyé que son pair n'a pas lu (unix.rs, `en_route`).
+    pub envois: Option<Arc<Retenue>>,
     /// Le hachage du flux de la socket, son `sk_txhash` : tiré à chaque `connect`
     /// réussi (`ip4_datagram_connect` : `sk_set_txhash`), gardé après la
     /// déconnexion, et porté par chacun de ses datagrammes, même envoyé par
@@ -590,11 +591,16 @@ impl Socket {
     /// Une socket neuve, sans port ; None : plus de mémoire (pour sa file
     /// d'attente et sa retenue).
     pub fn new(protocole: Protocole, sorte: u16, proto: u16, uid: u32) -> Option<Socket> {
+        let numero = NUMEROS.fetch_add(1, Ordering::Relaxed);
         let attente = Arc::new(FileAttente::new()).ok()?;
+        let envois = match protocole {
+            Protocole::Udp | Protocole::Ping => Some(Arc::new(Retenue::pour_datagrammes(numero, TAMPON_DEFAUT as usize, attente.clone())).ok()?),
+            Protocole::Tcp | Protocole::Unix => None,
+        };
         Some(Socket {
-            numero: NUMEROS.fetch_add(1, Ordering::Relaxed),
+            numero,
             protocole, sorte, proto, uid,
-            envois: Arc::new(Retenue::new(TAMPON_DEFAUT as usize, attente.clone())).ok()?,
+            envois,
             attente,
             reception: Verrou::new(Reception {
                 file: VecDeque::new(), erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0, lecteur: 0, deficit: 0,
@@ -638,7 +644,7 @@ impl Socket {
     /// Une socket TCP : son flux, et ses tampons de départ (`tcp_rmem[1]`,
     /// `tcp_wmem[1]`). None : plus de mémoire pour le flux.
     pub fn tcp(mut self) -> Option<Socket> {
-        self.flux = Some(faillible::boite(super::tcp::nouvelle(self.numero)).ok()?);
+        self.flux = Some(faillible::boite(super::tcp::nouvelle(self.numero)?).ok()?);
         self.rcvbuf.store(super::tcp::RCVBUF_DEFAUT, Ordering::Relaxed);
         self.sndbuf.store(super::tcp::SNDBUF_DEFAUT, Ordering::Relaxed);
         Some(self)
@@ -798,7 +804,7 @@ impl Socket {
             return super::unix::sonder(self);
         }
         table.attendre(&self.attente, tenu);
-        let mut m = if self.envois.ecriture_possible() { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
+        let mut m = if self.envois.as_ref().is_none_or(|e| e.ecriture_possible()) { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
         let mut r = self.reception.verrouiller();
         // UDP, un fichier bloquant à lire, la lecture pas arrêtée (`udp_poll`) : Linux
         // cherche le premier datagramme, pour ne pas annoncer un datagramme faux.

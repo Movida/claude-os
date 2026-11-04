@@ -1701,8 +1701,10 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
             // La copie que lit la place rendue (paquet.rs), et qui attendait
             // la place réveillé s'il y en a maintenant (« Wake up sending
             // tasks if we upped the value », `sk_setsockopt`).
-            s.envois.poser_limite((v * 2).max(SNDBUF_MIN) as usize);
-            s.envois.reveiller_les_ecrivains();
+            if let Some(e) = &s.envois {
+                e.poser_limite((v * 2).max(SNDBUF_MIN) as usize);
+                e.reveiller_les_ecrivains();
+            }
         }
         SO_RCVBUF => {
             let v = (v as u32).min(TAMPON_MAX).min(i32::MAX as u32 / 2);
@@ -2845,7 +2847,7 @@ pub fn ioctl(o: &FichierTenu, requete: u64, argument: u64) -> i64 {
     }
     let v: i32 = match requete {
         SIOCINQ => o.socket().premier() as i32,
-        SIOCOUTQ => o.socket().envois.octets() as i32,
+        SIOCOUTQ => o.socket().envois.as_ref().map_or(0, |r| r.octets()) as i32,
         _ => return -ENOTTY,
     };
     match copier_vers_utilisateur(argument, &v.to_le_bytes()) {

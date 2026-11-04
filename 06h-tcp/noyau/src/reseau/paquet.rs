@@ -23,7 +23,7 @@ use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::partage::Arc;
 use crate::faillible::{self, VecFaillible};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Les octets des tampons de tous les paquets vivants.
 static VIVANTS: AtomicUsize = AtomicUsize::new(0);
@@ -43,48 +43,77 @@ pub const MARGE: usize = 96;
 /// sockets) : son `sk_buff` (256 octets) et sa `skb_shared_info` (320).
 pub const SURCOUT: usize = 576;
 
-/// Ce qu'une socket de datagrammes (UDP, ping) a encore en route : le
-/// `sk_wmem_alloc` de Linux, que SO_SNDBUF borne. Chaque paquet qu'elle
-/// envoie y compte, à sa taille vraie, depuis sa création jusqu'à ce qu'il
-/// soit libéré (`skb_set_owner_w`, puis le destructeur `sock_wfree`) : quand
-/// la carte l'a recopié dans une de ses cases, quand lo l'orpheline
+/// Ce qu'une socket a encore en route, dans les files d'en bas (la file de la
+/// carte, celle des voisins) : le `sk_wmem_alloc` de Linux. Chaque paquet
+/// qu'elle envoie y compte, à sa taille vraie, depuis sa création jusqu'à ce
+/// qu'il soit libéré (`skb_set_owner_w`, puis son destructeur) : quand la
+/// carte a fini de l'émettre (sa case reprise), quand lo l'orpheline
 /// (`skb_orphan`), quand il est jeté (la file du voisin pleine, la
-/// résolution échouée, la petite file de la carte pleine). Ce qui attend un
-/// voisin muet compte donc jusqu'à l'échec de la résolution : c'est là
-/// qu'un programme doit attendre, plutôt que remplir la file sans fin.
+/// résolution échouée, la petite file de la carte pleine). Deux usages :
+///   - une socket de datagrammes (UDP, ping : `pour_datagrammes`) y est
+///     bornée par SO_SNDBUF (`sock_alloc_send_pskb`) : ce qui attend un
+///     voisin muet compte jusqu'à l'échec de la résolution, et c'est là
+///     qu'un programme doit attendre, plutôt que remplir la file sans fin ;
+///   - TCP (`new`) y lit ce que la carte a encore de lui, avec ses
+///     TSQ_THROTTLED (inet::tcp::carte dit à quoi ils servent) : la fin
+///     d'émission rappelle une socket étranglée.
 ///
 /// Choix de conception :
 ///   - un `Arc` à part, partagé par la socket et ses paquets, plutôt que le
-///     paquet qui tiendrait la socket elle-même : un paquet encore dans la
-///     file d'un voisin ne fait pas durer une socket fermée (son port, sa
-///     file de réception), seulement ce petit compte. Il garde une copie de
-///     SO_SNDBUF (`limite`, le `sk_sndbuf`) et la file d'attente de la
-///     socket : ce qu'il faut pour rendre la place sans elle ;
-///   - le paquet compte jusqu'à sa libération, et notre carte le libère
-///     dès qu'elle l'a recopié dans sa case : SO_SNDBUF borne la mémoire
-///     que les paquets d'une socket tiennent dans le noyau, et la case est
-///     à la carte. Écarté : le garder jusqu'à la fin d'émission, comme le
-///     virtio_net de Linux, qui donne à la carte le tampon du `sk_buff`
-///     lui-même (et le libère à la fin d'émission, d'où son compte) ; chez
-///     nous, rien de la socket n'y reste ;
-///   - la place rendue réveille tout de suite qui attend (un envoi, poll,
-///     epoll), dans le contexte qui libère le paquet, comme le `sock_wfree`
-///     de Linux à la fin d'émission : la tâche du réseau (la résolution
-///     échouée, la petite file de la carte), ou le programme qui envoie
-///     (la carte qui recopie, un paquet jeté). Le réveil d'une file
-///     d'attente se fait sous n'importe quel `Verrou` (celui de la carte,
-///     celui des voisins), comme depuis une interruption.
+///     paquet qui tiendrait la socket elle-même comme chez Linux : notre
+///     partie d'une socket TCP (la `Possession`) ne connaît pas son
+///     `Arc<Socket>`, et un paquet encore dans la file d'un voisin ou dans
+///     la carte ne doit pas faire durer une socket fermée (son port, sa file
+///     de réception), seulement ce petit compte. Il garde ce qu'il faut pour
+///     rendre la place sans elle : son numéro, et pour une socket de
+///     datagrammes une copie de SO_SNDBUF et sa file d'attente ;
+///   - le paquet compte jusqu'à la fin d'émission, comme dans le virtio_net
+///     de Linux, qui donne à la carte le tampon du `sk_buff` lui-même et le
+///     libère quand elle a fini : notre carte recopie la trame dans une case,
+///     mais le lien du paquet passe à la case jusque-là (`Proprietaire`). Ce
+///     que la carte n'a pas fini est ce que TSQ veut borner ; et SO_SNDBUF
+///     borne ainsi, comme chez Linux, tout ce qu'une socket de datagrammes
+///     tient encore, carte comprise ;
+///   - la place rendue réveille tout de suite qui attend celle d'une socket
+///     de datagrammes (un envoi, poll, epoll), dans le contexte qui libère le
+///     paquet, comme le `sock_wfree` de Linux : la tâche du réseau (la fin
+///     d'émission, la résolution échouée, la petite file de la carte), ou le
+///     programme qui envoie (les cases reprises avant la sienne, un paquet
+///     jeté). Le réveil d'une file d'attente se fait sous n'importe quel
+///     `Verrou` (celui de la carte, celui des voisins), comme depuis une
+///     interruption. Une socket TCP, elle, est rappelée par une échéance tout
+///     de suite (`rappeler`, le `tcp_wfree` de Linux) : sa connexion ne se
+///     travaille que sous sa possession.
 pub struct Retenue {
     octets: AtomicUsize,
+    etranglee: AtomicBool,
+    /// La fin d'émission est venue pour une socket étranglée : à pousser.
+    a_pousser: AtomicBool,
+    /// Le plus grand numéro d'envoi que la carte ait fini.
+    rendu: AtomicU64,
+    /// Le numéro de la socket, pour la rappeler.
+    socket: u64,
+    /// Pour une socket de datagrammes (UDP, ping), sa file d'attente : une place
+    /// rendue y réveille qui attend (`sock_wfree` et `sk_write_space`, voir
+    /// `Proprietaire::rendre`) ; et sa limite, SO_SNDBUF (le `sk_sndbuf`, une copie
+    /// de celui de la socket, que la fin d'émission lit sans elle).
+    attente: Option<Arc<FileAttente>>,
     limite: AtomicUsize,
-    attente: Arc<FileAttente>,
 }
 
 impl Retenue {
-    /// Celle d'une socket de file d'attente `attente` et de SO_SNDBUF
-    /// `limite`.
-    pub fn new(limite: usize, attente: Arc<FileAttente>) -> Retenue {
-        Retenue { octets: AtomicUsize::new(0), limite: AtomicUsize::new(limite), attente }
+    /// Celle de la socket TCP de numéro `socket`.
+    pub const fn new(socket: u64) -> Retenue {
+        Retenue {
+            octets: AtomicUsize::new(0), etranglee: AtomicBool::new(false), a_pousser: AtomicBool::new(false), rendu: AtomicU64::new(0),
+            socket, attente: None, limite: AtomicUsize::new(0),
+        }
+    }
+
+    /// Celle d'une socket de datagrammes de numéro `socket`, de file `attente`, et de
+    /// SO_SNDBUF `limite`.
+    pub fn pour_datagrammes(socket: u64, limite: usize, attente: Arc<FileAttente>) -> Retenue {
+        Retenue { attente: Some(attente), limite: AtomicUsize::new(limite), ..Retenue::new(socket) }
     }
 
     /// SO_SNDBUF a changé (sa copie).
@@ -116,32 +145,80 @@ impl Retenue {
     /// `sk_write_space` (le `sock_def_write_space` de Linux) : s'il y a de
     /// quoi progresser vraiment (« Do not wake up a writer until he can make
     /// "significant" progress », moins de la moitié de SO_SNDBUF en route),
-    /// et que quelqu'un attend (`skwq_has_sleeper`), le réveiller.
+    /// et que quelqu'un attend (`skwq_has_sleeper`), le réveiller. Rien pour
+    /// TCP (sans file ici : `rappeler`).
     pub fn reveiller_les_ecrivains(&self) {
-        if self.ecriture_possible() && self.attente.active() {
-            self.attente.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
+        if let Some(a) = &self.attente
+            && self.ecriture_possible()
+            && a.active()
+        {
+            a.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
         }
+    }
+
+    pub fn rendu(&self) -> u64 {
+        self.rendu.load(Ordering::Relaxed)
+    }
+
+    /// Le paquet de cet envoi ne partira jamais (pas de route, plus de mémoire).
+    pub fn envoi_perdu(&self, numero: u64) {
+        self.rendu.fetch_max(numero, Ordering::Relaxed);
+    }
+
+    /// TSQ_THROTTLED : rappeler la socket à la prochaine fin d'émission. Tout a pu
+    /// être rendu avant ce drapeau : personne ne le verrait, on se rappelle soi-même.
+    pub fn etrangler(&self) {
+        self.etranglee.store(true, Ordering::Relaxed);
+        if self.octets() == 0 && self.etranglee.swap(false, Ordering::Relaxed) {
+            self.rappeler();
+        }
+    }
+
+    /// La socket a-t-elle été rappelée ? Le drapeau reste : voir `pousse`.
+    pub fn a_pousser(&self) -> bool {
+        self.a_pousser.load(Ordering::Relaxed)
+    }
+
+    /// Le rappel a eu lieu : rend s'il y en avait un.
+    pub fn pousse(&self) -> bool {
+        self.a_pousser.swap(false, Ordering::Relaxed)
+    }
+
+    /// `tcp_wfree`, jusqu'à la file : une échéance tout de suite pour cette socket (la
+    /// tâche du réseau la fera travailler, comme un minuteur).
+    fn rappeler(&self) {
+        self.a_pousser.store(true, Ordering::Relaxed);
+        super::tache::armer(self.socket, Some(0));
     }
 }
 
-/// Le lien d'un paquet à sa socket, jusqu'à sa libération (le `skb->sk` et
-/// son destructeur) : sa taille vraie, comptée dans la `Retenue`.
+/// Le lien d'un paquet à sa socket, jusqu'à ce que la carte l'ait fini (le `skb->sk`
+/// et son destructeur) : sa taille vraie, comptée dans la `Retenue`, et le numéro
+/// de son envoi (TCP).
 pub struct Proprietaire {
     retenue: Arc<Retenue>,
     taille: usize,
+    numero: u64,
 }
 
 impl Proprietaire {
-    /// Le paquet est libéré (`sock_wfree`) : sa place rendue, et qui
-    /// l'attend réveillé.
+    /// La carte a fini (`tcp_wfree`, `sock_wfree`) ; ou le paquet n'attend pas
+    /// (`skb_orphan`), ou il est jeté : sa place rendue, sa socket TCP rappelée
+    /// si elle était étranglée, et qui attend la place d'une socket de
+    /// datagrammes réveillé.
     /// UNIPROCESSEUR : sans perte, qui attend la place la revoyant
     /// interruptions coupées avant de s'inscrire et de dormir
     /// (datagramme::attendre_place), et la file d'attente étant lue ici sous
     /// son verrou, après la place rendue ; avec plusieurs, il faudra l'ordre
     /// du sommeil posé avant la condition (datagramme::attendre_place).
     pub fn rendre(self) {
-        self.retenue.octets.fetch_sub(self.taille, Ordering::Relaxed);
-        self.retenue.reveiller_les_ecrivains();
+        let r = &self.retenue;
+        r.octets.fetch_sub(self.taille, Ordering::Relaxed);
+        r.rendu.fetch_max(self.numero, Ordering::Relaxed);
+        if r.etranglee.swap(false, Ordering::Relaxed) {
+            r.rappeler();
+        }
+        r.reveiller_les_ecrivains();
     }
 }
 
@@ -158,6 +235,7 @@ pub struct Sortie {
     pub diffusion: bool,
     pub livre: bool,
 }
+
 
 pub struct Paquet {
     tampon: Vec<u8>,
@@ -373,12 +451,24 @@ impl Paquet {
         self.contexte.tete = a.classe();
     }
 
-    /// Le paquet compte dans la `Retenue` de sa socket jusqu'à sa
-    /// libération (`skb_set_owner_w`).
-    pub fn attacher(&mut self, retenue: &Arc<Retenue>) {
+    /// Il part par lo, et garde sa route (ipv4::emettre).
+    pub fn marquer(&mut self, s: Sortie) {
+        self.sortie = Some(s);
+    }
+
+    /// La route qu'il a gardée, s'il est parti par lo.
+    pub fn sortie(&self) -> Option<Sortie> {
+        self.sortie
+    }
+}
+
+impl Paquet {
+    /// Ce paquet tient sa socket jusqu'à ce que la carte l'ait fini (`skb_set_owner_w`,
+    /// `tcp_wfree`) ; `numero`, celui de cet envoi.
+    pub fn attacher(&mut self, retenue: &Arc<Retenue>, numero: u64) {
         let taille = self.taille_vraie();
         retenue.octets.fetch_add(taille, Ordering::Relaxed);
-        self.proprietaire = Some(Proprietaire { retenue: retenue.clone(), taille });
+        self.proprietaire = Some(Proprietaire { retenue: retenue.clone(), taille, numero });
     }
 
     /// Ce paquet, attaché, compte `n` octets de plus dans ce que tient sa
@@ -391,27 +481,22 @@ impl Paquet {
         }
     }
 
-    /// La socket qu'il tient, s'il en tient une (pour les segments d'un datagramme
-    /// d'UDP_SEGMENT, udp::decouper_gso).
-    pub fn retenue(&self) -> Option<&Arc<Retenue>> {
-        self.proprietaire.as_ref().map(|p| &p.retenue)
-    }
-
-    /// `skb_orphan` : sa place rendue dès maintenant (lo).
+    /// `skb_orphan` : il n'attendra pas (`lo`).
     pub fn orpheliner(&mut self) {
         if let Some(p) = self.proprietaire.take() {
             p.rendre();
         }
     }
 
-    /// Il part par lo, et garde sa route (ipv4::emettre).
-    pub fn marquer(&mut self, s: Sortie) {
-        self.sortie = Some(s);
+    /// Le lien passe à ce qui garde la trame (une case de la carte).
+    pub fn prendre_proprietaire(&mut self) -> Option<Proprietaire> {
+        self.proprietaire.take()
     }
 
-    /// La route qu'il a gardée, s'il est parti par lo.
-    pub fn sortie(&self) -> Option<Sortie> {
-        self.sortie
+    /// La socket qu'il tient, s'il en tient une (pour les segments d'un datagramme
+    /// d'UDP_SEGMENT, udp::decouper_gso).
+    pub fn retenue(&self) -> Option<&Arc<Retenue>> {
+        self.proprietaire.as_ref().map(|p| &p.retenue)
     }
 }
 

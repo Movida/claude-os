@@ -611,7 +611,7 @@ pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_blo
     let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
     p.poser_contexte(Contexte { hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
     p.poser_assemblage(&a);
-    p.attacher(&s.envois);
+    attacher(s, &mut p);
     let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
     remplir(segment).map_err(jete)?;
     Ok((p, a))
@@ -642,6 +642,7 @@ pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Res
 fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
     const EINTR: i64 = 4;
     const EPIPE: i64 = 32;
+    let Some(r) = &s.envois else { return Ok(()) };
     let echeance = delai.map(|d| temps::ns_monotone().saturating_add(d));
     let interruptions = cpu::couper_interruptions();
     let t = tache::courante();
@@ -653,7 +654,7 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
         if s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0 {
             break Err(-EPIPE);
         }
-        if s.envois.place() {
+        if r.place() {
             break Ok(());
         }
         // SOCK_NOSPACE, tel que le lit `udp_sendmsg` : posé à chaque place
@@ -676,6 +677,14 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
         cpu::activer_interruptions();
     }
     r
+}
+
+/// Le paquet `p` d'une socket de datagrammes compte dans son SO_SNDBUF
+/// jusqu'à ce que la carte l'ait fini (`skb_set_owner_w`).
+pub fn attacher(s: &Socket, p: &mut Paquet) {
+    if let Some(r) = &s.envois {
+        p.attacher(r, 0);
+    }
 }
 
 /// Pas de route : ENETUNREACH, compté (OutNoRoutes).
