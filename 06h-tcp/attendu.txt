@@ -223,3 +223,4 @@
 2.1.310 (Claude Code)
 [noyau] claude : termine, code de sortie 0 ; memoire rendue : ok.
 [noyau] Compteur d'horloge : HPET et PM timer, … s apres le demarrage, different de … ppm, aucun tour manque : ok.
+[noyau] Piles du noyau : … octets au plus, sur …, il reste de la marge : ok.

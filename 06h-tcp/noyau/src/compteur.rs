@@ -550,9 +550,9 @@ fn initialiser_sans_interruptions() -> Bilan {
     bilan
 }
 
-/// Vérifie, à la toute fin du démarrage (programmes.rs, après le dernier
-/// programme), que le compteur a bien compté tout ce temps (voir LE TÉMOIN,
-/// dans l'en-tête). Le PM timer fait le tour de ses 24 bits en 4,7 s et le
+/// Vérifie, à la toute fin du démarrage (programmes.rs, avant les piles), que
+/// le compteur a bien compté tout ce temps (voir LE TÉMOIN, dans l'en-tête).
+/// Le PM timer fait le tour de ses 24 bits en 4,7 s et le
 /// HPET de QEMU (100 MHz) de ses 32 en 43 s : un tour que le tic aurait
 /// laissé passer sans le compter ferait manquer ces 4,7 ou 43 secondes à
 /// l'heure (4 % d'un démarrage de 110 s pour le PM timer, 39 % pour le HPET),
