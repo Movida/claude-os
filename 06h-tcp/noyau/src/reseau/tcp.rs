@@ -512,6 +512,13 @@ pub struct OptionsTcp {
     /// La copie de SO_DONTROUTE : chaque route de la socket est de portée
     /// « lien » (`ip_sock_rt_scope`) ; une fille en hérite (`sk_clone`).
     pub dontroute: bool,
+    /// TCP_CONGESTION : le contrôle de la socket, et de ses filles
+    /// (`tcp_ca_openreq_child`).
+    pub controle: itcp::Controle,
+    /// Ce que la socket garde d'une connexion (TCP_MAXSEG, TCP_INFO, SIOCOUTQ le
+    /// montrent hors connexion, et la suivante en reprend une part) : rien pour une
+    /// socket neuve, puis ce que lui laisse chaque connexion.
+    pub hors_connexion: itcp::Restes,
 }
 
 impl OptionsTcp {
@@ -521,8 +528,9 @@ impl OptionsTcp {
     pub const DEFAUT: OptionsTcp = OptionsTcp {
         nodelay: false, cork: false, keepidle: 7200, keepintvl: 75, keepcnt: 9, syncnt: 0, linger2: 60, maxseg: 0,
         quickack: true, defer_accept: 0, user_timeout: 0, keepalive: false, oobinline: false, sndbuf_fixe: false,
-        rcvbuf_fixe: false, rcvlowat: 1, ttl: 64, tos: 0, minttl: 0, ip_options: fipv4::OptionsSortantes::AUCUNE, interface: 0,
-        transparent: false, dontroute: false,
+        rcvbuf_fixe: false, rcvlowat: 1, ttl: 64, tos: 0, minttl: 0, ip_options: fipv4::OptionsSortantes::AUCUNE,
+        controle: itcp::Controle::DEFAUT, interface: 0, transparent: false, dontroute: false,
+        hors_connexion: itcp::Restes::NEUF,
     };
 
     /// Ce que la connexion en retient (TCP_USER_TIMEOUT est en ms, les
@@ -547,8 +555,9 @@ pub struct Premier {
     pub erreur: i32,
     pub place: usize,
     pub sndbuf: usize,
-    /// Les filles établies, prêtes pour `accept`.
+    /// Les filles établies, prêtes pour `accept`, et la longueur de la file d'écoute.
     pub pretes: usize,
+    pub file: usize,
     /// Un octet urgent à lire (POLLPRI).
     pub urgent: bool,
     pub arret: u8,
@@ -557,6 +566,9 @@ pub struct Premier {
     /// place ne serait jamais atteint, `tcp_epollin_ready`).
     pub rcvlowat: usize,
     pub fenetre_basse: bool,
+    /// `poll` a trouvé le tampon d'envoi trop plein (SOCK_NOSPACE) : à dire à la
+    /// connexion (`Possede::descendre`), qu'il ne peut pas toucher.
+    pub sans_place: bool,
 }
 
 /// Ce qui arrive à une socket depuis le réseau : un segment, ou une
@@ -608,20 +620,21 @@ impl Partie {
                                    t.fenetre_presque_fermee()),
             _ => (None, 0, false, 0, sndbuf, sndbuf, false, false),
         };
-        let (ecoute, pretes) = match &self.mode {
-            Mode::Ecoute { filles, .. } => (true, filles.iter().filter(|f| f.prete()).count()),
-            _ => (false, 0),
+        let (ecoute, pretes, file) = match &self.mode {
+            Mode::Ecoute { filles, ecoute } => (true, filles.iter().filter(|f| f.prete()).count(), ecoute.backlog),
+            _ => (false, 0, 0),
         };
         Premier {
-            etat, ecoute, lisibles, fin_recue, erreur, place, sndbuf, pretes, urgent, arret, rcvlowat: self.options.rcvlowat as usize,
-            fenetre_basse,
+            etat, ecoute, lisibles, fin_recue, erreur, place, sndbuf, pretes, file, urgent, arret, rcvlowat: self.options.rcvlowat as usize,
+            fenetre_basse, sans_place: false,
         }
     }
 
     /// Recopie le premier étage, et rend les événements qui ont changé
     /// (pour réveiller).
     fn rafraichir(&self, court: &mut Premier) -> u32 {
-        let neuf = self.premier(court.arret, court.sndbuf);
+        let mut neuf = self.premier(court.arret, court.sndbuf);
+        neuf.sans_place = court.sans_place;
         let mut m = 0;
         // La fenêtre qui se ferme réveille aussi (`tcp_data_queue`, qui appelle `sk_data_ready` en
         // jetant un segment faute de mémoire) : qui attend plus d'octets que la place n'en laisse
@@ -1073,6 +1086,12 @@ impl Possede for Partie {
         self.rafraichir(court)
     }
 
+    fn descendre(&mut self, court: &mut Premier) {
+        if core::mem::take(&mut court.sans_place) && let Mode::Connexion(t) = &mut self.mode {
+            t.marquer_sans_place();
+        }
+    }
+
     /// L'échéance de la socket est tombée (elle n'est plus dans la liste) :
     /// la connexion, ou chaque fille d'une écoute, fait ce qui est échu ;
     /// une fille dont les SYN-ACK sont restés sans réponse s'en va.
@@ -1315,6 +1334,7 @@ impl Partie {
         tcb.sndbuf_fixe = self.options.sndbuf_fixe;
         tcb.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
         tcb.memoire = niveau_memoire();
+        tcb.poser_controle(self.options.controle);
         let lien = Lien {
             sorte: Sorte::Connectee, adresse: s.destination, port: h.destination, distante: s.source, port_distant: h.source,
             reuseaddr: false, reuseport: false, uid: 0, par_connect: false, plage: 0, interface: ip.oif,
@@ -1893,7 +1913,13 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 };
                 p.adresses = Adresses { lie: true, port, distante: destination, port_distant: a.port, source, ..p.adresses };
                 p.hors_table = false;
-                let iss = reprise.map_or_else(|| numero_initial(source, destination, port, a.port), |(_, isn, _)| isn);
+                // Le numéro du SYN : celui que donne une connexion en TIME_WAIT reprise
+                // (`tcp_twsk_unique`), sinon celui que la socket garde d'une connexion
+                // passée, sinon un neuf (`tcp_v4_connect` : seulement si `write_seq` vaut 0).
+                let iss = reprise.map_or_else(
+                    || p.options.hors_connexion.numero_de_depart().unwrap_or_else(|| numero_initial(source, destination, port, a.port)),
+                    |(_, isn, _)| isn,
+                );
                 if let Some((n, _, _)) = reprise {
                     TW.verrouiller().retain(|e| e.numero != n);
                     super::tache::armer(n, None);
@@ -1902,12 +1928,15 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 let echelle = itcp::echelle(rcvbuf, p.options.rcvbuf_fixe, reception_max());
                 let mut t = tcb_de_connect(place, port, a.port, iss, mss_vers(ip.vers(destination), ip.oif, ip.portee), rcvbuf,
                                            s.sndbuf.load(Ordering::Relaxed) as usize, echelle);
+                // Ce que la socket garde de ses connexions passées (rien pour une neuve).
+                t.reprendre(&p.options.hors_connexion);
                 t.mss_utilisateur = p.options.maxseg;
                 t.poser_options_ip(ip.options.longueur);
                 t.reglages = p.options.reglages(false);
                 t.sndbuf_fixe = p.options.sndbuf_fixe;
                 t.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
                 t.memoire = niveau_memoire();
+                t.poser_controle(p.options.controle);
                 t.proposer_horodatages(decalage_horodatages(source, destination, port, a.port));
                 t.proposer_sack();
                 if let Some((_, _, ts)) = reprise {
@@ -2429,7 +2458,14 @@ fn t_ferme(p: &Partie) -> bool {
 
 /// Ce qu'on peut faire de la socket sans attendre (`tcp_poll`).
 pub fn sonder(s: &Socket) -> u32 {
-    flux(s).court(|c| masque(c))
+    flux(s).court(|c| {
+        let m = masque(c);
+        // Pas écrivable : la connexion devra le savoir (`tcp_poll`, SOCK_NOSPACE).
+        if m & POLLOUT == 0 && !c.ecoute && !matches!(c.etat, Some(Etat::SynEnvoye | Etat::SynRecu)) {
+            c.sans_place = true;
+        }
+        m
+    })
 }
 
 /// Le masque de `tcp_poll`, d'après le premier étage.
@@ -2506,7 +2542,11 @@ pub fn files(s: &Socket) -> Result<(usize, usize, usize, bool), i64> {
     match &g.donnee().mode {
         Mode::Connexion(t) => Ok((t.lisibles_fionread(), t.non_acquittes(), t.non_envoyes(), t.a_la_marque())),
         Mode::Ecoute { .. } => Err(-EINVAL),
-        Mode::Neuve => Ok((0, 0, 0, false)),
+        // Ce que la socket garde des numéros d'une connexion passée (0 pour une neuve).
+        Mode::Neuve => {
+            let r = &g.donnee().options.hors_connexion;
+            Ok((0, r.non_acquittes() as usize, r.non_envoyes() as usize, false))
+        }
     }
 }
 
@@ -2754,6 +2794,11 @@ fn ligne_connexion(l: &mut LigneProc, t: &Tcb<Paquet>, maintenant: u64, uid: u32
 /// La socket écoute-t-elle (SO_ACCEPTCONN) ?
 pub fn ecoute(s: &Socket) -> bool {
     flux(s).court(|c| c.ecoute)
+}
+
+/// Une écoute : ses filles prêtes, et la longueur de sa file (TCP_INFO).
+pub fn file_d_ecoute(s: &Socket) -> (u32, u32) {
+    flux(s).court(|c| (c.pretes as u32, c.file as u32))
 }
 
 /// Quelqu'un attend-il sur une socket TCP (le détecteur d'interblocage) ?

@@ -36,8 +36,8 @@
 //!     `tcp_retries2`, 924,6 s ; une orpheline plus tôt ; TCP_USER_TIMEOUT) ;
 //!   - la FILE DE RETRANSMISSION et la reprise (retrans.rs), le modèle de
 //!     Linux : chaque segment envoyé a son entrée, marquée perdue ou renvoyée ;
-//!   - la CONGESTION (congestion.rs) : Reno, la retransmission rapide au
-//!     troisième ACK dupliqué, la reprise NewReno et PRR ;
+//!   - la CONGESTION (congestion.rs, cubic.rs) : CUBIC, ou Reno ; la retransmission
+//!     rapide au troisième ACK dupliqué, la reprise NewReno et PRR ;
 //!   - la FILE HORS D'ORDRE (hors_ordre.rs) : ce qui arrive après un trou
 //!     est gardé, et l'ACK dupliqué part aussitôt ;
 //!   - les ACK RETARDÉS (`tcp_send_delayed_ack`) : un ACK attend jusqu'à
@@ -90,6 +90,7 @@ use crate::snmp::{self, Mib};
 
 pub mod attente;
 mod congestion;
+mod cubic;
 mod hors_ordre;
 mod minmax;
 mod retrans;
@@ -100,11 +101,11 @@ use attente::Attente;
 use congestion::{Congestion, Phase, TCP_REORDERING};
 use hors_ordre::HorsOrdre;
 use minmax::MinMax;
-use retrans::{Envoye, EtatSack, Rexmit, ResultatAck, FLAG_ACKED, FLAG_CA_ALERT, FLAG_DATA, FLAG_DSACKING_ACK, FLAG_NO_CHALLENGE_ACK, FLAG_NOT_DUP, FLAG_SET_XMIT_TIMER, FLAG_SND_UNA_ADVANCED, FLAG_SYN_ACKED, FLAG_WIN_UPDATE};
+use retrans::{Envoye, EtatSack, Rexmit, ResultatAck, FLAG_CA_ALERT, FLAG_DATA, FLAG_DSACKING_ACK, FLAG_NO_CHALLENGE_ACK, FLAG_NOT_DUP, FLAG_SET_XMIT_TIMER, FLAG_SND_UNA_ADVANCED, FLAG_SYN_ACKED, FLAG_WIN_UPDATE};
 use rtt::Rtt;
 use sack::Rack;
 
-pub use congestion::CWND_INITIALE;
+pub use congestion::{CWND_INITIALE, Controle, PACING_MAX};
 pub use rtt::{RTO_INITIAL, RTO_MAX, RTO_MIN, RTO_REPLI, temps_modele};
 
 /// La plus grande taille d'un bloc du tampon d'émission.
@@ -597,6 +598,8 @@ pub struct Info {
     pub snd_wnd: u32,
     pub rcv_wnd: u32,
     pub total_rto: u32,
+    /// Le débit calculé (`tcpi_pacing_rate`), en octets par seconde.
+    pub pacing: u64,
     /// Les échéances, pour /proc/net/tcp : la retransmission (ou la sonde,
     /// `sonde`) et le keepalive, en ns depuis l'appel (None : aucune) ;
     /// les ACK rapides qui restent, et le ping-pong.
@@ -608,27 +611,138 @@ pub struct Info {
     pub demarrage_lent: bool,
 }
 
-/// Ce qu'une socket TCP garde de son MSS hors d'une connexion : les champs de la
-/// `tcp_sock` de Linux que ni `tcp_init_sock` ni `tcp_disconnect` ne remettent
-/// (`mss_cache`, `icsk_pmtu_cookie`, `tcp_header_len`, `advmss` ; `rcv_mss`, que
-/// `tcp_disconnect` remet à 88). TCP_MAXSEG, TCP_INFO les montrent, et IP_OPTIONS les
-/// recalcule (`tcp_sync_mss`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MssRestant {
+impl Info {
+    /// Ce que dit TCP_INFO d'une socket sans connexion (TCP_CLOSE) : ce qu'elle garde de la
+    /// dernière (`r` ; une socket neuve, `Restes::NEUF`), le reste comme `tcp_disconnect` le
+    /// remet (mesuré). Pas les heures que Linux compte depuis l'origine de ses jiffies (une
+    /// heure jamais posée, `lrcvtime` que remet `tcp_disconnect`), qui ne disent rien : 0.
+    pub fn sans_connexion(r: &Restes, maintenant: u64) -> Info {
+        let ms = |t: u64| if t == 0 { 0 } else { (maintenant.saturating_sub(t) / 1_000_000).min(u32::MAX as u64) as u32 };
+        let min_rtt = r.min_rtt.valeur();
+        Info {
+            etat: 7,
+            retransmissions: r.retransmissions.min(255) as u8,
+            rto: (RTO_INITIAL / 1000) as u32,
+            snd_mss: r.mss as u32,
+            rcv_mss: r.rcv_mss,
+            dernier_envoi: ms(r.dernier_envoi),
+            dernier_ack: ms(r.dernier_ack),
+            pmtu: r.pmtu,
+            rttvar: (RTO_INITIAL / 4 / 1000) as u32,
+            ssthresh: congestion::SSTHRESH_INFINI,
+            cwnd: CWND_INITIALE,
+            advmss: r.advmss,
+            reordonnancement: r.reordering,
+            rcv_rtt: ((r.rcv_rtt8 >> 3) / 1000).min(u32::MAX as u64) as u32,
+            pacing: r.pacing,
+            min_rtt: if min_rtt == u64::MAX { u32::MAX } else { (min_rtt / 1000).min(u32::MAX as u64) as u32 },
+            ..Info::default()
+        }
+    }
+
+    /// Et d'une écoute (`tcp_get_info`, mesuré) : presque rien ; les filles prêtes et la
+    /// longueur de sa file à la place de `tcpi_unacked` et `tcpi_sacked`, et ce que
+    /// `tcp_get_info` montre de tous les états : le débit de l'envoi et le réordonnancement,
+    /// tels que la socket les a gardés (`r`), la fenêtre de congestion.
+    pub fn ecoute(pretes: u32, file: u32, r: &Restes) -> Info {
+        Info { etat: 10, non_acquittes: pretes, sackes: file, cwnd: CWND_INITIALE, reordonnancement: r.reordering, pacing: r.pacing, ..Info::default() }
+    }
+}
+
+/// Ce que la socket garde d'une connexion qui la quitte (AF_UNSPEC, un `connect` qui voit
+/// l'échec : `tcp_disconnect`) : les champs de la `tcp_sock` de Linux que `tcp_disconnect` ne
+/// remet pas. Hors connexion, TCP_MAXSEG, TCP_INFO, SIOCOUTQ et SIOCOUTQNSD les montrent
+/// (IP_OPTIONS recalcule le MSS : `tcp_sync_mss`) ; la connexion suivante en reprend ce que
+/// `tcp_connect_init` ne remet pas non plus (`Tcb::reprendre`), et son numéro de départ.
+///
+/// Choix de conception : la liste de ce qui reste, prise au Tcb quand la connexion le
+/// quitte. Linux garde la même `tcp_sock` d'une connexion à l'autre, et ce qui reste est ce
+/// que ses fonctions ne remettent pas ; garder notre Tcb (plus d'un Kio) après la fin ferait
+/// de même, mais ce qui survit n'y serait écrit nulle part, et chaque champ neuf devrait se
+/// demander s'il survit. Ici, chaque survivant est nommé, avec ce qui chez Linux ne le
+/// remet pas, et mesuré (sous Linux 6.18 : TCP_INFO d'une socket déconnectée après des
+/// échanges sur lo, d'une socket refusée, et d'une socket reconnectée à côté d'une neuve).
+#[derive(Debug, Clone, Copy)]
+pub struct Restes {
+    /// Le MSS (`mss_cache`), la MTU du chemin (`icsk_pmtu_cookie`), la taille de l'en-tête TCP
+    /// (`tcp_header_len`), `advmss`, et ce qu'on attend de l'autre (`rcv_mss`).
     pub mss: u16,
     pub pmtu: u32,
     pub entete: u8,
     pub advmss: u32,
     pub rcv_mss: u32,
+    /// Les RTO de la dernière série (`icsk_retransmits` : seul `tcp_connect_init` le remet).
+    retransmissions: u32,
+    /// L'heure du dernier envoi de données (`lsndtime`) et du dernier ACK reçu (`rcv_tstamp`) ;
+    /// 0 : jamais.
+    dernier_envoi: u64,
+    dernier_ack: u64,
+    /// Le réordonnancement toléré.
+    reordering: u32,
+    /// Le RTT vu du récepteur (`rcv_rtt_est` : la mesure, et la fenêtre qu'il chronométrait).
+    rcv_rtt8: u64,
+    rcv_rtt_seq: u32,
+    rcv_rtt_debut: u64,
+    /// Le débit de l'envoi (`sk_pacing_rate`) et le plus petit RTT récent (`rtt_min`, que seuls
+    /// `tcp_init_sock` et la naissance d'une fille remettent).
+    pacing: u64,
+    min_rtt: MinMax,
+    /// Les numéros : la suite de tout ce qui a été écrit (`write_seq`), le premier non acquitté,
+    /// le prochain à envoyer ; et la plus grande fenêtre de l'autre (`max_window`).
+    write_seq: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    max_fenetre: u32,
+    /// Les RTO qui ont changé le hachage du flux (`timeout_rehash`).
+    rehash: u32,
 }
 
-impl MssRestant {
-    /// Une socket neuve (mesuré : TCP_MAXSEG 536, le reste à 0).
-    pub const NEUF: MssRestant = MssRestant { mss: MSS_DEFAUT, pmtu: 0, entete: 0, advmss: 0, rcv_mss: 0 };
+impl Restes {
+    /// Une socket neuve (`tcp_init_sock` ; mesuré : TCP_MAXSEG 536, le reste à 0, aucun débit).
+    pub const NEUF: Restes = Restes {
+        mss: MSS_DEFAUT, pmtu: 0, entete: 0, advmss: 0, rcv_mss: 0, retransmissions: 0, dernier_envoi: 0, dernier_ack: 0,
+        reordering: TCP_REORDERING, rcv_rtt8: 0, rcv_rtt_seq: 0, rcv_rtt_debut: 0, pacing: PACING_MAX, min_rtt: MinMax::new(),
+        write_seq: 0, snd_una: 0, snd_nxt: 0, max_fenetre: 0, rehash: 0,
+    };
 
-    /// Après `tcp_disconnect` : ce qu'on attend de l'autre revient à 88.
-    pub fn deconnecte(self) -> MssRestant {
-        MssRestant { rcv_mss: MSS_MIN as u32, ..self }
+    /// `tcp_disconnect` : ce qu'on attend de l'autre revient à 88 ; et la suite des numéros
+    /// saute de la plus grande fenêtre de l'autre, plus 2 (jamais 0) : la connexion suivante
+    /// partira de là, au-delà de tout ce que l'autre pourrait encore attendre de la précédente
+    /// (mesuré : son SYN porte ce numéro ; deux AF_UNSPEC, deux sauts ; une écoute défaite,
+    /// puis connectée : 2).
+    pub fn deconnecte(self) -> Restes {
+        let mut r = self;
+        r.rcv_mss = MSS_MIN as u32;
+        let seq = r.write_seq.wrapping_add(r.max_fenetre).wrapping_add(2);
+        r.write_seq = if seq == 0 { 1 } else { seq };
+        r
+    }
+
+    /// Le numéro du SYN de la connexion suivante : `tcp_v4_connect` n'en tire un neuf que si
+    /// `write_seq` vaut 0, celui d'une socket neuve.
+    pub fn numero_de_depart(&self) -> Option<u32> {
+        (self.write_seq != 0).then_some(self.write_seq)
+    }
+
+    /// SIOCOUTQ et SIOCOUTQNSD (`tcp_ioctl`) : `write_seq` moins le premier non acquitté, et
+    /// moins le prochain à envoyer (mesuré : 3 et 2 après un refus, le SYN et le saut).
+    pub fn non_acquittes(&self) -> u32 {
+        self.write_seq.wrapping_sub(self.snd_una)
+    }
+
+    pub fn non_envoyes(&self) -> u32 {
+        self.write_seq.wrapping_sub(self.snd_nxt)
+    }
+
+    /// IP_OPTIONS posé hors d'une connexion (`tcp_sync_mss`, avec la dernière MTU
+    /// connue) : la borne (`mss_clamp`) y vaut 0, jamais posée ou effacée par
+    /// `tcp_disconnect` ; le MSS tombe donc au plancher de 48 octets, moins ce que
+    /// l'en-tête TCP a de plus que 20 octets, et plus 20 pour une socket neuve, dont
+    /// l'en-tête n'a pas encore de taille (`tcp_mtu_to_mss` soustrait en non signé).
+    /// Mesuré : 68, puis 36 après une connexion avec horodatages ; les options
+    /// elles-mêmes, leur place ou leur absence, n'y changent rien.
+    pub fn synchroniser(&mut self) {
+        self.mss = MSS_ENVOI_MIN + tcp::ENTETE as u16 - self.entete as u16;
     }
 }
 
@@ -766,6 +880,11 @@ pub struct Tcb<P: Charge> {
     /// Le programme ne veut plus écrire : un FIN suit les données (son
     /// numéro : `fin_seq`).
     fin_voulue: bool,
+    /// Le programme a voulu écrire plus que la place (`SOCK_NOSPACE`) : il attend,
+    /// et sa limite est le tampon d'envoi, pas ce qu'il a à dire. Et un segment
+    /// est arrivé depuis le dernier regard (`tcp_data_snd_check`).
+    sans_place: bool,
+    place_a_voir: bool,
     // La réception.
     reception: VecDeque<P>,
     octets_reception: usize,
@@ -995,6 +1114,8 @@ impl<P: Charge> Tcb<P> {
             octets_envoi: 0,
             seq_envoi: iss.wrapping_add(1),
             fin_voulue: false,
+            sans_place: false,
+            place_a_voir: false,
             reception: VecDeque::new(),
             octets_reception: 0,
             taille_vraie_reception: 0,
@@ -1183,6 +1304,25 @@ impl<P: Charge> Tcb<P> {
         self.etat
     }
 
+    /// Le contrôle de congestion d'une connexion qui naît (`tcp_assign_congestion_control`,
+    /// `tcp_ca_openreq_child`).
+    pub fn poser_controle(&mut self, c: Controle) {
+        self.cc.choisir(c, false, self.snd_nxt, self.heure);
+    }
+
+    /// Le contrôle en service (TCP_CONGESTION).
+    pub fn controle(&self) -> Controle {
+        self.cc.controle()
+    }
+
+    /// TCP_CONGESTION sur une connexion en route (`tcp_reinit_congestion_control`).
+    pub fn choisir_controle(&mut self, c: Controle, maintenant: u64) {
+        if c != self.cc.controle() {
+            self.prior_ssthresh = 0;
+            self.cc.choisir(c, self.etat != Etat::Fermee, self.snd_nxt, maintenant);
+        }
+    }
+
     /// Le SYN de l'autre dit son échelle, ou rien : sans elle des deux
     /// côtés, aucune (RFC 7323 2.2) ; plus de 14, 14 (`tcp_parse_options`).
     fn accepter_echelle(&mut self, echelle: Option<u8>) {
@@ -1253,17 +1393,48 @@ impl<P: Charge> Tcb<P> {
         }
     }
 
-    /// Ce que la socket garde de son MSS quand la connexion la quitte (`tcp_disconnect`,
-    /// ou un `connect` qui a échoué) : les champs de la `tcp_sock` que Linux ne remet
-    /// pas à zéro.
-    pub fn restes(&self) -> MssRestant {
-        MssRestant {
+    /// Ce que la socket garde de la connexion quand elle la quitte, tel quel : `Restes::
+    /// deconnecte` y fait ensuite ce que fait `tcp_disconnect`.
+    pub fn restes(&self) -> Restes {
+        Restes {
             mss: self.mss_borne() as u16,
             pmtu: self.mss_route as u32 + 40,
             entete: tcp::ENTETE as u8 + if self.ts.is_some() { TS_ALIGNE as u8 } else { 0 },
             advmss: self.mss_local as u32,
             rcv_mss: self.ack.rcv_mss,
+            retransmissions: self.retransmissions,
+            dernier_envoi: self.dernier_envoi,
+            dernier_ack: self.dernier_recu,
+            reordering: self.reordering,
+            rcv_rtt8: self.rcv_rtt8,
+            rcv_rtt_seq: self.rcv_rtt_seq,
+            rcv_rtt_debut: self.rcv_rtt_debut,
+            pacing: self.cc.pacing,
+            min_rtt: self.min_rtt,
+            write_seq: self.write_seq(),
+            snd_una: self.snd_una,
+            snd_nxt: self.snd_nxt,
+            max_fenetre: self.max_fenetre,
+            rehash: self.rehash,
         }
+    }
+
+    /// La connexion d'une socket qui en a déjà eu une (`connect` après AF_UNSPEC ou un
+    /// échec) reprend ce que ni `tcp_disconnect` ni `tcp_connect_init` ne remettent : le plus
+    /// petit RTT (mesuré : celui d'avant, plus petit que celui d'une socket neuve sur le même
+    /// chemin), `timeout_rehash`, le réordonnancement, le RTT du récepteur, le débit de l'envoi
+    /// (jusqu'à l'établissement, qui le recalcule), les heures du dernier envoi et du dernier
+    /// ACK. Son numéro de départ : `Restes::numero_de_depart`.
+    pub fn reprendre(&mut self, r: &Restes) {
+        self.min_rtt = r.min_rtt;
+        self.rehash = r.rehash;
+        self.reordering = r.reordering;
+        self.rcv_rtt8 = r.rcv_rtt8;
+        self.rcv_rtt_seq = r.rcv_rtt_seq;
+        self.rcv_rtt_debut = r.rcv_rtt_debut;
+        self.cc.pacing = r.pacing;
+        self.dernier_envoi = r.dernier_envoi;
+        self.dernier_recu = r.dernier_ack;
     }
 
     /// Le MSS, sauf face à un récepteur minuscule : la moitié de la plus grande
@@ -1568,6 +1739,28 @@ impl<P: Charge> Tcb<P> {
         self.sndbuf.saturating_sub(self.octets_envoi)
     }
 
+    /// `poll` a trouvé le tampon d'envoi trop plein (`tcp_poll`, SOCK_NOSPACE).
+    pub fn marquer_sans_place(&mut self) {
+        self.sans_place = true;
+    }
+
+    /// `tcp_check_space`, après chaque segment neuf envoyé et chaque segment reçu :
+    /// pour un programme qui attend de la place, SO_SNDBUF suit la cwnd
+    /// (`tcp_new_space`), si elle n'est pas pleine ; et il n'attend plus quand un
+    /// tiers du tampon est libre (`sk_stream_write_space`).
+    fn verifier_place(&mut self, maintenant: u64) {
+        if !self.sans_place {
+            return;
+        }
+        if !self.sndbuf_fixe && self.memoire == Memoire::Libre && self.paquets_en_vol() < self.cc.cwnd {
+            self.agrandir_sndbuf();
+            self.cc.poser_instant(maintenant);
+        }
+        if self.place() >= self.sndbuf / 3 {
+            self.sans_place = false;
+        }
+    }
+
     /// La mémoire que garde la connexion, en octets : la réception (en
     /// taille vraie) et ce qui attend d'être acquitté (le compte de
     /// `tcp_mem`).
@@ -1611,6 +1804,9 @@ impl<P: Charge> Tcb<P> {
     /// place ; rend combien. Moins si la mémoire manque (0 : rien n'a pu
     /// être ajouté). Le programme ne doit plus écrire après `fermer_envoi`.
     pub fn ecrire<E>(&mut self, n: usize, mut remplir: impl FnMut(&mut [u8]) -> Result<(), E>) -> Result<usize, E> {
+        if n > self.place() {
+            self.sans_place = true;
+        }
         let n = n.min(self.place());
         let mut fait = 0;
         while fait < n {
@@ -2000,6 +2196,7 @@ impl<P: Charge> Tcb<P> {
     pub fn recevoir(&mut self, t: &Tcp, charge: P, maintenant: u64) -> Effets {
         let mut e = Effets::default();
         self.heure = maintenant;
+        self.place_a_voir = true;
         // Les horodatages du segment, seulement s'ils sont en service (ou
         // proposés, pour le SYN de l'autre), notre décalage retiré de TSecr.
         self.ts_recu = self.ts.and(t.options.horodatage).map(|(val, ecr)| (val, if ecr != 0 { ecr.wrapping_sub(self.ts.map_or(0, |x| x.decalage)) } else { 0 }));
@@ -2080,6 +2277,7 @@ impl<P: Charge> Tcb<P> {
                     self.snd_wl1 = t.seq;
                     self.syn_renvoye_pour_rien();
                     self.mesurer_syn(maintenant);
+                    self.maj_pacing(self.mss_borne());
                     self.retransmissions = 0;
                     self.retrans_stamp = 0;
                     self.t_xmit = None;
@@ -2223,6 +2421,7 @@ impl<P: Charge> Tcb<P> {
                 self.t_xmit = None;
             }
             self.etablir(maintenant);
+            self.maj_pacing(self.mss_borne());
         }
         self.apres_notre_fin(&mut e);
         if self.etat == Etat::Fermee {
@@ -2357,14 +2556,9 @@ impl<P: Charge> Tcb<P> {
         if flag & FLAG_SET_XMIT_TIMER != 0 && !self.programmer_sonde_de_perte(true, maintenant) {
             self.rearmer_rto(maintenant);
         }
-        self.controler_congestion(self.livres.wrapping_sub(livres_avant), self.perdus.wrapping_sub(perdus_avant), flag);
+        self.controler_congestion(self.livres.wrapping_sub(livres_avant), self.perdus.wrapping_sub(perdus_avant), flag, maintenant);
         if self.rexmit != Rexmit::Rien {
             e.a_emettre = true;
-        }
-        // De la place libérée, et la fenêtre de congestion n'est pas pleine :
-        // SO_SNDBUF suit (`tcp_new_space`).
-        if flag & FLAG_ACKED != 0 && self.paquets_en_vol() < self.cc.cwnd {
-            self.agrandir_sndbuf();
         }
         ResultatAck::Traite
     }
@@ -2416,7 +2610,7 @@ impl<P: Charge> Tcb<P> {
     /// segments ; au plus `tcp_wmem[2]`). Sur `lo` (MSS 65 495) : 2 626 560
     /// (mesuré chez Linux). Rien si le programme a fixé SO_SNDBUF.
     fn agrandir_sndbuf(&mut self) {
-        if self.sndbuf_fixe || self.memoire != Memoire::Libre {
+        if self.sndbuf_fixe {
             return;
         }
         // `max(mss_clamp, mss_cache)`, le premier sans la place des options.
@@ -2536,11 +2730,12 @@ impl<P: Charge> Tcb<P> {
             self.mss_local -= TS_ALIGNE;
         }
         self.cc.cwnd = if self.total_retrans > 1 && self.undo_marker.is_some() { 1 } else { CWND_INITIALE };
-        // La perte du SYN est réparée ; le seuil, lui, garde sa moitié
+        // La perte du SYN est réparée ; le seuil, lui, garde sa réduction
         // (Linux aussi).
         if self.cc.phase == Phase::Perte {
-            self.cc.phase = Phase::Ouverte;
+            self.changer_phase(Phase::Ouverte);
         }
+        self.cc.etablir(self.snd_nxt, maintenant);
         self.dernier_envoi = maintenant;
         // `tcp_initialize_rcv_mss` : au plus 536 avant d'avoir vu un segment.
         let rcv_wnd = self.rcv_wnd();
@@ -2658,6 +2853,7 @@ impl<P: Charge> Tcb<P> {
             snd_wnd: self.snd_wnd,
             rcv_wnd: self.rcv_wnd(),
             total_rto: self.total_rto,
+            pacing: self.cc.pacing,
             t_retrans: self.t_xmit.map(|t| t.saturating_sub(maintenant)),
             sonde: self.t_sorte == Minuteur::Sonde,
             t_keepalive: self.t_keepalive.map(|t| t.saturating_sub(maintenant)),
@@ -3014,6 +3210,7 @@ impl<P: Charge> Tcb<P> {
     /// retour.
     pub fn erreur_icmp(&mut self, erreur: i32, seq: u32, injoignable: bool, recverr: bool, maintenant: u64) -> Effets {
         let mut e = Effets::default();
+        self.heure = maintenant;
         match self.etat {
             Etat::SynEnvoye | Etat::SynRecu => self.finir(erreur, &mut e),
             Etat::Fermee | Etat::TempsAttente => {}
@@ -3336,6 +3533,9 @@ impl<P: Charge> Tcb<P> {
     /// (`tcp_event_data_sent`) : une réponse rapide à ce qui vient d'arriver,
     /// c'est une conversation (le ping-pong).
     fn segment_de_donnees_parti(&mut self, maintenant: u64) {
+        if self.paquets_en_vol() == 0 {
+            self.cc.depart(self.dernier_envoi, maintenant);
+        }
         self.dernier_envoi = maintenant;
         if maintenant.saturating_sub(self.ack.lrcvtime) < self.ack.ato {
             self.ack.pingpong = self.ack.pingpong.saturating_add(1);
@@ -3361,16 +3561,24 @@ impl<P: Charge> Tcb<P> {
             drapeaux |= tcp::FIN;
         }
         sortir(Sortant { entete: self.entete(self.snd_nxt, drapeaux), debut, longueur: n, compte: Compte::Neuf });
+        // L'ACK d'abord, puis la donnée (`__tcp_transmit_skb`) : sortir du mode rapide remet `ato` au
+        // plus bas, ce que lit le test du ping-pong. Avant que le segment ne compte comme en vol ; un
+        // FIN seul n'est pas une donnée. Petit ou plein, d'après le MSS de ce segment-ci : une fois
+        // parti le D-SACK qu'il porte, le MSS courant grandit d'autant, et un segment plein passerait
+        // pour petit (`tcp_minshall_update` : `mss_now`).
+        let petit = n < self.mss_courant() as usize;
+        self.ack_envoye();
+        if n > 0 {
+            self.segment_de_donnees_parti(maintenant);
+        }
         // Sans route, il n'est pas parti : `ip_queue_xmit` échoue après ce que compte
-        // `__tcp_transmit_skb` (OutSegs ; OutNoRoutes au noyau), et après l'ACK qu'il portait
-        // (`tcp_event_ack_sent`) ; SND.NXT n'avance pas, rien n'entre dans la file,
+        // `__tcp_transmit_skb` (plus haut) ; SND.NXT n'avance pas, rien n'entre dans la file,
         // `tcp_write_xmit` s'arrête là, et la sonde le réessaiera (`tcp_check_probe_timer`).
         if self.sans_route {
-            self.ack_envoye();
             return false;
         }
         let fin_segment = self.snd_nxt.wrapping_add(n as u32 + u32::from(avec_fin));
-        if n < self.mss_courant() as usize {
+        if petit {
             // Un petit segment (`tcp_minshall_update`).
             self.snd_sml = fin_segment;
         }
@@ -3382,8 +3590,7 @@ impl<P: Charge> Tcb<P> {
         if rearmer {
             self.rearmer_rto(maintenant);
         }
-        self.segment_de_donnees_parti(maintenant);
-        self.ack_envoye();
+        self.verifier_place(maintenant);
         true
     }
 
@@ -3583,6 +3790,9 @@ impl<P: Charge> Tcb<P> {
             sortir(Sortant { entete: self.entete(self.seq_acceptable(), tcp::ACK), debut: 0, longueur: 0, compte: Compte::Neuf });
             self.ack_envoye();
         }
+        if core::mem::take(&mut self.place_a_voir) {
+            self.verifier_place(maintenant);
+        }
     }
 
     /// Les données neuves, et le FIN (`tcp_write_xmit`), tant que la fenêtre
@@ -3620,11 +3830,11 @@ impl<P: Charge> Tcb<P> {
                     break;
                 }
             }
-            if self.file.is_empty() {
+            if self.file.is_empty() && n > 0 {
                 // Rien en vol : après un long silence, la cwnd ne vaut plus.
                 let silence = maintenant.saturating_sub(self.dernier_envoi);
                 if silence > self.rto {
-                    self.cc.redemarrer(silence, self.rto);
+                    self.cc.redemarrer(silence, self.rto, maintenant);
                 }
             }
             if !self.envoyer_donnees(n, avec_fin, maintenant, sortir) {
@@ -3639,7 +3849,8 @@ impl<P: Charge> Tcb<P> {
         self.plus_a_venir = false;
         let limitee = self.paquets_en_vol() >= self.cc.cwnd;
         if sortis > 0 || limitee {
-            self.cc.valider(limitee, self.file.len() as u32, self.snd_una, self.snd_nxt);
+            let relachable = self.cc.phase == Phase::Ouverte && !self.reglages.orpheline && !self.sans_place;
+            self.cc.valider(limitee, self.file.len() as u32, self.snd_una, self.snd_nxt, self.rto, relachable, maintenant);
         }
         if sortis > 0 {
             // Une sonde par fin de rafale.
