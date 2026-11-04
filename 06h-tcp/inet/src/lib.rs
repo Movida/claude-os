@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod assemblage;
 pub mod dhcp;
 pub mod echeances;
+pub mod en_vol;
 pub mod filtre;
 pub mod fragments;
 pub mod groupes;

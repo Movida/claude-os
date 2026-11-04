@@ -9,6 +9,11 @@
  * ignorés, ou bloqués puis effacés, ou pris par rt_sigtimedwait ou par un
  * signalfd.
  *
+ * Trois autres façons de le lancer, à la suite (racine/etc/demarrage, et
+ * make tests-hote) : « signaux garder & », « signaux transmettre », puis
+ * « signaux relacher » : l'epoll et le signalfd d'un processus fini, gardés
+ * par un autre (voir `garder`).
+ *
  * Les appels passent par syscall() quand la glibc changerait ce qu'on
  * veut voir : son sigaction() traduit sa propre structure et ajoute
  * SA_RESTORER ; ici, on parle au noyau avec la sienne.
@@ -19,6 +24,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,17 +34,21 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 static int echecs;
+/* Le nom des lignes : « signaux », ou « signaux garder »... */
+static const char *nom = "signaux";
 
 static void verifier(int ok, const char *quoi)
 {
-    printf("[linux] signaux : %s : %s\n", quoi, ok ? "ok" : "ECHEC");
+    printf("[linux] %s : %s : %s\n", nom, quoi, ok ? "ok" : "ECHEC");
     echecs += !ok;
 }
 
@@ -843,8 +853,128 @@ static void signalfd_minuteurs(void)
     masque(SIG_SETMASK, &ancien, NULL, 8);
 }
 
-int main(void)
+/* Le signalfd et l'epoll d'un processus qui finit (« signaux transmettre
+ * »), gardés par un autre (« signaux garder ») : l'epoll a inscrit son
+ * élément dans la file des signaux du premier (`current->sighand`), qui
+ * disparaît avec lui. Linux réveille alors cette file avec POLLFREE
+ * (`signalfd_cleanup`) : l'élément devient prêt une fois, puis plus jamais
+ * ; et le signalfd lit les signaux de qui le lit. « signaux relacher » dit
+ * à « garder » que « transmettre » est fini et recueilli. */
+static const char PRISE[] = "\0claude-os-signaux";
+
+static socklen_t adresse(struct sockaddr_un *a)
 {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    memcpy(a->sun_path, PRISE, sizeof PRISE - 1);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + sizeof PRISE - 1);
+}
+
+static int connecter(void)
+{
+    struct sockaddr_un a;
+    socklen_t l = adresse(&a);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    for (int i = 0; i < 3000 && connect(s, (struct sockaddr *)&a, l) != 0; i++)
+        dormir_ms(10);
+    return s;
+}
+
+static int garder(void)
+{
+    nom = "signaux garder";
+    alarm(120);
+    struct sockaddr_un a;
+    socklen_t l = adresse(&a);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    verifier(bind(s, (struct sockaddr *)&a, l) == 0 && listen(s, 2) == 0, "a l'ecoute");
+    int c1 = accept(s, NULL, NULL);
+    char octet;
+    int fds[2] = { -1, -1 };
+    union {
+        struct cmsghdr c;
+        char o[CMSG_SPACE(sizeof fds)];
+    } controle;
+    struct iovec iov = { &octet, 1 };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = controle.o, .msg_controllen = sizeof controle.o };
+    long n = recvmsg(c1, &msg, 0);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (n == 1 && c && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof fds))
+        memcpy(fds, CMSG_DATA(c), sizeof fds);
+    int ep = fds[0], sf = fds[1];
+    verifier(ep >= 0 && sf >= 0, "l'epoll et le signalfd recus");
+    int c2 = accept(s, NULL, NULL);
+    uint64_t usr1 = BIT(SIGUSR1);
+    masque(SIG_BLOCK, &usr1, NULL, 8);
+    struct epoll_event r;
+    struct ssi x;
+    kill(getpid(), SIGUSR1);
+    int une = epoll_wait(ep, &r, 1, 0) == 1 && r.events == EPOLLIN;
+    long lu = lire(sf, &x, sizeof x);
+    int plus = epoll_wait(ep, &r, 1, 0) == 0;
+    kill(getpid(), SIGUSR1);
+    plus &= epoll_wait(ep, &r, 1, 0) == 0;
+    verifier(une && plus, "l'epoll d'un processus fini : pret une fois (POLLFREE), puis plus jamais");
+    verifier(lu == 128 && x.signo == SIGUSR1 && x.pid == (uint32_t)getpid() && lire(sf, &x, sizeof x) == 128,
+             "le signalfd recu lit les signaux de qui le lit");
+    /* Écrit avant de rendre la main à « relacher » (sa connexion fermée) :
+     * nos lignes passent avant les siennes. */
+    printf("[linux] signaux garder : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
+    fflush(stdout);
+    close(ep);
+    close(sf);
+    close(c1);
+    close(c2);
+    close(s);
+    return echecs != 0;
+}
+
+static int transmettre(void)
+{
+    nom = "signaux transmettre";
+    uint64_t usr1 = BIT(SIGUSR1);
+    int sf = (int)sfd4(-1, &usr1, 8, SFD_NONBLOCK), ep = epoll_create1(0);
+    struct epoll_event e = { EPOLLIN, { .u64 = 1 } };
+    epoll_ctl(ep, EPOLL_CTL_ADD, sf, &e);
+    int s = connecter();
+    int fds[2] = { ep, sf };
+    union {
+        struct cmsghdr c;
+        char o[CMSG_SPACE(sizeof fds)];
+    } controle;
+    memset(&controle, 0, sizeof controle);
+    char octet = 'x';
+    struct iovec iov = { &octet, 1 };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = controle.o, .msg_controllen = sizeof controle.o };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof fds);
+    memcpy(CMSG_DATA(c), fds, sizeof fds);
+    verifier(sendmsg(s, &msg, 0) == 1, "l'epoll et son signalfd envoyes");
+    printf("[linux] signaux transmettre : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
+    return echecs != 0;
+}
+
+static int relacher(void)
+{
+    nom = "signaux relacher";
+    int s = connecter();
+    char octet;
+    /* « garder » ferme la connexion quand il a fini. */
+    verifier(read(s, &octet, 1) == 0, "garder a fini");
+    printf("[linux] signaux relacher : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
+    return echecs != 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "garder") == 0)
+        return garder();
+    if (argc > 1 && strcmp(argv[1], "transmettre") == 0)
+        return transmettre();
+    if (argc > 1 && strcmp(argv[1], "relacher") == 0)
+        return relacher();
     actions();
     masques();
     attente();

@@ -16,15 +16,18 @@
 //!     sont ceux de QUI LIT, pas de qui l'a créé : le fil qui lit prend les
 //!     siens, puis ceux de son processus (`signaux::prendre_pour_signalfd`,
 //!     le `dequeue_signal` de Linux, avec les minuteurs POSIX réarmés et
-//!     les siginfo périmés jetés) ;
+//!     les siginfo périmés jetés). Un signalfd passé à un autre processus
+//!     (SCM_RIGHTS) y lit les signaux de cet autre processus ;
 //!   - on n'y attend pas dans une file du fichier, mais dans celle du
 //!     PROCESSUS de qui attend (`Signaux::file_signalfd`, le `signalfd_wqh`
 //!     de la `sighand_struct`), que réveille chaque signal mis en attente,
 //!     quel que soit son numéro : un signalfd réveillé pour un signal hors
 //!     de son masque revoit le sien, et se rendort. Un epoll s'inscrit dans
-//!     celle du processus qui l'ajoute, et son entrée tient la file
-//!     (attente.rs, `FileVisee::Partagee`) : quand le processus finit, un
-//!     dernier réveil, POLLFREE, puis plus rien, comme Linux ;
+//!     celle du processus qui l'ajoute ; s'il est transmis à un autre
+//!     processus, qui survit au premier, l'élément y reste inscrit, et
+//!     l'entrée tient la file (attente.rs, `FileVisee::Partagee`) : un
+//!     dernier réveil, POLLFREE, quand le premier finit, puis plus rien,
+//!     comme Linux ;
 //!   - `read` demande au moins 128 octets (EINVAL), et rend autant de
 //!     signaux que le tampon en tient, mais n'attend que le premier ; un
 //!     signal dont la copie échoue est perdu (comme Linux, qui le prend

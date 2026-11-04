@@ -487,7 +487,7 @@ pub fn pidfd_getfd(pidfd: u64, fd: u64, drapeaux: u64) -> i64 {
         return -EBADF;
     }
     let Some(f) = tenir_du_processus(p.entree.pid(), fd as u64) else { return -EBADF };
-    match recevoir_fichier(&f, true) {
+    match recevoir_fichier(&f, true, |_| true) {
         Ok(n) => n as i64,
         Err(e) => e,
     }

@@ -595,8 +595,9 @@ pub struct Signaux {
 impl Drop for Signaux {
     /// Le processus finit : un dernier réveil de sa file des signalfd,
     /// avec POLLHUP et POLLFREE (le `signalfd_cleanup` de Linux) ; un epoll
-    /// qui y attendrait encore rendrait son élément prêt, puis n'en serait
-    /// plus jamais réveillé, comme sous Linux.
+    /// qui y attend encore (gardé par un autre processus) rend son élément
+    /// prêt, puis n'en est plus jamais réveillé (mesuré :
+    /// linux/signaux.c, `garder`).
     fn drop(&mut self) {
         self.file_signalfd.reveiller(crate::sondage::POLLHUP | crate::sondage::POLLFREE, 0);
     }

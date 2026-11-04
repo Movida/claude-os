@@ -26,6 +26,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -1434,6 +1435,33 @@ static const char *apres_entete(int fd, char *t, size_t n)
     return t + k;
 }
 
+/* Envoie les descripteurs `fds` par `s` (SCM_RIGHTS), avec un octet. */
+static int envoyer_fds(int s, const int *fds, int n)
+{
+    char c = 'x', place[CMSG_SPACE(4 * sizeof(int))] = { 0 };
+    struct iovec v = { &c, 1 };
+    struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = place, .msg_controllen = CMSG_SPACE(n * sizeof(int)) };
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET;
+    h->cmsg_type = SCM_RIGHTS;
+    h->cmsg_len = CMSG_LEN(n * sizeof(int));
+    memcpy(CMSG_DATA(h), fds, n * sizeof(int));
+    return sendmsg(s, &m, 0) == 1;
+}
+
+/* Reçoit un message de `s` et ferme les descripteurs qu'il apporte. */
+static void recevoir_fds(int s)
+{
+    char c, place[CMSG_SPACE(4 * sizeof(int))];
+    struct iovec v = { &c, 1 };
+    struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = place, .msg_controllen = sizeof place };
+    if (recvmsg(s, &m, 0) != 1)
+        return;
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+        for (size_t i = 0; h->cmsg_type == SCM_RIGHTS && i < (h->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++)
+            close(((int *)CMSG_DATA(h))[i]);
+}
+
 /* Où mettre un fichier dont fdinfo écrit le périphérique (la ligne `lock:`), que
  * ce test compare à celui de `stat` : le `s_dev` de son superbloc, que Linux écrit, et le `st_dev`
  * de `stat` ne sont les mêmes que sur un système de fichiers simple. Sur un overlay sans `xino` dont
@@ -1605,6 +1633,28 @@ static void fdinfo(void)
     x = apres_entete(pidfd, t, sizeof t);
     verifier(fdinfo_est(pidfd, 02000002, 4, NULL) && (strcmp(x, p1) == 0 || (!chez_nous && strcmp(x, p2) == 0)),
              "fdinfo d'un pidfd : Pid (et NSpid, avec les espaces de noms des processus)");
+    /* AF_UNIX : les descripteurs en vol vers la socket (scm_fds). */
+    int paire[2], dg[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, paire);
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, dg);
+    int deux[2] = { nul, pr };
+    verifier(envoyer_fds(paire[0], deux, 2) && envoyer_fds(dg[0], deux, 1) && fdinfo_est(paire[1], 02, 10, "scm_fds: 2\n")
+             && fdinfo_est(paire[0], 02, 10, "scm_fds: 0\n") && fdinfo_est(dg[1], 02, 10, "scm_fds: 1\n"),
+             "fdinfo d'une socket AF_UNIX : scm_fds, les descripteurs en vol vers elle");
+    recevoir_fds(paire[1]);
+    recevoir_fds(dg[1]);
+    int ecoute = socket(AF_UNIX, SOCK_STREAM, 0), seule = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "proc-fdinfo-%d", getpid());
+    socklen_t la = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(a.sun_path + 1);
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    int ok = bind(ecoute, (struct sockaddr *)&a, la) == 0 && listen(ecoute, 4) == 0 && connect(client, (struct sockaddr *)&a, la) == 0
+             && envoyer_fds(client, deux, 1);
+    verifier(ok && fdinfo_est(paire[1], 02, 10, "scm_fds: 0\n") && fdinfo_est(ecoute, 02, 10, "scm_fds: 1\n")
+             && fdinfo_est(seule, 02, 10, "scm_fds: 0\n"),
+             "scm_fds : 0 une fois recus ; une ecoute compte ceux de ses filles ; une socket seule, 0");
+    int fille = accept(ecoute, NULL, NULL);
+    verifier(fdinfo_est(fille, 02, 10, "scm_fds: 1\n") && fdinfo_est(ecoute, 02, 10, "scm_fds: 0\n"), "la fille acceptee les a, l'ecoute plus");
     /* Le dossier fdinfo/ et ses fichiers ; la liste, celle de fd/, en DT_REG. */
     struct stat a1, a2;
     snprintf(t, sizeof t, "/proc/self/fdinfo/%d", f);
@@ -1644,7 +1694,8 @@ static void fdinfo(void)
         /* Chez nous, aucun processus 1 et une seule identité : rien à comparer ; sur l'hôte, en root ou
          * avec un processus 1 du même utilisateur (un conteneur). Le dire, plutôt que de passer sans rien. */
         printf("[linux] proc : fdinfo d'un processus d'un autre utilisateur : saute (aucun processus d'une autre identite)\n");
-    int fermer[] = { f, g, d, p, tube[1], udp, nul, pr, e2, e3, ep, sf, tf, tf2, tf3, pidfd };
+    int fermer[] = { f, g, d, p, tube[1], udp, nul, pr, e2, e3, ep, sf, tf, tf2, tf3, pidfd, paire[0], paire[1], dg[0], dg[1],
+                     ecoute, seule, client, fille };
     for (size_t k = 0; k < sizeof fermer / sizeof *fermer; k++)
         close(fermer[k]);
     unlink(nom);

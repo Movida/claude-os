@@ -1482,8 +1482,8 @@ fn status(n: u32) -> Result<Vec<u8>, Erreur> {
 ///     `ino`, celui que montre fstat ;
 ///   - ses verrous (`show_fd_locks` : verrous_de_fichiers::fdinfo) ;
 ///   - ce que sa sorte a à dire (`show_fdinfo`) : un eventfd, un epoll,
-///     un signalfd, un timerfd, un pidfd ; rien pour le reste (un fichier,
-///     un tube, une socket inet, /dev/null, /proc).
+///     un signalfd, un timerfd, un pidfd, une socket AF_UNIX ; rien pour le
+///     reste (un fichier, un tube, une socket inet, /dev/null, /proc).
 fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
     const O_CLOEXEC: u32 = 0o2000000;
     let (n, fd) = ((argument >> 32) as u32, argument & 0xff_ffff);
@@ -1504,7 +1504,8 @@ fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
             Prive::SignalFd(x) => x.fdinfo(&mut e),
             Prive::TimerFd(x) => x.fdinfo(&mut e),
             Prive::PidFd(x) => x.fdinfo(&mut e),
-            Prive::Aucun | Prive::Tube(..) | Prive::Socket(..) => Ok(()),
+            Prive::Socket(x) => crate::reseau::unix::fdinfo(x, &mut e),
+            Prive::Aucun | Prive::Tube(..) => Ok(()),
         }
     })();
     r.map_err(|_| Erreur::ENOMEM)?;

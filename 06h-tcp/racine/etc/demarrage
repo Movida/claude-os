@@ -47,6 +47,12 @@ wait
 # siginfo et signalfd (6f) ; et livrés à leurs gestionnaires (6f) : le cadre
 # de signal, rt_sigreturn, la pile de secours.
 /bin/signaux
+# L'epoll et le signalfd d'un processus fini, gardés par un autre : prêt
+# une fois (POLLFREE), puis plus jamais.
+/bin/signaux garder &
+/bin/signaux transmettre
+/bin/signaux relacher
+wait
 /bin/gestionnaires
 # Les appels interrompus par un gestionnaire (6f) : EINTR, ou repris ; et
 # des fils suspendus par signal, comme le fait JavaScriptCore.

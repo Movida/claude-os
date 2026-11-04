@@ -62,7 +62,7 @@
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
 [noyau] Archive deballee : dossiers 12, fichiers 59, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 62 commandes.
+[noyau] Lancement : /etc/demarrage, 66 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -156,6 +156,11 @@
 [noyau] segments : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] signaux : toutes les verifications : ok
 [noyau] signaux : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] signaux transmettre : toutes les verifications : ok
+[linux] signaux garder : l'epoll d'un processus fini : pret une fois (POLLFREE), puis plus jamais : ok
+[linux] signaux garder : le signalfd recu lit les signaux de qui le lit : ok
+[linux] signaux garder : toutes les verifications : ok
+[linux] signaux relacher : toutes les verifications : ok
 [linux] gestionnaires : processeur : FXSAVE
 [linux] gestionnaires : toutes les verifications : ok
 [noyau] gestionnaires : termine, code de sortie 0 ; memoire rendue : ok.
@@ -183,10 +188,10 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
-~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] ajout a : 300 lignes ecrites : ok
+~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
+~ [linux] ajout a : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
 [linux] clone : toutes les verifications : ok
 [noyau] clone : termine, code de sortie 0 ; memoire rendue : ok.

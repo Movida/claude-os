@@ -1048,6 +1048,20 @@ fn errno_table(r: Refus) -> i64 {
     }
 }
 
+/// Un fichier venu d'ailleurs (le `receive_fd` de Linux) : d'une autre socket
+/// (SCM_RIGHTS) ou d'un autre processus (pidfd_getfd). Un descripteur de plus
+/// sur le même fichier ouvert (sa position partagée), au plus petit numéro
+/// libre (EMFILE, ENOMEM), que `ecrire` donne au programme avant qu'il
+/// n'existe (faux : EFAULT, rien ne reste ; pidfd_getfd n'a rien à écrire).
+pub fn recevoir_fichier(o: &FichierTenu, fermer_a_l_exec: bool, ecrire: impl FnOnce(u64) -> bool) -> Result<u64, i64> {
+    let fd = reserver()?;
+    if !ecrire(fd.0) {
+        return Err(-EFAULT);
+    }
+    vfs::avec_systeme(|s, _| s.ouverts.prendre(o.fichier));
+    Ok(fd.installer(o.fichier, fermer_a_l_exec))
+}
+
 /// Range un fichier ouvert neuf (eventfd, epoll : sans chemin) au plus petit
 /// numéro libre, avec FD_CLOEXEC si demandé : rend le numéro, EMFILE s'il
 /// n'y en a plus, ENOMEM si une table ne peut pas grandir (rien ne reste).
@@ -1190,15 +1204,6 @@ pub fn rendre_fichier(f: FichierOuvert) {
     if let Tenu::Tmpfs(o) = f.tenu {
         vfs::avec(|fs, cadres| fs.fermer(&o, cadres));
     }
-}
-
-/// Un fichier venu d'un autre processus (pidfd_getfd ; le `receive_fd` de
-/// Linux) : un descripteur de plus sur le même fichier ouvert (sa position
-/// partagée), au plus petit numéro libre (EMFILE, ENOMEM).
-pub fn recevoir_fichier(o: &FichierTenu, fermer_a_l_exec: bool) -> Result<u64, i64> {
-    let fd = reserver()?;
-    vfs::avec_systeme(|s, _| s.ouverts.prendre(o.fichier));
-    Ok(fd.installer(o.fichier, fermer_a_l_exec))
 }
 
 /// close(fd).
