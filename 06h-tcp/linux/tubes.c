@@ -11,8 +11,8 @@
  * SA_RESTART qui la reprend), le non bloquant (ENXIO, POLLHUP seulement
  * après un écrivain), un tube qui naît et meurt avec ses bouts, le tube
  * d'un pipe2 refait par un O_PATH ; et les autres sortes de mknod (fichier,
- * socket, « whiteout », périphériques refusés sans être root) avec leur
- * type dans un dossier. Sur l'hôte comme chez nous.
+ * socket, « whiteout », périphériques pour root) avec leur type dans un
+ * dossier. Sur l'hôte comme chez nous.
  * `tubes sigpipe` écrit dans un tube sans lecteur, SIGPIPE à son action par
  * défaut : il doit mourir avec le code 141 (128 + 13).
  */
@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
@@ -151,6 +152,23 @@ static void pages(void)
     close(t[1]);
 }
 
+/* CAP_SYS_RESOURCE (24) dans les capacités effectives (CapEff de
+ * /proc/self/status) ; sans ce fichier, aucune. */
+static int sys_resource(void)
+{
+    char b[4096];
+    int f = open("/proc/self/status", O_RDONLY);
+    if (f < 0)
+        return 0;
+    long n = read(f, b, sizeof b - 1);
+    close(f);
+    if (n <= 0)
+        return 0;
+    b[n] = 0;
+    char *c = strstr(b, "\nCapEff:\t");
+    return c != NULL && (strtoull(c + 9, NULL, 16) >> 24 & 1);
+}
+
 static void capacite(void)
 {
     int t[2];
@@ -159,7 +177,14 @@ static void capacite(void)
     verifier(fcntl(t[0], F_SETPIPE_SZ, 100000) == 131072 && fcntl(t[1], F_GETPIPE_SZ) == 131072,
              "F_SETPIPE_SZ(100000) : 131072 (une puissance de deux pages), sur les deux bouts");
     verifier(fcntl(t[0], F_SETPIPE_SZ, 1) == 4096, "F_SETPIPE_SZ(1) : une page");
-    verifier(erreur(fcntl(t[0], F_SETPIPE_SZ, 2 << 20)) == EPERM, "F_SETPIPE_SZ au-dela de pipe-max-size (1 Mio), sans etre root : EPERM");
+    /* CAP_SYS_RESOURCE passe outre pipe-max-size (`pipe_set_size`), et
+     * `make tests-hote-root` lance aussi ce programme en root : le root de la
+     * machine du Linux de référence l'a, celui du devcontainer non (Docker ne
+     * la donne pas). La capacité se lit donc, pas l'identité. */
+    if (sys_resource())
+        verifier(fcntl(t[0], F_SETPIPE_SZ, 2 << 20) == 2 << 20, "F_SETPIPE_SZ au-dela de pipe-max-size (1 Mio), avec CAP_SYS_RESOURCE : permis");
+    else
+        verifier(erreur(fcntl(t[0], F_SETPIPE_SZ, 2 << 20)) == EPERM, "F_SETPIPE_SZ au-dela de pipe-max-size (1 Mio), sans CAP_SYS_RESOURCE : EPERM");
     verifier(fcntl(t[0], F_SETPIPE_SZ, 1 << 20) == 1 << 20, "F_SETPIPE_SZ(1 Mio) : permis");
     for (int i = 0; i < 3; i++)
         if (ecrire(t[1], 4096) != 4096)
@@ -546,10 +571,27 @@ static void nommes(void)
     char cn[128], bn[128];
     snprintf(cn, sizeof cn, "%s/c", dossier);
     snprintf(bn, sizeof bn, "%s/b", dossier);
-    errno = 0;
-    verifier(mknod(cn, S_IFCHR | 0666, makedev(1, 3)) == -1 && errno == EPERM, "un peripherique sans etre root : EPERM");
-    errno = 0;
-    verifier(mknod(bn, S_IFBLK | 0666, 0) == -1 && errno == EPERM, "un disque, meme 0:0 : EPERM");
+    if (geteuid() != 0) {
+        errno = 0;
+        verifier(mknod(cn, S_IFCHR | 0666, makedev(1, 3)) == -1 && errno == EPERM, "un peripherique sans etre root : EPERM");
+        errno = 0;
+        verifier(mknod(bn, S_IFBLK | 0666, 0) == -1 && errno == EPERM, "un disque, meme 0:0 : EPERM");
+    } else {
+        /* /dev/null refait ; un disque, sans pilote : ENXIO (EACCES dans
+         * /dev/shm, monté nodev sur l'hôte). */
+        verifier(mknod(cn, S_IFCHR | 0666, makedev(1, 3)) == 0 && stat(cn, &st) == 0 && major(st.st_rdev) == 1
+                 && minor(st.st_rdev) == 3, "root : mknod de /dev/null (1:3)");
+        verifier(mknod(bn, S_IFBLK | 0600, makedev(259, 70000)) == 0 && stat(bn, &st) == 0 && S_ISBLK(st.st_mode)
+                 && major(st.st_rdev) == 259 && minor(st.st_rdev) == 70000, "root : un disque 259:70000");
+        int nodev = strncmp(dossier, "/dev/shm", 8) == 0;
+        x = open(cn, O_RDWR);
+        verifier(nodev || (x >= 0 && write(x, "x", 1) == 1 && read(x, b, 1) == 0), "root : il se comporte comme /dev/null");
+        close(x);
+        errno = 0;
+        verifier(open(bn, O_RDONLY) == -1 && errno == (nodev ? EACCES : ENXIO), "root : le disque, sans pilote : ENXIO");
+        unlink(cn);
+        unlink(bn);
+    }
 
     /* Leurs types dans le dossier (d_type). */
     mknod(fifo, S_IFIFO | 0600, 0);

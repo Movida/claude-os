@@ -41,7 +41,7 @@
  *   - sendmmsg s'arrête après un message parti en partie, recvmmsg garde pour
  *     l'appel suivant l'erreur venue après des octets ;
  *   - les sockets liées à une interface (SO_BINDTODEVICE) : les écoutes, leurs
- *     filles, IP_PKTOPTIONS, une connexion sans route.
+ *     filles, IP_PKTOPTIONS, IP_MTU ;
  *   - TCP_CONGESTION (cubic, reno, les refus, l'héritage par une fille) ;
  *     le débit calculé (`tcpi_pacing_rate`) ; SO_SNDBUF qui ne grandit que pour
  *     un programme qui attend de la place ;
@@ -1781,6 +1781,44 @@ static void sol_ip(void)
              "bind de 255.255.255.255 : permis ; connect, de 127.0.0.1 et du meme port");
     close(s);
 
+    /* SO_DONTROUTE : les routes de la socket sont de portée « lien »
+     * (`ip_sock_rt_scope`) : une machine d'ailleurs n'a pas de route (la route
+     * par défaut passe par une passerelle) ; lo garde la sienne (mesuré sous
+     * Linux 6.18.33). */
+    int un = 1;
+    s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    setsockopt(s, SOL_SOCKET, SO_DONTROUTE, &un, sizeof un);
+    d.sin_addr.s_addr = htonl(0xc0000201);
+    d.sin_port = htons(9);
+    ok = connect(s, (void *)&d, sizeof d) < 0 && errno == ENETUNREACH;
+    close(s);
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(s, SOL_SOCKET, SO_DONTROUTE, &un, sizeof un);
+    verifier(ok && connect(s, (void *)&x, sizeof x) == 0, "SO_DONTROUTE : connect vers 192.0.2.1, ENETUNREACH ; vers lo, permis");
+    close(s);
+    /* Posée ou retirée, elle oublie la route gardée d'une connexion (`sk_setsockopt` :
+     * `sk_dst_reset`) : IP_MTU dit ENOTCONN jusqu'au segment suivant, qui en retrouve une
+     * (lo est de portée « lien »). */
+    int pdr, ld = ecoute(&pdr, 1);
+    struct sockaddr_in xd = lo(pdr);
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    connect(s, (void *)&xd, sizeof xd);
+    int dr = accept(ld, NULL, NULL), zero = 0;
+    char lu;
+    int dr_avant = option(s, IPPROTO_IP, IP_MTU);
+    setsockopt(s, SOL_SOCKET, SO_DONTROUTE, &un, sizeof un);
+    int dr_pose = option(s, IPPROTO_IP, IP_MTU);
+    send(s, "a", 1, 0);
+    int dr_recu = recv(dr, &lu, 1, 0) == 1;
+    int dr_apres = option(s, IPPROTO_IP, IP_MTU);
+    setsockopt(s, SOL_SOCKET, SO_DONTROUTE, &zero, sizeof zero);
+    verifier(dr_avant == 65535 && dr_pose == -1000 - ENOTCONN && dr_recu && dr_apres == 65535
+                 && option(s, IPPROTO_IP, IP_MTU) == -1000 - ENOTCONN,
+             "SO_DONTROUTE pose, puis retire : IP_MTU ENOTCONN, la route retrouvee par le segment suivant");
+    close(s);
+    close(dr);
+    close(ld);
+
     /* IP_BIND_ADDRESS_NO_PORT : l'adresse sans port ; le port à listen, ou à connect ; la
      * déconnexion garde l'adresse. */
     s = socket(AF_INET, SOCK_STREAM, 0);
@@ -1991,10 +2029,13 @@ static void lier_apres_la_fin(void)
         s = refusee(ferme);
     }
     int m = masque(s), ancien = port_de(s);
+    int avant = option(s, IPPROTO_IP, IP_MTU) > 0;
     int ok = lier_a(s, deux, 0) == 0;
     int p = adresse_de(s, &ip);
     verifier(ok && p != 0 && ip == deux && option(s, IPPROTO_IP, IP_PROTOCOL) == p && masque(s) == m && (m & POLLERR) && !tenu(ancien),
              "bind apres un connect non bloquant refuse : 0, un port neuf, l'ancien rendu, l'erreur en attente");
+    verifier(avant && option(s, IPPROTO_IP, IP_MTU) == -1000 - ENOTCONN,
+             "plus de route : IP_MTU ENOTCONN");
     /* Des options qui repassent par la connexion finie. */
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
     setsockopt(s, IPPROTO_TCP, TCP_QUICKACK, &un, sizeof un);
@@ -2032,7 +2073,8 @@ static void lier_apres_la_fin(void)
     close(s);
     s = refusee(ferme);
     setsockopt(s, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, &un, sizeof un);
-    ok = lier_a(s, deux, 0) == 0 && adresse_de(s, &ip) == 0 && ip == deux && lier_a(s, deux + 1, 0) == 0;
+    ok = lier_a(s, deux, 0) == 0 && adresse_de(s, &ip) == 0 && ip == deux && lier_a(s, deux + 1, 0) == 0
+         && option(s, IPPROTO_IP, IP_MTU) == -1000 - ENOTCONN;
     ok &= erreur(connect(s, (void *)&f, sizeof f)) == ECONNREFUSED && adresse_de(s, &ip) == 0 && ip == deux + 1;
     verifier(ok, "IP_BIND_ADDRESS_NO_PORT apres le refus : l'adresse seule, port 0, et un second bind");
     /* L'adresse choisie, puis effacée, par un port pris ou par un bind de 0.0.0.0 : le
@@ -2208,9 +2250,9 @@ static int connecter_par(int k, uint32_t vers, int port, int ms, int *e)
  * liée non ; chacune ne voit que les connexions qui arrivent par son interface (celle de
  * la route : notre adresse arrive par la carte), et ses filles sont liées comme elle ;
  * un client lié à lo vers notre adresse n'aboutit jamais (le SYN-ACK revient par la
- * carte) ; IP_PKTOPTIONS dit l'interface de la poignée de main ; liée à la carte après
- * coup, une connexion de 127.0.0.1 n'a plus de route ; une interface qui n'existe pas :
- * ENODEV au connect. */
+ * carte) ; IP_PKTOPTIONS dit l'interface de la poignée de main ; IP_MTU dit ENOTCONN
+ * après la liaison, jusqu'au segment suivant qui trouve sa route ; une interface qui
+ * n'existe pas : ENODEV au connect. */
 static void liees(void)
 {
     uint32_t moi, boucle = htonl(INADDR_LOOPBACK);
@@ -2261,16 +2303,48 @@ static void liees(void)
              "IP_PKTOPTIONS de la fille : la carte vers notre adresse, lo vers 127.0.0.1, la carte pour un client lie a elle");
     close(l);
 
-    /* Liée à la carte, une connexion de 127.0.0.1 n'a plus de route (une source de la
-     * boucle par une carte) : rien ne part. */
+    /* IP_MTU d'une connexion liée après coup. */
     l = liee_a(0, 0, 1);
     port = port_de(l);
     c = connecter_par(0, boucle, port, 1000, &e);
     f = accepter(l, 1000);
-    setsockopt(c, SOL_SOCKET, SO_BINDTOIFINDEX, &carte, sizeof carte);
+    int avant = option(c, IPPROTO_IP, IP_MTU);
+    setsockopt(c, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3);
+    int apres = option(c, IPPROTO_IP, IP_MTU);
     send(c, "abc", 3, 0);
     struct pollfd p = { f, POLLIN, 0 };
-    verifier(e == 0 && f >= 0 && poll(&p, 1, 700) == 0, "connectee a 127.0.0.1, liee a la carte : rien ne part");
+    ok = poll(&p, 1, 1000) == 1;
+    verifier(e == 0 && avant == 65535 && apres == -1000 - ENOTCONN && ok && option(c, IPPROTO_IP, IP_MTU) == 65535,
+             "connectee a 127.0.0.1, liee a lo : IP_MTU ENOTCONN, puis 65535 apres un envoi");
+    /* Un IP_TOS qui change l'oublie aussi (`__ip_sock_set_tos` : `sk_dst_reset`), pas un
+     * qui ne change rien. */
+    char lu[4];
+    recv(f, lu, sizeof lu, 0);
+    int tos_meme = poser(c, IP_TOS, 0) == 0 ? option(c, IPPROTO_IP, IP_MTU) : -1;
+    int tos_change = poser(c, IP_TOS, 0x10) == 0 ? option(c, IPPROTO_IP, IP_MTU) : -1;
+    send(c, "d", 1, 0);
+    ok = recv(f, lu, sizeof lu, 0) == 1;
+    verifier(tos_meme == 65535 && tos_change == -1000 - ENOTCONN && ok && option(c, IPPROTO_IP, IP_MTU) == 65535,
+             "puis IP_TOS : le meme garde la route, un autre l'oublie jusqu'au segment suivant");
+    couper(c);
+    couper(f);
+    /* Liée à la carte, une connexion de 127.0.0.1 n'a plus de route (une source de la
+     * boucle par une carte) : rien ne part, IP_MTU reste ENOTCONN. Ce qui est écrit attend
+     * (`tcp_write_xmit` s'arrête sur l'échec de son envoi) : rien en vol, rien de renvoyé ;
+     * la sonde le réessaie (`tcp_check_probe_timer`, puis `tcp_send_probe0`, après 200 ms
+     * au moins : ses essais comptés). */
+    c = connecter_par(0, boucle, port, 1000, &e);
+    f = accepter(l, 1000);
+    setsockopt(c, SOL_SOCKET, SO_BINDTOIFINDEX, &carte, sizeof carte);
+    send(c, "abc", 3, 0);
+    p.fd = f;
+    ok = poll(&p, 1, 700) == 0;
+    struct tcp_info ti;
+    socklen_t tl = sizeof ti;
+    ok = ok && getsockopt(c, IPPROTO_TCP, TCP_INFO, &ti, &tl) == 0;
+    verifier(e == 0 && ok && option(c, IPPROTO_IP, IP_MTU) == -1000 - ENOTCONN && ti.tcpi_unacked == 0 && ti.tcpi_total_retrans == 0
+                 && ti.tcpi_probes >= 1,
+             "connectee a 127.0.0.1, liee a la carte : rien ne part ni n'est en vol, la sonde reessaie ; IP_MTU ENOTCONN");
     couper(c);
     couper(f);
     close(l);
@@ -2286,8 +2360,7 @@ static void liees(void)
     ok = connect(c, (void *)&xp, sizeof xp) < 0 && errno == EINPROGRESS;
     setsockopt(c, SOL_SOCKET, SO_BINDTOIFINDEX, &carte, sizeof carte);
     usleep(1300000);
-    struct tcp_info ti;
-    socklen_t tl = sizeof ti;
+    tl = sizeof ti;
     ok = ok && getsockopt(c, IPPROTO_TCP, TCP_INFO, &ti, &tl) == 0;
     verifier(ok && ti.tcpi_state == TCP_SYN_SENT && ti.tcpi_retransmits >= 1 && ti.tcpi_total_retrans == 0,
              "un SYN sans reponse, puis liee a la carte : ses renvois ne partent pas, ni ne comptent ; le minuteur recule");

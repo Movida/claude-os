@@ -292,7 +292,7 @@ pub fn pair(s: &Socket) -> Option<([u8; 4], u16)> {
 pub fn mtu(s: &Socket) -> Option<u32> {
     let inet = s.appels.verrouiller();
     let oif = inet.route_gardee.filter(|_| inet.connecte)?;
-    ipv4::router(inet.distante, oif, Portee::Univers).ok().map(|(c, _)| ipv4::mtu(&c))
+    ipv4::router(inet.distante, oif, Portee::Univers).ok().map(|(c, d)| ipv4::mtu_vers(&c, d))
 }
 
 /// Ce que précisent les messages de contrôle d'un envoi (`ip_cmsg_send`) :
@@ -429,7 +429,9 @@ impl Depart {
     /// (`__ip_make_skb`) ? Avec IP_PMTUDISC_DO et PROBE, et WANT s'il n'a
     /// pas à être découpé.
     pub fn ne_pas_fragmenter(&self, pmtudisc: u8, charge: usize) -> bool {
-        matches!(pmtudisc, 2 | 3) || (pmtudisc == 1 && charge + self.entete() <= self.mtu as usize)
+        matches!(pmtudisc, 2 | 3)
+            || (charge + self.entete() <= ipv4::mtu_vers(&self.chemin, self.destination) as usize
+                && ipv4::ne_pas_fragmenter(pmtudisc, self.destination))
     }
 
     /// L'en-tête IPv4 d'un paquet de `charge` octets, au moment où il part
@@ -472,8 +474,9 @@ impl Depart {
 
     /// Ce qu'on a le droit d'envoyer, l'en-tête IPv4 compris : 65 535
     /// octets si la fragmentation est permise (IP_PMTUDISC_DONT, WANT,
-    /// OMIT : `ip_sk_ignore_df`), sinon la MTU (DO, PROBE, INTERFACE) : le
-    /// `maxnonfragsize` d'`__ip_append_data`. Avec UDP_SEGMENT,
+    /// OMIT : `ip_sk_ignore_df`), sinon la MTU (celle du chemin pour DO ;
+    /// celle de la carte pour PROBE et INTERFACE, qui ne veulent pas de la
+    /// découverte) : le `maxnonfragsize` d'`__ip_append_data`. Avec UDP_SEGMENT,
     /// la MTU d'`__ip_append_data` est celle d'IPv4 (`IP_MAX_MTU`) : 65 535 octets,
     /// quel que soit IP_MTU_DISCOVER ; la MTU du chemin ne compte qu'à l'envoi, par
     /// segment (udp.rs, `verifier_les_segments`).
@@ -563,8 +566,8 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
     }
     let pmtudisc = inet.options.pmtudisc;
     let d = Depart {
-        chemin, source, destination: premiere, mtu: ipv4::mtu(&chemin), ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos),
-        confirmer: drapeaux & MSG_CONFIRM != 0, options,
+        chemin, source, destination: premiere, mtu: ipv4::mtu_d_envoi(pmtudisc, &chemin, premiere),
+        ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos), confirmer: drapeaux & MSG_CONFIRM != 0, options,
         destination_finale: if p.route_source != 0 { destination } else { premiere },
         gso: c.gso.unwrap_or(inet.options.gso_size),
     };

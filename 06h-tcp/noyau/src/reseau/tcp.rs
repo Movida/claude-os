@@ -501,6 +501,11 @@ pub struct Partie {
     memoire_comptee: usize,
     /// Ce que la carte a encore d'elle (`sk_wmem_alloc`, TSQ).
     retenue: Arc<Retenue>,
+    /// La route de la connexion a été oubliée (`sk_dst_reset`, par SO_BINDTODEVICE,
+    /// SO_DONTROUTE ou un IP_TOS qui change) et pas encore retrouvée : IP_MTU dit
+    /// ENOTCONN jusqu'au prochain segment qui en trouve une (`ip_queue_xmit` la
+    /// regarde : mesuré).
+    route_oubliee: bool,
 }
 
 /// Les options de SOL_TCP.
@@ -531,6 +536,8 @@ pub struct OptionsTcp {
     pub rcvlowat: u32,
     pub ttl: u8,
     pub tos: u8,
+    /// La copie d'IP_MTU_DISCOVER (DF, et la MTU à suivre), pour la même raison.
+    pub pmtudisc: u8,
     /// La copie d'IP_MINTTL, pour la même raison : un segment reçu, ou une
     /// erreur ICMP, de TTL plus petit est jeté.
     pub minttl: u8,
@@ -565,7 +572,7 @@ impl OptionsTcp {
     pub const DEFAUT: OptionsTcp = OptionsTcp {
         nodelay: false, cork: false, keepidle: 7200, keepintvl: 75, keepcnt: 9, syncnt: 0, linger2: 60, maxseg: 0,
         quickack: true, defer_accept: 0, user_timeout: 0, keepalive: false, oobinline: false, sndbuf_fixe: false,
-        rcvbuf_fixe: false, rcvlowat: 1, ttl: 64, tos: 0, minttl: 0, ip_options: fipv4::OptionsSortantes::AUCUNE, window_clamp: 0,
+        rcvbuf_fixe: false, rcvlowat: 1, ttl: ipv4::TTL_DEFAUT, tos: 0, pmtudisc: 1, minttl: 0, ip_options: fipv4::OptionsSortantes::AUCUNE, window_clamp: 0,
         controle: itcp::Controle::DEFAUT, interface: 0, transparent: false, dontroute: false,
         hors_connexion: itcp::Restes::NEUF,
     };
@@ -619,6 +626,8 @@ pub enum Arrivee {
     /// contre ce qui est en vol), la fille visée ; IP_RECVERR de la socket ;
     /// le TTL de l'en-tête recopié dans le message (IP_MINTTL).
     Erreur { errno: i32, injoignable: bool, seq: u32, fille: Option<u64>, recverr: bool, abandon: bool, ttl: u8 },
+    /// « Fragmentation nécessaire » : la MTU qu'elle dit, et de même le numéro, la fille, le TTL.
+    Mtu { info: u32, seq: u32, fille: Option<u64>, ttl: u8 },
 }
 
 /// Un segment reçu, pour une socket (ou la fille d'une écoute).
@@ -646,7 +655,7 @@ pub struct Segment {
 fn taille(a: &Arrivee) -> usize {
     match a {
         Arrivee::Segment(s) => s.charge.taille_vraie(),
-        Arrivee::Erreur { .. } => 64,
+        Arrivee::Erreur { .. } | Arrivee::Mtu { .. } => 64,
     }
 }
 
@@ -704,7 +713,9 @@ impl Partie {
     /// auquel peut répondre la connexion (un RST).
     fn emettre_apres(&mut self, recu: Option<&ipv4::EnteteRecu>) {
         let Mode::Connexion(t) = &mut self.mode else { return };
-        emettre_tcb(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, Ip::de(&self.options), recu, Some(&self.retenue));
+        if emettre_tcb(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, Ip::de(&self.options), recu, Some(&self.retenue)) {
+            self.route_oubliee = false;
+        }
     }
 
     /// Après un événement : ce que devient la connexion (`apres_l_etat`),
@@ -976,6 +987,7 @@ impl Drop for Partie {
 struct Ip {
     ttl: u8,
     tos: u8,
+    pmtudisc: u8,
     options: fipv4::OptionsSortantes,
     oif: u32,
     transparent: bool,
@@ -988,22 +1000,22 @@ impl Ip {
     /// entrée de TIME_WAIT : `ip_send_unicast_reply`, par la socket de
     /// contrôle de TCP, `ipv4_tcp_sk`) au segment reçu `recu`, venu de
     /// `source` : le TTL du système, 64 (celui de la socket de contrôle,
-    /// pas l'IP_TTL de la connexion), le TOS `tos`, et l'écho des options du
-    /// segment ; sa route par `oif` (l'`arg.bound_dev_if`
-    /// d'`ip_send_unicast_reply` : la liaison de la socket qui répond, celle
-    /// de son écoute pour une fille, celle d'une entrée de TIME_WAIT ; 0 sans
-    /// socket, et pour l'ACK d'une demande, `tcp_v4_reqsk_send_ack`), une
-    /// source qui n'est pas à nous permise si cette socket est `transparent`
-    /// (IP_REPLY_ARG_NOSRCCHECK). None : l'écho est impossible, et Linux ne
-    /// répond pas.
+    /// pas l'IP_TTL de la connexion), DF (`IP_PMTUDISC_DO`, `tcp_sk_init`),
+    /// le TOS `tos`, et l'écho des options du segment ; sa route par `oif`
+    /// (l'`arg.bound_dev_if` d'`ip_send_unicast_reply` : la liaison de la
+    /// socket qui répond, celle de son écoute pour une fille, celle d'une
+    /// entrée de TIME_WAIT ; 0 sans socket, et pour l'ACK d'une demande,
+    /// `tcp_v4_reqsk_send_ack`), une source qui n'est pas à nous permise si
+    /// cette socket est `transparent` (IP_REPLY_ARG_NOSRCCHECK). None : l'écho
+    /// est impossible, et Linux ne répond pas.
     fn reponse(recu: &ipv4::EnteteRecu, source: [u8; 4], tos: u8, oif: u32, transparent: bool) -> Option<Ip> {
         let options = fipv4::options_echo(recu.options(), &recu.compilees, source, &ipv4::unicast).ok()?;
-        Some(Ip { ttl: ipv4::TTL_DEFAUT, tos, options, oif, transparent, portee: Portee::Univers })
+        Some(Ip { ttl: ipv4::TTL_DEFAUT, tos, pmtudisc: 2, options, oif, transparent, portee: Portee::Univers })
     }
 
     fn de(o: &OptionsTcp) -> Ip {
         Ip {
-            ttl: o.ttl, tos: o.tos, options: o.ip_options, oif: o.interface, transparent: o.transparent,
+            ttl: o.ttl, tos: o.tos, pmtudisc: o.pmtudisc, options: o.ip_options, oif: o.interface, transparent: o.transparent,
             portee: if o.dontroute { Portee::Lien } else { Portee::Univers },
         }
     }
@@ -1019,17 +1031,23 @@ impl Ip {
 /// que dit `ip` de leur en-tête IPv4 et de leur route ; `recu` : l'en-tête du
 /// segment qu'elle vient de recevoir, s'il y en a un, dont ses réponses
 /// prennent le leur. Leur route est cherchée une fois, avant (la même pour
-/// tous : `ip_route_output_ports`) ; une réponse cherche la sienne.
-/// `retenue` : ce que la carte a encore de la socket (TSQ ; ni une fille, ni
-/// une réponse sans socket), que la connexion lit avant d'émettre, et que
-/// tient chaque segment numéroté jusqu'à la fin d'émission.
+/// tous : `__sk_dst_check`, puis `ip_route_output_ports`) ; sa MTU vérifie
+/// le MSS ; une réponse cherche la sienne. `retenue` : ce que la carte a
+/// encore de la socket (TSQ ; ni une fille, ni une réponse sans socket), que
+/// la connexion lit avant d'émettre, et que tient chaque segment numéroté
+/// jusqu'à la fin d'émission. Rend vrai si un de ses segments (pas une
+/// réponse) a trouvé sa route.
 fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
-               retenue: Option<&Arc<Retenue>>) {
+               retenue: Option<&Arc<Retenue>>) -> bool {
     if let Some(r) = retenue {
         t.poser_en_file(r.octets(), r.rendu());
     }
     let route = route_de_segment(&ip, source, distante, false);
+    if let Some((c, d)) = route {
+        t.verifier_mtu(ipv4::mtu_vers(&c, d));
+    }
     let mut a_envoyer: Vec<itcp::Sortant> = Vec::new();
+    let mut route_trouvee = false;
     t.emettre_route(maintenant(), route.is_some(), |s| {
         // Sans place, le segment ne part pas : la retransmission y pourvoira. Il
         // compte comme un paquet que Linux n'a pas pu faire.
@@ -1060,13 +1078,16 @@ fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifi
         };
         // Un ACK pur, un RST ne tiennent pas la socket (`skb_is_tcp_pure_ack`).
         let suivi = retenue.filter(|_| s.numero != 0).map(|r| (r, s.numero));
-        envoyer_segment(&s.entete, s.compte, source, distante, identifiant, ip, sa_route, s.longueur, suivi, |o| t.copier_envoi(s.debut, o));
+        let reponse = matches!(s.compte, Compte::Reponse { .. });
+        let routee = envoyer_segment(&s.entete, s.compte, source, distante, identifiant, ip, sa_route, s.longueur, suivi, |o| t.copier_envoi(s.debut, o));
+        route_trouvee |= routee && !reponse;
     }
     if t.prendre_etrangle()
         && let Some(r) = retenue
     {
         r.etrangler();
     }
+    route_trouvee
 }
 
 /// La route d'un segment de `source` à `distante`, avec ce que dit `ip` : par
@@ -1083,7 +1104,7 @@ fn route_de_segment(ip: &Ip, source: [u8; 4], distante: [u8; 4], reponse: bool) 
 
 /// Écrit et émet un segment : l'en-tête `h`, `longueur` octets de charge
 /// remplis par `remplir`, de `source` à `distante`, avec ce que dit `ip`
-/// de l'en-tête IPv4 (DF toujours : IPv4 de 6g), par `route`
+/// de l'en-tête IPv4 (DF et la MTU d'après IP_MTU_DISCOVER), par `route`
 /// (`route_de_segment` ; None : il n'en a pas). La somme n'est pas calculée
 /// par `lo` (comme Linux) ; elle prend la vraie destination
 /// (`tcp_v4_send_check` : `inet_daddr`), et l'en-tête IPv4 va à la première
@@ -1091,21 +1112,23 @@ fn route_de_segment(ip: &Ip, source: [u8; 4], distante: [u8; 4], reponse: bool) 
 /// pas de route) est perdu, comme sur un câble. Il compte dans
 /// /proc/net/snmp ce que dit `compte`. `suivi` : la `Retenue` de sa socket
 /// et le numéro de son envoi, qu'il tient jusqu'à la fin d'émission (TSQ).
+/// Rend vrai s'il a une route.
 #[allow(clippy::too_many_arguments)]
 fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip,
                    route: Option<(inet::routes::Chemin, [u8; 4])>, longueur: usize, suivi: Option<(&Arc<Retenue>, u64)>,
-                   remplir: impl FnOnce(&mut [u8])) {
+                   remplir: impl FnOnce(&mut [u8])) -> bool {
     let n = ftcp::longueur_entete(&h.options);
     let paquet = Paquet::vide(n + longueur);
-    compte.compter(&MIB, route.is_some(), paquet.is_some());
+    let routee = route.is_some();
+    compte.compter(&MIB, routee, paquet.is_some());
     let (Some((chemin, destination)), Some(mut p)) = (route, paquet) else {
         // Il ne partira pas : personne ne le rendra.
         if let Some((r, numero)) = suivi {
             r.envoi_perdu(numero);
         }
-        return;
+        return routee;
     };
-    let Some(o) = p.ajouter_fin(n + longueur) else { return };
+    let Some(o) = p.ajouter_fin(n + longueur) else { return routee };
     remplir(&mut o[n..]);
     let finale = if ip.options.places.route_source != 0 { distante } else { destination };
     // Sa somme : par lo, la partielle que Linux y laisse (CHECKSUM_PARTIAL, que
@@ -1121,12 +1144,13 @@ fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], 
     *identifiant = identifiant.wrapping_add(1);
     let envoi = ipv4::Envoi {
         source, destination, protocole: fipv4::TCP, ttl: ip.ttl, tos: ip.tos, identifiant: *identifiant,
-        ne_pas_fragmenter: true, mtu: ipv4::mtu(&chemin), confirmer: false,
+        ne_pas_fragmenter: ipv4::ne_pas_fragmenter(ip.pmtudisc, destination), mtu: ipv4::mtu_d_envoi(ip.pmtudisc, &chemin, destination), confirmer: false,
         // TCP ne parle jamais à un groupe (`connect` le refuse, un SYN pour
         // un groupe est jeté) : IP_MULTICAST_LOOP n'a rien à régler.
         options: ip.options, destination_finale: finale, boucle_mc: true,
     };
     ipv4::emettre(chemin, &envoi, p);
+    true
 }
 
 /// Répond à un segment sans connexion (RST), de `locale` à `distante`, avec
@@ -1223,6 +1247,33 @@ impl Partie {
         }
     }
 
+    /// « Fragmentation nécessaire » (`tcp_v4_err`, TCP_MTU_REDUCED_DEFERRED) : ignorée si
+    /// le segment d'origine n'est pas en vol (la route non plus ne change pas : mesuré) ;
+    /// sinon la route la retient, et la connexion suit. Ni une écoute, ni une fille en
+    /// SYN_RECEIVED (`tcp_req_err` : ses SYN-ACK sont toujours petits).
+    fn mtu_reduite(&mut self, info: u32, seq: u32, fille: Option<u64>) {
+        // IP_MTU_DISCOVER et la portée de la socket (SO_DONTROUTE) : ceux d'une fille née
+        // pas encore acceptée sont les siens (`Heritage`).
+        let (t, distante, ip) = match (&mut self.mode, fille) {
+            (Mode::Connexion(t), None) => (t, self.adresses.distante, Ip::de(&self.options)),
+            (Mode::Ecoute { filles, .. }, Some(n)) => {
+                let Some(f) = filles.iter_mut().find(|f| f.numero == n && f.tcb.etat() != Etat::SynRecu) else { return };
+                (&mut f.tcb, f.distante, Ip::de(&f.heritage.tcp))
+            }
+            _ => return,
+        };
+        let (pmtudisc, portee, oif) = (ip.pmtudisc, ip.portee, ip.oif);
+        let (una, nxt, _) = t.numeros();
+        if itcp::avant(seq, una) || itcp::apres(seq, nxt) {
+            return;
+        }
+        ipv4::apprendre_mtu(distante, info);
+        let Ok((c, d)) = ipv4::router(distante, oif, portee) else { return };
+        // (`ip_sk_accept_pmtu`, et IP_PMTUDISC_DONT.)
+        let suivre = !matches!(pmtudisc, 0 | 4 | 5);
+        t.mtu_reduite(info, ipv4::mtu_vers(&c, d), ipv4::ne_pas_fragmenter(pmtudisc, d), suivre);
+    }
+
     /// Une erreur ICMP (`tcp_v4_err`) : ignorée si le segment d'origine
     /// n'est pas en vol (entre SND.UNA et SND.NXT : un ICMP forgé ne peut
     /// pas couper une connexion sans connaître ses numéros) ; sinon la
@@ -1274,6 +1325,14 @@ impl Partie {
             Arrivee::Erreur { errno, injoignable, seq, fille, recverr, abandon, ttl } => {
                 if !self.ttl_trop_petit(ttl, fille) {
                     self.erreur_icmp(errno, injoignable, seq, fille, recverr, abandon);
+                }
+                self.emettre();
+                self.apres();
+                return;
+            }
+            Arrivee::Mtu { info, seq, fille, ttl } => {
+                if !self.ttl_trop_petit(ttl, fille) {
+                    self.mtu_reduite(info, seq, fille);
                 }
                 self.emettre();
                 self.apres();
@@ -1527,8 +1586,10 @@ fn sans_carte(distante: [u8; 4], oif: u32, portee: Portee) -> bool {
 /// toute), aux routes de portée `portee` : la MTU du chemin moins 40 (les
 /// en-têtes d'IPv4 et de TCP).
 fn mss_vers(distante: [u8; 4], oif: u32, portee: Portee) -> u16 {
+    // (`ipv4_default_advmss` : d'après la MTU du chemin, ce qu'on en a appris compris, et au
+    // moins `ip_rt_min_advmss`.)
     match ipv4::router(distante, oif, portee) {
-        Ok((c, _)) => (ipv4::mtu(&c).saturating_sub(40)).clamp(itcp::MSS_MIN as u32, 65_495) as u16,
+        Ok((c, d)) => (ipv4::mtu_vers(&c, d).saturating_sub(40)).clamp(256, 65_495) as u16,
         Err(_) => itcp::MSS_DEFAUT,
     }
 }
@@ -1592,10 +1653,11 @@ pub fn erreur(e: &super::icmp::ErreurRecue) {
         }
     };
     use formats::reseau::icmp;
-    // « Fragmentation nécessaire » : pour Linux, la découverte de la MTU du
-    // chemin, qui réduit le MSS (`tcp_v4_mtu_reduced`), jamais une erreur ;
-    // nous ne la faisons pas encore (un écart) : ignorée.
+    // « Fragmentation nécessaire » : la MTU du chemin, qui réduit le MSS
+    // (`tcp_v4_mtu_reduced`), jamais une erreur, même avec IP_RECVERR (mesuré).
     if e.genre == icmp::INJOIGNABLE && e.code == icmp::FRAGMENTATION {
+        let _contexte = contexte::entrer();
+        vers_socket(&sock, Arrivee::Mtu { info: e.info, seq, fille, ttl });
         return;
     }
     let Some((errno, _)) = super::udp::convertir(e.genre, e.code, true) else { return };
@@ -1734,6 +1796,7 @@ pub fn nouvelle(numero: u64) -> Option<Possession<Partie>> {
     let partie = Partie {
         numero, mode: Mode::Neuve, adresses: Adresses::default(), identifiant: 0, orpheline: false, hors_table: false,
         options: OptionsTcp::DEFAUT, etat_socket: EtatSocket::NonConnectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, retenue,
+        route_oubliee: false,
     };
     let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
     Some(Possession::new(partie, premier))
@@ -1802,12 +1865,14 @@ pub fn lier(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
     }
     let appels = s.appels.verrouiller();
     let op = &appels.options;
-    // Plus de pair, ni de port montré ; l'adresse vaut aussi pour une connexion finie, qui se nomme
-    // par sa source. Une adresse une fois choisie le reste (SOCK_BINDADDR_LOCK ne s'efface pas).
+    // Plus de pair, de route (`sk_dst_reset`), ni de port montré ; l'adresse vaut aussi pour une
+    // connexion finie, qui se nomme par sa source. Une adresse une fois choisie le reste
+    // (SOCK_BINDADDR_LOCK ne s'efface pas).
     let adresse_choisie = p.adresses.adresse_choisie || a.adresse != [0; 4];
     let adresses = Adresses { adresse: a.adresse, source: a.adresse, adresse_choisie, ..Adresses::default() };
     if a.port == 0 && op.bind_no_port {
         p.adresses = adresses;
+        p.route_oubliee = true;
         return Ok(());
     }
     let lien = Lien {
@@ -1827,6 +1892,7 @@ pub fn lier(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
         ports_tcp::Refus::Plein => -ENOBUFS,
     })?;
     p.adresses = Adresses { lie: true, port, port_choisi: a.port != 0, ..adresses };
+    p.route_oubliee = true;
     p.hors_table = false;
     Ok(())
 }
@@ -2139,6 +2205,7 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
                 identifiant: f.identifiant, orpheline: false, hors_table,
                 // Celles de son écoute à sa naissance (`Heritage`, `Fille::naitre`).
                 options: h.tcp, etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, retenue,
+                route_oubliee: false,
             };
             let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
             let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));
@@ -2665,16 +2732,25 @@ pub fn files(s: &Socket) -> Result<(usize, usize, usize, bool), i64> {
 /// le changement fait partir (TCP_NODELAY, TCP_CORK retiré), et les
 /// minuteurs (le keepalive).
 pub fn avec_options<R>(s: &Socket, f: impl FnOnce(&mut OptionsTcp, Option<&mut Tcb<Paquet>>) -> R) -> R {
-    posseder_les_options(s, |op, t, _| f(op, t))
+    avec_options_et_route(s, false, f)
 }
 
-/// Le corps d'`avec_options` et de `copies_changees` : `f` reçoit aussi le miroir
+/// Le même ; avec `oublier_la_route`, la route gardée de la connexion est
+/// oubliée sous la même possession (`sk_dst_reset` : SO_DONTROUTE posé ou
+/// retiré, un IP_TOS qui change) : IP_MTU dit ENOTCONN jusqu'au segment
+/// suivant qui en trouve une (mesuré).
+pub fn avec_options_et_route<R>(s: &Socket, oublier_la_route: bool, f: impl FnOnce(&mut OptionsTcp, Option<&mut Tcb<Paquet>>) -> R) -> R {
+    posseder_les_options(s, oublier_la_route, |op, t, _| f(op, t))
+}
+
+/// Le corps d'`avec_options_et_route` et de `copies_changees` : `f` reçoit aussi le miroir
 /// d'une écoute.
-fn posseder_les_options<R>(s: &Socket,
+fn posseder_les_options<R>(s: &Socket, oublier_la_route: bool,
                            f: impl FnOnce(&mut OptionsTcp, Option<&mut Tcb<Paquet>>, Option<&mut socket::Options>) -> R)
                            -> R {
     let mut g = flux(s).posseder();
     let p = g.donnee();
+    p.route_oubliee |= oublier_la_route;
     let (tcb, miroir) = match &mut p.mode {
         Mode::Connexion(t) => (Some(&mut **t), None),
         Mode::Ecoute { ecoute, .. } => (None, Some(&mut ecoute.miroir)),
@@ -2700,8 +2776,8 @@ fn posseder_les_options<R>(s: &Socket,
 /// toute sa vie la copie de TCP nouvelle et le miroir ancien (getsockopt(SO_KEEPALIVE) à 0
 /// pendant que ses sondes partent) ; Linux n'en a qu'une, que `sk_clone_lock` prend d'un coup.
 /// Ordre : la possession, puis le `Mutex` (celui de TCP) ; les appelants l'ont rendu.
-pub fn copies_changees(s: &Socket, f: impl FnOnce(&socket::Options, &mut OptionsTcp, Option<&mut Tcb<Paquet>>)) {
-    posseder_les_options(s, |op, t, miroir| {
+pub fn copies_changees(s: &Socket, oublier_la_route: bool, f: impl FnOnce(&socket::Options, &mut OptionsTcp, Option<&mut Tcb<Paquet>>)) {
+    posseder_les_options(s, oublier_la_route, |op, t, miroir| {
         let o = s.appels.verrouiller().options;
         f(&o, op, t);
         if let Some(m) = miroir {
@@ -2712,9 +2788,10 @@ pub fn copies_changees(s: &Socket, f: impl FnOnce(&socket::Options, &mut Options
 
 /// SO_KEEPALIVE, SO_OOBINLINE ou SO_DONTROUTE a changé : la connexion en
 /// tient compte (le keepalive armé ou arrêté ; SO_DONTROUTE, la portée des
-/// routes de ses segments suivants, `Ip::de`).
-pub fn options_socket_changees(s: &Socket) {
-    copies_changees(s, |o, op, t| {
+/// routes de ses segments suivants, `Ip::de`, et sa route gardée oubliée,
+/// `oublier_la_route`).
+pub fn options_socket_changees(s: &Socket, oublier_la_route: bool) {
+    copies_changees(s, oublier_la_route, |o, op, t| {
         (op.keepalive, op.oobinline, op.dontroute) = (o.keepalive, o.oobinline, o.dontroute);
         if let Some(t) = t {
             t.regler(op.reglages(t.reglages.orpheline), maintenant());
@@ -2745,6 +2822,36 @@ pub fn sndbuf(s: &Socket) -> u32 {
         Mode::Connexion(t) => t.sndbuf.min(i32::MAX as usize) as u32,
         _ => s.sndbuf.load(Ordering::Relaxed),
     }
+}
+
+/// Pour l'auto-test : la source et le port, SND.UNA et SND.NXT d'une connexion.
+pub fn numeros_de(s: &Socket) -> Option<([u8; 4], u16, u32, u32)> {
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    let Mode::Connexion(t) = &p.mode else { return None };
+    let (una, nxt, _) = t.numeros();
+    Some((p.adresses.source, p.adresses.port, una, nxt))
+}
+
+/// Pour l'auto-test : TCP_MAXSEG et `tcpi_pmtu`.
+pub fn mss_et_pmtu(s: &Socket) -> Option<(u16, u32)> {
+    avec_options(s, |_, t| t.map(|t| (t.mss(), t.info(maintenant()).pmtu)))
+}
+
+/// Pour l'auto-test : `tcpi_advmss`.
+pub fn advmss_de(s: &Socket) -> Option<u32> {
+    avec_options(s, |_, t| t.map(|t| t.info(maintenant()).advmss))
+}
+
+/// IP_MTU d'une connexion (`dst_mtu`), par sa liaison ; None : pas de
+/// connexion, ou sa route oubliée (ENOTCONN : `sk_dst_get` nul).
+pub fn mtu_du_chemin(s: &Socket) -> Option<u32> {
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    if !matches!(p.mode, Mode::Connexion(_)) || p.route_oubliee {
+        return None;
+    }
+    ipv4::router(p.adresses.distante, p.options.interface, Ip::de(&p.options).portee).ok().map(|(c, d)| ipv4::mtu_vers(&c, d))
 }
 
 /// SO_RCVBUF, qui grandit de même (reception.rs).
@@ -2961,8 +3068,9 @@ pub fn attentes() -> usize {
 /// possession de la socket (le `lock_sock` de Linux), puis son `Mutex` : `poser`
 /// vérifie et pose la liaison dans ses options. Puis la table l'apprend (Linux
 /// la lit sur la socket à chaque recherche et à chaque conflit, son écoute ou
-/// sa connexion comprises), et ses segments suivants partent par elle (sa
-/// copie : chacun cherche sa route).
+/// sa connexion comprises), ses segments suivants partent par elle (sa
+/// copie : chacun cherche sa route), et sa route gardée est oubliée
+/// (`sk_dst_reset`).
 pub fn lier_a_une_interface(s: &Socket, poser: impl FnOnce(&mut socket::Inet) -> Result<u32, i64>) -> Result<(), i64> {
     let mut g = flux(s).posseder();
     let p = g.donnee();
@@ -2971,6 +3079,7 @@ pub fn lier_a_une_interface(s: &Socket, poser: impl FnOnce(&mut socket::Inet) ->
         t.changer_interface(p.numero, k);
     }
     p.options.interface = k;
+    p.route_oubliee = true;
     Ok(())
 }
 

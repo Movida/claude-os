@@ -300,9 +300,9 @@ fn masques() {
 }
 
 /// Les options d'un paquet reçu, lues par `compiler_options` comme Linux les
-/// lit : les cas de tests/reseau/options-ip.txt, ce qu'en fait le vrai
-/// Linux. L'adresse notée est 127.0.0.1, comme pour un paquet de lo ;
-/// l'heure, 01020304 (les « .. » du fichier).
+/// lit : les cas de tests/reseau/options-ip.txt, que linux/options-ip.c
+/// vérifie sur le vrai Linux. L'adresse notée est 127.0.0.1, comme pour un
+/// paquet de lo ; l'heure, 01020304 (les « .. » du fichier).
 #[test]
 fn options_comme_linux() {
     let chemin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reseau/options-ip.txt");

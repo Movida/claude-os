@@ -1741,7 +1741,7 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         tcp::tampons_changes(s, option == SO_SNDBUF, option == SO_RCVBUF);
     }
     if s.protocole == Protocole::Tcp && matches!(option, SO_KEEPALIVE | SO_OOBINLINE | SO_DONTROUTE) {
-        tcp::options_socket_changees(s);
+        tcp::options_socket_changees(s, option == SO_DONTROUTE);
     }
     if s.protocole == Protocole::Unix && option == SO_PASSCRED {
         unix::changer_passcred(s, oui);
@@ -2178,13 +2178,16 @@ fn options_ip(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result<(),
         inet.route_gardee = None;
     }
     drop(inet);
-    if s.protocole == Protocole::Tcp && matches!(option, IP_TTL | IP_TOS | IP_MINTTL | IP_OPTIONS | IP_TRANSPARENT) {
+    if s.protocole == Protocole::Tcp && matches!(option, IP_TTL | IP_TOS | IP_MTU_DISCOVER | IP_MINTTL | IP_OPTIONS | IP_TRANSPARENT) {
         // TCP émet ses segments et reçoit sans le Mutex : ses copies d'IP_TTL,
-        // d'IP_TOS, d'IP_MINTTL, d'IP_OPTIONS et d'IP_TRANSPARENT, relues sous
-        // sa possession avec le miroir d'une écoute (`copies_changees`).
-        tcp::copies_changees(s, |i, o, tcb| {
+        // d'IP_TOS, d'IP_MTU_DISCOVER, d'IP_MINTTL, d'IP_OPTIONS et
+        // d'IP_TRANSPARENT, relues sous sa possession avec le miroir d'une
+        // écoute (`copies_changees`) ; un IP_TOS qui change y oublie aussi la
+        // route gardée de la connexion.
+        tcp::copies_changees(s, route_oubliee, |i, o, tcb| {
             o.ttl = i.ttl.unwrap_or(ipv4::TTL_DEFAUT);
             o.tos = i.tos;
+            o.pmtudisc = i.pmtudisc;
             o.minttl = i.minttl;
             o.transparent = i.transparent;
             if option == IP_OPTIONS {
@@ -2708,7 +2711,8 @@ fn lire_option_socket(s: &Socket, option: i32) -> Result<([u8; 16], usize), i64>
 /// qu'une socket brute seule pose : 0.
 fn lire_option_ip(s: &Socket, option: i32) -> Result<i32, i64> {
     if option == IP_MTU {
-        return datagramme::mtu(s).map(|m| m as i32).ok_or(-ENOTCONN);
+        let m = if s.protocole == Protocole::Tcp { tcp::mtu_du_chemin(s) } else { datagramme::mtu(s) };
+        return m.map(|m| m as i32).ok_or(-ENOTCONN);
     }
     if option == IP_PROTOCOL {
         let (_, port) = if s.protocole == Protocole::Tcp { tcp::nom_lie(s) } else { datagramme::nom(s) };

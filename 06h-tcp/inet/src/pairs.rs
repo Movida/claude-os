@@ -23,9 +23,9 @@
 //! LA TABLE : Linux garde un arbre de toutes les machines vues, sans limite
 //! de nombre, que son ramasse-miettes élague (une entrée oubliée après 120
 //! à 600 s selon le remplissage, `inet_peer_gc`). Ici, une table de taille
-//! fixe, faite d'avance (comme celle des voisins, voisins.rs) : une erreur
-//! ICMP ne prend pas de mémoire, et un flot de sources usurpées ne la fait
-//! pas grossir. Ce qui ne change rien : une
+//! fixe, faite d'avance (comme celle des voisins, voisins.rs, et des MTU,
+//! pmtu.rs) : une erreur ICMP ne prend pas de mémoire, et un flot de
+//! sources usurpées ne la fait pas grossir. Ce qui ne change rien : une
 //! machine qu'on n'a pas sollicitée depuis six délais a son seau plein,
 //! exactement comme une machine nouvelle ; sa place est libre, et
 //! l'oublier ne change aucune décision. Ce qui change : plus de `ENTREES`

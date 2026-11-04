@@ -1,6 +1,6 @@
-# Les options IP d'un paquet reçu, et ce qu'en fait Linux 6.18 (sur l'hôte,
-# par lo), relu par le test de `compiler_options` (formats/tests/reseau.rs,
-# options_comme_linux).
+# Les options IP d'un paquet reçu, et ce qu'en fait Linux 6.18 : vérifié sur
+# l'hôte par linux/options-ip.c (sous sudo, make tests-hote-root), relu par le
+# test de `compiler_options` (formats/tests/reseau.rs, options_comme_linux).
 #
 # Une ligne : le nom du cas, ses options (en hexadécimal, un multiple de 4
 # octets), puis l'issue :
@@ -13,7 +13,7 @@
 #   cipso N     : un « problème de paramètre » (octet N) pour une étiquette
 #                 CIPSO, qui ne revient pas par lo : Linux y recopie les options
 #                 du paquet fautif (`ip_options_echo`), et la recopie est jetée
-#                 à son arrivée (les compteurs de Linux le montrent) ;
+#                 à son arrivée (linux/options-ip.c le voit à ses compteurs) ;
 #   muet HEX    : le paquet passe (ses options sont alors HEX), mais Linux ne
 #                 répond pas au port fermé : il ne saurait pas renvoyer ces
 #                 options (`ip_options_echo`), et se tait.

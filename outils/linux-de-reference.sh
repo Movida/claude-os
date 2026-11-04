@@ -23,7 +23,8 @@
 # lequel tous nos tests ont été écrits et mesurés. Une série à long terme
 # change encore de comportement : la 6.18.51 annonce le MSS d'une connexion
 # neuve d'après la MTU de l'interface, plus d'après celle que le chemin a
-# apprise (2640e641959, « the wrong direction entirely »). Passer à une version plus récente se décide donc
+# apprise (2640e641959, « the wrong direction entirely ») ; sous 6.18.62,
+# `linux/pmtu` le voit. Passer à une version plus récente se décide donc
 # exprès, avec ce qu'elle change dans notre noyau et nos tests. La même
 # version, pas le même noyau : sa configuration est celle d'Ubuntu
 # (CONFIG_HZ=1000 contre 250 sous WSL, PREEMPT_VOLUNTARY contre

@@ -38,6 +38,7 @@ pub mod groupes;
 pub mod idents;
 pub mod multidiffusion;
 pub mod pairs;
+pub mod pmtu;
 pub mod reserve;
 pub mod ports;
 pub mod ports_tcp;
