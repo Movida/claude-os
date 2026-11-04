@@ -80,6 +80,12 @@ impl Charge for Octets {
     fn taille_vraie(&self) -> usize {
         2 * self.0.len() + 64
     }
+    fn neuve(n: usize) -> Option<Octets> {
+        Some(Octets(Vec::with_capacity(n)))
+    }
+    fn completer(&mut self, o: &[u8]) {
+        self.0.extend_from_slice(o);
+    }
 }
 
 type C = Tcb<Octets>;
