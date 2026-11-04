@@ -188,6 +188,21 @@ static SOCKETS: AtomicUsize = AtomicUsize::new(0);
 static RECEPTION_MAX: AtomicUsize = AtomicUsize::new(RCVBUF_DEFAUT as usize);
 static ENVOI_MAX: AtomicUsize = AtomicUsize::new(itcp::SNDBUF_MAX);
 
+/// `tcp_mem`, en octets.
+pub fn seuils_memoire() -> [usize; 3] {
+    [SEUILS[0].load(Ordering::Relaxed), SEUILS[1].load(Ordering::Relaxed), SEUILS[2].load(Ordering::Relaxed)]
+}
+
+/// `tcp_rmem[1]` et `tcp_rmem[2]`.
+pub fn reception_reglee() -> (u32, usize) {
+    (RCVBUF_DEFAUT, RECEPTION_MAX.load(Ordering::Relaxed))
+}
+
+/// `tcp_wmem[1]` et `tcp_wmem[2]`.
+pub fn envoi_regle() -> (u32, usize) {
+    (SNDBUF_DEFAUT, ENVOI_MAX.load(Ordering::Relaxed))
+}
+
 /// La plus grande place de réception possible, pour l'échelle de fenêtre
 /// (`tcp_select_initial_window` : `tcp_rmem[2]`, au moins `rmem_max`).
 fn reception_max() -> usize {
@@ -320,13 +335,13 @@ pub struct Fille {
 }
 
 /// Ce que la socket d'une fille prend de son écoute, tel qu'à sa naissance : `sk_clone_lock`
-/// y copie toute la socket de l'écoute ; ce que l'écoute change ensuite ne vaut que pour les
-/// filles suivantes, même avant leur `accept` (mesuré). Les options de la socket (`socket`,
-/// d'après le miroir de l'écoute, `Mode::Ecoute`), celles de SOL_TCP (`tcp`), ses tampons et
-/// IP_MULTICAST_ALL ; déjà corrigés de ce que la naissance remet ou prend ailleurs (`naitre`),
-/// tels que sa socket les aura. Une fille née est déjà une socket chez Linux : jusqu'à
-/// l'`accept`, ses segments (`Fille::ip`) et IP_RECVERR de ses erreurs ICMP suivent ces
-/// réglages-là, pas ceux de l'écoute.
+/// y copie toute la socket de l'écoute (inet::tcp::Heritage dit pourquoi à ce moment-là, et ce
+/// qu'en prend la connexion elle-même) ; ce que l'écoute change ensuite ne vaut que pour les
+/// filles suivantes. Les options de la socket (`socket`, d'après le miroir de l'écoute,
+/// `Mode::Ecoute`), celles de SOL_TCP (`tcp`), ses tampons et IP_MULTICAST_ALL ; déjà corrigés
+/// de ce que la naissance remet ou prend ailleurs (`naitre`), tels que sa socket les aura. Une
+/// fille née est déjà une socket chez Linux : jusqu'à l'`accept`, ses segments (`Fille::ip`) et
+/// IP_RECVERR de ses erreurs ICMP suivent ces réglages-là, pas ceux de l'écoute.
 ///
 /// Choix de conception : la copie à la naissance, dans le contexte du réseau (le segment qui
 /// finit la poignée de main), d'après un miroir des options de l'écoute que setsockopt tient
@@ -335,12 +350,15 @@ pub struct Fille {
 /// pas chez Linux) ; lire les options de l'écoute à la naissance (elles sont sous un `Mutex`
 /// qui dort, que le contexte du réseau ne peut pas prendre).
 ///
-/// Dans le tas, à part, comme sa connexion : plus de 250 octets, qui ne doivent ni grossir
+/// Dans le tas, à part, comme sa connexion : plus de 500 octets, qui ne doivent ni grossir
 /// chaque `Fille` que déplacent la file des filles et l'`accept`, ni manquer à la naissance,
 /// qui arrive au milieu d'un segment que la poignée de main a déjà accepté. La place est donc
 /// prise au SYN, avec celle de la connexion (`traiter_ecoute`), comme la file des filles
 /// réserve la sienne (`try_reserve`).
 struct Heritage {
+    /// Ce que sa connexion prendra de son écoute (inet::tcp::Heritage), redit avant chaque
+    /// segment de sa poignée de main (`preparer_naissance`), et prêté à celui-ci.
+    connexion: itcp::Heritage,
     socket: socket::Options,
     tcp: OptionsTcp,
     /// SO_RCVBUF et SO_SNDBUF ; IP_MULTICAST_ALL.
@@ -351,12 +369,17 @@ struct Heritage {
 
 impl Heritage {
     /// Ce qu'elle a avant de naître : rien ne s'en sert encore.
-    const AVANT: Heritage =
-        Heritage { socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, rcvbuf: 0, sndbuf: 0, mc_all: true };
+    const AVANT: Heritage = Heritage {
+        connexion: itcp::Heritage {
+            rcvbuf: 0, sndbuf: 0, rcvbuf_fixe: false, sndbuf_fixe: false, mss_utilisateur: 0, mss_route: itcp::MSS_DEFAUT,
+            reglages: itcp::Reglages::DEFAUT, controle: itcp::Controle::DEFAUT, rcvlowat: 1, ping_pong: false,
+        },
+        socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, rcvbuf: 0, sndbuf: 0, mc_all: true,
+    };
 }
 
 /// La place de l'héritage d'une fille, prise à son SYN (`Heritage`) ; écrite à part, comme
-/// `tcb_de_syn` : plus de 250 octets qui ne doivent pas passer par la pile de qui l'appelle.
+/// `tcb_de_syn` : plus de 500 octets qui ne doivent pas passer par la pile de qui l'appelle.
 #[inline(never)]
 fn heritage_avant(place: Box<MaybeUninit<Heritage>>) -> Box<Heritage> {
     Box::write(place, Heritage::AVANT)
@@ -374,6 +397,23 @@ impl Fille {
         } else {
             Ip { options: self.options, oif: self.interface, transparent: self.transparent, ..ecoute }
         }
+    }
+
+    /// Ce que sa connexion prendra de son écoute si le segment qui arrive la fait naître
+    /// (inet::tcp::Heritage, dans le sien) : l'écoute `ecoute`, ses options de SOL_TCP `tcp` ; le MSS de
+    /// la route de sa socket à naître (celle de ses segments, par sa liaison et la portée de
+    /// l'écoute, `inet_csk_route_child_sock`). Hors de `traiter_ecoute`, qui est sur le
+    /// chemin le plus profond du réseau.
+    #[inline(never)]
+    fn preparer_naissance(&mut self, ecoute: &Socket, tcp: &OptionsTcp) {
+        let ip = self.ip(Ip::de(tcp));
+        let reglages = OptionsTcp { defer_accept: 0, ..*tcp }.reglages(false);
+        self.heritage.connexion = itcp::Heritage {
+            rcvbuf: ecoute.rcvbuf.load(Ordering::Relaxed) as usize, sndbuf: ecoute.sndbuf.load(Ordering::Relaxed) as usize,
+            rcvbuf_fixe: tcp.rcvbuf_fixe, sndbuf_fixe: tcp.sndbuf_fixe, mss_utilisateur: tcp.maxseg,
+            mss_route: mss_vers(ip.vers(self.distante), ip.oif, ip.portee), reglages, controle: tcp.controle,
+            rcvlowat: tcp.rcvlowat, ping_pong: !tcp.quickack,
+        };
     }
 
     /// Elle naît : son héritage (`Heritage`) est la copie de son écoute `ecoute` (None : une
@@ -584,7 +624,7 @@ impl OptionsTcp {
         itcp::Reglages {
             syn_essais: self.syncnt, delai_utilisateur: self.user_timeout as u64 * 1_000_000, orpheline,
             nodelay: self.nodelay, cork: self.cork, keepalive: self.keepalive, keepidle: self.keepidle as u64 * S,
-            keepintvl: self.keepintvl as u64 * S, keepcnt: self.keepcnt, oobinline: self.oobinline,
+            keepintvl: self.keepintvl as u64 * S, keepcnt: self.keepcnt, oobinline: self.oobinline, defer_accept: self.defer_accept,
         }
     }
 }
@@ -1201,6 +1241,7 @@ impl Possede for Partie {
         self.oublier_echeance();
         let maintenant = maintenant();
         let ip = Ip::de(&self.options);
+        let (defer, syncnt) = (self.options.defer_accept, self.options.syncnt);
         let pousse = self.retenue.pousse();
         match &mut self.mode {
             Mode::Connexion(t) => {
@@ -1209,8 +1250,19 @@ impl Possede for Partie {
                     t.fin_d_emission();
                 }
             }
-            Mode::Ecoute { filles, .. } => {
+            Mode::Ecoute { filles, ecoute } => {
+                let embryons = filles.iter().filter(|f| f.tcb.etat() == Etat::SynRecu);
+                let qlen = embryons.clone().count() as u32;
+                let jeunes = embryons.filter(|f| f.tcb.fille_jeune()).count() as u32;
+                let essais = itcp::essais_de_filles(syncnt, qlen, jeunes, ecoute.backlog as u32);
                 for f in filles.iter_mut() {
+                    // Une demande suit son écoute (`reqsk_timer_handler` lit les siens) ; une
+                    // fille née a les siens (`Heritage`).
+                    if f.tcb.etat() == Etat::SynRecu {
+                        f.tcb.reglages.defer_accept = defer;
+                        f.tcb.reglages.syn_essais = syncnt;
+                    }
+                    f.tcb.reduire_essais(essais);
                     f.tcb.minuteur(maintenant);
                     f.emettre(ip, None);
                 }
@@ -1367,6 +1419,7 @@ impl Partie {
     #[inline(never)]
     fn traiter_ecoute(&mut self, mut s: Segment) {
         let ip = Ip::de(&self.options);
+        let defer = self.options.defer_accept;
         let Mode::Ecoute { filles, ecoute: e } = &mut self.mode else { return };
         let (backlog, miroir) = (e.backlog, &e.miroir);
         // Sa connexion est peut-être née depuis que la table l'a donné à l'écoute.
@@ -1376,12 +1429,25 @@ impl Partie {
         if let Some(n) = s.fille {
             if let Some(f) = filles.iter_mut().find(|f| f.numero == n) {
                 let en_poignee = f.tcb.etat() == Etat::SynRecu;
-                f.tcb.recevoir(&s.entete, s.charge, maintenant());
                 // Le segment qui la fait naître lui laisse une copie de son écoute d'alors
                 // (`sk_clone_lock`), et ce qu'il porte (`tcp_v4_syn_recv_sock`).
+                let ecoute = if en_poignee { par_numero(self.numero) } else { None };
+                // Une demande suit son écoute ; ce qu'elle en prendra si ce segment la fait
+                // naître, sa connexion le prend avant de s'établir (inet::tcp::Heritage).
+                if en_poignee {
+                    f.tcb.reglages.defer_accept = defer;
+                    if let Some(e) = &ecoute {
+                        f.preparer_naissance(e, &self.options);
+                    }
+                }
+                if en_poignee && ecoute.is_some() {
+                    f.tcb.recevoir_fille(&s.entete, s.charge, maintenant(), &f.heritage.connexion);
+                } else {
+                    f.tcb.recevoir(&s.entete, s.charge, maintenant());
+                }
                 if en_poignee && !matches!(f.tcb.etat(), Etat::SynRecu | Etat::Fermee) {
                     f.arrivee = (s.ip.ttl, s.ip.tos, s.interface);
-                    f.naitre(par_numero(self.numero).as_deref(), &self.options, miroir);
+                    f.naitre(ecoute.as_deref(), &self.options, miroir);
                     // Sa place dans la table permet ce que permet sa socket (`sk_reuse`,
                     // `sk_reuseport`, copiés : un `bind` les compare).
                     if let Some(t) = TABLE.verrouiller().as_mut() {
@@ -2105,6 +2171,10 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 t.memoire = niveau_memoire();
                 t.poser_controle(p.options.controle);
                 t.sans_file = sans_carte(ip.vers(destination), ip.oif, ip.portee);
+                // TCP_QUICKACK à 0 (`inet_csk_enter_pingpong_mode`), posé avant.
+                if !p.options.quickack {
+                    t.quickack(false);
+                }
                 t.proposer_horodatages(decalage_horodatages(source, destination, port, a.port));
                 t.proposer_sack();
                 if let Some((_, _, ts)) = reprise {
@@ -2360,6 +2430,11 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, refus: Option<i6
         // au plus, comme le `vm_wait` de `sk_stream_wait_memory`.
         let limite = niveau_memoire() == itcp::Memoire::Limite;
         let regard = limite.then(|| crate::temps::ns_monotone() + 200_000_000);
+        if poignee {
+            if let Mode::Connexion(t) = &mut g.donnee().mode {
+                t.ecrivains_en_attente += 1;
+            }
+        }
         let echeance_ici = match (echeance, regard) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -2369,6 +2444,11 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, refus: Option<i6
             let fin_poignee = !matches!(c.etat, Some(Etat::SynEnvoye | Etat::SynRecu));
             c.erreur != 0 || !vivante || if poignee { fin_poignee } else { c.place > 0 }
         });
+        if poignee {
+            if let Mode::Connexion(t) = &mut g.donnee().mode {
+                t.ecrivains_en_attente = t.ecrivains_en_attente.saturating_sub(1);
+            }
+        }
         match r {
             Reveil::Reveillee => {}
             // Le regard de la mémoire, avant l'échéance du programme.

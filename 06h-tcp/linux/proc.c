@@ -455,9 +455,11 @@ static void arborescence(void)
     verifier(DANS_L_ORDRE("/proc", "net", "sys", "stat", "uptime", "cpuinfo", "version", "self", "thread-self", moi)
              && DANS_L_ORDRE("/proc/net", "arp", "dev", "pnp", "tcp", "unix", "route")
              && DANS_L_ORDRE("/proc/self", "task", "fd", "fdinfo", "status", "comm", "stat", "statm", "maps", "exe")
-             && DANS_L_ORDRE("/proc/sys", "fs", "kernel", "vm")
+             && DANS_L_ORDRE("/proc/sys", "fs", "kernel", "net", "vm")
              && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
-             && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory"),
+             && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory")
+             && DANS_L_ORDRE("/proc/sys/net/ipv4", "ip_default_ttl", "ip_local_port_range", "ipfrag_time", "route",
+                             "tcp_fin_timeout"),
              "/proc liste ses dossiers dans l'ordre de Linux");
     char cwd[256];
     char attendu[64];

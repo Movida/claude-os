@@ -1166,6 +1166,9 @@ impl<P: Charge> Tcb<P> {
     /// ou renvoyer la tête (le SYN, le SYN-ACK, ou le premier segment de la file),
     /// et doubler le RTO (sauf pour les quatre premières retransmissions d'un SYN).
     pub(super) fn minuteur_retrans(&mut self, maintenant: u64, e: &mut Effets) {
+        if self.etat == Etat::SynRecu && self.fille {
+            return self.minuteur_fille(maintenant, e);
+        }
         let syn = matches!(self.etat, Etat::SynEnvoye | Etat::SynRecu);
         if self.etat == Etat::Fermee || (!syn && self.file.is_empty()) {
             return;
@@ -1190,12 +1193,8 @@ impl<P: Charge> Tcb<P> {
             // `sk_rethink_txhash`, en service par défaut), SYN compris : un autre chemin, peut-être,
             // chez qui répartit les flux par leur hachage (ECMP). Nous n'avons qu'un chemin ;
             // reste le compte, que montre TCP_INFO (`timeout_rehash`). Pas pour la sonde d'une
-            // fenêtre fermée (plus haut), ni pour une fille en SYN_RECEIVED : chez Linux, une
-            // requête, dont le minuteur (`reqsk_timer_handler`) renvoie le SYN-ACK sans
-            // `tcp_write_timeout`.
-            if !(self.etat == Etat::SynRecu && self.fille) {
-                self.rehash = self.rehash.wrapping_add(1);
-            }
+            // fenêtre fermée (plus haut), ni pour une fille (`minuteur_fille` : une requête).
+            self.rehash = self.rehash.wrapping_add(1);
             self.entrer_perte(maintenant);
             self.retransmissions += 1;
             self.total_rto += 1;

@@ -244,6 +244,23 @@ pub fn apres(a: u32, b: u32) -> bool {
     avant(b, a)
 }
 
+/// Combien de SYN-ACK pour les filles d'une écoute, de TCP_SYNCNT `syncnt`, avec `qlen` filles
+/// sans ACK dont `jeunes` n'ont encore vu aucune échéance (`reqsk_timer_handler`). « Essentially,
+/// we reserve half of room for young embrions; and abort old ones without pity, if old ones are
+/// about to clog our table. » : passé la moitié de la file, chaque moitié de plus d'anciennes
+/// retire un essai, jusqu'à 2.
+pub fn essais_de_filles(syncnt: u32, qlen: u32, jeunes: u32, backlog: u32) -> u32 {
+    let mut max = if syncnt != 0 { syncnt } else { SYNACK_ESSAIS };
+    if qlen << 1 > backlog.max(8) {
+        let mut jeunes = jeunes << 1;
+        while max > 2 && qlen >= jeunes {
+            max -= 1;
+            jeunes <<= 1;
+        }
+    }
+    max
+}
+
 /// Un segment de `seq` à `fin_seq` tombe-t-il dans la fenêtre [`debut`, `fin`]
 /// (`tcp_in_window`) ? Ce que regardent une fille et une entrée de TIME_WAIT ;
 /// une connexion a sa règle (`Tcb::acceptable`).
@@ -556,6 +573,8 @@ pub struct Reglages {
     pub keepcnt: u32,
     /// SO_OOBINLINE : l'octet urgent reste dans le flux.
     pub oobinline: bool,
+    /// TCP_DEFER_ACCEPT, en périodes de SYN-ACK (`rskq_defer_accept`).
+    pub defer_accept: u32,
 }
 
 impl Reglages {
@@ -563,8 +582,55 @@ impl Reglages {
     /// 75 s, 9 sans réponse (TCP_KEEPALIVE_TIME, _INTVL, _PROBES).
     pub const DEFAUT: Reglages = Reglages {
         syn_essais: 0, delai_utilisateur: 0, orpheline: false, nodelay: false, cork: false, keepalive: false,
-        keepidle: 7200 * 1_000_000_000, keepintvl: 75 * 1_000_000_000, keepcnt: 9, oobinline: false,
+        keepidle: 7200 * 1_000_000_000, keepintvl: 75 * 1_000_000_000, keepcnt: 9, oobinline: false, defer_accept: 0,
     };
+}
+
+/// Ce qu'une fille prend de son écoute quand elle naît, à la fin de sa poignée de main, et
+/// que sa connexion garde : les réglages de l'écoute À CE MOMENT-LÀ. Linux ne crée la socket
+/// d'une fille qu'à sa naissance (`tcp_check_req` → `tcp_v4_syn_recv_sock`) : `sk_clone_lock`
+/// y copie la socket de l'écoute telle qu'elle est alors ; ce que l'écoute change ensuite ne
+/// la touche plus, même avant l'`accept` (mesuré : l'option posée sur
+/// l'écoute entre la naissance et l'`accept` ne vaut que pour les filles suivantes ; posée
+/// entre le SYN et la naissance, retardée par TCP_DEFER_ACCEPT, elle vaut pour celle-ci).
+///
+/// Ce qui vient de la demande reste celui du SYN (sa `request_sock`, faite au SYN) : le MSS de
+/// l'autre borné par le TCP_MAXSEG d'alors (`req->mss`, d'où notre MSS d'envoi), la fenêtre
+/// annoncée et son échelle, TCP_WINDOW_CLAMP (`tcp_openreq_init_rwin`) ; mesuré aussi.
+///
+/// Le noyau la donne avec chaque segment d'une fille encore en SYN_RECEIVED
+/// (`recevoir_fille`) ; celui qui la fait naître la prend (`verifier_fille`), avant
+/// l'établissement (`tcp_init_transfer` : `tcp_init_buffer_space` fait grandir SO_SNDBUF et
+/// borne la fenêtre d'après SO_RCVBUF, le contrôle de congestion démarre, le keepalive
+/// s'arme). Choix de conception : le noyau la redonne à chaque segment, prête, plutôt que la
+/// bibliothèque ne la demande au moment voulu (un rappel vers le noyau au milieu de
+/// `recevoir`) ; une fille ne voit qu'un ou deux segments avant de naître. Prêtée, pas
+/// gardée dans le `Tcb` : 80 octets de plus à chaque connexion, et dans les cadres
+/// qui en construisent une par valeur (`depuis_syn`, `connecter`), sur les chemins les plus
+/// profonds du noyau. Écartés : la poser au SYN, puis renvoyer à chaque fille en
+/// SYN_RECEIVED chaque réglage que l'écoute change (chaque option devrait y penser) ; et la
+/// prendre à l'`accept` (trop tard : l'écoute a pu changer depuis la naissance, et la
+/// connexion est déjà établie).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heritage {
+    /// SO_RCVBUF et SO_SNDBUF (déjà doublés), et s'ils sont fixés (`sk_userlocks`).
+    pub rcvbuf: usize,
+    pub sndbuf: usize,
+    pub rcvbuf_fixe: bool,
+    pub sndbuf_fixe: bool,
+    /// TCP_MAXSEG (`rx_opt.user_mss`), et le MSS que permet la route de la fille (son
+    /// `dst_metric_advmss`, d'après la MTU du chemin) : ce qu'elle dit pouvoir recevoir,
+    /// l'advmss, est le plus petit des deux (`tcp_mss_clamp`) ; son MSS d'envoi, lui, reste
+    /// celui de la demande.
+    pub mss_utilisateur: u16,
+    pub mss_route: u16,
+    /// SO_KEEPALIVE, SO_OOBINLINE, TCP_NODELAY, TCP_CORK, les délais... (TCP_DEFER_ACCEPT à
+    /// 0 : il est à la file d'acceptation de l'écoute, que `inet_csk_clone_lock` remet à zéro).
+    pub reglages: Reglages,
+    pub controle: Controle,
+    pub rcvlowat: u32,
+    /// TCP_QUICKACK à 0 (`icsk_ack.pingpong`, copié avec le reste : mesuré).
+    pub ping_pong: bool,
 }
 
 /// L'octet urgent reçu (le `urg_data` de Linux).
@@ -871,6 +937,14 @@ pub struct Tcb<P: Charge> {
     snd_up: u32,
     /// Notre SYN a été acquitté.
     syn_acquitte: bool,
+    /// Une fille : son dernier ACK est arrivé, sans données, et attend sa fin de
+    /// TCP_DEFER_ACCEPT (`inet_rsk(req)->acked`). Et la limite de ses SYN-ACK sous la
+    /// charge (`reqsk_timer_handler`, posée par le noyau, qui voit toute la file).
+    ack_differe: bool,
+    essais_reduits: u32,
+    /// Les programmes qui attendent dans `send` que la poignée de main finisse
+    /// (`sk_write_pending`) : pas d'ACK seul, leurs données le porteront.
+    pub ecrivains_en_attente: u32,
     // La réception.
     irs: u32,
     rcv_nxt: u32,
@@ -1163,6 +1237,9 @@ impl<P: Charge> Tcb<P> {
             // Hors du mode urgent : SND.UNA une fois le SYN acquitté.
             snd_up: iss.wrapping_add(1),
             syn_acquitte: false,
+            ack_differe: false,
+            essais_reduits: u32::MAX,
+            ecrivains_en_attente: 0,
             irs: 0,
             rcv_nxt: 0,
             rcv_wnd: 0,
@@ -1559,6 +1636,24 @@ impl<P: Charge> Tcb<P> {
         self.espace.octets = r.rcv_space;
         self.dernier_envoi = r.dernier_envoi;
         self.dernier_recu = r.dernier_ack;
+    }
+
+    /// La fille naît (`sk_clone_lock`, `tcp_create_openreq_child`, `tcp_v4_syn_recv_sock`) :
+    /// elle prend les réglages de son écoute, avant l'établissement qui en dépend. L'advmss
+    /// part de la route, borné par le TCP_MAXSEG d'alors (celui du SYN-ACK pouvait être un
+    /// autre : mesuré, il change TCP_INFO et la fenêtre, pas le MSS d'envoi) ; l'établissement
+    /// retire ensuite la place des horodatages.
+    fn heriter(&mut self, h: &Heritage) {
+        self.rcvbuf = h.rcvbuf;
+        self.sndbuf = h.sndbuf;
+        self.rcvbuf_fixe = h.rcvbuf_fixe;
+        self.sndbuf_fixe = h.sndbuf_fixe;
+        self.mss_utilisateur = h.mss_utilisateur;
+        self.mss_local = if h.mss_utilisateur != 0 { h.mss_route.min(h.mss_utilisateur) } else { h.mss_route };
+        self.reglages = h.reglages;
+        self.rcvlowat = h.rcvlowat;
+        self.poser_controle(h.controle);
+        self.ack.pingpong = u8::from(h.ping_pong);
     }
 
     /// Le MSS, sauf face à un récepteur minuscule : la moitié de la plus grande
@@ -2150,7 +2245,7 @@ impl<P: Charge> Tcb<P> {
     /// dans son ordre, qui n'est pas celui d'une connexion). Rend vrai si la
     /// poignée de main est finie : ce segment la fait entrer dans ESTABLISHED
     /// et continue comme tout segment.
-    fn verifier_fille(&mut self, t: &Tcp, longueur_charge: u32, maintenant: u64, e: &mut Effets) -> bool {
+    fn verifier_fille(&mut self, t: &Tcp, longueur_charge: u32, maintenant: u64, naissance: Option<&Heritage>, e: &mut Effets) -> bool {
         let drapeaux = t.drapeaux & (tcp::RST | tcp::SYN | tcp::ACK);
         let (syn, fin) = (t.drapeaux & tcp::SYN != 0, t.drapeaux & tcp::FIN != 0);
         let fin_seq = t.seq.wrapping_add(longueur_charge + u32::from(syn) + u32::from(fin));
@@ -2214,7 +2309,17 @@ impl<P: Charge> Tcb<P> {
         if sans_syn & tcp::ACK == 0 {
             return false;
         }
-        // La connexion naît (`tcp_create_openreq_child`).
+        // TCP_DEFER_ACCEPT : un ACK sans rien avec lui ne fait pas naître la connexion : un
+        // serveur qui écrit le premier n'a pas à être réveillé pour rien. Passée la période,
+        // le prochain ACK la fait naître.
+        if self.retransmissions < self.reglages.defer_accept && fin_seq == self.irs.wrapping_add(1) {
+            self.ack_differe = true;
+            return false;
+        }
+        // La connexion naît (`tcp_create_openreq_child`), copie de son écoute d'alors.
+        if let Some(h) = naissance {
+            self.heriter(h);
+        }
         if let Some(ts) = self.ts.as_mut() {
             ts.instant = maintenant;
         }
@@ -2275,6 +2380,16 @@ impl<P: Charge> Tcb<P> {
     /// données), à l'heure `maintenant`, dans l'ordre de la RFC 9293
     /// (3.10.7) et de `tcp_rcv_state_process`.
     pub fn recevoir(&mut self, t: &Tcp, charge: P, maintenant: u64) -> Effets {
+        self.recevoir_et_naitre(t, charge, maintenant, None)
+    }
+
+    /// De même pour une fille en SYN_RECEIVED, avec ce qu'elle prendra de son écoute si ce
+    /// segment la fait naître (`Heritage`).
+    pub fn recevoir_fille(&mut self, t: &Tcp, charge: P, maintenant: u64, naissance: &Heritage) -> Effets {
+        self.recevoir_et_naitre(t, charge, maintenant, Some(naissance))
+    }
+
+    fn recevoir_et_naitre(&mut self, t: &Tcp, charge: P, maintenant: u64, naissance: Option<&Heritage>) -> Effets {
         let mut e = Effets::default();
         self.heure = maintenant;
         self.place_a_voir = true;
@@ -2362,8 +2477,17 @@ impl<P: Charge> Tcb<P> {
                     self.t_xmit = None;
                     self.passer(Etat::Etablie, &mut e);
                     self.etablir(maintenant);
-                    // L'ACK de la poignée de main part tout de suite.
-                    self.ack_maintenant = true;
+                    // L'ACK de la poignée de main part tout de suite ; sauf si
+                    // des données vont le porter (`tcp_rcv_synsent_state_process` : un
+                    // programme qui attend d'écrire, TCP_DEFER_ACCEPT, TCP_QUICKACK à 0) :
+                    // il attend alors au plus 200 ms.
+                    if self.ecrivains_en_attente > 0 || self.reglages.defer_accept != 0 || self.ack.pingpong > 0 {
+                        self.ack.programme = true;
+                        self.entrer_mode_rapide();
+                        self.ack.t = Some(maintenant + DELACK_MAX);
+                    } else {
+                        self.ack_maintenant = true;
+                    }
                     e.a_emettre = true;
                     e.place = true;
                 } else {
@@ -2381,7 +2505,7 @@ impl<P: Charge> Tcb<P> {
             _ => {}
         }
         // La fille d'une écoute a ses propres règles jusqu'au troisième ACK.
-        if self.etat == Etat::SynRecu && self.fille && !self.verifier_fille(t, longueur_charge, maintenant, &mut e) {
+        if self.etat == Etat::SynRecu && self.fille && !self.verifier_fille(t, longueur_charge, maintenant, naissance, &mut e) {
             return e;
         }
         // L'ouverture simultanée, et la fille : en SYN_RECEIVED, le SYN-ACK
@@ -3413,6 +3537,52 @@ impl<P: Charge> Tcb<P> {
         }
         self.ack_maintenant = true;
         e.a_emettre = true;
+    }
+
+    /// Combien de SYN-ACK pour une fille, TCP_SYNCNT, ou `tcp_synack_retries`.
+    pub fn essais_de_fille(&self) -> u32 {
+        if self.reglages.syn_essais != 0 { self.reglages.syn_essais } else { SYNACK_ESSAIS }
+    }
+
+    /// La limite que lui donne son écoute (`essais_de_filles`).
+    pub fn reduire_essais(&mut self, n: u32) {
+        self.essais_reduits = n;
+    }
+
+    /// Une fille encore jeune : aucun SYN-ACK n'a échu (`req->num_timeout == 0`) ?
+    pub fn fille_jeune(&self) -> bool {
+        self.retransmissions == 0
+    }
+
+    /// Le minuteur d'une fille (`reqsk_timer_handler`, `syn_ack_recalc`) : chez Linux, une
+    /// simple demande, ni RTO ni congestion : le seuil reste infini, et la fenêtre de départ
+    /// se décide à la naissance. Elle abandonne au bout de ses essais, en silence : personne
+    /// ne la connaît. Avec TCP_DEFER_ACCEPT, une fois son ACK reçu, les SYN-ACK ne repartent
+    /// plus avant la dernière période, qui donne une dernière chance à l'autre : un ACK
+    /// redit la fera naître ; elle ne meurt qu'une fois cette période passée.
+    pub(super) fn minuteur_fille(&mut self, maintenant: u64, e: &mut Effets) {
+        let max = self.essais_de_fille().min(self.essais_reduits);
+        let (n, defer) = (self.retransmissions, self.reglages.defer_accept);
+        let (expire, renvoi) = if defer == 0 {
+            (n >= max, true)
+        } else {
+            (n >= max && (!self.ack_differe || n >= defer), !self.ack_differe || n + 1 >= defer)
+        };
+        if expire {
+            self.abandonner(e);
+            return;
+        }
+        if renvoi {
+            self.syn_du = true;
+            self.syn_renvoi = RenvoiSyn::Minuteur;
+            e.a_emettre = true;
+        }
+        self.retransmissions += 1;
+        self.total_rto += 1;
+        self.undo_marker = Some(self.snd_una);
+        self.recul += 1;
+        self.rto = (self.rto * 2).min(RTO_MAX);
+        self.armer_xmit(Minuteur::Retransmission, self.rto, maintenant);
     }
 
     /// Faut-il abandonner (`tcp_write_timeout`) ? Dans la poignée de main,
