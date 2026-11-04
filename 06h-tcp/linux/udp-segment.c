@@ -645,8 +645,8 @@ static int machine_slirp(void)
 }
 
 /* Par la carte de QEMU, sans fragments de pages ni somme ni GSO (mesure sous 6.18.33 : ethtool n'en
- * annonce aucune) : un datagramme bouche prend une tete de la MTU (2304), ou les envois suivants
- * entrent ; un sk_buff GSO attend ENTIER l'ARP d'un voisin muet (960 et les 2000 octets) et
+ * annonce aucune) : un datagramme bouche prend une tete de la MTU par `sk_buff` (2304) et les envois
+ * suivants y entrent ; un sk_buff GSO attend ENTIER l'ARP d'un voisin muet (960 et les 2000 octets) et
  * n'en fait qu'UNE erreur, pas une par segment. */
 static void carte(void)
 {
@@ -660,17 +660,21 @@ static void carte(void)
     connect(e, (void *)&a, sizeof a);
     send(e, "a", 1, 0);
     attendre_ms(300);
-    char b[100];
+    char b[1500];
     memset(b, 'a', sizeof b);
     setsockopt(e, SOL_UDP, UDP_CORK, &un, sizeof un);
     int ok = send(e, b, 100, MSG_MORE) == 100;
     int m1 = sioc_outq(e);
     ok &= send(e, b, 100, MSG_MORE) == 100;
     int m2 = sioc_outq(e);
+    ok &= send(e, b, 1400, MSG_MORE) == 1400;
+    int m3 = sioc_outq(e);
+    ok &= send(e, b, 1400, MSG_MORE) == 1400;
+    int m4 = sioc_outq(e);
     setsockopt(e, SOL_UDP, UDP_CORK, &zero, sizeof zero);
     attendre_ms(100);
-    verifier(ok && m1 == 2304 && m2 == 2304 && sioc_outq(e) == 0,
-             "la carte, 100 puis 100 octets bouches : 2304, 2304 (une tete de la MTU), puis rien");
+    verifier(ok && m1 == 2304 && m2 == 2304 && m3 == 4608 && m4 == 6912 && sioc_outq(e) == 0,
+             "la carte, 100, 100, 1400, 1400 octets bouches : 2304, 2304, 4608, 6912 (une tete de la MTU par sk_buff), puis rien");
     close(e);
     /* Le voisin muet. */
     int s = socket(AF_INET, SOCK_DGRAM, 0);

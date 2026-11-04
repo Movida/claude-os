@@ -141,8 +141,9 @@ fn permis(genre: u8, code: u8) -> bool {
 ///     datagrammes (`datagramme::preparer`) ; avec MSG_PROBE, rien de plus :
 ///     la longueur, sans rien envoyer ;
 ///   - le paquet (`datagramme::faire_paquet`, comme UDP : `ping_v4_sendmsg`
-///     passe par `ip_append_data`) : la place dans SO_SNDBUF, le paquet
-///     (ENOBUFS), le reste copié (EFAULT) ; l'identifiant de la socket mis à
+///     passe par `ip_append_data`) : la place dans SO_SNDBUF, les morceaux
+///     au-delà de son double (ENOBUFS), le paquet (ENOBUFS), le reste copié
+///     (EFAULT) ; l'identifiant de la socket mis à
 ///     la place de celui du programme, la somme, et il part.
 pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u64, controle: Result<Controle, i64>,
                mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
@@ -193,7 +194,7 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
         icmp::ecrire(m, &Icmp { genre, code: 0, reste: icmp::reste_echo(ident, numero) });
         Ok(())
     })?;
-    let envoi = d.envoi(&mut s.appels.verrouiller(), p.longueur(), format_ipv4::ICMP);
+    let envoi = d.envoi(&mut s.appels.verrouiller(), longueur, format_ipv4::ICMP);
     // Un message ICMP qui part (`icmp_out_count`, dans `__ip_make_skb`).
     MIB.icmp_sortie(genre);
     ipv4::emettre(d.chemin, &envoi, p);

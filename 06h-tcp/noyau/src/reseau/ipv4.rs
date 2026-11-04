@@ -28,11 +28,10 @@
 //! option fausse reçoit un « problème de paramètre » qui dit son octet, et
 //! le paquet est jeté ; un paquet à route source (LSRR, SSRR) est jeté sans
 //! rien dire, comme Linux par défaut (`accept_source_route` à 0). Un
-//! fragment pour nous est jeté à la livraison (pas de réassemblage :
-//! « Reste à faire »). Avant la configuration, les réponses au client DHCP
-//! (port 68) lui sont passées quelle que soit leur destination (le
-//! `ic_bootp_recv` de Linux, branché avant ce tri, qui ne prend qu'un paquet
-//! entier, sans options).
+//! fragment va au réassemblage (inet::fragments). Avant la configuration,
+//! les réponses au client DHCP (port 68) lui sont passées quelle que soit
+//! leur destination (le `ic_bootp_recv` de Linux, branché avant ce tri,
+//! qui ne prend qu'un paquet entier, sans options).
 //! Puis le protocole : UDP (udp.rs), ICMP (icmp.rs) ; un autre, ou un
 //! datagramme UDP sans socket, reçoit l'erreur ICMP de Linux.
 //!
@@ -51,17 +50,14 @@
 //! en-tête juste (InTruncatedPkts, d'IpExt, que /proc/net/snmp ne montre
 //! pas) ; un paquet pas pour nous (InAddrErrors : `ip_error`, nous ne
 //! routons pas) ; livré à un protocole (InDelivers), ou d'un protocole
-//! inconnu (InUnknownProtos) ; un fragment, que nous ne recollons pas : une
-//! demande de réassemblage et un échec (ReasmReqds, ReasmFails), ce que
-//! compte Linux d'un morceau qu'il ne peut pas mettre en file. Les martiens
-//! et les routes sources ne sont pas des compteurs de snmp (Linux :
-//! /proc/net/stat/rt_cache, et un message) : les nôtres (MARTIENS,
-//! ROUTES_SOURCES) ne sont pas montrés. À la sortie : chaque paquet à
-//! émettre (OutRequests : `__ip_local_out`), chaque paquet confié à une
-//! interface (OutTransmits : `ip_finish_output2`) ; rien n'est découpé
-//! (FragOKs, FragFails et FragCreates restent à zéro). OutNoRoutes et
-//! OutDiscards sont comptés par qui envoie (datagramme.rs, icmp.rs,
-//! tcp.rs).
+//! inconnu (InUnknownProtos) ; le réassemblage (inet::fragments, et ReasmOKs
+//! ici). Les martiens et les routes sources ne sont pas des compteurs de
+//! snmp (Linux : /proc/net/stat/rt_cache, et un message) : les nôtres
+//! (MARTIENS, ROUTES_SOURCES) ne sont pas montrés. À la sortie : chaque
+//! paquet à émettre (OutRequests : `__ip_local_out`), chaque paquet ou
+//! morceau confié à une interface (OutTransmits : `ip_finish_output2`), le
+//! découpage (FragOKs, FragFails, FragCreates). OutNoRoutes et OutDiscards
+//! sont comptés par qui envoie (datagramme.rs, icmp.rs, tcp.rs).
 //!
 //! LA SORTIE (`ip_queue_xmit`, `ip_make_skb`) : la route (`router`), puis
 //! l'en-tête, avec les options de l'envoi (IP_OPTIONS, IP_RETOPTS, l'écho de
@@ -72,14 +68,12 @@
 //! (IP_PKTINFO, IP_UNICAST_IF), sans voisin, le paquet marqué de sa route
 //! (`Sortie`) ; la diffusion d'Ethernet pour une diffusion, l'adresse MAC du
 //! groupe pour une multidiffusion, le voisin (ARP)
-//! pour le reste. Pas de fragmentation : un
-//! paquet plus grand que la MTU est refusé avant (EMSGSIZE, udp.rs ; un
-//! écart, Linux le fragmente avec IP_PMTUDISC_WANT, le réglage par
-//! défaut). Une diffusion envoyée par une carte est aussi rendue aux
-//! sockets de la machine, comme chez Linux, qui en fait toujours une copie
-//! par la boucle (`ip_mc_output` ; IP_MULTICAST_LOOP ne règle que la
-//! multidiffusion) : livrée comme arrivée par la carte (boucle.rs,
-//! `rendre_la_diffusion`). Par `lo`, la diffusion de `lo`
+//! pour le reste. Un paquet plus grand que la MTU
+//! part en fragments, sauf DF (`ip_do_fragment`). Une diffusion envoyée par une
+//! carte est aussi rendue aux sockets de la machine, comme chez Linux, qui en fait
+//! toujours une copie par la boucle (`ip_mc_output` ; IP_MULTICAST_LOOP ne règle que
+//! la multidiffusion) : le paquet entier, avant tout découpage, livré comme arrivé
+//! par la carte (boucle.rs, `rendre_la_diffusion`). Par `lo`, la diffusion de `lo`
 //! (127.255.255.255) n'arrive qu'une fois, comme chez Linux (mesuré). De même pour
 //! un groupe que la carte laisse entrer (`emettre`), sauf IP_MULTICAST_LOOP 0.
 
@@ -89,6 +83,8 @@ use super::snmp::MIB;
 use crate::verrou::Verrou;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use formats::reseau::{Erreur, dhcp as format_dhcp, ethernet, icmp, ipv4, udp};
+use inet::assemblage::{self, Assemblage};
+use inet::fragments::{Cle, Issue, Morceau, Reassemblage};
 use inet::snmp::Ip;
 use inet::routes::{Chemin, Portee, Table};
 
@@ -105,20 +101,44 @@ pub const ECN: u8 = 3;
 /// Les adresses et les routes ; faites au démarrage.
 static TABLE: Verrou<Option<Table>> = Verrou::new(None);
 
+/// Les paquets en morceaux qui nous arrivent (inet::fragments), et ceux qu'on a pu
+/// recoller ou non : faits au démarrage.
+static REASSEMBLAGE: Verrou<Option<Reassemblage<Fragment>>> = Verrou::new(None);
+
+/// Un morceau en attente : le paquet (sans son en-tête, que garde encore son tampon), et
+/// ce que la vérification de ses options en a tiré (son `IPCB(skb)->opt` : celui du
+/// premier morceau vaut pour le paquet recollé, `ip_frag_reasm` gardant sa tête).
+struct Fragment {
+    paquet: Paquet,
+    options: ipv4::Options,
+}
+
+impl Morceau for Fragment {
+    fn octets(&self) -> &[u8] {
+        self.paquet.donnees()
+    }
+    fn couper(&mut self, n: usize) {
+        self.paquet.couper(n);
+    }
+    fn taille_vraie(&self) -> usize {
+        self.paquet.taille_vraie()
+    }
+}
+
 /// Ce que la réception garde de l'en-tête IPv4 d'un paquet pour nous, que relisent les
 /// messages de contrôle d'une réception (IP_RECVTTL, IP_RECVTOS, IP_RECVOPTS,
-/// IP_RETOPTS : `ip_cmsg_recv_offset`), d'un datagramme en file ou d'une erreur ICMP en
-/// file (alors celui du message ICMP).
+/// IP_RETOPTS, IP_RECVFRAGSIZE : `ip_cmsg_recv_offset`), d'un datagramme en file ou
+/// d'une erreur ICMP en file (alors celui du message ICMP).
 ///
 /// Choix de conception : une copie à part, une soixantaine d'octets avec chaque
 /// datagramme en file. Linux relit l'en-tête dans le paquet même (`ip_hdr(skb)`), et
-/// garde à côté ce que la réception en a tiré (`IPCB(skb)` : les options vérifiées) ;
-/// ses copies d'une diffusion partagent le paquet (`skb_clone`). Les nôtres ne copient
-/// que la charge (udp.rs, `Paquet::copie`), et une erreur en file ne garde que ce que le
-/// programme lira : y garder aussi l'en-tête coûterait sa place à chaque copie, et
-/// lierait la lecture à la forme du tampon. Écarté aussi : ne garder que ce qu'ont
-/// demandé les options de la socket à l'arrivée ; Linux lit les options au moment de la
-/// lecture, un drapeau posé entre les deux vaut pour ce qui est en file.
+/// garde à côté ce que la réception en a tiré (`IPCB(skb)` : les options vérifiées,
+/// `frag_max_size`) ; ses copies d'une diffusion partagent le paquet (`skb_clone`). Les
+/// nôtres ne copient que la charge (udp.rs, `Paquet::copie`), et une erreur en file ne
+/// garde que ce que le programme lira : y garder aussi l'en-tête coûterait sa place à
+/// chaque copie, et lierait la lecture à la forme du tampon. Écarté aussi : ne garder
+/// que ce qu'ont demandé les options de la socket à l'arrivée ; Linux lit les options au
+/// moment de la lecture, un drapeau posé entre les deux vaut pour ce qui est en file.
 #[derive(Clone, Copy)]
 pub struct EnteteRecu {
     pub ttl: u8,
@@ -128,22 +148,26 @@ pub struct EnteteRecu {
     pub options: [u8; ipv4::OPTIONS_MAX],
     pub longueur_options: u8,
     pub compilees: ipv4::Options,
+    /// La taille du plus grand morceau d'un paquet recollé, son en-tête compris
+    /// (`frag_max_size`) ; 0 : il n'était pas en morceaux.
+    pub fragment_max: u16,
 }
 
 impl EnteteRecu {
     /// Rien (une erreur locale, qui n'a pas de message de contrôle IP).
-    pub const AUCUN: EnteteRecu =
-        EnteteRecu { ttl: 0, tos: 0, options: [0; ipv4::OPTIONS_MAX], longueur_options: 0, compilees: ipv4::Options::AUCUNES };
+    pub const AUCUN: EnteteRecu = EnteteRecu {
+        ttl: 0, tos: 0, options: [0; ipv4::OPTIONS_MAX], longueur_options: 0, compilees: ipv4::Options::AUCUNES, fragment_max: 0,
+    };
 
     /// Celui du paquet `paquet` (son en-tête au début), lu `h`, aux options vérifiées
-    /// `compilees`.
-    pub fn de(h: &ipv4::Ipv4, paquet: &[u8], compilees: ipv4::Options) -> EnteteRecu {
+    /// `compilees`, `fragment_max` (voir ce champ).
+    pub fn de(h: &ipv4::Ipv4, paquet: &[u8], compilees: ipv4::Options, fragment_max: u16) -> EnteteRecu {
         let mut options = [0; ipv4::OPTIONS_MAX];
         let n = h.longueur_entete.saturating_sub(ipv4::ENTETE).min(ipv4::OPTIONS_MAX);
         if let Some(o) = paquet.get(ipv4::ENTETE..ipv4::ENTETE + n) {
             options[..n].copy_from_slice(o);
         }
-        EnteteRecu { ttl: h.ttl, tos: h.tos, options, longueur_options: n as u8, compilees }
+        EnteteRecu { ttl: h.ttl, tos: h.tos, options, longueur_options: n as u8, compilees, fragment_max }
     }
 
     /// Les octets des options.
@@ -173,6 +197,7 @@ static CLE_IDENTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Au démarrage.
 pub fn initialiser() {
     *TABLE.verrouiller() = Table::new(inet::routes::MAX);
+    *REASSEMBLAGE.verrouiller() = Reassemblage::new(&MIB);
     for c in &IDENTS_COMPTEURS {
         c.store(crate::aleatoire::u32(), Ordering::Relaxed);
     }
@@ -390,17 +415,18 @@ pub fn recevoir_la_diffusion(i: &'static Interface, mut p: Paquet) {
 /// options vérifiées : `compilees`) arrivé par `i` (`ip_local_deliver`),
 /// comme le dit `a` : une diffusion (la limitée, ou celle d'un réseau de
 /// l'interface) va à chaque socket qui l'accepte.
-fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::Options, a: Arrivee) {
+fn livrer(i: &'static Interface, h: ipv4::Ipv4, p: Paquet, compilees: ipv4::Options, a: Arrivee) {
     let Arrivee { diffusion, trame_diffusee, a_verifier, interface, de_nous } = a;
-    // Un morceau : jeté, sans réassemblage (`ip_local_deliver` recolle
-    // avant tout protocole). Linux compte ainsi un morceau qu'il ne peut pas
-    // mettre en file (le `ip_find` raté d'`ip_defrag`).
-    if h.est_un_fragment() {
-        MIB.ip(Ip::ReasmReqds);
-        MIB.ip(Ip::ReasmFails);
-        return;
-    }
-    let entete = EnteteRecu::de(&h, p.donnees(), compilees);
+    // Un morceau : ce qui suit ne voit que des paquets entiers (`ip_local_deliver`).
+    let (h, mut p, compilees, fragment_max) = if h.est_un_fragment() {
+        match recoller(i, &h, Fragment { paquet: p, options: compilees }) {
+            Some(x) => x,
+            None => return,
+        }
+    } else {
+        (h, p, compilees, 0)
+    };
+    let entete = EnteteRecu::de(&h, p.donnees(), compilees, fragment_max);
     let longueur = h.longueur as usize - h.longueur_entete;
     let _ = p.retirer_entete(h.longueur_entete);
     p.couper(longueur);
@@ -450,6 +476,72 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
     }
 }
 
+/// Le morceau `f` du paquet que dit son en-tête `h` : gardé (None), ou le dernier : le
+/// paquet recopié d'un seul tenant, derrière l'en-tête de son premier morceau
+/// (`ip_defrag`, `ip_frag_reasm`), avec les options vérifiées de celui-ci et la taille
+/// du plus grand morceau. Linux enchaîne les morceaux sans les recopier ; nos paquets
+/// ont un tampon d'un seul tenant, que relisent UDP, ICMP et TCP.
+fn recoller(i: &'static Interface, h: &ipv4::Ipv4, mut f: Fragment) -> Option<(ipv4::Ipv4, Paquet, ipv4::Options, u16)> {
+    f.paquet.retirer_entete(h.longueur_entete)?;
+    f.paquet.couper(h.longueur as usize - h.longueur_entete);
+    let cle = Cle { source: h.source, destination: h.destination, identifiant: h.identifiant, protocole: h.protocole };
+    let (issue, echeance) = {
+        let mut t = REASSEMBLAGE.verrouiller();
+        let Some(r) = t.as_mut() else {
+            // Pas de table (plus de mémoire au démarrage) : le `ip_find` raté d'`ip_defrag`.
+            MIB.ip(Ip::ReasmReqds);
+            MIB.ip(Ip::ReasmFails);
+            return None;
+        };
+        let issue = r.recevoir(cle, h.decalage as u32 * 8, h.fragments_suivants, h.tos, h.longueur_entete as u32, f, i.index, crate::temps::ns_monotone());
+        (issue, r.echeance())
+    };
+    super::tache::armer(super::tache::OBJET_FRAGMENTS, echeance);
+    let Issue::Complet { mut morceaux, longueur, entete, ecn, taille_max } = issue else { return None };
+    // La fin d'`ip_frag_reasm` : un paquet recollé (ReasmOKs), ou pas de mémoire pour lui.
+    let recolle = coller(&mut morceaux, longueur as usize, entete as usize, ecn);
+    MIB.ip(if recolle.is_some() { Ip::ReasmOKs } else { Ip::ReasmFails });
+    let (h, p) = recolle?;
+    Some((h, p, morceaux.first()?.options, taille_max))
+}
+
+/// Les morceaux d'un paquet complet (`longueur` octets de données, derrière les `entete`
+/// octets d'en-tête du premier), recopiés en un paquet neuf ; None : plus de mémoire.
+fn coller(morceaux: &mut [Fragment], longueur: usize, entete: usize, ecn: u8) -> Option<(ipv4::Ipv4, Paquet)> {
+    let mut neuf = Paquet::vide(entete + longueur)?;
+    let o = neuf.ajouter_fin(entete + longueur)?;
+    let tete = morceaux.first_mut()?.paquet.ajouter_entete(entete)?;
+    o[..entete].copy_from_slice(tete);
+    let mut k = entete;
+    for (n, m) in morceaux.iter().enumerate() {
+        let d = if n == 0 { &m.paquet.donnees()[entete..] } else { m.paquet.donnees() };
+        o[k..k + d.len()].copy_from_slice(d);
+        k += d.len();
+    }
+    ipv4::finir_recollage(&mut o[..entete], (entete + longueur) as u16, ecn);
+    let (h, _) = ipv4::lire(neuf.donnees()).ok()?;
+    Some((h, neuf))
+}
+
+/// Les files de fragments échues (`ip_expire`) : si leur premier morceau était là,
+/// l'émetteur l'apprend (« temps de réassemblage dépassé », RFC 792). Dans la tâche du réseau.
+pub fn fragments_echus() {
+    let maintenant = crate::temps::ns_monotone();
+    loop {
+        let Some(e) = REASSEMBLAGE.verrouiller().as_mut().and_then(|r| r.prendre_echue(maintenant)) else { break };
+        if let Some(Fragment { paquet: mut p, options }) = e.premier
+            && p.ajouter_entete(e.entete as usize).is_some()
+        {
+            let par_lo = interface::par_index(e.interface).is_some_and(|i| i.boucle());
+            // Pas pour un paquet venu dans une trame diffusée (`__icmp_send`, `pkt_type`), comme `livrer`.
+            let trame_diffusee = p.contexte().genre != super::paquet::HOTE;
+            super::icmp::envoyer_erreur(icmp::TEMPS_DEPASSE, 1, 0, p.donnees(), &options, par_lo, true, trame_diffusee);
+        }
+    }
+    let prochaine = REASSEMBLAGE.verrouiller().as_ref().and_then(|r| r.echeance());
+    super::tache::armer(super::tache::OBJET_FRAGMENTS, prochaine);
+}
+
 /// Ce que précise l'envoi d'un paquet (le `flowi4` et l'`ipcm_cookie` de
 /// Linux) : les adresses, le protocole, et les champs de l'en-tête.
 #[derive(Clone, Copy)]
@@ -461,6 +553,8 @@ pub struct Envoi {
     pub tos: u8,
     pub identifiant: u16,
     pub ne_pas_fragmenter: bool,
+    /// La taille au-delà de laquelle il faudra le découper (`ip_skb_dst_mtu`).
+    pub mtu: u32,
     /// MSG_CONFIRM : la machine voisine est là (arp.rs).
     pub confirmer: bool,
     /// Les options IP (IP_OPTIONS ou IP_RETOPTS, l'écho de celles d'un paquet
@@ -649,8 +743,8 @@ pub fn options_d_un_envoi(p: &mut Paquet) -> Option<ipv4::Options> {
 /// `dev_queue_xmit` de Linux). Rien ne revient : un paquet perdu en route
 /// (file pleine, voisin muet) l'est sans le dire, comme sur un câble.
 /// Les options sont complétées une fois (`ip_options_build`, quand
-/// `__ip_make_skb` fait le paquet) : la copie d'une diffusion reprend les
-/// mêmes, la même heure comprise.
+/// `__ip_make_skb` fait le paquet) : la copie d'une diffusion et chaque
+/// fragment reprennent les mêmes, la même heure comprise.
 ///
 /// Vers un groupe que la carte a, et qu'elle laisse entrer de cette source
 /// (`locale`, RTCF_LOCAL : sa route sort par `ip_mc_output`), une copie
@@ -659,38 +753,148 @@ pub fn options_d_un_envoi(p: &mut Paquet) -> Option<ipv4::Options> {
 /// ni OutTransmits, ni trame). Vers un autre groupe, la route sort par
 /// `ip_output`, comme l'unicast : ni copie, ni regard sur le TTL (mesuré :
 /// un TTL 0 sort).
-pub fn emettre(c: Chemin, e: &Envoi, mut p: Paquet) {
+pub fn emettre(c: Chemin, e: &Envoi, p: Paquet) {
     MIB.ip(Ip::OutRequests);
+    let mut entete = [0u8; ipv4::ENTETE + ipv4::OPTIONS_MAX];
     let n = ipv4::ENTETE + e.options.longueur as usize;
-    let longueur = (p.longueur() + n) as u16;
-    let Some(entete) = p.ajouter_entete(n) else { return };
     let heure = if e.options.places.horodatage_heure { super::icmp::horodatage() } else { 0 };
-    ipv4::construire_options(entete, &e.options, e.destination_finale, e.source, heure);
-    ipv4::ecrire(entete, &ipv4::Ipv4 {
+    ipv4::construire_options(&mut entete[..n], &e.options, e.destination_finale, e.source, heure);
+    let options = &entete[ipv4::ENTETE..n];
+    let carte = interface_de(&c).filter(|i| !i.boucle());
+    match (c, carte) {
+        (Chemin::Diffusion { .. }, Some(i)) => rendre_une_copie(i, e, options, &p),
+        (Chemin::Multidiffusion { locale: true, .. }, Some(i)) => {
+            if e.boucle_mc {
+                rendre_une_copie(i, e, options, &p);
+            }
+            if e.ttl == 0 {
+                return;
+            }
+        }
+        _ => {}
+    }
+    // Un datagramme d'UDP de plusieurs segments (un `sk_buff` GSO, UDP_SEGMENT : udp.rs,
+    // `emettre`, `Contexte::segments`) n'est jamais fragmenté (`verifier_les_segments`, udp.rs, a
+    // vu que chaque segment passe la MTU) et passe ENTIER par IP, comme chez Linux
+    // (`ip_finish_output_gso` : `skb_gso_validate_network_len` vrai, `ip_finish_output2`) : un seul
+    // `sk_buff` pour les compteurs d'IP (OutRequests, OutTransmits) et pour la file des voisins (un
+    // paquet, une erreur ICMP si le voisin se tait). La découpe en datagrammes de la
+    // taille du segment est celle de `validate_xmit_skb`, au départ de l'interface qui ne le
+    // prend pas entier (interface.rs : `udp::decouper_gso`).
+    if e.protocole == ipv4::UDP && p.contexte().segments > 1 {
+        return envoyer(c, e, options, p, 0, false);
+    }
+    if p.longueur() + n > e.mtu as usize {
+        return fragmenter(c, e, options, p);
+    }
+    envoyer(c, e, options, p, 0, false);
+}
+
+/// `ip_fragment`, `ip_do_fragment` : un paquet trop grand. Avec DF, il ne passera pas :
+/// l'erreur ICMP, à nous-mêmes (« fragmentation nécessaire », avec la MTU ; l'écho de ses
+/// options, celles de l'envoi : son `IPCB(skb)->opt`) ; sinon, en morceaux, chacun un
+/// multiple de 8 octets sauf le dernier (`ipv4::taille_du_fragment`), sa place et MF dans
+/// son en-tête, qui a la taille de celui du paquet (`options` : complétées) ; après le
+/// premier, sans les options qui ne se recopient pas (`ip_options_fragment`). Un morceau
+/// qu'on ne peut pas faire : le paquet est perdu.
+fn fragmenter(c: Chemin, e: &Envoi, options: &[u8], mut p: Paquet) {
+    let n = ipv4::ENTETE + options.len();
+    if e.ne_pas_fragmenter {
+        MIB.ip(Ip::FragFails);
+        let total = (p.longueur() + n) as u16;
+        let Some(entete) = p.ajouter_entete(n) else { return };
+        entete[ipv4::ENTETE..].copy_from_slice(options);
+        ipv4::ecrire(entete, &en_tete(e, total, 0, false));
+        return super::icmp::envoyer_erreur(icmp::INJOIGNABLE, icmp::FRAGMENTATION, e.mtu, p.donnees(), &e.options.places,
+                                           par_lo(&c), false, false);
+    }
+    let mut suite = [0u8; ipv4::OPTIONS_MAX];
+    let suite = &mut suite[..options.len()];
+    suite.copy_from_slice(options);
+    ipv4::options_de_fragment(suite);
+    let mut debut = 0;
+    let total = p.donnees().len();
+    // La taille vraie de chaque morceau chez Linux. Un datagramme que la machine a
+    // assemblé (UDP, ICMP : inet::assemblage) a déjà ses `sk_buff`, un par fragment, que
+    // `ip_fragment` envoie tels quels ; un autre paquet (TCP sans DF) est recopié
+    // morceau par morceau (`ip_frag_next` : une tête pour le fragment, son en-tête et la
+    // place de la liaison). Les `sk_buff` d'un datagramme bouché sont en partie en
+    // fragments de pages : leur total est exact (le paquet le porte), chaque morceau prend
+    // la taille d'un datagramme envoyé d'un coup, et le dernier ce qui reste (la liste de
+    // ses `sk_buff` coûterait à chaque `Paquet` une place qu'il n'a pas, paquet.rs ; la
+    // différence ne dure que le temps que la carte envoie les morceaux l'un après l'autre).
+    let assemble = p.contexte().taille_vraie != 0 && e.protocole != ipv4::TCP;
+    let mut reste_vraie = p.contexte().taille_vraie as usize;
+    while debut < total {
+        let reste = total - debut;
+        let longueur = ipv4::taille_du_fragment(total, debut, e.mtu as usize, n);
+        let Some(mut q) = Paquet::vide(longueur) else { return MIB.ip(Ip::FragFails) };
+        let vraie = if !assemble {
+            assemblage::tete(longueur + n + assemblage::LIAISON)
+        } else if longueur == reste {
+            reste_vraie
+        } else {
+            Assemblage::d_un_fragment(n, longueur, if debut == 0 { 8 } else { 0 }, par_lo(&c))
+        };
+        reste_vraie = reste_vraie.saturating_sub(vraie);
+        q.poser_taille_vraie(vraie);
+        // Chaque morceau compte dans le SO_SNDBUF de la socket, comme le
+        // paquet entier (`__ip_append_data` les lui attache un à un).
+        if let Some(r) = p.retenue() {
+            q.attacher(r, 0);
+        }
+        let Some(o) = q.ajouter_fin(longueur) else { return MIB.ip(Ip::FragFails) };
+        o.copy_from_slice(&p.donnees()[debut..debut + longueur]);
+        envoyer(c, e, if debut == 0 { options } else { suite }, q, (debut / 8) as u16, longueur < reste);
+        MIB.ip(Ip::FragCreates);
+        debut += longueur;
+    }
+    MIB.ip(Ip::FragOKs);
+}
+
+/// La copie du paquet diffusé `p` (sa charge), pour les sockets de la machine
+/// (`ip_mc_output`) : le paquet entier, son en-tête devant (même plus grand que
+/// la MTU : Linux copie avant `ip_fragment`). Sans mémoire, pas de copie (le
+/// `skb_clone` qui échoue).
+fn rendre_une_copie(i: &'static Interface, e: &Envoi, options: &[u8], p: &Paquet) {
+    let n = ipv4::ENTETE + options.len();
+    let total = p.longueur() + n;
+    let Some(mut q) = Paquet::vide(total) else { return };
+    q.poser_contexte(p.contexte());
+    let Some(o) = q.ajouter_fin(total) else { return };
+    let (entete, charge) = o.split_at_mut(n);
+    entete[ipv4::ENTETE..].copy_from_slice(options);
+    ipv4::ecrire(entete, &en_tete(e, total as u16, 0, false));
+    charge.copy_from_slice(p.donnees());
+    super::boucle::rendre_la_diffusion(i, q);
+}
+
+/// L'en-tête d'un paquet ou d'un morceau de l'envoi `e`.
+fn en_tete(e: &Envoi, longueur: u16, decalage: u16, suite: bool) -> ipv4::Ipv4 {
+    ipv4::Ipv4 {
         tos: e.tos,
         longueur,
         identifiant: e.identifiant,
         ne_pas_fragmenter: e.ne_pas_fragmenter,
-        fragments_suivants: false,
-        decalage: 0,
+        fragments_suivants: suite,
+        decalage,
         ttl: e.ttl,
         protocole: e.protocole,
         source: e.source,
         destination: e.destination,
-        longueur_entete: n,
-    });
-    let Some(i) = interface_de(&c) else { return };
-    // Avant OutTransmits, que Linux compte à la sortie (`ip_finish_output2`).
-    if let Chemin::Multidiffusion { locale: true, .. } = c
-        && !i.boucle()
-    {
-        if e.boucle_mc {
-            rendre_une_copie(i, &p);
-        }
-        if e.ttl == 0 {
-            return;
-        }
+        longueur_entete: ipv4::ENTETE + e.options.longueur as usize,
     }
+}
+
+/// L'en-tête IPv4 devant `p`, avec les `options` (complétées), puis
+/// l'interface du chemin.
+fn envoyer(c: Chemin, e: &Envoi, options: &[u8], mut p: Paquet, decalage: u16, suite: bool) {
+    let n = ipv4::ENTETE + options.len();
+    let longueur = (p.longueur() + n) as u16;
+    let Some(entete) = p.ajouter_entete(n) else { return };
+    entete[ipv4::ENTETE..].copy_from_slice(options);
+    ipv4::ecrire(entete, &en_tete(e, longueur, decalage, suite));
+    let Some(i) = interface_de(&c) else { return };
     MIB.ip(Ip::OutTransmits);
     // Par lo (une de nos adresses, ou un envoi forcé par lo) : pas de voisin
     // (IFF_NOARP), une adresse matérielle nulle ; et le paquet garde sa route
@@ -711,28 +915,13 @@ pub fn emettre(c: Chemin, e: &Envoi, mut p: Paquet) {
         return super::ethernet::emettre(i, [0; 6], ethernet::IPV4, p);
     }
     match c {
-        // Par une carte (lo est plus haut) : une copie pour nos sockets.
-        Chemin::Diffusion { .. } => {
-            rendre_une_copie(i, &p);
-            super::ethernet::emettre(i, ethernet::DIFFUSION, ethernet::IPV4, p)
-        }
+        Chemin::Diffusion { .. } => super::ethernet::emettre(i, ethernet::DIFFUSION, ethernet::IPV4, p),
         // Sans voisin : l'adresse MAC du groupe (`arp_mc_map`, NUD_NOARP).
         Chemin::Multidiffusion { .. } => super::ethernet::emettre(i, ethernet::de_groupe(e.destination), ethernet::IPV4, p),
         Chemin::Unicast { prochain, .. } => super::arp::envoyer(i, prochain, p, e.confirmer),
         // Toujours par lo (`interface_de`), plus haut.
         Chemin::Locale { .. } => {}
     }
-}
-
-/// La copie du paquet diffusé `p` (entier, son en-tête devant), pour les
-/// sockets de la machine (`ip_mc_output`). Sans mémoire, pas de copie (le
-/// `skb_clone` qui échoue).
-fn rendre_une_copie(i: &'static Interface, p: &Paquet) {
-    let Some(mut q) = Paquet::vide(p.longueur()) else { return };
-    let Some(o) = q.ajouter_fin(p.longueur()) else { return };
-    o.copy_from_slice(p.donnees());
-    q.poser_contexte(p.contexte());
-    super::boucle::rendre_la_diffusion(i, q);
 }
 
 /// Émet par `i` le paquet `p` (sa charge en place) en diffusion limitée

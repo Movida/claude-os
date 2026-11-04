@@ -1201,8 +1201,10 @@ $(WAST2JSON):
 #   - des datagrammes de l'hôte vers un port ouvert de la machine (slirp,
 #     `hostfwd`, carte.bin : `reseau carte`) : la somme d'UDP d'un
 #     datagramme venu par une carte (IP_CHECKSUM : faite à l'arrivée pour un
-#     petit, à la lecture qui coupe ou regarde pour un grand) ; ni lo, ni la
-#     carte de l'hôte (qui vérifie les sommes elle-même) ne la montrent (6g) ;
+#     petit, à la lecture qui coupe ou regarde pour un grand), et la taille
+#     du plus grand morceau d'un datagramme que slirp a coupé à sa MTU
+#     (IP_RECVFRAGSIZE : 1 500) ; ni lo, ni la carte de l'hôte (qui
+#     vérifie les sommes elle-même) ne les montrent (6g, 6h) ;
 #     puis, dans la même machine, slirp débranché (set_link), des segments
 #     TCP d'une machine que joue l'hôte (outils/envoyer-segments, par une
 #     socket UDP de QEMU, `-netdev dgram`, qu'un concentrateur relie à la
@@ -1302,7 +1304,7 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	    kill -0 $$q 2>/dev/null || { etat=mort; break; }; etat=lent; sleep 0.1; done; \
 	  [ $$etat = mort ] && { wait $$q 2>/dev/null; continue; }; \
 	  [ $$etat = pret ] && { bash -c 'exec 3>/dev/udp/127.0.0.1/'$$port'; printf "petit datagramme de la carte" >&3; \
-	    for i in 1 2 3; do yes "claude-os, la carte " | head -c 1000 | dd bs=1000 count=1 iflag=fullblock status=none >&3; done'; \
+	    for i in 1 2 3; do yes "claude-os, la carte " | head -c 3000 | dd bs=3000 count=1 iflag=fullblock status=none >&3; done'; \
 	    for i in $$(seq $$(( $(DUREE) * 10 ))); do \
 	      grep -qF "reseau carte : en attente des segments" test-carte.log && { segments=1; break; }; sleep 0.1; done; \
 	    [ -n "$$segments" ] && echo "set_link u0 off" | nc -U -q1 $(MON_TESTS) >/dev/null && bash outils/envoyer-segments $$(( port + 1 )) && \

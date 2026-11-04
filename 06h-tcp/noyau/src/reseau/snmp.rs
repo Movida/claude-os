@@ -1,8 +1,9 @@
 //! Les compteurs de /proc/net/snmp : un bloc pour la machine (inet::snmp
 //! dit pourquoi un seul, et pas un par processeur), que chaque étage
-//! incrémente là où Linux le fait : IP à l'entrée, à la livraison et à la
-//! sortie (ipv4.rs, datagramme.rs, icmp.rs), ICMP (icmp.rs, ping.rs), UDP
-//! (udp.rs, et la lecture : socket.rs), TCP. proc.rs en fait le texte.
+//! incrémente là où Linux le fait : IP à l'entrée, à la livraison, au
+//! réassemblage et à la sortie (ipv4.rs, inet::fragments, datagramme.rs,
+//! icmp.rs), ICMP (icmp.rs, ping.rs), UDP (udp.rs, et la lecture :
+//! socket.rs), TCP. proc.rs en fait le texte.
 
 use inet::snmp::Mib;
 

@@ -116,6 +116,11 @@ impl Retenue {
         Retenue { attente: Some(attente), limite: AtomicUsize::new(limite), ..Retenue::new(socket) }
     }
 
+    /// SO_SNDBUF.
+    pub fn limite(&self) -> usize {
+        self.limite.load(Ordering::Relaxed)
+    }
+
     /// SO_SNDBUF a changé (sa copie).
     pub fn poser_limite(&self, limite: usize) {
         self.limite.store(limite, Ordering::Relaxed);
@@ -140,6 +145,13 @@ impl Retenue {
     /// `place` en retire cet octet (`sk_wmem_alloc_get`).
     pub fn ecriture_possible(&self) -> bool {
         self.octets.load(Ordering::Relaxed) + 1 < self.limite.load(Ordering::Relaxed) / 2
+    }
+
+    /// Un `sk_buff` de plus dans le même datagramme, qui en a déjà pris `pris`
+    /// octets : au plus le double de SO_SNDBUF en route (`__ip_append_data`,
+    /// qui compare aussi `sk_wmem_alloc` tel quel).
+    pub fn morceau_permis(&self, pris: usize) -> bool {
+        self.octets() + 1 + pris <= 2 * self.limite()
     }
 
     /// `sk_write_space` (le `sock_def_write_space` de Linux) : s'il y a de
@@ -265,8 +277,10 @@ pub struct Paquet {
 ///   - `genre` : à qui allait la trame (`pkt_type`), posé à son arrivée par
 ///     Ethernet (`eth_type_trans`) : à nous (HOTE), à toutes les machines
 ///     (DIFFUSEE), à un groupe (GROUPE), ou la copie d'une diffusion que nous
-///     avons envoyée (BOUCLE, `dev_loopback_xmit`). Seul un filtre le lit
-///     (SKF_AD_PKTTYPE) : IP et UDP trient par l'adresse, pas par la trame ;
+///     avons envoyée (BOUCLE, `dev_loopback_xmit`). Un filtre le lit
+///     (SKF_AD_PKTTYPE), et l'erreur d'un réassemblage échu, que rien ne
+///     renvoie à une diffusion (ipv4.rs, `fragments_echus`) : IP et UDP trient
+///     par l'adresse, pas par la trame ;
 ///   - `segments`, `taille_segments` : les segments qu'il porte et leur taille
 ///     (`gso_segs`, `gso_size`), pour un datagramme d'UDP de plusieurs segments
 ///     (UDP_SEGMENT, udp.rs) qui passe entier par IP, et par lo tant qu'il y
@@ -352,8 +366,8 @@ impl Paquet {
     /// (`try_reserve` double sa place) : un ajout coûte en moyenne sa
     /// longueur, quel que soit le nombre d'ajouts. (Linux ajoute des pages à
     /// la liste de son `sk_buff`, sans rien recopier ; un tampon d'un seul
-    /// tenant garde notre émission telle quelle, pour au plus 64 Kio
-    /// recopiés de temps en temps.)
+    /// tenant garde notre émission, et le découpage d'ipv4.rs, tels quels,
+    /// pour au plus 64 Kio recopiés de temps en temps.)
     pub fn agrandir(&mut self, n: usize) -> Option<&mut [u8]> {
         let fin = self.fin.checked_add(n)?;
         if fin > self.tampon.len() {
@@ -494,7 +508,7 @@ impl Paquet {
     }
 
     /// La socket qu'il tient, s'il en tient une (pour les segments d'un datagramme
-    /// d'UDP_SEGMENT, udp::decouper_gso).
+    /// d'UDP_SEGMENT, udp::decouper_gso, et pour ses morceaux, ipv4::fragmenter).
     pub fn retenue(&self) -> Option<&Arc<Retenue>> {
         self.proprietaire.as_ref().map(|p| &p.retenue)
     }

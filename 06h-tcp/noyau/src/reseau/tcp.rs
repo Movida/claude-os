@@ -1121,7 +1121,7 @@ fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], 
     *identifiant = identifiant.wrapping_add(1);
     let envoi = ipv4::Envoi {
         source, destination, protocole: fipv4::TCP, ttl: ip.ttl, tos: ip.tos, identifiant: *identifiant,
-        ne_pas_fragmenter: true, confirmer: false,
+        ne_pas_fragmenter: true, mtu: ipv4::mtu(&chemin), confirmer: false,
         // TCP ne parle jamais à un groupe (`connect` le refuse, un SYN pour
         // un groupe est jeté) : IP_MULTICAST_LOOP n'a rien à régler.
         options: ip.options, destination_finale: finale, boucle_mc: true,

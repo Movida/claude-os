@@ -122,6 +122,8 @@ const MAX_ECHEANCES: usize = 8192;
 /// L'objet « table des voisins » (arp.rs) ; les connexions TCP prendront
 /// le numéro de leur socket, qui part de 1.
 pub const OBJET_VOISINS: u64 = u64::MAX;
+/// L'objet « files de fragments » (ipv4.rs).
+pub const OBJET_FRAGMENTS: u64 = u64::MAX - 1;
 /// L'objet « IGMP » (multidiffusion.rs) : la plus proche des échéances de
 /// toutes les interfaces. Linux a un minuteur par interface et par groupe ;
 /// ici, une échéance pour l'ensemble suffit : un seul verrou les garde tous
@@ -223,6 +225,8 @@ fn boucle() {
         while let Some(objet) = prendre_echu(maintenant) {
             if objet == OBJET_VOISINS {
                 voisins = true;
+            } else if objet == OBJET_FRAGMENTS {
+                super::ipv4::fragments_echus();
             } else if objet == OBJET_IGMP {
                 super::multidiffusion::temps();
             } else {

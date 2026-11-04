@@ -9,11 +9,12 @@
 //! à toutes les sockets (recevoir, attendre, l'erreur en attente, l'arrêt)
 //! dans socket.rs.
 //!
-//! Ce qui manque, écrit : la fragmentation (un datagramme plus grand que la
-//! MTU du chemin rend EMSGSIZE, comme Linux avec IP_PMTUDISC_DO ; avec
-//! IP_PMTUDISC_WANT, le réglage par défaut, Linux le fragmenterait). Un
-//! datagramme pour un groupe va à chaque socket que ses adhésions laissent
-//! le prendre (`recevoir`, et multidiffusion.rs).
+//! Rien ne manque, écrit : SO_SNDBUF fait attendre
+//! (datagramme::attendre_place), MSG_MORE et UDP_CORK bouchent la socket
+//! (`Bouchon`), MSG_PROBE ne fait que chercher la route
+//! (datagramme::preparer), et un datagramme pour un groupe va à chaque
+//! socket que ses adhésions laissent le prendre (`recevoir`, et
+//! multidiffusion.rs).
 //!
 //! LES COMPTEURS d'UDP (/proc/net/snmp, snmp.rs), aux places de Linux : à
 //! l'arrivée, un datagramme faux (InErrors, et InCsumErrors pour sa somme),
@@ -320,8 +321,9 @@ pub struct Bouchon {
 ///   - ce que fait toute socket de datagrammes (`datagramme::preparer`) :
 ///     la route, l'adresse source, la MTU, l'erreur en attente, l'arrêt ;
 ///   - le paquet (`datagramme::faire_paquet`) : la place dans SO_SNDBUF
-///     (EAGAIN, ou l'attente), le paquet (ENOBUFS), compté dans SO_SNDBUF,
-///     la copie (EFAULT) ;
+///     (EAGAIN, ou l'attente), les morceaux au-delà de son double
+///     (ENOBUFS), le paquet (ENOBUFS), compté dans SO_SNDBUF, la copie
+///     (EFAULT) ;
 ///   - avec MSG_MORE ou UDP_CORK (`corkreq`), le bouchon se pose : le
 ///     paquet attend ; sinon, il part.
 ///
@@ -402,14 +404,20 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
 }
 
 /// Ajoute `longueur` octets au bouchon de la socket (`ip_append_data` sur
-/// une file qui n'est pas vide), sous le `Mutex` : au-delà de la MTU du
-/// premier envoi, l'en-tête IPv4 compris (le datagramme doit tenir dans un
-/// paquet : pas de fragmentation) : `trop_gros` ; plus de mémoire : ENOMEM
-/// (le `sk_page_frag_refill` de Linux) ; la copie : EFAULT. Chaque ajout
-/// compte dans SO_SNDBUF ce qu'il ajoute à la taille vraie du `sk_buff` de
-/// Linux (inet::assemblage, `wmem_alloc_delta` : par lo, des fragments de
-/// pages, à l'octet ; par une carte sans SG, rien tant qu'il tient dans la
-/// tête de la MTU qu'a prise le premier envoi bouché), pas la place que le
+/// une file qui n'est pas vide), sous le `Mutex` : au-delà de ce qu'on a le
+/// droit d'envoyer en tout (`Depart::permis`, avec IP_MTU_DISCOVER d'alors
+/// et la MTU du premier envoi) : `trop_gros` ; un `sk_buff` de plus à
+/// faire (le datagramme passe une MTU de plus : les `sk_buff` que Linux
+/// enchaîne pendant qu'il bouche ont la géométrie de ses fragments, et
+/// chacun coûte un `alloc_skb` et sa place dans SO_SNDBUF) quand ce que
+/// tient la socket, avec ce que l'ajout a déjà pris, irait au-delà du
+/// double de SO_SNDBUF : ENOBUFS ; plus de mémoire : ENOBUFS pour un
+/// `sk_buff` de plus, ENOMEM sinon (les `alloc_skb` et
+/// `sk_page_frag_refill` de Linux) ; la copie : EFAULT. Chaque ajout
+/// compte dans SO_SNDBUF ce qu'il ajoute à la taille vraie des `sk_buff`
+/// de Linux (inet::assemblage, `wmem_alloc_delta` : par lo, des fragments
+/// de pages, à l'octet ; par une carte sans SG, rien tant qu'il tient dans
+/// la tête de la MTU qu'a prise son dernier `sk_buff`), pas la place que le
 /// tampon a prise en grandissant.
 /// Ni l'attente de la place, ni l'erreur en attente, ni l'arrêt ne
 /// comptent ici (mesuré : un shutdown(SHUT_WR) n'empêche ni l'ajout, ni le
@@ -422,6 +430,7 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
 fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bool,
            mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const ENOMEM: i64 = 12;
+    let pmtudisc = inet.options.pmtudisc;
     if sonde {
         if !bouche {
             pousser(inet)?;
@@ -429,27 +438,32 @@ fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bo
         return Ok(longueur);
     }
     let Some(b) = inet.bouchon.as_mut() else { return Ok(0) };
-    let r = if b.paquet.longueur() + longueur + b.depart.entete() > b.depart.mtu as usize {
+    let avant = b.paquet.longueur();
+    let apres = avant + longueur;
+    let r = if apres + b.depart.entete() > b.depart.permis(pmtudisc) {
         let d = b.depart;
         Err(trop_gros(s, inet, &d))
     } else {
-        // Dans le même `sk_buff` : le datagramme tient dans la MTU (`permis`, pour un
-        // `sk_buff` de plus, n'a rien à refuser).
         let mut a = b.assemblage;
-        match a.ajouter(longueur, 0, bouche, |_| true) {
+        let avant = a.nombre();
+        let permis = |x: usize| s.envois.as_ref().is_none_or(|r| r.morceau_permis(x));
+        match a.ajouter(longueur, 0, bouche, permis) {
             Err(()) => Err(datagramme::jete(-ENOBUFS)),
-            Ok(vraie) => match b.paquet.agrandir(longueur) {
-                None => Err(datagramme::jete(-ENOMEM)),
-                Some(o) => match remplir(0, o) {
-                    Err(e) => Err(datagramme::jete(e)),
-                    Ok(()) => {
-                        b.paquet.retenir_en_plus(vraie);
-                        b.paquet.poser_assemblage(&a);
-                        b.assemblage = a;
-                        Ok(longueur)
-                    }
-                },
-            },
+            Ok(vraie) => {
+                let nouveaux = a.nombre() > avant;
+                match b.paquet.agrandir(longueur) {
+                    None => Err(datagramme::jete(if nouveaux { -ENOBUFS } else { -ENOMEM })),
+                    Some(o) => match remplir(0, o) {
+                        Err(e) => Err(datagramme::jete(e)),
+                        Ok(()) => {
+                            b.paquet.retenir_en_plus(vraie);
+                            b.paquet.poser_assemblage(&a);
+                            b.assemblage = a;
+                            Ok(longueur)
+                        }
+                    },
+                }
+            }
         }
     };
     if r.is_err() {

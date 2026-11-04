@@ -56,12 +56,13 @@
  *   - les messages de contrôle de la réception IP, dans l'ordre de Linux,
  *     d'un datagramme, d'une réponse de ping et d'une erreur en file ;
  *     `reseau carte`, que lance make tests-qemu (test-carte) : ceux de
- *     datagrammes envoyés par l'hôte, venus par la carte (la somme d'UDP) ;
- *     puis l'écoute TCP à qui le scénario envoie des segments (le Makefile
- *     vérifie les réponses), et deux erreurs ICMP qui portent des
- *     extensions (RFC 4884 : IP_RECVERR_RFC4884, le `ee_data` de l'erreur
- *     en file) ; le filtre de la carte (la trame d'un groupe qu'on n'a pas,
- *     jetée), et SO_NO_CHECK (un datagramme sans somme, lu par le Makefile) ;
+ *     datagrammes envoyés par l'hôte, venus par la carte (la somme d'UDP,
+ *     la taille des morceaux) ; puis l'écoute TCP à qui le scénario envoie
+ *     des segments (le Makefile vérifie les réponses), et deux erreurs ICMP
+ *     qui portent des extensions (RFC 4884 : IP_RECVERR_RFC4884, le
+ *     `ee_data` de l'erreur en file) ; le filtre de la carte (la trame d'un
+ *     groupe qu'on n'a pas, jetée), et SO_NO_CHECK (un datagramme sans
+ *     somme, lu par le Makefile) ;
  *   - les filtres (SO_ATTACH_FILTER : le BPF classique), pour UDP et ping :
  *     ce que refusent la pose (la longueur, le programme, le verrou, la
  *     mémoire des options : le nouveau compté avant que l'ancien ne parte),
@@ -1175,11 +1176,11 @@ static int diffusion_du_reseau(uint32_t *diffusion)
 }
 
 /* Une diffusion envoyée par la carte revient aux sockets de la machine
- * (`ip_mc_output` : une copie par la boucle) : une fois, entière, de notre
- * adresse, comme arrivée par la carte (IP_PKTINFO : son interface, pas lo ;
- * la diffusion pour destination ; notre adresse pour répondre) ; de même
- * pour 255.255.255.255. 1000 octets, moins que la MTU : un datagramme plus
- * grand est refusé chez nous (EMSGSIZE, pas encore de fragmentation). */
+ * (`ip_mc_output` : une copie par la boucle, avant tout découpage) : une
+ * fois, entière (2000 octets, plus que la MTU), de notre adresse, comme
+ * arrivée par la carte (IP_PKTINFO : son interface, pas lo ; la diffusion
+ * pour destination ; notre adresse pour répondre) ; de même pour
+ * 255.255.255.255. */
 static void diffusion_de_la_carte(void)
 {
     uint32_t d;
@@ -1202,11 +1203,11 @@ static void diffusion_de_la_carte(void)
         /* Notre adresse : celle que prend une socket connectée à la diffusion. */
         l = sizeof moi;
         int pret = connect(c, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(c, (struct sockaddr *)&moi, &l) == 0;
-        static char donnees[1000];
-        pret = pret && sendto(s, donnees, sizeof donnees, 0, (struct sockaddr *)&a, sizeof a) == (ssize_t)sizeof donnees;
+        static char gros[2000];
+        pret = pret && sendto(s, gros, sizeof gros, 0, (struct sockaddr *)&a, sizeof a) == (ssize_t)sizeof gros;
         struct in_pktinfo pi;
         ssize_t n = recu_avec_pktinfo(r, &de, &pi, 1000);
-        int ok = pret && n == (ssize_t)sizeof donnees && de.sin_addr.s_addr == moi.sin_addr.s_addr && pi.ipi_ifindex > 1
+        int ok = pret && n == (ssize_t)sizeof gros && de.sin_addr.s_addr == moi.sin_addr.s_addr && pi.ipi_ifindex > 1
                  && pi.ipi_addr.s_addr == vers && pi.ipi_spec_dst.s_addr == moi.sin_addr.s_addr;
         ok = ok && recu_avec_pktinfo(r, &de, &pi, 200) == -1;
         verifier(ok, k == 0 ? "la diffusion de la carte revient une fois, entiere, comme arrivee par la carte"
@@ -4202,19 +4203,20 @@ static long trames_recues(const char *nom)
 
 /* Ce que l'hôte envoie à la machine, par la carte (make tests-qemu,
  * test-carte : `hostfwd` de slirp vers le port 4000) : la somme d'UDP
- * (IP_CHECKSUM) d'un datagramme venu par une carte. 1 000 octets tiennent
- * dans la MTU de slirp (1 500 octets) : des datagrammes entiers, que nous
- * savons recevoir (nous jetons les morceaux). Dans l'ordre :
+ * (IP_CHECKSUM) d'un datagramme venu par une carte, et IP_RECVFRAGSIZE
+ * d'un datagramme en morceaux. slirp coupe ce qui dépasse sa MTU de 1 500
+ * octets : chaque morceau, sauf le dernier, en fait 1 500, en-tête compris.
+ * Dans l'ordre :
  *   - « petit » (28 octets ; 36 avec son en-tête, pas plus de 76) : sa
  *     somme est faite à l'arrivée sur tout le segment, puis celle de
  *     l'en-tête en est ôtée ;
- *   - 1 000 octets lus en entier : pas de somme (elle attend une lecture
- *     qui coupe ; la socket n'est pas bloquante : un poll la ferait
- *     vérifier, comme FIONREAD ; `sommes_par_lo` a les mêmes règles, par
- *     lo, sur l'hôte aussi) ;
- *   - 1 000 octets regardés (MSG_PEEK) : pas de somme ; puis, FIONREAD
+ *   - 3 000 octets lus en entier : ni somme (elle attend une lecture qui
+ *     coupe ; la socket n'est pas bloquante : un poll la ferait vérifier,
+ *     comme FIONREAD ; `sommes_par_lo` a les mêmes règles, par lo, sur
+ *     l'hôte aussi), mais RECVFRAGSIZE 1 500 ;
+ *   - 3 000 octets regardés (MSG_PEEK) : pas de somme ; puis, FIONREAD
  *     l'ayant fait vérifier, regardés et lus : la somme des données ;
- *   - 1 000 octets lus dans 10 octets : coupé, la somme.
+ *   - 3 000 octets lus dans 10 octets : coupé, la somme.
  * Pas de vérification sur l'hôte : sa carte vérifie les sommes elle-même.
  * Puis une écoute TCP sur le port 4001 (IP_TTL 33, IP_TOS 0x20), sans
  * rien accepter, jusqu'à la fin des vérifications : le scénario lui envoie
@@ -4286,23 +4288,23 @@ static int carte(void)
     verifier(ok, "carte, 28 octets : la somme faite a l'arrivee, l'en-tete ote");
     if (!ok)
         printf("[linux] reseau :   %zd %s\n[linux] reseau :   attendu %s\n", n, t, attendu);
-    /* 1 000 octets lus en entier. */
+    /* 3 000 octets lus en entier. */
     n = recevoir_controles(r, o, sizeof o, 0, 512, t, sizeof t, &f, &l);
-    verifier(n == 1000 && !strstr(t, "23:4:"), "carte, 1 000 octets lus : pas de somme");
+    verifier(n == 3000 && !strstr(t, "23:4:") && strstr(t, "25:4:dc050000"), "carte, 3 000 octets lus : pas de somme, RECVFRAGSIZE 1 500");
     /* Regardés, puis, vérifiés par FIONREAD, regardés et lus. */
     n = recevoir_controles(r, o, sizeof o, MSG_PEEK, 512, t, sizeof t, &f, &l);
-    uint32_t s = n == 1000 ? somme_linux(o, 1000) : 0;
+    uint32_t s = n == 3000 ? somme_linux(o, 3000) : 0;
     strcpy(attendu, "23:4:");
     en_hexa(attendu, &s, 4);
     int q = 0;
-    ok = n == 1000 && !strstr(t, "23:4:") && ioctl(r, FIONREAD, &q) == 0 && q == 1000;
+    ok = n == 3000 && !strstr(t, "23:4:") && ioctl(r, FIONREAD, &q) == 0 && q == 3000;
     n = recevoir_controles(r, o, sizeof o, MSG_PEEK, 512, t, sizeof t, &f, &l);
-    ok = ok && n == 1000 && strstr(t, attendu);
+    ok = ok && n == 3000 && strstr(t, attendu);
     n = recevoir_controles(r, o, sizeof o, 0, 512, t, sizeof t, &f, &l);
-    verifier(ok && n == 1000 && strstr(t, attendu), "carte, 1 000 octets regardes : aucune ; apres FIONREAD, regardes et lus : la somme");
+    verifier(ok && n == 3000 && strstr(t, attendu), "carte, 3 000 octets regardes : aucune ; apres FIONREAD, regardes et lus : la somme");
     /* Coupé. */
     n = recevoir_controles(r, o, 10, 0, 512, t, sizeof t, &f, &l);
-    verifier(n == 10 && f == MSG_TRUNC && strstr(t, "23:4:"), "carte, 1 000 octets lus dans 10 : coupe, la somme");
+    verifier(n == 10 && f == MSG_TRUNC && strstr(t, "23:4:"), "carte, 3 000 octets lus dans 10 : coupe, la somme");
     close(r);
     /* Le scénario débranche slirp et joue 10.0.2.77 (outils/envoyer-segments) :
      * des segments TCP vers l'écoute (le Makefile vérifie les réponses), puis

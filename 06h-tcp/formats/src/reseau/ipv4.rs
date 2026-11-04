@@ -115,6 +115,18 @@ fn entete(o: &[u8], somme_verifiee: bool) -> Result<Ipv4, Erreur> {
     })
 }
 
+/// Un paquet recollé : l'en-tête `o` (celui de son premier fragment, options comprises,
+/// `ip_frag_reasm`) dit sa longueur totale, plus de fragment, et les bits ECN réunis ;
+/// sa somme refaite.
+pub fn finir_recollage(o: &mut [u8], longueur: u16, ecn: u8) {
+    o[1] |= ecn;
+    o[2..4].copy_from_slice(&longueur.to_be_bytes());
+    o[6..8].fill(0);
+    o[10..12].fill(0);
+    let s = plier(somme(o, 0));
+    o[10..12].copy_from_slice(&s.to_be_bytes());
+}
+
 /// Écrit l'en-tête `h` dans `o`, l'en-tête entier : ses 20 premiers
 /// octets, puis les options, déjà en place (`construire_options`) ; sa
 /// longueur (IHL) est celle de `o` (`longueur_entete` est ignoré : un
@@ -135,6 +147,35 @@ pub fn ecrire(o: &mut [u8], h: &Ipv4) {
     o[16..20].copy_from_slice(&h.destination);
     let s = plier(somme(o, 0));
     o[10..12].copy_from_slice(&s.to_be_bytes());
+}
+
+/// La découpe d'un paquet trop grand pour sa MTU (`ip_do_fragment` et
+/// `ip_frag_next` de Linux) : `charge` octets après un en-tête de `entete`
+/// octets (options comprises), pour la MTU `mtu`. Chaque fragment porte au
+/// plus `mtu - entete` octets, et chacun de ceux qui ne finissent pas le
+/// paquet un multiple de 8 (le décalage du suivant s'écrit en mots de 8
+/// octets) : le dernier n'est jamais arrondi, et peut porter jusqu'à 7
+/// octets de plus que les autres. La taille du fragment qui commence à
+/// `debut`.
+pub fn taille_du_fragment(charge: usize, debut: usize, mtu: usize, entete: usize) -> usize {
+    let (reste, place) = (charge.saturating_sub(debut), place_d_un_fragment(mtu, entete));
+    if reste <= place { reste } else { place & !7 }
+}
+
+/// Le nombre de fragments de cette découpe (`taille_du_fragment`) : un
+/// seul si le paquet tient. C'est aussi la géométrie des `sk_buff` que
+/// Linux enchaîne pour un datagramme (`__ip_append_data` coupe à
+/// `maxfraglen`, sauf à la fin).
+pub fn nombre_de_fragments(charge: usize, mtu: usize, entete: usize) -> usize {
+    let place = place_d_un_fragment(mtu, entete);
+    if charge <= place { 1 } else { 1 + (charge - place).div_ceil(place & !7) }
+}
+
+/// La place des données d'un fragment, au moins 8 octets : une MTU d'au
+/// moins 68 octets (le minimum d'IPv4) les laisse toujours, même avec 40
+/// octets d'options ; jamais de division par zéro.
+fn place_d_un_fragment(mtu: usize, entete: usize) -> usize {
+    mtu.saturating_sub(entete).max(8)
 }
 
 /// Une adresse de multidiffusion (224.0.0.0/4, la « classe D »).
@@ -686,7 +727,8 @@ fn ecrire_mot(o: &mut [u8], k: usize, v: [u8; 4]) {
 /// dans les places réservées, notre adresse `source` (celle de l'en-tête :
 /// `ip_rt_get_source` d'une route de sortie) pour la route notée et
 /// l'horodatage avec adresses, et l'heure `heure` (les millisecondes depuis
-/// minuit, temps universel).
+/// minuit, temps universel). Le paquet n'est fait qu'une fois : ses
+/// fragments partagent ces options (`options_de_fragment`).
 pub fn construire_options(entete: &mut [u8], o: &OptionsSortantes, destination: [u8; 4], source: [u8; 4], heure: u32) {
     let n = o.longueur as usize;
     let Some(place) = entete.get_mut(ENTETE..ENTETE + n) else { return };
@@ -714,5 +756,33 @@ pub fn construire_options(entete: &mut [u8], o: &OptionsSortantes, destination: 
         && let Some(m) = avant(entete, p.horodatage as usize, 5)
     {
         ecrire_mot(entete, m, heure.to_be_bytes());
+    }
+}
+
+/// Les options d'un fragment après le premier (`ip_options_fragment`) :
+/// celles qui ne se recopient pas dans chaque fragment (le bit « copiée »,
+/// 0x80, de leur genre est nul : la route notée, l'horodatage) deviennent
+/// des bourrages ; les autres (les routes sources, la sécurité, l'alerte aux
+/// routeurs) restent. Une option mal formée arrête tout (elles viennent de
+/// nous : jamais).
+pub fn options_de_fragment(options: &mut [u8]) {
+    let mut k = 0;
+    while k < options.len() {
+        match options[k] {
+            option::FIN => return,
+            option::BOURRAGE => {
+                k += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let l = options.get(k + 1).map_or(0, |&l| l as usize);
+        if l < 2 || l > options.len() - k {
+            return;
+        }
+        if options[k] & 0x80 == 0 {
+            options[k..k + l].fill(option::BOURRAGE);
+        }
+        k += l;
     }
 }

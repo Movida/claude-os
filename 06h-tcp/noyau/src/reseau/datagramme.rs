@@ -391,12 +391,11 @@ pub fn router(inet: &Inet, destination: [u8; 4], c: &Controle, drapeaux: u64, st
 }
 
 /// Ce que fixe un envoi quand il commence (le `flowi4` et l'`inet_cork` de
-/// Linux, `ip_setup_cork`) : la route, les adresses, la MTU du chemin (le
-/// `cork->fragsize`, que le datagramme ne doit pas dépasser : pas de
-/// fragmentation ; avec UDP_SEGMENT, chacun de ses segments), le TOS (`cork->tos` : celui
-/// de ses messages de contrôle, sinon celui de la socket d'alors, `ipcm_init_sk`), le TTL
-/// de ses messages de contrôle (`cork->ttl` : sinon, celui de la socket quand il
-/// part), et ses options (`cork->opt`, `cork->addr`). Le bouchon
+/// Linux, `ip_setup_cork`) : la route, les adresses, la MTU où le découper
+/// (`cork->fragsize`), le TOS (`cork->tos` : celui de ses messages de
+/// contrôle, sinon celui de la socket d'alors, `ipcm_init_sk`), le TTL de
+/// ses messages de contrôle (`cork->ttl` : sinon, celui de la socket quand
+/// il part), et ses options (`cork->opt`, `cork->addr`). Le bouchon
 /// d'UDP le garde d'un envoi à l'autre.
 #[derive(Clone, Copy)]
 pub struct Depart {
@@ -427,9 +426,8 @@ impl Depart {
     }
 
     /// Le paquet de `charge` octets (après l'en-tête IPv4) part-il avec DF
-    /// (`__ip_make_skb`) ? Avec IP_PMTUDISC_DO et PROBE, et WANT s'il tient dans
-    /// la MTU du chemin : seul un datagramme d'UDP de plusieurs segments
-    /// (UDP_SEGMENT) la passe, et part alors sans DF, comme ses segments.
+    /// (`__ip_make_skb`) ? Avec IP_PMTUDISC_DO et PROBE, et WANT s'il n'a
+    /// pas à être découpé.
     pub fn ne_pas_fragmenter(&self, pmtudisc: u8, charge: usize) -> bool {
         matches!(pmtudisc, 2 | 3) || (pmtudisc == 1 && charge + self.entete() <= self.mtu as usize)
     }
@@ -467,13 +465,24 @@ impl Depart {
             ttl: self.ttl.or(if matches!(self.chemin, Chemin::Multidiffusion { .. }) { Some(inet.options.mc_ttl) } else { inet.options.ttl })
                 .unwrap_or(ipv4::TTL_DEFAUT),
             tos: self.tos,
-            identifiant, ne_pas_fragmenter: self.ne_pas_fragmenter(pmtudisc, charge), confirmer: self.confirmer,
+            identifiant, ne_pas_fragmenter: self.ne_pas_fragmenter(pmtudisc, charge), mtu: self.mtu, confirmer: self.confirmer,
             options: self.options, destination_finale: self.destination_finale, boucle_mc: inet.options.mc_loop,
         }
     }
+
+    /// Ce qu'on a le droit d'envoyer, l'en-tête IPv4 compris : 65 535
+    /// octets si la fragmentation est permise (IP_PMTUDISC_DONT, WANT,
+    /// OMIT : `ip_sk_ignore_df`), sinon la MTU (DO, PROBE, INTERFACE) : le
+    /// `maxnonfragsize` d'`__ip_append_data`. Avec UDP_SEGMENT,
+    /// la MTU d'`__ip_append_data` est celle d'IPv4 (`IP_MAX_MTU`) : 65 535 octets,
+    /// quel que soit IP_MTU_DISCOVER ; la MTU du chemin ne compte qu'à l'envoi, par
+    /// segment (udp.rs, `verifier_les_segments`).
+    pub fn permis(&self, pmtudisc: u8) -> usize {
+        if self.gso != 0 || pmtudisc < 2 || pmtudisc == 5 { 0xFFFF } else { self.mtu as usize }
+    }
 }
 
-/// Trop gros pour la MTU de `d` : EMSGSIZE, et avec IP_RECVERR une erreur
+/// Trop gros pour `d` (`permis`) : EMSGSIZE, et avec IP_RECVERR une erreur
 /// « locale » en file (`ip_local_error` : la destination, le port de la
 /// connexion, la MTU moins la place des options). Avec UDP_SEGMENT, la MTU
 /// que dit l'erreur est IP_MAX_MTU, 65 535 (`__ip_append_data` :
@@ -501,18 +510,18 @@ pub const MSG_PROBE: u64 = 0x10;
 /// avec une route source, une vraie destination (EINVAL pour 0.0.0.0, que
 /// `ipv4::router` remplacerait), et la route va à sa première étape ; la
 /// route et ses refus (`router`) ; `charge` octets (l'en-tête du protocole
-/// compris) plus l'en-tête IPv4, options comprises, au-delà de la MTU du
-/// chemin : `trop_gros` ; l'erreur en attente (lue et effacée : un
-/// ECONNREFUSED revenu après l'envoi précédent sort ici) ; l'écriture
-/// arrêtée : EPIPE, sans SIGPIPE (le signal est l'affaire de TCP). Avec
-/// MSG_PROBE, rien après la route : Linux ne fait aucun paquet
-/// (`ip_make_skb` rend NULL, `ip_append_data` 0, avant `__ip_append_data`),
-/// donc ni la taille, ni l'erreur en attente, ni l'arrêt ne comptent ;
-/// l'envoi rend sa longueur sans rien envoyer ; et avec MSG_CONFIRM, la
-/// machine voisine est dite là (`dst_confirm_neigh`), ce que dit un envoi
-/// en partant. Rend ce que l'envoi fixe
-/// (`Depart`) : l'en-tête IPv4 se décide quand le paquet part
-/// (`Depart::envoi`).
+/// compris) plus l'en-tête IPv4, options comprises, au-delà de ce qu'on a
+/// le droit d'envoyer (`Depart::permis`) : `trop_gros` ; l'erreur en
+/// attente (lue et effacée : un ECONNREFUSED revenu après l'envoi précédent
+/// sort ici) ; l'écriture arrêtée : EPIPE, sans SIGPIPE (le signal est
+/// l'affaire de TCP). Avec MSG_PROBE, rien après la route : Linux ne fait
+/// aucun paquet (`ip_make_skb` rend NULL, `ip_append_data` 0, avant
+/// `__ip_append_data`), donc ni la taille, ni l'erreur en attente, ni
+/// l'arrêt ne comptent ; l'envoi rend sa longueur sans rien envoyer ; et
+/// avec MSG_CONFIRM, la machine voisine est dite là (`dst_confirm_neigh`),
+/// ce que dit un envoi en partant. Rend
+/// ce que l'envoi fixe (`Depart`) : l'en-tête IPv4 se décide quand le
+/// paquet part (`Depart::envoi`).
 ///
 /// Vers un groupe, la route dit, une fois la source connue, si l'interface
 /// a le groupe et laisse entrer cette source pour `protocole` (RTCF_LOCAL,
@@ -552,6 +561,7 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
     if garde && inet.route_gardee.is_none() {
         inet.route_gardee = Some(oif);
     }
+    let pmtudisc = inet.options.pmtudisc;
     let d = Depart {
         chemin, source, destination: premiere, mtu: ipv4::mtu(&chemin), ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos),
         confirmer: drapeaux & MSG_CONFIRM != 0, options,
@@ -566,10 +576,7 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
         }
         return Ok(d);
     }
-    // Avec UDP_SEGMENT, la MTU d'`__ip_append_data` est celle d'IPv4 (`IP_MAX_MTU`) :
-    // 65 535 octets ; celle du chemin ne compte qu'à l'envoi, par segment (udp.rs,
-    // `verifier_les_segments`).
-    if charge + d.entete() > if d.gso != 0 { 0xFFFF } else { d.mtu as usize } {
+    if charge + d.entete() > d.permis(pmtudisc) {
         return Err(trop_gros(s, inet, &d));
     }
     // (Chez Linux, ces deux refus viennent de l'attente de la place, dans
@@ -586,28 +593,30 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
 
 /// Le paquet d'un envoi de `charge` octets vers `d` (sans l'en-tête IPv4 ;
 /// `remplir` y copie ceux du programme), commun à UDP et ping : la place
-/// dans SO_SNDBUF (`attendre_place`), son `sk_buff` (`Assemblage`, la taille
-/// vraie qu'il aura chez Linux), le paquet (ENOBUFS) attaché à la socket, la
-/// copie (EFAULT). Chaque refus jette le paquet (OutDiscards). Rend aussi
-/// l'assemblage, que les envois suivants d'un datagramme bouché (`bouche`)
-/// prolongent (udp.rs).
+/// dans SO_SNDBUF (`attendre_place`), ses `sk_buff` (`Assemblage`, la taille
+/// vraie qu'il aura chez Linux, et la limite du double de SO_SNDBUF pour
+/// chacun après le premier : ENOBUFS), le paquet (ENOBUFS) attaché à la
+/// socket, la copie (EFAULT). Chaque refus jette le paquet (OutDiscards).
+/// Rend aussi l'assemblage, que les envois suivants d'un datagramme bouché
+/// (`bouche`) prolongent (udp.rs).
 pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_bloquant: bool, delai: Option<u64>,
                     remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
     const ENOBUFS: i64 = 105;
     attendre_place(s, non_bloquant, delai)?;
-    // Le `sk_buff` de Linux pour ce datagramme : un seul, puisqu'il tient dans la MTU
-    // (`preparer`), et le premier passe toujours (`sock_alloc_send_skb` a attendu la place) :
-    // `permis`, que Linux regarde avant chacun des suivants (le double de SO_SNDBUF), n'a rien
-    // à refuser. (L'en-tête du transport : UDP et ICMP en ont un de 8 octets.)
+    // Les `sk_buff` de Linux pour ce datagramme : le premier passe (`sock_alloc_send_skb`
+    // a attendu la place), chacun des suivants seulement si la socket, avec ce que
+    // l'envoi a déjà pris, reste sous le double de SO_SNDBUF. (L'en-tête du transport :
+    // UDP et ICMP en ont un de 8 octets.)
     // Avec UDP_SEGMENT, le datagramme est « paginé » (`paged`) : sa tête ne garde que les
     // en-têtes, tout le reste est en fragments de pages, quelle que soit sa taille.
     // La carte du chemin sait-elle les fragments de pages ? lo, oui ; notre virtio-net, non (mesuré :
     // `ethtool` de la virtio-net de Linux sur le réseau utilisateur de QEMU n'annonce ni somme, ni SG,
     // ni GSO : QEMU les retire quand son réseau n'a pas d'en-tête virtio-net). Bouché (MSG_MORE ou
-    // UDP_CORK : `bouche`), le `sk_buff` prend alors une tête de la MTU (inet::assemblage).
+    // UDP_CORK : `bouche`), chaque `sk_buff` prend alors une tête de la MTU (inet::assemblage).
     let sg = ipv4::par_lo(&d.chemin);
     let mut a = if d.gso != 0 { Assemblage::paginee(d.entete(), sg) } else { Assemblage::new(d.mtu as usize, d.entete(), sg) };
-    a.ajouter(charge, 8, bouche, |_| true).map_err(|()| jete(-ENOBUFS))?;
+    let permis = |x: usize| s.envois.as_ref().is_none_or(|r| r.morceau_permis(x));
+    a.ajouter(charge, 8, bouche, permis).map_err(|()| jete(-ENOBUFS))?;
     let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
     p.poser_contexte(Contexte { hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
     p.poser_assemblage(&a);

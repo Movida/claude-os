@@ -1165,9 +1165,7 @@ impl ControleSortant {
 /// en a), IP_RETOPTS (leur écho défait : ce qu'on renverrait ; un écho impossible :
 /// MSG_CTRUNC, rien d'écrit), IP_PASSSEC (rien : pas de module de sécurité, comme un
 /// Linux sans LSM), IP_ORIGDSTADDR (la destination, et les octets 2 et 3 du transport),
-/// IP_CHECKSUM (la somme complète). IP_RECVFRAGSIZE n'a rien à dire : il donne la taille
-/// du plus grand morceau d'un paquet recollé (`ip_cmsg_recv_fragsize`, rien pour un
-/// paquet entier), et nous jetons les morceaux (ipv4.rs, `livrer`).
+/// IP_CHECKSUM (la somme complète), IP_RECVFRAGSIZE (un paquet recollé).
 /// `destination` : celle du paquet.
 fn controle_ip(c: &mut ControleSortant, options: &socket::Options, ip: &socket::ControleIp, destination: [u8; 4], drapeaux: &mut u32) {
     let e = &ip.entete;
@@ -1198,6 +1196,9 @@ fn controle_ip(c: &mut ControleSortant, options: &socket::Options, ip: &socket::
         && let Some(somme) = ip.somme
     {
         c.ecrire(SOL_IP, IP_CHECKSUM, &somme.to_le_bytes(), drapeaux);
+    }
+    if options.recvfragsize && e.fragment_max != 0 {
+        c.ecrire(SOL_IP, IP_RECVFRAGSIZE, &(e.fragment_max as i32).to_le_bytes(), drapeaux);
     }
 }
 

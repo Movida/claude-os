@@ -112,9 +112,7 @@ const ALERTE: [u8; 4] = [format_ipv4::option::ALERTE, 4, 0, 0];
 /// mémoire) est perdu, comme chez Linux.
 fn emettre(e: Envoi) {
     let index = e.interface;
-    if interface::par_index(index).is_none() {
-        return;
-    }
+    let Some(i) = interface::par_index(index) else { return };
     let proposee = ipv4::avec_table(|t| t.adresse_proposee(index, format_ipv4::AUCUNE, Portee::Lien)).flatten()
         .unwrap_or(format_ipv4::AUCUNE);
     let source = if e.v3 && ipv4::avec_table(|t| t.interface_locale(proposee)).flatten() != Some(index) {
@@ -138,6 +136,7 @@ fn emettre(e: Envoi) {
         tos: 0xc0,
         identifiant: 0,
         ne_pas_fragmenter: true,
+        mtu: i.mtu(),
         confirmer: false,
         options,
         destination_finale: e.destination,
