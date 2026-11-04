@@ -18,7 +18,7 @@
 # autre profil, et aucune dépendance (rien de leur chemin n'entre dans l'image).
 [workspace]
 resolver = "3"
-members = ["crypto", "fichiers", "formats", "inet", "noyau", "wasm", "zones"]
+members = ["crypto", "fichiers", "formats", "inet", "noyau", "roue", "wasm", "zones"]
 exclude = ["bonjour", "bonjour-tcp", "lecteur"]
 
 # panic = "abort" : en cas de panique, pas de « déroulement » de la pile
