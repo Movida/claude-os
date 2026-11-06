@@ -25,9 +25,8 @@
  *     du tube voit la fin quand elles sont ramassées ;
  *   - SCM_CREDENTIALS, et l'octet urgent (MSG_OOB) ;
  *   - un serveur et trois clients, en fils.
- * La place que prend un message dans le noyau (sa taille vraie) change
- * d'un noyau à l'autre : les lignes qui en dépendent ne comparent que leur
- * forme (au moins un envoi, puis EAGAIN).
+ * Les valeurs comparées sont celles d'un Linux 6.18, sur l'hôte (le Linux de référence) comme chez
+ * nous.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -44,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -63,6 +63,9 @@ static int echecs;
 
 static void verifier(int ok, const char *quoi)
 {
+    /* La référence, c'est Linux 6.18 (et notre noyau) : sur l'hôte, ce programme tourne sous le
+     * Linux de référence (outils/linux-de-reference.sh, dans la CI), et chaque différence
+     * compte. */
     printf("[linux] unix : %s : %s\n", quoi, ok ? "ok" : "ECHEC");
     echecs += !ok;
 }

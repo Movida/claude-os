@@ -765,18 +765,12 @@ fn envoyer(o: &FichierTenu, nom: Option<&[u8]>, morceaux: &[(u64, u64)], mut dra
             }
             r
         }
-        // AF_UNIX : EPIPE d'un flux envoie SIGPIPE, sauf MSG_NOSIGNAL (un DGRAM ou
-        // SEQPACKET, non : `unix_dgram_sendmsg` ne le fait pas).
+        // AF_UNIX décide lui-même de SIGPIPE : pas pour tout EPIPE (`out_pipe`).
         Protocole::Unix => {
-            const MSG_NOSIGNAL: u64 = 0x4000;
             if let Err(e) = controle {
                 return e;
             }
-            let r = unix::envoyer(o.socket(), nom, longueur, drapeaux, scm, remplir);
-            if r == Err(-EPIPE) && drapeaux & MSG_NOSIGNAL == 0 && o.socket().sorte == unix::SOCK_STREAM {
-                crate::signaux::au_fil_courant(13);
-            }
-            r
+            unix::envoyer(o.socket(), nom, longueur, drapeaux, scm, remplir)
         }
     };
     en_i64(r.map(|n| n as i64))
@@ -827,8 +821,11 @@ fn recevoir(o: &FichierTenu, morceaux: &[(u64, u64)], drapeaux: u64) -> Result<R
         return Ok(Reception { recu, nom_unix: None, drapeaux: d, erreur: None, fichiers: Vec::new(), droits: None });
     }
     if o.socket().protocole == Protocole::Unix {
+        // Un morceau se copie en entier, ou pas du tout (`skb_copy_datagram_msg`) : une faute au
+        // milieu ne consomme rien de lui.
         let u = unix::recevoir(o.socket(), total(morceaux), drapeaux, non_bloquant(o), |decalage, octets| {
-            copier_vers_morceaux_depuis(morceaux, decalage, octets)
+            let c = copier_vers_morceaux_depuis(morceaux, decalage, octets)?;
+            if c < octets.len() { Err(-EFAULT) } else { Ok(c) }
         })?;
         let recu = socket::Recu::sans_emetteur(u.longueur, u.coupe);
         let d = if u.coupe { MSG_TRUNC } else { 0 } | if u.urgent { MSG_OOB as u32 } else { 0 };
