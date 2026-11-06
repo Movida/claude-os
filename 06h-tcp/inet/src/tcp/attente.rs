@@ -197,3 +197,68 @@ impl Attente {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: u64 = 7_000_000_000;
+
+    fn segment(seq: u32, drapeaux: u8) -> Tcp {
+        Tcp { seq, ack: 1, drapeaux, fenetre: 100, ..Tcp::default() }
+    }
+
+    fn en_fin_attente2() -> Attente {
+        Attente::new(80, 40000, 1, 1000, 500, 0, true, None, H)
+    }
+
+    /// `tcp_timewait_state_process`, en FIN_WAIT_2.
+    #[test]
+    fn fin_attente2_ce_qui_ne_compte_pas() {
+        // Rien de neuf : ni données, ni FIN.
+        let r = en_fin_attente2().recevoir(&segment(1000, tcp::ACK), 0, H);
+        assert!(!r.effacer && !r.rst);
+        // Pas d'ACK : rien, même avec des données.
+        let r = en_fin_attente2().recevoir(&segment(1000, 0), 10, H);
+        assert!(!r.effacer && !r.rst, "pas d'ACK");
+        // Un vieux segment, qui finit au bord gauche.
+        let r = en_fin_attente2().recevoir(&segment(990, tcp::ACK), 10, H);
+        assert!(!r.effacer && !r.rst, "vieux");
+    }
+
+    #[test]
+    fn fin_attente2_des_donnees_apres_la_fermeture() {
+        // Des données, sans FIN : RST.
+        let r = en_fin_attente2().recevoir(&segment(1000, tcp::ACK), 10, H);
+        assert!(r.effacer && r.rst);
+        // Le FIN, avec des données : RST aussi.
+        let r = en_fin_attente2().recevoir(&segment(1000, tcp::ACK | tcp::FIN), 10, H);
+        assert!(r.effacer && r.rst);
+        // Le FIN tout seul : un vrai TIME_WAIT.
+        let mut a = en_fin_attente2();
+        let r = a.recevoir(&segment(1000, tcp::ACK | tcp::FIN), 0, H);
+        assert!(!r.effacer && !r.rst);
+        assert!(!a.fin_attente2);
+        assert_eq!(a.rcv_nxt, 1001);
+    }
+
+    /// Quels ACK répondent hors de la fenêtre (`TCP_TW_ACK_OOW`, leur TOS
+    /// perd ses bits ECN), et lesquels non (`TCP_TW_ACK`, `TCP_TW_SYN`).
+    #[test]
+    fn les_ack_hors_fenetre_le_disent() {
+        // FIN_WAIT_2 : un segment hors de la fenêtre.
+        let r = en_fin_attente2().recevoir(&segment(5000, tcp::ACK), 10, H);
+        assert!(r.ack && r.hors_fenetre, "FIN_WAIT_2, hors de la fenetre");
+        // Le FIN qui fait le vrai TIME_WAIT : un ACK de la connexion.
+        let mut a = en_fin_attente2();
+        let r = a.recevoir(&segment(1000, tcp::ACK | tcp::FIN), 0, H);
+        assert!(r.ack && !r.hors_fenetre, "le FIN de l'autre");
+        // TIME_WAIT : le FIN renvoyé est réacquitté, hors de la fenêtre.
+        let r = a.recevoir(&segment(1000, tcp::ACK | tcp::FIN), 0, H + 1);
+        assert!(r.ack && r.hors_fenetre, "le FIN renvoye");
+        // Un SYN qui reprend le quadruplet : pas d'ACK ici (le noyau en
+        // envoie un s'il n'y a pas d'écoute, sans toucher au TOS).
+        let r = a.recevoir(&segment(2000, tcp::SYN), 0, H + 2);
+        assert!(r.reprendre.is_some() && !r.ack && !r.hors_fenetre, "un SYN");
+    }
+}
