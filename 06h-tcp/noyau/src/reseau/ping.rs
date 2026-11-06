@@ -230,7 +230,7 @@ pub fn recevoir(i: &Interface, iif: u32, source: [u8; 4], destination: [u8; 4], 
         }
     }
     let d = Datagramme {
-        paquet: p, source, port: 0, destination, pktinfo: (interface, [0; 4]), entete: *entete, port_destination,
+        regarde: false, paquet: p, source, port: 0, destination, pktinfo: (interface, [0; 4]), entete: *entete, port_destination,
         somme: socket::Somme::Calculee(somme), taille, condensee: taille, gso: 0,
     };
     if s.deposer(d, Admission::Ordinaire).is_err() {

@@ -285,6 +285,8 @@ struct Message {
     droits: Option<Droits>,
     /// Un octet urgent : son numéro, à comparer à `oob` de la socket (0 : un message ordinaire).
     numero_oob: u64,
+    /// Un message vide déjà vu par MSG_PEEK (`skb->peeked`) : SO_PEEK_OFF passe au suivant.
+    regarde: bool,
 }
 
 impl Message {
@@ -318,7 +320,7 @@ struct Etat {
     sortis: usize,
     /// Les messages déposés depuis toujours : une lecture qui n'a rien trouvé attend le suivant.
     /// (Linux retient le dernier `sk_buff` de la file. Écarté : la longueur de la file, qu'un
-    /// autre lecteur fait baisser : MSG_PEEK, qui a passé un octet urgent, dormirait sur
+    /// autre lecteur fait baisser : MSG_PEEK, qui en a passé avec SO_PEEK_OFF, dormirait sur
     /// ceux qui arrivent ensuite.)
     deposes: u64,
 }
@@ -874,7 +876,7 @@ fn connecter_flux(s: &Arc<Socket>, n: &Nom, non_bloquant: bool) -> Result<(), i6
         }
         // Le message qui apporte la fille à l'écoute.
         let mut ea = ua.etat.verrouiller();
-        let deposee = !ea.morte && ea.file.ajouter_derriere(Message { octets: Vec::new(), lus: 0, taille: 0, emetteur: None, fichiers: Vec::new(), vol: 0, droits: None, numero_oob: 0, enfant: Some(enfant.clone()) }).is_ok();
+        let deposee = !ea.morte && ea.file.ajouter_derriere(Message { regarde: false, octets: Vec::new(), lus: 0, taille: 0, emetteur: None, fichiers: Vec::new(), vol: 0, droits: None, numero_oob: 0, enfant: Some(enfant.clone()) }).is_ok();
         drop(ea);
         if !deposee {
             // L'écoute vient de fermer, ou plus de mémoire : défaire, des deux
@@ -1104,7 +1106,7 @@ fn attendre_place(s: &Socket, non_bloquant: bool, echeance: Option<u64>, delai: 
 fn message(s: &Arc<Socket>, n: usize, decalage: usize, remplir: &mut impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<Message, i64> {
     let mut octets = faillible::remplie(n, 0u8).map_err(|_| -ENOBUFS)?;
     remplir(decalage, &mut octets)?;
-    Ok(Message { octets, lus: 0, taille: taille_vraie(unix(s).sorte, n), emetteur: Some(s.clone()), enfant: None, fichiers: Vec::new(), vol: 0, droits: None, numero_oob: 0 })
+    Ok(Message { regarde: false, octets, lus: 0, taille: taille_vraie(unix(s).sorte, n), emetteur: Some(s.clone()), enfant: None, fichiers: Vec::new(), vol: 0, droits: None, numero_oob: 0 })
 }
 
 /// Met le message `m` dans la file de `autre` et compte sa place chez
@@ -1412,6 +1414,12 @@ pub fn recevoir(s: &Socket, longueur: usize, drapeaux: u64, non_bloquant: bool,
     }
 }
 
+/// SO_PEEK_OFF (`unix_set_peek_off`) : pas pendant une lecture.
+pub fn poser_peek_off(s: &Socket, valeur: i32) {
+    let _lecteur = unix(s).lecteurs.verrouiller();
+    s.peek_off.store(valeur, Ordering::Relaxed);
+}
+
 /// Comment une réception attend : sans attendre, ou jusqu'à son échéance ;
 /// le `iolock` qu'elle tient, rendu pendant l'attente (`unix_stream_data_wait`
 /// et `__skb_wait_for_more_packets` sont appelés sans lui), repris ensuite.
@@ -1567,8 +1575,10 @@ fn recevoir_flux(s: &Socket, longueur: usize, drapeaux: u64, rcvlowat: usize, a:
     // zéro), puis ceux du premier, s'ils sont demandés ; et on ne colle pas ceux d'un autre.
     let mut droits = Droits { pid: 0, uid: 0, gid: 0 };
     let mut droits_vus = false;
-    // MSG_PEEK : les messages déjà regardés, remis en tête à la fin.
+    // MSG_PEEK : les messages déjà regardés, remis en tête à la fin ; et ce que SO_PEEK_OFF veut
+    // qu'on passe, sans le copier (`skip`).
     let mut vus: VecDeque<Message> = VecDeque::new();
+    let mut saut = if regarder { s.decalage_de_peek() } else { 0 };
     let r = loop {
         // MSG_PEEK ne s'arrête pas là : il va jusqu'au prochain message qui porte des descripteurs,
         // pour les donner (`goto again`, sans regarder ce qu'il reste de place).
@@ -1611,11 +1621,21 @@ fn recevoir_flux(s: &Socket, longueur: usize, drapeaux: u64, rcvlowat: usize, a:
                 remettre(s, v);
             }
             match rien_a_lire(s, a, a.non_bloquant, deposes) {
-                Ok(Some(())) => continue,
+                Ok(Some(())) => {
+                    // De retour à la tête : le décalage aussi (ce qui a été copié en est déjà compté).
+                    saut = if regarder { s.decalage_de_peek() } else { 0 };
+                    continue;
+                }
                 Ok(None) => break Ok(()),
                 Err(e) => break if fait > 0 { Ok(()) } else { Err(e) },
             }
         };
+        // Passé en entier, sans y regarder de plus près (`while (skip >= unix_skb_len(skb))`).
+        if saut >= m.restant().len() && regarder {
+            saut -= m.restant().len();
+            vus.ajouter_derriere_dans_la_place(m);
+            continue;
+        }
         if droits_vus {
             if m.droits.unwrap_or(SANS_DROITS) != droits {
                 remettre(s, m);
@@ -1628,8 +1648,8 @@ fn recevoir_flux(s: &Socket, longueur: usize, drapeaux: u64, rcvlowat: usize, a:
         if adresse.is_none() {
             adresse = Some(m.emetteur.as_ref().and_then(|e| unix(e).etat.verrouiller().nom));
         }
-        let n = m.restant().len().min(longueur - fait);
-        let c = match copier(fait, &m.restant()[..n]) {
+        let n = (m.restant().len() - saut).min(longueur - fait);
+        let c = match copier(fait, &m.restant()[saut..][..n]) {
             Ok(c) => c,
             Err(e) => {
                 remettre(s, m);
@@ -1638,6 +1658,8 @@ fn recevoir_flux(s: &Socket, longueur: usize, drapeaux: u64, rcvlowat: usize, a:
         };
         fait += c;
         if regarder {
+            saut = 0;
+            s.peek_avance(c);
             // Regardé : des copies de ses descripteurs (`unix_peek_fds`), et on s'arrête sur lui.
             let porte = !m.fichiers.is_empty();
             fichiers = copies(&m.fichiers);
@@ -1648,6 +1670,7 @@ fn recevoir_flux(s: &Socket, longueur: usize, drapeaux: u64, rcvlowat: usize, a:
             continue;
         }
         m.lus += c;
+        s.peek_recule(c);
         // Ses descripteurs, au premier octet lu, et la lecture ne va pas plus loin que lui.
         let porte = !m.fichiers.is_empty();
         if porte {
@@ -1678,22 +1701,17 @@ fn copies(fichiers: &[FichierTenu]) -> Vec<FichierTenu> {
     v
 }
 
-/// Sort le premier message de la file, pour le copier hors de son verrou : il y revient
-/// (`remettre`), ou il est lu jusqu'au bout (`ne_revient_pas`). Rend aussi `Etat::deposes`,
-/// pour attendre le suivant s'il n'y en a pas.
-fn sortir(s: &Socket) -> (Option<Message>, u64) {
-    let mut e = unix(s).etat.verrouiller();
-    let m = e.file.pop_front();
-    e.sortis += usize::from(m.is_some());
-    (m, e.deposes)
-}
-
 /// Remet un message en tête de la file (sorti pour être copié, et pas tout
 /// lu). Sa place y est encore (`Etat::sortis`). Et un `poll` d'un autre fil a pu voir
 /// la file vide pendant ce temps, et s'endormir : réveillé (écart : chez Linux, le paquet reste en
 /// file pendant sa copie ; ici, une copie peut fauter et dormir, et les octets du message ne se
 /// prêtent pas hors de son verrou).
 fn remettre(s: &Socket, m: Message) {
+    remettre_a(s, 0, m);
+}
+
+/// De même, à sa place dans la file (SO_PEEK_OFF regarde plus loin que la tête).
+fn remettre_a(s: &Socket, place: usize, m: Message) {
     let mut e = unix(s).etat.verrouiller();
     if e.sortis == 0 {
         // La file a été jetée pendant la copie (`dgram_deconnectee`).
@@ -1701,7 +1719,8 @@ fn remettre(s: &Socket, m: Message) {
         return liberer(m);
     }
     e.sortis -= 1;
-    e.file.ajouter_devant_dans_la_place(m);
+    let place = place.min(e.file.len());
+    e.file.inserer_dans_la_place(place, m);
     drop(e);
     reveiller(s, POLLIN | POLLRDNORM);
 }
@@ -1726,13 +1745,47 @@ fn recevoir_message(s: &Socket, longueur: usize, drapeaux: u64, a: &mut Attente,
     if u.sorte == Sorte::Paquets && u.etat.verrouiller().phase != Phase::Connectee {
         return Err(-ENOTCONN);
     }
+    let regarder = drapeaux & MSG_PEEK != 0;
     loop {
-        // Une erreur en attente passe avant la file (`__skb_try_recv_datagram` : `sock_error`).
-        let erreur = prendre_erreur(s);
-        if erreur != 0 {
-            return Err(-(erreur as i64));
-        }
-        let (m, deposes) = sortir(s);
+        // MSG_PEEK et SO_PEEK_OFF (`__skb_try_recv_from_queue`) : le message où tombe le décalage, la
+        // place dedans, et sa place dans la file ; un message vide compte une fois, regardé.
+        let mut saut = 0;
+        let mut place = 0;
+        let (m, deposes) = {
+            let mut e = u.etat.verrouiller();
+            // Une erreur en attente passe avant la file (`__skb_try_recv_datagram` : `sock_error`).
+            let erreur = core::mem::take(&mut e.erreur);
+            if erreur != 0 {
+                return Err(-(erreur as i64));
+            }
+            let m = if regarder {
+                let decalage = s.peek_off.load(Ordering::Relaxed);
+                saut = decalage.max(0) as usize;
+                let trouve = e.file.iter().position(|m| {
+                    let n = m.restant().len();
+                    if decalage >= 0 && saut >= n && (saut > 0 || m.regarde) {
+                        saut -= n;
+                        return false;
+                    }
+                    true
+                });
+                match trouve {
+                    Some(k) => {
+                        place = k;
+                        let m = e.file.remove(k);
+                        m.map(|mut m| {
+                            m.regarde |= m.restant().is_empty();
+                            m
+                        })
+                    }
+                    None => None,
+                }
+            } else {
+                e.file.pop_front()
+            };
+            e.sortis += usize::from(m.is_some());
+            (m, e.deposes)
+        };
         let Some(m) = m else {
             let non_bloquant = a.non_bloquant;
             match rien_a_lire(s, a, non_bloquant, deposes) {
@@ -1751,9 +1804,10 @@ fn recevoir_message(s: &Socket, longueur: usize, drapeaux: u64, a: &mut Attente,
         reveiller(s, POLLOUT | POLLWRNORM | POLLWRBAND);
         u.attente_pairs.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
         let total = m.restant().len();
-        let n = total.min(longueur);
+        let dispo = total - saut;
+        let n = dispo.min(longueur);
         let adresse = m.emetteur.as_ref().and_then(|e| unix(e).etat.verrouiller().nom);
-        let r = copier(0, &m.restant()[..n]);
+        let r = copier(0, &m.restant()[saut..][..n]);
         let droits = m.droits.unwrap_or(SANS_DROITS);
         let mut m = m;
         let fichiers = if r.is_err() {
@@ -1763,14 +1817,21 @@ fn recevoir_message(s: &Socket, longueur: usize, drapeaux: u64, a: &mut Attente,
         } else {
             detacher(&mut m)
         };
-        if drapeaux & MSG_PEEK != 0 {
-            remettre(s, m);
+        // (Une copie qui faute ne change pas SO_PEEK_OFF : `out_free`.)
+        if regarder {
+            if r.is_ok() {
+                s.peek_avance(n);
+            }
+            remettre_a(s, place, m);
         } else {
+            if r.is_ok() {
+                s.peek_recule(total);
+            }
             ne_revient_pas(s);
             liberer(m);
         }
         let c = r?;
-        return Ok(Recu { longueur: if drapeaux & MSG_TRUNC != 0 { total } else { c }, adresse, coupe: n < total, fichiers, droits, scm: true, urgent: false });
+        return Ok(Recu { longueur: if drapeaux & MSG_TRUNC != 0 { dispo } else { c }, adresse, coupe: n < dispo, fichiers, droits, scm: true, urgent: false });
     }
 }
 

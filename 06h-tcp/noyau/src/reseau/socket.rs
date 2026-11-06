@@ -49,7 +49,7 @@ use crate::verrou::Verrou;
 use crate::faillible::{self, FileFaillible};
 use crate::{cpu, temps};
 use alloc::collections::VecDeque;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use inet::reserve::Reserve;
 use inet::snmp::Udp;
 
@@ -236,6 +236,8 @@ pub enum Somme {
 /// destination d'UDP, la somme d'un message ICMP), sa somme, et sa taille
 /// vraie (ce qu'il compte dans SO_RCVBUF).
 pub struct Datagramme {
+    /// Un datagramme vide déjà vu par MSG_PEEK (`skb->peeked`) : SO_PEEK_OFF passe au suivant.
+    pub regarde: bool,
     pub paquet: Paquet,
     pub source: [u8; 4],
     pub port: u16,
@@ -293,7 +295,7 @@ impl ErreurEnFile {
 /// IP_PKTINFO (`ip_cmsg_recv_offset`) : l'en-tête reçu et sa source (que
 /// retire l'écho d'une route source), les octets 2 et 3 de l'en-tête de
 /// transport (None : il n'y en a pas quatre), et la somme (None : pas de
-/// somme complète).
+/// somme complète), déjà réduite de ce que SO_PEEK_OFF a passé.
 #[derive(Clone, Copy)]
 pub struct ControleIp {
     pub entete: EnteteRecu,
@@ -305,6 +307,9 @@ pub struct ControleIp {
 /// Ce que touche la tâche du réseau (sous le `Verrou`).
 pub struct Reception {
     pub file: VecDeque<Datagramme>,
+    /// Les datagrammes déposés en tout : une lecture qui n'a pas trouvé le sien
+    /// attend que ce compte bouge (`attendre_lecture`).
+    pub depots: u64,
     /// La file d'erreurs (IP_RECVERR).
     pub erreurs: VecDeque<ErreurEnFile>,
     /// La taille vraie de ce qui est en file, dans les deux files
@@ -581,6 +586,9 @@ pub struct Socket {
     /// fichier est fait ; 0 avant (une fille d'une écoute pas encore
     /// acceptée n'en a pas, chez Linux non plus).
     pub inode: AtomicU32,
+    /// SO_PEEK_OFF (`sk_peek_off`) : où MSG_PEEK reprend, en octets depuis le début de ce qui est à
+    /// lire ; négatif : il ne s'en sert pas, et regarde toujours la tête (-1, le défaut).
+    pub peek_off: AtomicI32,
     /// La suivante des sockets qu'une tâche a à fermer (sa liste
     /// `Tache::fermetures`, voir `fichier_ferme`).
     suivante: Verrou<Option<Arc<Socket>>>,
@@ -606,7 +614,7 @@ impl Socket {
             envois,
             attente,
             reception: Verrou::new(Reception {
-                file: VecDeque::new(), erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0, lecteur: 0, deficit: 0,
+                file: VecDeque::new(), depots: 0, erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0, lecteur: 0, deficit: 0,
                 reserve: Reserve::new(),
             }),
             appels: Mutex::new(Inet {
@@ -633,6 +641,7 @@ impl Socket {
             hachage: AtomicU32::new(0),
             filtre: Verrou::new(None),
             inode: AtomicU32::new(0),
+            peek_off: AtomicI32::new(-1),
             suivante: Verrou::new(None),
             flux: None,
             unix: None,
@@ -651,6 +660,28 @@ impl Socket {
     pub fn unix(mut self, sorte: super::unix::Sorte) -> Option<Socket> {
         self.unix = Some(faillible::boite(super::unix::Unix::new(sorte)?).ok()?);
         Some(self)
+    }
+
+    /// Où MSG_PEEK commence (`max(sk_peek_offset(sk, flags), 0)`).
+    pub fn decalage_de_peek(&self) -> usize {
+        self.peek_off.load(Ordering::Relaxed).max(0) as usize
+    }
+
+    /// `n` octets regardés (`sk_peek_offset_fwd`).
+    pub fn peek_avance(&self, n: usize) {
+        let o = self.peek_off.load(Ordering::Relaxed);
+        if o >= 0 {
+            self.peek_off.store(o.saturating_add(n.min(i32::MAX as usize) as i32), Ordering::Relaxed);
+        }
+    }
+
+    /// `n` octets retirés (`sk_peek_offset_bwd`) : la place de MSG_PEEK, comptée depuis le début de ce
+    /// qui est à lire, recule d'autant.
+    pub fn peek_recule(&self, n: usize) {
+        let o = self.peek_off.load(Ordering::Relaxed);
+        if o >= 0 {
+            self.peek_off.store(o.saturating_sub(n.min(i32::MAX as usize) as i32).max(0), Ordering::Relaxed);
+        }
     }
 
     /// Une socket TCP : son flux, et ses tampons de départ (`tcp_rmem[1]`,
@@ -711,6 +742,7 @@ impl Socket {
             }
             let taille = d.taille;
             r.file.ajouter_derriere_dans_la_place(d);
+            r.depots += 1;
             r.octets += taille;
         }
         self.attente.reveiller(POLLIN | POLLRDNORM, 1);
@@ -862,11 +894,18 @@ impl Socket {
     /// a un délai n'est pas refait). L'attente est exclusive : un datagramme
     /// arrivé ne réveille qu'un des fils qui attendent (le
     /// `prepare_to_wait_exclusive` de Linux), pas tous pour un seul.
-    pub fn attendre_lecture(&self, echeance: Option<u64>) -> Result<(), i64> {
+    ///
+    /// `vus` : `Reception::depots` quand l'appelant a cherché, sous le même verrou : il
+    /// attend un dépôt de plus, comme Linux un `sk_receive_queue` qui n'a plus le même
+    /// dernier. Écarté : une file plus longue que ce qu'il a regardé. La file est vide
+    /// pour une lecture ordinaire, mais pas pour MSG_PEEK avec SO_PEEK_OFF, qui a passé
+    /// ce qui y est déjà : qu'un autre fil y lise deux datagrammes et qu'il en arrive un
+    /// (le sien), elle est plus courte qu'avant, et il dormirait à côté de lui.
+    pub fn attendre_lecture(&self, echeance: Option<u64>, vus: u64) -> Result<(), i64> {
         const EINTR: i64 = 4;
         let pret = || {
             let r = self.reception.verrouiller();
-            !r.file.is_empty() || r.erreur != 0 || r.arret & ARRET_LECTURE != 0
+            r.depots != vus || r.erreur != 0 || r.arret & ARRET_LECTURE != 0
         };
         if pret() {
             return Ok(());
@@ -975,6 +1014,12 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
     let echeance = delai.map(|d| crate::temps::ns_monotone().saturating_add(d));
     // SO_RCVTIMEO négatif : 0, une réception qui n'attend pas (Linux).
     let non_bloquant = non_bloquant || drapeaux & MSG_DONTWAIT != 0 || delai == Some(0);
+    // Les dépôts d'avant la recherche : si elle ne trouve rien, il en faut un de plus.
+    let mut vus;
+    // SO_PEEK_OFF, lu une fois (`udp_recvmsg` : `sk_peek_offset`, avant d'attendre) : ce qu'un
+    // autre fil lit pendant l'attente ne le fait plus reculer pour nous (mesuré).
+    let regarder = drapeaux & MSG_PEEK != 0;
+    let decalage = if regarder { s.peek_off.load(Ordering::Relaxed) } else { -1 };
     loop {
         let erreur = s.prendre_erreur();
         if erreur != 0 {
@@ -983,15 +1028,28 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
         {
             let appel = s.appels.verrouiller();
             let mut r = s.reception.verrouiller();
-            // UDP : la lecture prend dans la file du lecteur, remplie de toute celle de
-            // la réception quand elle est vide (`__skb_recv_udp`, MSG_PEEK compris).
-            if s.protocole == Protocole::Udp && r.lecteur == 0 {
+            // MSG_PEEK et SO_PEEK_OFF (`__skb_try_recv_from_queue`) : le datagramme où tombe le
+            // décalage, et la place dedans ; un datagramme vide compte une fois, regardé.
+            let mut reste = decalage.max(0) as usize;
+            let k = r.file.iter().position(|d| {
+                let n = d.paquet.longueur();
+                if decalage >= 0 && reste >= n && (reste > 0 || d.regarde) {
+                    reste -= n;
+                    return false;
+                }
+                true
+            });
+            vus = r.depots;
+            // UDP : ce qui n'est pas dans la file du lecteur y passe d'abord
+            // (`__skb_recv_udp` la remplit de celle de la réception, puis cherche encore).
+            if s.protocole == Protocole::Udp && k.is_none_or(|k| k >= r.lecteur) {
                 r.lecteur = r.file.len();
             }
-            if let Some(premier) = r.file.front() {
+            if let Some(k) = k {
+                let premier = &mut r.file[k];
                 let (source, port, destination, pktinfo, gso) = (premier.source, premier.port, premier.destination, premier.pktinfo, premier.gso);
                 let total = premier.paquet.longueur();
-                let regarder = drapeaux & MSG_PEEK != 0;
+                let dispo = total - reste;
                 // La somme que rendra IP_CHECKSUM : seulement si elle est demandée, et pas
                 // celle qui attendait une lecture qui coupe (`Somme`). Ce qu'il en reste à
                 // calculer se fait hors du `Verrou` (jusqu'à 64 Kio, interruptions coupées
@@ -1004,13 +1062,21 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                 };
                 let mut ip = ControleIp { entete: premier.entete, source: premier.source, port: Some(premier.port_destination), somme: None };
                 let copie = if regarder {
-                    let v = faillible::copie(premier.paquet.donnees()).map_err(|_| -ENOMEM)?;
+                    premier.regarde |= total == 0;
+                    // Tout le datagramme si sa somme est à rendre (elle porte sur lui
+                    // entier, puis se coupe au décalage) ; sinon depuis le décalage.
+                    let debut = if somme != Somme::Aucune { 0 } else { reste };
+                    let v = faillible::copie(&premier.paquet.donnees()[debut..]).map_err(|_| -ENOMEM)?;
                     drop(r);
-                    ip.somme = somme_lue(somme, &v);
-                    copier(&v)?
+                    ip.somme = somme_lue(somme, &v).map(|b| sans_le_decalage(s, b, &v, reste));
+                    copier(&v[reste - debut..])?
                 } else {
-                    // UDP : la mémoire lue, rendue par lots (`udp_skb_destructor`). Ping la
-                    // rend tout de suite (`sock_rfree`).
+                    // UDP : la file du lecteur, remplie de celle de la réception si elle est
+                    // vide (`__skb_recv_udp`) ; la mémoire lue, rendue par lots
+                    // (`udp_skb_destructor`). Ping la rend tout de suite (`sock_rfree`).
+                    if s.protocole == Protocole::Udp && r.lecteur == 0 {
+                        r.lecteur = r.file.len();
+                    }
                     let d = r.file.pop_front().expect("le premier datagramme");
                     if s.protocole == Protocole::Udp {
                         r.lecteur -= 1;
@@ -1028,11 +1094,16 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                     }
                     copie?
                 };
-                return Ok(Recu {
-                    vide: false,
-                    longueur: if vraie && drapeaux & MSG_TRUNC != 0 { total } else { copie },
-                    source, port, destination, pktinfo, coupe: copie < total, gso, ip: Some(ip),
-                });
+                // `udp_recvmsg` : plus de place qu'il n'en reste à copier : rien de coupé, même si
+                // le décalage en a passé ; sinon, moins de place que le datagramme : coupé.
+                let coupe = place <= dispo && place < total;
+                let longueur = if vraie && drapeaux & MSG_TRUNC != 0 { total } else { copie };
+                if regarder {
+                    s.peek_avance(longueur);
+                } else {
+                    s.peek_recule(longueur);
+                }
+                return Ok(Recu { vide: false, longueur, source, port, destination, pktinfo, coupe, gso, ip: Some(ip) });
             }
         }
         // Rien en file : EAGAIN sans attendre, même après l'arrêt de la
@@ -1044,7 +1115,7 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
         if s.reception.verrouiller().arret & ARRET_LECTURE != 0 {
             return Ok(Recu::sans_emetteur(0, false));
         }
-        s.attendre_lecture(echeance)?;
+        s.attendre_lecture(echeance, vus)?;
     }
 }
 
@@ -1055,6 +1126,18 @@ fn somme_lue(somme: Somme, donnees: &[u8]) -> Option<u32> {
         Somme::Aucune => None,
         Somme::Calculee(v) => Some(v),
         Somme::ALaLecture | Somme::Voulue => Some(formats::reseau::somme_linux(donnees)),
+    }
+}
+
+/// La somme `v` d'un datagramme regardé avec un décalage (SO_PEEK_OFF) : Linux en ôte
+/// celle des octets passés (`ip_cmsg_recv_checksum`, `csum_sub`) ; ping n'en a pas
+/// (`ip_cmsg_recv` : 0).
+fn sans_le_decalage(s: &Socket, v: u32, donnees: &[u8], decalage: usize) -> u32 {
+    use formats::reseau::{somme_linux, somme_linux_moins};
+    if decalage != 0 && s.protocole == Protocole::Udp {
+        somme_linux_moins(v, somme_linux(donnees.get(..decalage).unwrap_or(&[])))
+    } else {
+        v
     }
 }
 

@@ -361,9 +361,10 @@ struct Heritage {
     connexion: itcp::Heritage,
     socket: socket::Options,
     tcp: OptionsTcp,
-    /// SO_RCVBUF et SO_SNDBUF ; IP_MULTICAST_ALL.
+    /// SO_RCVBUF et SO_SNDBUF ; SO_PEEK_OFF ; IP_MULTICAST_ALL.
     rcvbuf: u32,
     sndbuf: u32,
+    peek_off: i32,
     mc_all: bool,
 }
 
@@ -374,7 +375,7 @@ impl Heritage {
             rcvbuf: 0, sndbuf: 0, rcvbuf_fixe: false, sndbuf_fixe: false, mss_utilisateur: 0, mss_route: itcp::MSS_DEFAUT,
             reglages: itcp::Reglages::DEFAUT, controle: itcp::Controle::DEFAUT, rcvlowat: 1, ping_pong: false,
         },
-        socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, rcvbuf: 0, sndbuf: 0, mc_all: true,
+        socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, rcvbuf: 0, sndbuf: 0, peek_off: -1, mc_all: true,
     };
 }
 
@@ -417,9 +418,9 @@ impl Fille {
     }
 
     /// Elle naît : son héritage (`Heritage`) est la copie de son écoute `ecoute` (None : une
-    /// écoute qui se ferme, que personne n'acceptera plus ; ses tampons restent ceux d'avant),
-    /// de ses options de SOL_TCP `tcp` et du miroir de celles de sa socket, `miroir` ; sauf ce
-    /// que la naissance remet : SO_PRIORITY à 0 (`sk_clone_lock`, mesuré), TCP_DEFER_ACCEPT
+    /// écoute qui se ferme, que personne n'acceptera plus ; ses tampons et SO_PEEK_OFF restent ceux
+    /// d'avant), de ses options de SOL_TCP `tcp` et du miroir de celles de sa socket, `miroir` ;
+    /// sauf ce que la naissance remet : SO_PRIORITY à 0 (`sk_clone_lock`, mesuré), TCP_DEFER_ACCEPT
     /// (à la file d'acceptation, vidée par `inet_csk_clone_lock`) ; et ce qu'elle tient
     /// d'ailleurs : sa liaison de son SYN, ses options IP (l'écho de son SYN, `ireq_opt`), le
     /// TTL, le TOS et l'interface du segment qui l'a fait naître (IP_MULTICAST_TTL,
@@ -436,6 +437,7 @@ impl Fille {
         if let Some(e) = ecoute {
             h.rcvbuf = e.rcvbuf.load(Ordering::Relaxed);
             h.sndbuf = e.sndbuf.load(Ordering::Relaxed);
+            h.peek_off = e.peek_off.load(Ordering::Relaxed);
             h.mc_all = e.mc_all.load(Ordering::Relaxed);
         }
         self.etablie = true;
@@ -2443,14 +2445,15 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
             let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));
             let enfant = place_socket.remplir(enfant.avec_flux(flux));
-            // Une copie de l'écoute à sa naissance (`sk_clone_lock`) : ses tampons, et les
-            // copies de ses options que lit le réseau.
+            // Une copie de l'écoute à sa naissance (`sk_clone_lock`) : ses tampons, SO_PEEK_OFF,
+            // et les copies de ses options que lit le réseau.
             enfant.rcvbuf.store(h.rcvbuf, Ordering::Relaxed);
             enfant.sndbuf.store(h.sndbuf, Ordering::Relaxed);
             enfant.recverr.store(h.socket.recverr, Ordering::Relaxed);
             enfant.pmtudisc.store(h.socket.pmtudisc, Ordering::Relaxed);
             enfant.rfc4884.store(h.socket.rfc4884, Ordering::Relaxed);
             enfant.pktinfo.store(h.socket.pktinfo, Ordering::Relaxed);
+            enfant.peek_off.store(h.peek_off, Ordering::Relaxed);
             enfant.mc_all.store(h.mc_all, Ordering::Relaxed);
             enfant.appels.verrouiller().options = h.socket;
             if let Some(t) = TABLE.verrouiller().as_mut() {
@@ -2669,21 +2672,60 @@ pub fn recevoir_programme(s: &Arc<Socket>, longueur: usize, drapeaux: u64, non_b
     let cible = if drapeaux & MSG_WAITALL != 0 { longueur } else { rcvlowat.min(longueur) };
     let mut g = flux(s).posseder();
     let mut fait = 0;
+    // MSG_PEEK : où l'on regarde, depuis le début de ce qui est à lire (`peek_seq`) : SO_PEEK_OFF,
+    // puis ce qu'on a déjà vu ; et la lecture à laquelle cela se rapporte.
+    let decalage_de_depart = if peek { s.decalage_de_peek() } else { 0 };
+    let mut debut = decalage_de_depart;
+    let mut lu_au_depart = None;
     loop {
         let arret = g.avec_court(|_, c| c.arret);
         let p = g.donnee();
-        let Mode::Connexion(t) = &mut p.mode else { return Err(-ENOTCONN) };
+        let Mode::Connexion(t) = &mut p.mode else {
+            // Une socket neuve, l'erreur de sa déconnexion d'abord.
+            let e = core::mem::take(&mut p.erreur_seule);
+            g.publier(|p, c| p.rafraichir(c));
+            return Err(if e != 0 { -(e as i64) } else { -ENOTCONN });
+        };
+        // Un autre lecteur a retiré des octets pendant qu'on attendait (« Application bug, race in
+        // MSG_PEEK ») : on repart de là où il en est.
+        if peek {
+            let lu = t.numero_lu();
+            if lu_au_depart.is_some_and(|l| l != lu) {
+                debut = decalage_de_depart;
+            }
+            lu_au_depart = Some(lu);
+        }
+        // À la marque urgente (`tcp_recvmsg_locked`), une lecture s'arrête : ce qu'elle a déjà suffit,
+        // même MSG_WAITALL ; et rien encore : un signal passe d'abord, sans doute SIGURG, pour que
+        // le programme lise l'octet urgent avant de continuer.
+        if t.a_la_marque_depuis(debut) {
+            if fait > 0 {
+                return Ok(fait);
+            }
+            if crate::tache::signal_en_attente() {
+                return Err(if non_bloquant {
+                    -EAGAIN
+                } else if delai.is_some() {
+                    -EINTR
+                } else {
+                    -crate::reprise::ERESTARTSYS
+                });
+            }
+        }
         // L'octet urgent seul en tête, hors du flux : MSG_PEEK n'a rien à
         // voir ; une lecture le passe (et l'oublie : `urg_data` effacé, un
         // recv(MSG_OOB) suivant rend EINVAL, comme Linux), puis regarde ce
         // qui suit, ou attend.
-        let a_lire = if peek { t.lisibles_dans_le_flux() } else { t.lisibles() };
+        let a_lire = if peek { t.lisibles_depuis(debut) } else { t.lisibles() };
         if a_lire > 0 {
-            let lu = if drapeaux & MSG_TRUNC != 0 {
+            let lu = if drapeaux & MSG_TRUNC != 0 && peek {
+                // Rien n'est retiré, rien n'est copié : on compte (`tcp_recvmsg_locked`).
+                t.lire_depuis(&mut debut, longueur - fait, true, |o| Ok::<usize, i64>(o.len()))
+            } else if drapeaux & MSG_TRUNC != 0 {
                 Ok(t.jeter(longueur - fait))
             } else {
                 let mut decalage = fait;
-                t.lire(longueur - fait, peek, |o| {
+                t.lire_depuis(&mut debut, longueur - fait, peek, |o| {
                     let n = copier(decalage, o)?;
                     decalage += n;
                     Ok::<usize, i64>(n)
@@ -2697,6 +2739,12 @@ pub fn recevoir_programme(s: &Arc<Socket>, longueur: usize, drapeaux: u64, non_b
                 Err(e) => (0, Some(e)),
             };
             fait += n;
+            if peek {
+                s.peek_avance(n);
+            } else {
+                s.peek_recule(n);
+                t.lecture_finie();
+            }
             let _contexte = contexte::entrer();
             t.lu(n, maintenant());
             p.emettre();

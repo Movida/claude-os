@@ -50,6 +50,11 @@
  *     suit le débit, TCP_WINDOW_CLAMP, SO_RCVLOWAT ;
  *   - TCP_DEFER_ACCEPT, et /proc/sys/net ;
  *   - TCP_INFO jusqu'au bout : les compteurs, le débit livré, les chronomètres ;
+ *   - les files d'une connexion finie (SIOCOUTQ, SIOCOUTQNSD, `tcpi_notsent_bytes`, le
+ *     chronomètre qui court encore après un RST) et celles de /proc/net/tcp (le SYN, le FIN) ;
+ *   - ce que la socket garde d'une connexion défaite (TCP_INFO, SIOCOUTQ), ce que la
+ *     suivante en reprend, et ce qu'en ont les filles d'une écoute faite après ;
+ *     `tcpi_rehash`, les RTO d'un SYN sans réponse ;
  *   - les coupures : un FIN puis un RST, shutdown en SYN_SENT et d'une écoute,
  *     connect(AF_UNSPEC), le connect qui suit une erreur ; les lectures sans copie
  *     ni retrait ; une connexion morte qui garde son port, le SO_REUSEADDR des filles.
@@ -1967,6 +1972,974 @@ static void reglages(void)
              && st.st_mode == (S_IFREG | 0444), "/proc/sys/net : les droits, 0644, et 0444");
 }
 
+/* Une écoute sur un port donné, SO_REUSEADDR ou non : -1 si le port est pris. */
+static int ecoute_sur(int port, int partage)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = lo(port);
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &partage, sizeof partage);
+    if (bind(s, (void *)&a, sizeof a) < 0 || listen(s, 4) < 0) {
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
+/* Une connexion établie sur l'écoute `l` : le client, la fille. */
+static void paire_sur(int l, int port, int *c, int *f)
+{
+    struct sockaddr_in x = lo(port);
+    *c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(*c, (void *)&x, sizeof x);
+    *f = accept(l, 0, 0);
+}
+
+/* SO_LINGER 0 : la fermeture envoie un RST. */
+static void couper(int s)
+{
+    struct linger g = { 1, 0 };
+    setsockopt(s, SOL_SOCKET, SO_LINGER, &g, sizeof g);
+    close(s);
+}
+
+static int etat_de(int s)
+{
+    struct tcp_info i;
+    socklen_t n = sizeof i;
+    getsockopt(s, IPPROTO_TCP, TCP_INFO, &i, &n);
+    return i.tcpi_state;
+}
+
+/* La ligne de /proc/net/tcp de la socket `s` (son inode ; pas son port, qu'une entrée de TIME_WAIT
+ * d'un essai d'avant peut avoir aussi, vers un autre port) : l'état, et ses files (`tx_queue` :
+ * write_seq - snd_una ; `rx_queue` : rcv_nxt - copied_seq). 0 : absente. */
+static int files_proc(int s, unsigned *etat, unsigned *tx, unsigned *rx)
+{
+    char ligne[256];
+    struct stat st;
+    unsigned long inode;
+    FILE *f = fopen("/proc/net/tcp", "r");
+    int trouve = 0;
+    fstat(s, &st);
+    while (f && !trouve && fgets(ligne, sizeof ligne, f))
+        trouve = sscanf(ligne, "%*d: %*x:%*x %*x:%*x %x %x:%x %*x:%*x %*x %*u %*d %lu", etat, tx, rx, &inode) == 4 && inode == st.st_ino;
+    if (f)
+        fclose(f);
+    return trouve;
+}
+
+static int ioctl_de(int s, unsigned long requete)
+{
+    int v = -1;
+    ioctl(s, requete, &v);
+    return v;
+}
+
+/* Les files d'une connexion finie, comptées comme Linux par numéros : `write_seq` reste quand
+ * les files sont jetées (un RST), et le chronomètre qui court encore, s'il y avait de quoi
+ * envoyer (`tcp_write_queue_purge` l'arrête avant de vider, seulement vides). Une poignée de
+ * main qui échoue compte son SYN dans SIOCOUTQ. Et /proc/net/tcp : le SYN dans `tx_queue`, le
+ * FIN dans `rx_queue` tant qu'aucune lecture ne l'a passé. */
+static void files_d_une_connexion_finie(void)
+{
+    struct sockaddr_in f = lo(port_ferme());
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&f, sizeof f);
+    attendre_ms(20);
+    verifier(ioctl_de(c, SIOCOUTQ) == 1 && ioctl_de(c, SIOCOUTQNSD) == 0 && champ(c, NOTSENT) == 0,
+             "refusee : SIOCOUTQ 1 (le SYN), SIOCOUTQNSD 0, notsent 0");
+    close(c);
+    /* L'autre ne lit pas, sa fenêtre se ferme : tout reste en file, la fenêtre de l'autre
+     * chronométrée ; puis son RST. */
+    int petit = 4096, port;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in x = lo(0);
+    setsockopt(l, SOL_SOCKET, SO_RCVBUF, &petit, sizeof petit);
+    bind(l, (void *)&x, sizeof x);
+    listen(l, 4);
+    port = port_de(l);
+    x = lo(port);
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&x, sizeof x);
+    attendre_ms(20);
+    int a = accept(l, NULL, NULL);
+    static char t[1 << 16];
+    while (write(c, t, sizeof t) > 0)
+        ;
+    attendre_ms(300);
+    int q = ioctl_de(c, SIOCOUTQ), nsd = ioctl_de(c, SIOCOUTQNSD);
+    uint32_t ns = champ(c, NOTSENT);
+    int ok = q > 0 && champ64(c, RWND_LIMITED) > 0;
+    couper(a);
+    attendre_ms(20);
+    uint64_t occupe = champ64(c, BUSY), fenetre = champ64(c, RWND_LIMITED);
+    attendre_ms(300);
+    uint64_t occupe2 = champ64(c, BUSY), fenetre2 = champ64(c, RWND_LIMITED);
+    verifier(ok && etat_de(c) == TCP_CLOSE && ioctl_de(c, SIOCOUTQ) == q && ioctl_de(c, SIOCOUTQNSD) == nsd && champ(c, NOTSENT) == ns,
+             "coupee par un RST, ses donnees en file : SIOCOUTQ, SIOCOUTQNSD et notsent restent");
+    verifier(occupe2 >= occupe + 250000 && fenetre2 >= fenetre + 250000,
+             "coupee par un RST, ses donnees en file : le chronometre court encore");
+    close(c);
+    close(l);
+    /* /proc/net/tcp : en SYN_SENT (face à une écoute pleine), le SYN ; trois octets et le FIN
+     * reçus, quatre ; lus, plus rien : la lecture des trois octets passe le FIN, que Linux a
+     * fondu dans leur segment (`tcp_try_coalesce`). */
+    l = ecoute(&port, 0);
+    x = lo(port);
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    connect(d, (void *)&x, sizeof x);
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&x, sizeof x);
+    attendre_ms(20);
+    unsigned etat = 0, tx = 9, rx = 9;
+    verifier(files_proc(c, &etat, &tx, &rx) && etat == TCP_SYN_SENT && tx == 1 && rx == 0, "/proc/net/tcp, SYN_SENT : tx_queue 1, le SYN");
+    close(c);
+    a = accept(l, NULL, NULL);
+    int b = write(a, "abc", 3);
+    shutdown(a, SHUT_WR);
+    attendre_ms(20);
+    ok = b == 3 && files_proc(d, &etat, &tx, &rx) && etat == TCP_CLOSE_WAIT && tx == 0 && rx == 4;
+    char o[8];
+    long lu = recv(d, o, sizeof o, MSG_PEEK);
+    ok &= lu == 3 && files_proc(d, &etat, &tx, &rx) && rx == 4;
+    lu = read(d, o, 3);
+    verifier(ok && lu == 3 && files_proc(d, &etat, &tx, &rx) && rx == 0,
+             "/proc/net/tcp : trois octets et le FIN, rx_queue 4 (MSG_PEEK n'y change rien) ; lus par un read de 3, 0");
+    close(a);
+    close(d);
+    close(l);
+}
+
+/* Les champs de `struct tcp_info` que lit `ce_que_garde_la_socket`, en plus de l'énumération
+ * plus haut. */
+enum { RCV_MSS = 20, LAST_DATA_RECV = 52, RCV_SSTHRESH = 64, REORDERING = 88, RCV_RTT = 92, RCV_SPACE = 96, PACING = 104,
+       MIN_RTT = 148, SND_WND = 228, RCV_WND = 232, REHASH = 236 };
+
+static unsigned octet_info(int s, int decalage)
+{
+    unsigned char b[8];
+    socklen_t l = sizeof b;
+    getsockopt(s, IPPROTO_TCP, TCP_INFO, b, &l);
+    return b[decalage];
+}
+
+/* Une fille de l'écoute `l` (un client neuf, qui reste dans *client). */
+static int fille_de(int l, int *client)
+{
+    struct sockaddr_in x = lo(port_de(l));
+    *client = socket(AF_INET, SOCK_STREAM, 0);
+    connect(*client, (void *)&x, sizeof x);
+    return accept(l, NULL, NULL);
+}
+
+/* Ce que la socket garde d'une connexion défaite (`tcp_disconnect` ne le remet pas, mesuré sous
+ * Linux 6.18) : les retransmissions de la dernière série, la fenêtre de l'autre et la nôtre, ce qui
+ * bornait celle-ci, `rcvq_space`, le débit de l'envoi, le plus petit RTT, le débit livré (limité
+ * par le programme désormais), `timeout_rehash` ; et ce qu'elle remet (`rcv_mss` 88, l'heure de la
+ * dernière réception). La suite des numéros saute de la plus grande fenêtre de l'autre, plus 2, à
+ * chaque déconnexion (`tcpi_notsent_bytes`, SIOCOUTQ). La connexion suivante reprend le plus petit
+ * RTT. Une écoute après garde le débit de l'envoi ; ses filles naissent avec ce que la connexion
+ * d'avant lui a laissé et que `tcp_create_openreq_child` ne remet pas (`sk_clone_lock` copie la
+ * `tcp_sock` de l'écoute) : le RTT vu du récepteur, le temps occupé, le débit livré,
+ * `timeout_rehash`. */
+static void ce_que_garde_la_socket(void)
+{
+    int port, l = ecoute(&port, 4);
+    struct sockaddr_in x = lo(port);
+    struct sockaddr u = { .sa_family = AF_UNSPEC };
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)&x, sizeof x);
+    int a = accept(l, NULL, NULL);
+    static char t[200000];
+    int ok = 1;
+    for (int k = 0; k < 4 && ok; k++) {
+        ok = write(c, t, sizeof t) == (long)sizeof t;
+        for (size_t lu = 0; ok && lu < sizeof t;) {
+            long r = read(a, t, sizeof t - lu);
+            ok = r > 0;
+            lu += r > 0 ? r : 0;
+        }
+        ok &= write(a, t, 1000) == 1000 && recv(c, t, 1000, MSG_WAITALL) == 1000;
+    }
+    attendre_ms(50);
+    uint32_t ssthresh = champ(c, RCV_SSTHRESH), espace = champ(c, RCV_SPACE), snd_wnd = champ(c, SND_WND), rcv_wnd = champ(c, RCV_WND);
+    uint32_t min_rtt = champ(c, MIN_RTT), reord = champ(c, REORDERING);
+    uint64_t pacing = champ64(c, PACING), debit = champ64(c, DELIVERY_RATE);
+    int r = connect(c, &u, sizeof u);
+    uint32_t n1 = champ(c, NOTSENT), recu = champ(c, LAST_DATA_RECV);
+    /* L'heure de la dernière réception est remise : Linux compte alors depuis l'origine de ses
+     * jiffies (des jours, ou 2^32 ms moins 5 minutes au démarrage), ce qui ne dit rien : 0 chez
+     * nous. */
+    ok &= r == 0 && etat_de(c) == TCP_CLOSE && octet_info(c, 2) == 0 && champ(c, RCV_MSS) == 88 && (recu == 0 || recu > 100000);
+    verifier(ok && min_rtt != 0xffffffff && debit > 0 && champ(c, RCV_SSTHRESH) == ssthresh && champ(c, RCV_SPACE) == espace
+                 && champ(c, SND_WND) == snd_wnd && champ(c, RCV_WND) == rcv_wnd && champ(c, MIN_RTT) == min_rtt
+                 && champ(c, REORDERING) == reord && champ64(c, PACING) == pacing && champ64(c, DELIVERY_RATE) == debit
+                 && (octet_info(c, 7) & 1) == 1,
+             "AF_UNSPEC : les fenetres, rcv_ssthresh, rcv_space, pacing, min_rtt, le debit livre restent ; rcv_mss 88");
+    int q = ioctl_de(c, SIOCOUTQ), nsd = ioctl_de(c, SIOCOUTQNSD);
+    connect(c, &u, sizeof u);
+    verifier(n1 >= snd_wnd + 2 && q == (int)n1 && nsd == (int)n1 && champ(c, NOTSENT) == 2 * n1,
+             "AF_UNSPEC : notsent, SIOCOUTQ et SIOCOUTQNSD sautent de la plus grande fenetre et 2, a chaque fois");
+    close(a);
+    r = connect(c, (void *)&x, sizeof x);
+    a = accept(l, NULL, NULL);
+    verifier(r == 0 && champ(c, MIN_RTT) <= min_rtt, "reconnectee : le plus petit RTT d'avant, au plus");
+    pacing = champ64(c, PACING);
+    connect(c, &u, sizeof u);
+    r = listen(c, 1);
+    verifier(r == 0 && champ64(c, PACING) == pacing && champ(c, REORDERING) == 3, "une ecoute apres : le debit de l'envoi garde");
+    close(c);
+    close(a);
+    close(l);
+    struct sockaddr_in f = lo(port_ferme());
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    r = connect(c, (void *)&f, sizeof f);
+    verifier(r < 0 && ioctl_de(c, SIOCOUTQ) == 3 && ioctl_de(c, SIOCOUTQNSD) == 2 && champ(c, NOTSENT) == 2,
+             "refusee (bloquante) : SIOCOUTQ 3, SIOCOUTQNSD 2, notsent 2");
+    close(c);
+    /* Un SYN sans réponse (une écoute pleine) : chaque RTO change le hachage du flux. */
+    l = ecoute(&port, 0);
+    x = lo(port);
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    connect(d, (void *)&x, sizeof x);
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&x, sizeof x);
+    attendre_ms(1300);
+    uint32_t rehash = champ(c, REHASH);
+    unsigned rto = champ(c, TOTAL_RTO) & 0xffff, retrans = octet_info(c, 2);
+    connect(c, &u, sizeof u);
+    verifier(rehash >= 1 && rto == rehash && retrans == rehash && champ(c, REHASH) == rehash && octet_info(c, 2) == retrans
+                 && (champ(c, TOTAL_RTO) & 0xffff) == 0,
+             "SYN sans reponse : tcpi_rehash suit les RTO ; AF_UNSPEC le garde, et les retransmissions");
+    fcntl(c, F_SETFL, 0);
+    listen(c, 1);
+    int client, nee = fille_de(c, &client);
+    verifier(nee >= 0 && champ(nee, REHASH) == rehash && octet_info(nee, 2) == 0,
+             "la fille d'une ecoute qui a ete une connexion : son tcpi_rehash, pas ses retransmissions");
+    close(nee);
+    close(client);
+    close(c);
+    close(d);
+    close(l);
+    /* Une connexion qui a eu de quoi s'occuper (des mégaoctets dans un sens, que l'autre tarde
+     * à lire : du temps occupé ; des réponses : un débit livré, un RTT vu du récepteur), défaite,
+     * puis une écoute : sa fille les a, celle d'une écoute neuve non. L'attente vient entre
+     * l'écriture et la lecture : le chronomètre compte en jiffies entiers (`tcp_chrono_set`), et
+     * sur lo un mégaoctet lu aussitôt passe en moins d'un tic (4 ms à HZ=250) ; 30 ms où la
+     * fenêtre de l'autre retient les données comptent sûrement (`TCP_CHRONO_RWND_LIMITED`). La
+     * file d'envoi les tient toutes sans lecteur (2 626 560 octets sur lo, `tcp_sndbuf_expand`). */
+    l = ecoute(&port, 4);
+    x = lo(port);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)&x, sizeof x);
+    a = accept(l, NULL, NULL);
+    static char m[1 << 20];
+    ok = 1;
+    for (int k = 0; k < 4 && ok; k++) {
+        ok = write(c, m, sizeof m) == (long)sizeof m;
+        attendre_ms(30);
+        ok &= recv(a, m, sizeof m, MSG_WAITALL) == (long)sizeof m && write(a, m, 200000) == 200000
+              && recv(c, m, 200000, MSG_WAITALL) == 200000;
+    }
+    connect(c, &u, sizeof u);
+    uint64_t occupe = champ64(c, BUSY);
+    uint32_t rcv_rtt = champ(c, RCV_RTT);
+    listen(c, 1);
+    int client_neuve, nee_neuve = fille_de(l, &client_neuve);
+    nee = fille_de(c, &client);
+    verifier(ok && nee >= 0 && occupe > 0 && rcv_rtt > 0 && champ64(nee, BUSY) == occupe && champ(nee, RCV_RTT) == rcv_rtt
+                 && champ64(nee, DELIVERY_RATE) > 0 && champ64(nee_neuve, BUSY) == 0 && champ64(nee_neuve, DELIVERY_RATE) == 0
+                 && champ(nee_neuve, RCV_RTT) == 0,
+             "la fille d'une ecoute qui a ete une connexion : son temps occupe, son debit livre, son RTT du recepteur");
+    close(nee);
+    close(client);
+    close(nee_neuve);
+    close(client_neuve);
+    close(a);
+    close(c);
+    close(l);
+}
+
+/* Un FIN puis un RST : la fin se lit (SOCK_DONE vient avant l'erreur), SO_ERROR dit EPIPE
+ * (`tcp_reset` en CLOSE_WAIT), et l'écriture EPIPE. */
+static void fin_puis_rst(void)
+{
+    int port, l = ecoute(&port, 4), c, f;
+    char o[8];
+    paire_sur(l, port, &c, &f);
+    shutdown(f, SHUT_WR);
+    attendre_ms(40);
+    couper(f);
+    attendre_ms(40);
+    verifier(etat_de(c) == TCP_CLOSE && recv(c, o, 8, 0) == 0, "un FIN puis un RST : recv rend la fin");
+    verifier(option(c, SOL_SOCKET, SO_ERROR) == EPIPE, "un FIN puis un RST : SO_ERROR EPIPE");
+    verifier(recv(c, o, 8, 0) == 0, "un FIN puis un RST : recv rend encore la fin");
+    close(c);
+    paire_sur(l, port, &c, &f);
+    shutdown(f, SHUT_WR);
+    attendre_ms(40);
+    verifier(recv(c, o, 8, 0) == 0, "le FIN lu d'abord : 0");
+    couper(f);
+    attendre_ms(40);
+    verifier(recv(c, o, 8, 0) == 0, "le FIN lu d'abord, puis un RST : 0");
+    verifier(masque(c) == (POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDHUP), "le FIN lu d'abord, puis un RST : poll");
+    verifier(send(c, "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE, "le FIN lu d'abord, puis un RST : send EPIPE");
+    close(c);
+    /* MSG_WAITALL coupé par un RST : les octets, puis l'erreur, puis la fin. */
+    paire_sur(l, port, &c, &f);
+    send(f, "abcde", 5, 0);
+    attendre_ms(40);
+    couper(f);
+    attendre_ms(40);
+    char m[100];
+    verifier(recv(c, m, 100, MSG_WAITALL) == 5, "MSG_WAITALL coupe par un RST : les octets d'abord");
+    long r = recv(c, m, 100, 0);
+    verifier(r < 0 && errno == ECONNRESET, "MSG_WAITALL coupe par un RST : puis ECONNRESET");
+    verifier(recv(c, m, 100, 0) == 0, "MSG_WAITALL coupe par un RST : puis 0");
+    close(c);
+    close(l);
+}
+
+/* shutdown en SYN_SENT, quel que soit le sens, défait la connexion, comme AF_UNSPEC : 0, CLOSE,
+ * ECONNRESET en attente. Une écoute pleine ne répond pas au SYN. */
+static void arret_en_syn(void)
+{
+    int port, l = ecoute(&port, 0);
+    struct sockaddr_in x = lo(port);
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    connect(d, (void *)&x, sizeof x);
+    for (int sens = 0; sens < 3; sens++) {
+        int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        char o[1];
+        connect(c, (void *)&x, sizeof x);
+        attendre_ms(20);
+        int avant = etat_de(c);
+        int r = shutdown(c, sens);
+        int ok = avant == TCP_SYN_SENT && r == 0 && etat_de(c) == TCP_CLOSE;
+        ok &= masque(c) == (POLLOUT | POLLERR | POLLHUP);
+        ok &= option(c, SOL_SOCKET, SO_ERROR) == ECONNRESET;
+        long lu = recv(c, o, 1, MSG_DONTWAIT);
+        ok &= lu < 0 && errno == ENOTCONN;
+        lu = send(c, o, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+        ok &= lu < 0 && errno == EPIPE;
+        char quoi[64];
+        snprintf(quoi, sizeof quoi, "shutdown(%d) en SYN_SENT : defaite, ECONNRESET", sens);
+        verifier(ok, quoi);
+        close(c);
+    }
+    close(d);
+    close(l);
+}
+
+/* shutdown d'une écoute : SHUT_WR, rien ; SHUT_RD la défait, ses filles coupées, elle peut écouter
+ * de nouveau. connect(AF_UNSPEC) de même. */
+static void arret_d_ecoute(void)
+{
+    int port, l = ecoute(&port, 4);
+    verifier(shutdown(l, SHUT_WR) == 0 && option(l, SOL_SOCKET, SO_ACCEPTCONN) == 1, "une ecoute, SHUT_WR : rien");
+    struct sockaddr_in x = lo(port);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    verifier(connect(c, (void *)&x, sizeof x) == 0, "une ecoute, SHUT_WR : les clients passent");
+    verifier(shutdown(l, SHUT_RD) == 0 && option(l, SOL_SOCKET, SO_ACCEPTCONN) == 0, "une ecoute, SHUT_RD : defaite");
+    char o[1];
+    long r = recv(c, o, 1, 0);
+    verifier(r < 0 && errno == ECONNRESET, "une ecoute, SHUT_RD : la fille en attente est coupee");
+    close(c);
+    fcntl(l, F_SETFL, O_NONBLOCK);
+    verifier(accept(l, 0, 0) < 0 && errno == EINVAL, "une ecoute, SHUT_RD : accept EINVAL");
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    verifier(connect(c, (void *)&x, sizeof x) < 0 && errno == ECONNREFUSED, "une ecoute, SHUT_RD : un client est refuse");
+    close(c);
+    verifier(listen(l, 4) == 0, "une ecoute, SHUT_RD : listen de nouveau");
+    struct sockaddr u = { .sa_family = AF_UNSPEC };
+    verifier(connect(l, &u, sizeof u) == 0 && option(l, SOL_SOCKET, SO_ACCEPTCONN) == 0, "connect(AF_UNSPEC) d'une ecoute : defaite");
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    verifier(connect(c, (void *)&x, sizeof x) < 0 && errno == ECONNREFUSED, "connect(AF_UNSPEC) d'une ecoute : un client est refuse");
+    close(c);
+    close(l);
+    /* Un port nommé par bind reste à elle ; pas à ses filles, que `sk_clone_lock` ne lie pas
+     * au port (SOCK_BINDPORT_LOCK n'est pas recopié) : déconnectée, par AF_UNSPEC ou par un
+     * RST, une fille le rend (getsockname le montre encore) ; l'écoute fermée, il est libre,
+     * même les filles ouvertes. */
+    l = ecoute(&port, 4);
+    close(l);
+    l = ecoute_sur(port, 0);
+    if (l >= 0) {
+        shutdown(l, SHUT_RD);
+        listen(l, 4);
+        verifier(port_de(l) == port, "une ecoute a un port nomme, SHUT_RD : elle le garde");
+        int cf[2], ff[2];
+        paire_sur(l, port, &cf[0], &ff[0]);
+        paire_sur(l, port, &cf[1], &ff[1]);
+        verifier(connect(ff[0], &u, sizeof u) == 0 && port_de(ff[0]) == port, "sa fille, AF_UNSPEC : getsockname montre son port");
+        couper(cf[1]);
+        attendre_ms(40);
+        close(cf[0]);
+        close(l);
+        int n = ecoute_sur(port, 0);
+        verifier(etat_de(ff[1]) == TCP_CLOSE && n >= 0,
+                 "ses filles, deconnectees par AF_UNSPEC et par un RST : l'ecoute fermee, le port est libre");
+        close(n);
+        close(ff[0]);
+        close(ff[1]);
+    }
+    /* Une connexion établie : RST, l'erreur reste à lire. */
+    int f;
+    l = ecoute(&port, 4);
+    paire_sur(l, port, &c, &f);
+    verifier(connect(c, &u, sizeof u) == 0 && etat_de(c) == TCP_CLOSE, "connect(AF_UNSPEC) d'une connexion : 0, CLOSE");
+    verifier(masque(c) == (POLLOUT | POLLERR | POLLHUP), "connect(AF_UNSPEC) d'une connexion : poll");
+    verifier(option(c, SOL_SOCKET, SO_ERROR) == ECONNRESET, "connect(AF_UNSPEC) d'une connexion : SO_ERROR");
+    r = recv(f, o, 1, 0);
+    verifier(r < 0 && errno == ECONNRESET, "connect(AF_UNSPEC) d'une connexion : l'autre recoit le RST");
+    close(c);
+    close(f);
+    close(l);
+}
+
+/* Le backlog se compare sans signe (`__sys_listen_socket`) : un négatif, le plus grand. Un autre
+ * `listen` le change (tcpi_sacked : le backlog d'une écoute). */
+static void backlog_sans_signe(void)
+{
+    verifier(etablis(-1, 8) == 8 && etablis(-2147483647, 8) == 8, "listen(-1) : le plus grand backlog");
+    verifier(etablis(0, 8) == 1, "listen(0) : un client");
+    int port, l = ecoute(&port, -1);
+    verifier(champ(l, 28) == 4096, "listen(-1) : relu 4096");
+    listen(l, 7);
+    verifier(champ(l, 28) == 7, "listen(7) ensuite : relu 7");
+    close(l);
+}
+
+/* L'erreur d'un connect non bloquant et les connect suivants (`__inet_stream_connect`). */
+static void connect_apres_erreur(void)
+{
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = lo(0);
+    socklen_t n = sizeof a;
+    bind(t, (void *)&a, sizeof a);
+    getsockname(t, (void *)&a, &n);
+    close(t);
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    verifier(connect(c, (void *)&a, sizeof a) < 0 && errno == EINPROGRESS, "connect refuse : EINPROGRESS");
+    attendre_ms(20);
+    verifier(option(c, SOL_SOCKET, SO_ERROR) == ECONNREFUSED, "connect refuse : SO_ERROR");
+    verifier(connect(c, (void *)&a, sizeof a) < 0 && errno == ECONNABORTED, "connect refuse, erreur lue : ECONNABORTED");
+    verifier(connect(c, (void *)&a, sizeof a) < 0 && errno == EINPROGRESS, "connect refuse, puis un autre : EINPROGRESS");
+    attendre_ms(20);
+    verifier(connect(c, (void *)&a, sizeof a) < 0 && errno == ECONNREFUSED, "connect refuse, erreur pas lue : ECONNREFUSED");
+    verifier(connect(c, (void *)&a, sizeof a) < 0 && errno == EINPROGRESS, "connect refuse, et encore un autre : EINPROGRESS");
+    close(c);
+    /* Établie par un connect non bloquant jamais redit : pour `connect`, elle est encore en
+     * cours (SS_CONNECTING) ; coupée, le connect suivant voit l'échec, et `listen` la prend. */
+    int port, l = ecoute(&port, 4), f;
+    struct sockaddr_in x = lo(port);
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&x, sizeof x);
+    attendre_ms(20);
+    f = accept(l, 0, 0);
+    couper(f);
+    attendre_ms(20);
+    verifier(option(c, SOL_SOCKET, SO_ERROR) == ECONNRESET && etat_de(c) == TCP_CLOSE, "connect jamais redit, un RST : SO_ERROR");
+    verifier(connect(c, (void *)&x, sizeof x) < 0 && errno == ECONNABORTED, "connect jamais redit, un RST : ECONNABORTED");
+    verifier(listen(c, 1) == 0, "connect jamais redit, un RST : listen");
+    close(c);
+    /* Établie par un connect bloquant : EISCONN, et l'erreur n'est pas prise. */
+    paire_sur(l, port, &c, &f);
+    couper(f);
+    attendre_ms(20);
+    verifier(connect(c, (void *)&x, sizeof x) < 0 && errno == EISCONN, "connect bloquant, un RST : EISCONN");
+    verifier(option(c, SOL_SOCKET, SO_ERROR) == ECONNRESET, "connect bloquant, un RST : l'erreur reste");
+    verifier(listen(c, 1) < 0 && errno == EINVAL, "connect bloquant, un RST : listen EINVAL");
+    close(c);
+    close(l);
+}
+
+static int fil_cible, fil_sorte;
+
+static void *defaire_plus_tard(void *x)
+{
+    (void)x;
+    attendre_ms(200);
+    if (fil_sorte == 0) {
+        struct sockaddr u = { .sa_family = AF_UNSPEC };
+        connect(fil_cible, &u, sizeof u);
+    } else {
+        shutdown(fil_cible, SHUT_RDWR);
+    }
+    return NULL;
+}
+
+static void rien(int n)
+{
+    (void)n;
+}
+
+/* L'état de la socket pour connect, listen et shutdown (`sock->state` : SS_UNCONNECTED,
+ * SS_CONNECTING, SS_CONNECTED, SS_DISCONNECTING), à côté de celui de TCP : `listen` ne prend
+ * qu'une socket dont aucun connect n'est en cours à ses yeux, même refusée ; `shutdown` pendant
+ * qu'elle l'est la dit connectée (établie) ou défaite (refusée : EINVAL jusqu'à AF_UNSPEC). Un
+ * connect bloquant interrompu reste en cours. Un connect bloquant qui dort voit AF_UNSPEC d'un
+ * autre fil : EPIPE (`sk_disconnects`), l'erreur reste ; shutdown : l'erreur. */
+static void etat_de_la_socket(void)
+{
+    struct sockaddr u = { .sa_family = AF_UNSPEC };
+    struct sockaddr_in f = lo(port_ferme());
+    int c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&f, sizeof f);
+    attendre_ms(20);
+    int e1 = erreur(listen(c, 1));
+    int ok = option(c, SOL_SOCKET, SO_ERROR) == ECONNREFUSED;
+    verifier(e1 == EINVAL && ok && erreur(listen(c, 1)) == EINVAL, "connect non bloquant refuse, pas redit : listen EINVAL, meme l'erreur lue");
+    close(c);
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&f, sizeof f);
+    attendre_ms(20);
+    e1 = erreur(shutdown(c, SHUT_RDWR));
+    int e2 = erreur(shutdown(c, SHUT_RDWR));
+    int e3 = erreur(connect(c, (void *)&f, sizeof f));
+    int e4 = erreur(listen(c, 1));
+    int r1 = connect(c, &u, sizeof u);
+    verifier(e1 == ENOTCONN && e2 == ENOTCONN && e3 == EINVAL && e4 == EINVAL && r1 == 0 && listen(c, 1) == 0,
+             "refusee, shutdown : ENOTCONN ; connect et listen EINVAL ; AF_UNSPEC, puis listen");
+    close(c);
+    int port, l = ecoute(&port, 8);
+    struct sockaddr_in x = lo(port);
+    for (int sens = SHUT_RD; sens <= SHUT_WR; sens++) {
+        c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        connect(c, (void *)&x, sizeof x);
+        attendre_ms(20);
+        r1 = shutdown(c, sens);
+        verifier(r1 == 0 && erreur(connect(c, (void *)&x, sizeof x)) == EISCONN,
+                 sens == SHUT_RD ? "etablie, pas redite, SHUT_RD : connect EISCONN" : "etablie, pas redite, SHUT_WR : connect EISCONN");
+        close(c);
+        close(accept(l, NULL, NULL));
+    }
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&x, sizeof x);
+    attendre_ms(20);
+    couper(accept(l, NULL, NULL));
+    attendre_ms(20);
+    int etat = etat_de(c);
+    e1 = erreur(listen(c, 1));
+    e2 = erreur(shutdown(c, SHUT_RDWR));
+    e3 = erreur(connect(c, (void *)&x, sizeof x));
+    r1 = connect(c, &u, sizeof u);
+    e4 = erreur(connect(c, (void *)&x, sizeof x));
+    verifier(etat == TCP_CLOSE && e1 == EINVAL && e2 == ENOTCONN && e3 == EINVAL && r1 == 0 && e4 == EINPROGRESS,
+             "etablie, pas redite, un RST : listen EINVAL ; shutdown ENOTCONN, connect EINVAL ; AF_UNSPEC, et connect repart");
+    close(c);
+    close(accept(l, NULL, NULL));
+    close(l);
+    /* Une écoute pleine ne répond pas : SYN_SENT. Un connect bloquant interrompu par un signal
+     * (sans SA_RESTART) : EINTR, toujours en cours ; puis établi quand la place se libère : le
+     * connect suivant rend 0, une fois. */
+    l = ecoute(&port, 0);
+    x = lo(port);
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    connect(d, (void *)&x, sizeof x);
+    struct sigaction sa = { .sa_handler = rien }, avant;
+    sigaction(SIGALRM, &sa, &avant);
+    /* Répétée : une machine qui cale peut faire passer la première avant le connect. */
+    struct itimerval it = { .it_value = { 0, 200000 }, .it_interval = { 0, 50000 } }, plus_rien = { { 0, 0 }, { 0, 0 } };
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    setitimer(ITIMER_REAL, &it, NULL);
+    e1 = erreur(connect(c, (void *)&x, sizeof x));
+    setitimer(ITIMER_REAL, &plus_rien, NULL);
+    sigaction(SIGALRM, &avant, NULL);
+    e2 = erreur(listen(c, 1));
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    e3 = erreur(connect(c, (void *)&x, sizeof x));
+    close(accept(l, NULL, NULL));
+    for (int k = 0; k < 40 && etat_de(c) != TCP_ESTABLISHED; k++)
+        attendre_ms(100);
+    r1 = connect(c, (void *)&x, sizeof x);
+    e4 = erreur(connect(c, (void *)&x, sizeof x));
+    verifier(e1 == EINTR && e2 == EINVAL && e3 == EALREADY && r1 == 0 && e4 == EISCONN,
+             "connect bloquant interrompu : EINTR, listen EINVAL, EALREADY ; etablie : 0, puis EISCONN");
+    close(c);
+    close(accept(l, NULL, NULL));
+    /* Défait par un autre fil pendant qu'il dort. */
+    d = socket(AF_INET, SOCK_STREAM, 0);
+    connect(d, (void *)&x, sizeof x);
+    for (fil_sorte = 0; fil_sorte < 2; fil_sorte++) {
+        fil_cible = socket(AF_INET, SOCK_STREAM, 0);
+        pthread_t t;
+        pthread_create(&t, NULL, defaire_plus_tard, NULL);
+        e1 = erreur(connect(fil_cible, (void *)&x, sizeof x));
+        pthread_join(t, NULL);
+        e2 = option(fil_cible, SOL_SOCKET, SO_ERROR);
+        r1 = listen(fil_cible, 1);
+        if (fil_sorte == 0)
+            verifier(e1 == EPIPE && e2 == ECONNRESET && r1 == 0, "connect bloquant, AF_UNSPEC d'un autre fil : EPIPE, ECONNRESET en attente ; listen");
+        else
+            verifier(e1 == ECONNRESET && e2 == 0 && r1 == 0, "connect bloquant, shutdown d'un autre fil : ECONNRESET ; listen");
+        close(fil_cible);
+    }
+    close(d);
+    close(l);
+}
+
+static int plus_tard_fd;
+
+static void *ecrire_plus_tard(void *p)
+{
+    (void)p;
+    attendre_ms(100);
+    send(plus_tard_fd, "4567", 4, 0);
+    return 0;
+}
+
+/* Les lectures sans copie ou sans retrait : MSG_TRUNC, MSG_PEEK, une place de 0, SHUT_RD. */
+static void lectures_fines(void)
+{
+    int port, l = ecoute(&port, 4), c, f, q = -1;
+    char o[32] = { 0 };
+    paire_sur(l, port, &c, &f);
+    send(f, "0123456789", 10, 0);
+    attendre_ms(20);
+    verifier(recv(c, 0, 100, MSG_PEEK | MSG_TRUNC) == 10, "MSG_PEEK|MSG_TRUNC : compte sans copier");
+    ioctl(c, FIONREAD, &q);
+    verifier(q == 10, "MSG_PEEK|MSG_TRUNC : rien de retire");
+    verifier(recv(c, o, 4, 0) == 4 && !memcmp(o, "0123", 4), "apres MSG_PEEK|MSG_TRUNC : recv");
+    verifier(recv(c, 0, 3, MSG_TRUNC) == 3, "MSG_TRUNC : retire sans copier");
+    ioctl(c, FIONREAD, &q);
+    verifier(q == 3 && recv(c, o, 3, 0) == 3 && !memcmp(o, "789", 3), "apres MSG_TRUNC : la suite");
+    /* MSG_PEEK|MSG_WAITALL attend tout, et relit depuis la tête. */
+    send(f, "0123", 4, 0);
+    attendre_ms(20);
+    plus_tard_fd = f;
+    pthread_t t;
+    pthread_create(&t, 0, ecrire_plus_tard, 0);
+    struct timeval d = { 2, 0 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &d, sizeof d);
+    memset(o, 0, sizeof o);
+    verifier(recv(c, o, 8, MSG_PEEK | MSG_WAITALL) == 8 && !memcmp(o, "01234567", 8), "MSG_PEEK|MSG_WAITALL : attend tout");
+    pthread_join(t, 0);
+    verifier(recv(c, o, 8, 0) == 8, "apres MSG_PEEK|MSG_WAITALL : tout est encore la");
+    /* SO_RCVLOWAT : le délai passé, ce qu'il y a. */
+    int v = 4;
+    setsockopt(c, SOL_SOCKET, SO_RCVLOWAT, &v, sizeof v);
+    send(f, "01", 2, 0);
+    attendre_ms(20);
+    struct timeval court = { 0, 100000 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &court, sizeof court);
+    verifier(recv(c, o, 8, MSG_PEEK) == 2, "SO_RCVLOWAT et MSG_PEEK : apres le delai, ce qu'il y a");
+    verifier(recv(c, o, 8, 0) == 2, "SO_RCVLOWAT : apres le delai, ce qu'il y a");
+    long r = recv(c, o, 8, 0);
+    verifier(r < 0 && errno == EAGAIN, "SO_RCVLOWAT : plus rien, EAGAIN");
+    v = 1;
+    setsockopt(c, SOL_SOCKET, SO_RCVLOWAT, &v, sizeof v);
+    /* Une place de 0. */
+    r = recv(c, o, 0, MSG_DONTWAIT);
+    verifier(r < 0 && errno == EAGAIN, "recv(0), file vide, sans attendre : EAGAIN");
+    verifier(recv(c, o, 0, 0) == 0, "recv(0), file vide : 0 une fois le delai passe");
+    send(f, "x", 1, 0);
+    attendre_ms(20);
+    verifier(recv(c, o, 0, MSG_DONTWAIT) == 0, "recv(0), un octet en file : 0");
+    recv(c, o, 1, 0);
+    /* SHUT_RD : la fin, mais ce qui arrive se lit encore. */
+    shutdown(c, SHUT_RD);
+    verifier(recv(c, o, 8, 0) == 0, "SHUT_RD : 0");
+    send(f, "apres", 5, 0);
+    attendre_ms(20);
+    verifier(recv(c, o, 8, 0) == 5, "SHUT_RD : ce qui arrive ensuite se lit");
+    verifier(recv(c, o, 8, 0) == 0, "SHUT_RD : puis 0");
+    close(c);
+    close(f);
+    close(l);
+}
+
+/* Une fille hérite du SO_REUSEADDR de son écoute : un serveur redémarre tant que vivent ses
+ * connexions, et même en TIME_WAIT. */
+static void serveur_qui_redemarre(void)
+{
+    int port, s0 = socket(AF_INET, SOCK_STREAM, 0), oui = 1, c, f;
+    setsockopt(s0, SOL_SOCKET, SO_REUSEADDR, &oui, sizeof oui);
+    struct sockaddr_in a = lo(0);
+    socklen_t n = sizeof a;
+    bind(s0, (void *)&a, sizeof a);
+    getsockname(s0, (void *)&a, &n);
+    port = ntohs(a.sin_port);
+    listen(s0, 4);
+    /* Le serveur ferme le premier : TIME_WAIT de son côté. */
+    paire_sur(s0, port, &c, &f);
+    close(f);
+    attendre_ms(20);
+    close(c);
+    attendre_ms(20);
+    close(s0);
+    int l = ecoute_sur(port, 1);
+    verifier(l >= 0, "SO_REUSEADDR : le serveur redemarre sur son TIME_WAIT");
+    /* Une connexion encore vivante. */
+    paire_sur(l, port, &c, &f);
+    close(l);
+    l = ecoute_sur(port, 1);
+    verifier(l >= 0, "SO_REUSEADDR : le serveur redemarre sur une connexion vivante");
+    close(l);
+    l = ecoute_sur(port, 0);
+    verifier(l < 0 && errno == EADDRINUSE, "sans SO_REUSEADDR : refus");
+    if (l >= 0)
+        close(l);
+    close(f);
+    attendre_ms(20);
+    close(c);
+    attendre_ms(20);
+    /* Le TIME_WAIT d'une écoute sans SO_REUSEADDR : la neuve, même avec, ne passe pas. */
+    int b = ecoute(&port, 4);
+    paire_sur(b, port, &c, &f);
+    close(f);
+    attendre_ms(20);
+    close(c);
+    attendre_ms(20);
+    close(b);
+    l = ecoute_sur(port, 1);
+    verifier(l < 0 && errno == EADDRINUSE, "le TIME_WAIT d'une ecoute sans SO_REUSEADDR : refus");
+    if (l >= 0)
+        close(l);
+}
+
+/* Une connexion morte quitte son quadruplet : un nouveau SYN du même client ne va pas à elle. Et
+ * son port reste à elle s'il vient de bind, jusqu'à sa fermeture. */
+static void morte_mais_tenue(void)
+{
+    int port, l = ecoute(&port, 4), f;
+    struct sockaddr_in x = lo(port);
+    /* Un client au port nommé, coupé par un RST, le descripteur gardé. */
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in moi = lo(0);
+    socklen_t n = sizeof moi;
+    int oui = 1;
+    setsockopt(c, SOL_SOCKET, SO_REUSEADDR, &oui, sizeof oui);
+    bind(c, (void *)&moi, sizeof moi);
+    getsockname(c, (void *)&moi, &n);
+    int port_moi = ntohs(moi.sin_port);
+    connect(c, (void *)&x, sizeof x);
+    /* bind l'a nommé (port 0 : non) : on refait la même chose à un port nommé, celui-ci. */
+    close(c);
+    attendre_ms(20);
+    f = accept(l, 0, 0);
+    close(f);
+    attendre_ms(20);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(c, SOL_SOCKET, SO_REUSEADDR, &oui, sizeof oui);
+    moi = lo(port_moi);
+    verifier(bind(c, (void *)&moi, sizeof moi) == 0, "un port nomme : bind");
+    verifier(connect(c, (void *)&x, sizeof x) == 0, "un port nomme : connect");
+    f = accept(l, 0, 0);
+    couper(f);
+    attendre_ms(20);
+    verifier(etat_de(c) == TCP_CLOSE, "un port nomme, un RST : la connexion est morte");
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    verifier(bind(d, (void *)&moi, sizeof moi) < 0 && errno == EADDRINUSE, "un port nomme, un RST : il reste pris, sans SO_REUSEADDR");
+    setsockopt(d, SOL_SOCKET, SO_REUSEADDR, &oui, sizeof oui);
+    verifier(bind(d, (void *)&moi, sizeof moi) == 0, "un port nomme, un RST : pris par SO_REUSEADDR");
+    verifier(connect(d, (void *)&x, sizeof x) == 0, "un port nomme, un RST : le quadruplet est libre");
+    f = accept(l, 0, 0);
+    close(d);
+    close(f);
+    close(c);
+    close(l);
+}
+
+/* Ce qu'une fille hérite ou non, IP_TOS et ses bits d'ECN, TCP_QUICKACK et l'état vivant,
+ * TCP_MAXSEG et ce qu'on annonce (advmss, sans les 12 octets d'horodatage). */
+static void herites(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0), v = 0xFF;
+    setsockopt(s, IPPROTO_IP, IP_TOS, &v, sizeof v);
+    verifier(option(s, IPPROTO_IP, IP_TOS) == 0xFC, "IP_TOS sur TCP : les bits d'ECN restent a TCP");
+    close(s);
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    setsockopt(s, IPPROTO_IP, IP_TOS, &v, sizeof v);
+    verifier(option(s, IPPROTO_IP, IP_TOS) == 0xFF, "IP_TOS sur UDP : tout");
+    close(s);
+    int l = socket(AF_INET, SOCK_STREAM, 0), c, f;
+    struct sockaddr_in a = lo(0);
+    socklen_t n = sizeof a;
+    bind(l, (void *)&a, sizeof a);
+    getsockname(l, (void *)&a, &n);
+    v = 0;
+    setsockopt(l, IPPROTO_TCP, TCP_QUICKACK, &v, sizeof v);
+    verifier(option(l, IPPROTO_TCP, TCP_QUICKACK) == 0, "TCP_QUICKACK a 0 : relu");
+    v = 1;
+    setsockopt(l, IPPROTO_TCP, TCP_NODELAY, &v, sizeof v);
+    setsockopt(l, IPPROTO_TCP, TCP_CORK, &v, sizeof v);
+    v = 30;
+    setsockopt(l, IPPROTO_TCP, TCP_DEFER_ACCEPT, &v, sizeof v);
+    v = 1234;
+    setsockopt(l, IPPROTO_TCP, TCP_USER_TIMEOUT, &v, sizeof v);
+    listen(l, 4);
+    verifier(option(l, IPPROTO_TCP, TCP_QUICKACK) == 1, "listen efface TCP_QUICKACK a 0");
+    /* Les premières données font accepter (TCP_DEFER_ACCEPT). */
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)&a, sizeof a);
+    send(c, "x", 1, 0);
+    attendre_ms(20);
+    f = accept(l, 0, 0);
+    int ok = option(f, IPPROTO_TCP, TCP_NODELAY) == 1 && option(f, IPPROTO_TCP, TCP_CORK) == 1;
+    ok &= option(f, IPPROTO_TCP, TCP_USER_TIMEOUT) == 1234;
+    verifier(ok, "une fille herite TCP_NODELAY, TCP_CORK, TCP_USER_TIMEOUT");
+    verifier(option(f, IPPROTO_TCP, TCP_DEFER_ACCEPT) == 0 && option(f, IPPROTO_TCP, TCP_QUICKACK) == 1, "une fille n'herite pas TCP_DEFER_ACCEPT ni TCP_QUICKACK");
+    close(c);
+    close(f);
+    close(l);
+    /* TCP_QUICKACK relu : l'état vivant ; une conversation entre dans le ping-pong :
+     * une réponse envoyée moins d'un `ato` (40 ms au départ, TCP_ATO_MIN) après la
+     * réception (`tcp_event_data_sent`). Sur une machine chargée (le Linux de
+     * référence sous TCG, deux vérifications à la fois), les deux attentes de 4 ms
+     * peuvent durer plus : l'échange est refait, vingt fois au plus, jusqu'à un
+     * aller-retour de moins de 30 ms, le seul qui prouve quelque chose. */
+    int port, client_neuf = 1, pingpong = 0, rapide = 0;
+    char o[100] = { 0 };
+    for (int essai = 0; essai < 20 && !rapide; essai++) {
+        l = ecoute(&port, 4);
+        paire_sur(l, port, &c, &f);
+        client_neuf &= option(c, IPPROTO_TCP, TCP_QUICKACK) == 1;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        send(f, o, 100, 0);
+        attendre_ms(4);
+        recv(c, o, 100, 0);
+        send(c, o, 100, 0);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        attendre_ms(4);
+        rapide = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 30;
+        pingpong = option(c, IPPROTO_TCP, TCP_QUICKACK) == 0;
+        close(c);
+        close(f);
+        close(l);
+    }
+    verifier(client_neuf, "TCP_QUICKACK d'un client neuf : 1");
+    verifier(rapide && pingpong, "TCP_QUICKACK apres un echange : le ping-pong");
+    /* TCP_MAXSEG : ce qu'on annonce, ce qu'on envoie. */
+    l = socket(AF_INET, SOCK_STREAM, 0);
+    a = lo(0);
+    n = sizeof a;
+    bind(l, (void *)&a, sizeof a);
+    getsockname(l, (void *)&a, &n);
+    v = 1000;
+    setsockopt(l, IPPROTO_TCP, TCP_MAXSEG, &v, sizeof v);
+    listen(l, 4);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    v = 1200;
+    setsockopt(c, IPPROTO_TCP, TCP_MAXSEG, &v, sizeof v);
+    connect(c, (void *)&a, sizeof a);
+    f = accept(l, 0, 0);
+    struct tcp_info i, j;
+    n = sizeof i;
+    getsockopt(c, IPPROTO_TCP, TCP_INFO, &i, &n);
+    getsockopt(f, IPPROTO_TCP, TCP_INFO, &j, &n);
+    verifier(i.tcpi_advmss == 1188 && j.tcpi_advmss == 988, "TCP_MAXSEG : advmss 1188 et 988");
+    verifier(i.tcpi_snd_mss == 988 && j.tcpi_snd_mss == 988, "TCP_MAXSEG : le plus petit des deux, pour envoyer");
+    verifier(i.tcpi_rcv_space == 11880 && j.tcpi_rcv_space == 9880, "TCP_MAXSEG : rcv_space, dix fois advmss");
+    close(c);
+    close(f);
+    close(l);
+}
+
+/* SO_PEEK_OFF (6.18 : `sk_set_peek_off` aussi pour TCP) : où MSG_PEEK reprend. */
+static int peek_off(int s)
+{
+    return option(s, SOL_SOCKET, SO_PEEK_OFF);
+}
+
+static void pose_peek_off(int s, int v)
+{
+    setsockopt(s, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+}
+
+static int peek_fd;
+
+static void *peek_plus_tard(void *p)
+{
+    (void)p;
+    attendre_ms(60);
+    send(peek_fd, "XYZ", 3, 0);
+    return 0;
+}
+
+static void peek_avec_decalage(void)
+{
+    int port, l = ecoute(&port, 4), c, f;
+    char o[32];
+    long r;
+    verifier(peek_off(l) == -1, "SO_PEEK_OFF : -1 au depart");
+    paire_sur(l, port, &c, &f);
+    send(c, "abcdefgh", 8, 0);
+    attendre_ms(20);
+    pose_peek_off(f, 2);
+    verifier(peek_off(f) == 2, "SO_PEEK_OFF : relu");
+    r = recv(f, o, 3, MSG_PEEK);
+    verifier(r == 3 && !memcmp(o, "cde", 3) && peek_off(f) == 5, "SO_PEEK_OFF 2 : MSG_PEEK cde, il avance");
+    r = recv(f, o, 10, MSG_PEEK);
+    verifier(r == 3 && !memcmp(o, "fgh", 3) && peek_off(f) == 8, "SO_PEEK_OFF 5 : MSG_PEEK fgh, la suite");
+    r = recv(f, o, 10, MSG_PEEK | MSG_DONTWAIT);
+    verifier(r < 0 && errno == EAGAIN && peek_off(f) == 8, "SO_PEEK_OFF au bout : EAGAIN");
+    r = recv(f, o, 4, 0);
+    verifier(r == 4 && !memcmp(o, "abcd", 4) && peek_off(f) == 4, "une lecture part de la tete, et le fait reculer");
+    r = recv(f, o, 10, MSG_PEEK | MSG_DONTWAIT);
+    verifier(r < 0 && errno == EAGAIN && peek_off(f) == 4, "SO_PEEK_OFF toujours au bout : EAGAIN");
+    /* Il attend ce qui viendra après. */
+    pthread_t t;
+    peek_fd = c;
+    pthread_create(&t, 0, peek_plus_tard, 0);
+    r = recv(f, o, 10, MSG_PEEK);
+    verifier(r == 3 && !memcmp(o, "XYZ", 3) && peek_off(f) == 7, "SO_PEEK_OFF au bout : MSG_PEEK attend la suite");
+    pthread_join(t, 0);
+    /* Négatif : relu tel quel, et MSG_PEEK revient à la tête, sans y toucher. */
+    pose_peek_off(f, -5);
+    verifier(peek_off(f) == -5, "SO_PEEK_OFF negatif : relu tel quel");
+    r = recv(f, o, 4, MSG_PEEK);
+    verifier(r == 4 && !memcmp(o, "efgh", 4) && peek_off(f) == -5, "SO_PEEK_OFF negatif : MSG_PEEK a la tete");
+    recv(f, o, 2, 0);
+    verifier(peek_off(f) == -5, "SO_PEEK_OFF negatif : une lecture n'y touche pas");
+    /* Loin devant, et la fin. */
+    pose_peek_off(f, 100);
+    r = recv(f, o, 10, MSG_PEEK | MSG_DONTWAIT);
+    verifier(r < 0 && errno == EAGAIN && peek_off(f) == 100, "SO_PEEK_OFF loin devant : EAGAIN");
+    shutdown(c, SHUT_WR);
+    attendre_ms(20);
+    verifier(recv(f, o, 10, MSG_PEEK) == 0, "SO_PEEK_OFF loin devant, le FIN : 0");
+    close(c);
+    close(f);
+    /* Une marque urgente : la place de l'octet compte, pas ce qu'on en rend. */
+    paire_sur(l, port, &c, &f);
+    send(c, "abc", 3, MSG_OOB);
+    send(c, "de", 2, 0);
+    attendre_ms(20);
+    pose_peek_off(f, 1);
+    r = recv(f, o, 32, MSG_PEEK);
+    verifier(r == 1 && o[0] == 'b' && peek_off(f) == 2, "SO_PEEK_OFF 1, urgent : b, on s'arrete a la marque");
+    r = recv(f, o, 32, MSG_PEEK);
+    verifier(r == 2 && !memcmp(o, "de", 2) && peek_off(f) == 4, "SO_PEEK_OFF 2, a la marque : on la saute, de");
+    r = recv(f, o, 32, MSG_PEEK | MSG_DONTWAIT);
+    verifier(r == 1 && o[0] == 'e' && peek_off(f) == 5, "SO_PEEK_OFF 4 : le saut ne compte pas, e");
+    pose_peek_off(f, -1);
+    /* MSG_WAITALL s'arrête aussi à la marque. */
+    r = recv(f, o, 32, MSG_WAITALL | MSG_DONTWAIT);
+    verifier(r == 2 && !memcmp(o, "ab", 2), "MSG_WAITALL s'arrete a la marque");
+    r = recv(f, o, 32, MSG_DONTWAIT);
+    verifier(r == 2 && !memcmp(o, "de", 2), "puis une lecture la saute");
+    close(c);
+    close(f);
+    /* MSG_TRUNC : compté, sans rien copier. */
+    paire_sur(l, port, &c, &f);
+    send(c, "abcdefgh", 8, 0);
+    attendre_ms(20);
+    pose_peek_off(f, 2);
+    verifier(recv(f, 0, 3, MSG_PEEK | MSG_TRUNC) == 3 && peek_off(f) == 5, "SO_PEEK_OFF et MSG_TRUNC : compte, il avance");
+    verifier(recv(f, 0, 2, MSG_TRUNC) == 2 && peek_off(f) == 3, "MSG_TRUNC qui retire : il recule");
+    close(c);
+    close(f);
+    /* Une écoute le garde, et une fille en hérite. */
+    pose_peek_off(l, 5);
+    paire_sur(l, port, &c, &f);
+    verifier(peek_off(l) == 5 && peek_off(f) == 5, "SO_PEEK_OFF : une fille herite");
+    close(c);
+    close(f);
+    close(l);
+}
+
 /* Les messages de contrôle qu'IP_PKTOPTIONS doit rendre (`put_cmsg`, 80 octets) : IP_PKTINFO
  * (l'interface, l'adresse locale deux fois), IP_TTL et IP_TOS (deux entiers) ; le bourrage
  * de chacun n'est pas écrit (il garde 0x55). */
@@ -2203,14 +3176,6 @@ static void sol_ip(void)
     close(l);
 }
 
-/* SO_LINGER 0 : la fermeture envoie un RST. */
-static void couper(int s)
-{
-    struct linger g = { 1, 0 };
-    setsockopt(s, SOL_SOCKET, SO_LINGER, &g, sizeof g);
-    close(s);
-}
-
 static void *couper_plus_tard(void *arg)
 {
     attendre_ms(200);
@@ -2267,14 +3232,6 @@ static void plusieurs_messages(void)
              "recvmmsg, l'octet urgent : rien apres lui, et aucune erreur gardee");
     close(c);
     close(a);
-}
-
-static int etat_de(int s)
-{
-    struct tcp_info i;
-    socklen_t n = sizeof i;
-    getsockopt(s, IPPROTO_TCP, TCP_INFO, &i, &n);
-    return i.tcpi_state;
 }
 
 /* Ce que montre getsockname quand une connexion ou une écoute finit (`tcp_disconnect`) :
@@ -2725,7 +3682,7 @@ static void liees(void)
     socklen_t tl = sizeof ti;
     ok = ok && getsockopt(c, IPPROTO_TCP, TCP_INFO, &ti, &tl) == 0;
     verifier(e == 0 && ok && option(c, IPPROTO_IP, IP_MTU) == -1000 - ENOTCONN && ti.tcpi_unacked == 0 && ti.tcpi_total_retrans == 0
-                 && ti.tcpi_probes >= 1,
+                 && ti.tcpi_probes >= 1 && ioctl_de(c, SIOCOUTQNSD) == 3,
              "connectee a 127.0.0.1, liee a la carte : rien ne part ni n'est en vol, la sonde reessaie ; IP_MTU ENOTCONN");
     couper(c);
     couper(f);
@@ -2800,6 +3757,19 @@ int main(void)
     defer_accept();
     reglages();
     info_complete();
+    files_d_une_connexion_finie();
+    ce_que_garde_la_socket();
+    fin_puis_rst();
+    arret_en_syn();
+    arret_d_ecoute();
+    backlog_sans_signe();
+    connect_apres_erreur();
+    etat_de_la_socket();
+    lectures_fines();
+    serveur_qui_redemarre();
+    morte_mais_tenue();
+    herites();
+    peek_avec_decalage();
     printf("[linux] tcp : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;
 }

@@ -981,9 +981,11 @@ texte: boot.bin
 # temps d'attente de tcp (le SYN sans réponse, 3 s ; le keepalive, 2,5 s ;
 # SO_LINGER, 1 s ; le SYN sans route, 1,3 s) et ses 64 Mio (1,2 s) : 50,2 s
 # en tout avec le débit et les options de TCP, mesurées, et le double ;
-# avec AF_UNIX (unix, 2 s), 50,9 s : d'où 120, plus du double. verifier.sh
-# le demande par `make duree` ; ne pas le lancer sur une machine saturée.
-DUREE = 120
+# avec AF_UNIX (unix, 2 s), 50,9 s : d'où 120, plus du double. Avec TCP
+# jusqu'au bout et SO_PEEK_OFF (tcp, 26 s au lieu de 14), 64,3 s : d'où
+# 150. verifier.sh le demande par `make duree` ; ne pas le lancer sur une
+# machine saturée.
+DUREE = 150
 
 duree:
 	@echo $(DUREE)

@@ -819,8 +819,8 @@ fn deposer(s: &Socket, p: Paquet, a: &Arrivee, gso: u16) {
     };
     let pktinfo = if s.pktinfo.load(Ordering::Relaxed) { (a.lieu.interface, a.lieu.reponse) } else { (0, format_ipv4::AUCUNE) };
     let d = Datagramme {
-        paquet: p, source: a.source, port: a.port, destination: a.destination, pktinfo, entete: a.entete,
-        port_destination: a.port_destination, somme: a.somme, taille, condensee, gso,
+        regarde: false, paquet: p, source: a.source, port: a.port, destination: a.destination, pktinfo,
+        entete: a.entete, port_destination: a.port_destination, somme: a.somme, taille, condensee, gso,
     };
     // `__udp_queue_rcv_skb` : la file pleine (RcvbufErrors) ou notre manque de mémoire
     // (MemErrors), avec InErrors ; la mémoire de la machine qui refuse n'en compte aucun

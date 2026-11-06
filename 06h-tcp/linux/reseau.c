@@ -1136,6 +1136,127 @@ static void icmp(void)
              "SOCK_RAW sans CAP_NET_RAW : EPERM ; de protocole 0 : EPROTONOSUPPORT");
 }
 
+/* SO_PEEK_OFF (`udp_set_peek_off`) : le décalage passe d'un datagramme à l'autre. */
+static int peek_lu(int s)
+{
+    int v = -99;
+    socklen_t n = sizeof v;
+    if (getsockopt(s, SOL_SOCKET, SO_PEEK_OFF, &v, &n) < 0)
+        return -1000 - errno;
+    return v;
+}
+
+struct autre_fil {
+    int lecteur, emetteur;
+};
+
+/* Lit deux datagrammes, puis en envoie un. */
+static void *lire_deux_puis_envoyer(void *x)
+{
+    struct autre_fil *f = x;
+    char o[4];
+    usleep(60000);
+    if (recv(f->lecteur, o, sizeof o, 0) != 1 || recv(f->lecteur, o, sizeof o, 0) != 1 || send(f->emetteur, "cde", 3, 0) != 3)
+        verifier(0, "lire deux datagrammes, puis envoyer cde");
+    return NULL;
+}
+
+static void decalage_de_peek(void)
+{
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0), v;
+    struct sockaddr_in x = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t n = sizeof x;
+    char o[16];
+    long r;
+    bind(b, (void *)&x, sizeof x);
+    getsockname(b, (void *)&x, &n);
+    connect(a, (void *)&x, sizeof x);
+    verifier(peek_lu(b) == -1, "SO_PEEK_OFF : -1 au depart");
+    send(a, "abcd", 4, 0);
+    send(a, "efgh", 4, 0);
+    v = 1;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    verifier(peek_lu(b) == 1, "SO_PEEK_OFF : relu");
+    r = recv(b, o, 2, MSG_PEEK);
+    verifier(r == 2 && !memcmp(o, "bc", 2) && peek_lu(b) == 3, "SO_PEEK_OFF 1 : bc, il avance");
+    r = recv(b, o, 10, MSG_PEEK);
+    verifier(r == 1 && o[0] == 'd' && peek_lu(b) == 4, "SO_PEEK_OFF 3 : le reste du premier");
+    r = recv(b, o, 10, MSG_PEEK);
+    verifier(r == 4 && !memcmp(o, "efgh", 4) && peek_lu(b) == 8, "SO_PEEK_OFF 4 : le second");
+    r = recv(b, o, 10, MSG_PEEK | MSG_DONTWAIT);
+    verifier(r < 0 && errno == EAGAIN && peek_lu(b) == 8, "SO_PEEK_OFF au bout : EAGAIN");
+    /* Coupé, ou pas : la place de ce qui reste, et celle du datagramme. */
+    struct msghdr m = { 0 };
+    struct iovec iv = { o, 3 };
+    m.msg_iov = &iv;
+    m.msg_iovlen = 1;
+    v = 1;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    r = recvmsg(b, &m, MSG_PEEK);
+    verifier(r == 3 && (m.msg_flags & MSG_TRUNC), "juste la place de ce qui reste : MSG_TRUNC (`udp_recvmsg`)");
+    v = 1;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    iv.iov_len = 4;
+    m.msg_flags = 0;
+    r = recvmsg(b, &m, MSG_PEEK);
+    verifier(r == 3 && !(m.msg_flags & MSG_TRUNC), "plus de place que ce qui reste : pas MSG_TRUNC");
+    /* MSG_TRUNC : la vraie longueur, et il avance d'autant. */
+    v = 1;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    r = recv(b, o, 2, MSG_PEEK | MSG_TRUNC);
+    verifier(r == 4 && peek_lu(b) == 5, "MSG_PEEK | MSG_TRUNC : la vraie longueur, il avance d'autant");
+    v = 8;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    r = recv(b, o, 10, MSG_DONTWAIT);
+    verifier(r == 4 && !memcmp(o, "abcd", 4) && peek_lu(b) == 4, "une lecture part de la tete, et le fait reculer");
+    r = recv(b, o, 10, MSG_PEEK | MSG_DONTWAIT);
+    verifier(r < 0 && errno == EAGAIN && peek_lu(b) == 4, "SO_PEEK_OFF toujours au bout : EAGAIN");
+    r = recv(b, o, 10, MSG_DONTWAIT);
+    verifier(r == 4 && !memcmp(o, "efgh", 4) && peek_lu(b) == 0, "encore une lecture : 0");
+    /* Il attend au bout, et un autre fil lit ce qu'il avait passé : le
+     * suivant le réveille, même si la file n'est pas plus longue qu'avant ;
+     * et le décalage compté est celui d'avant l'attente (2 : e). */
+    struct timeval deux = { 2, 0 };
+    struct autre_fil autre = { b, a };
+    pthread_t f;
+    send(a, "a", 1, 0);
+    send(a, "b", 1, 0);
+    v = 2;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &deux, sizeof deux);
+    pthread_create(&f, NULL, lire_deux_puis_envoyer, &autre);
+    r = recv(b, o, 10, MSG_PEEK);
+    pthread_join(f, NULL);
+    verifier(r == 1 && o[0] == 'e' && peek_lu(b) == 1, "au bout, un autre fil lit les deux d'avant : MSG_PEEK voit le suivant");
+    recv(b, o, 10, 0);
+    v = 0;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    /* Un datagramme vide se voit une fois. */
+    send(a, "", 0, 0);
+    send(a, "z", 1, 0);
+    r = recv(b, o, 10, MSG_PEEK);
+    verifier(r == 0, "SO_PEEK_OFF 0 : le datagramme vide, une fois");
+    r = recv(b, o, 10, MSG_PEEK);
+    verifier(r == 1 && o[0] == 'z', "SO_PEEK_OFF 0 : puis le suivant");
+    /* Négatif : relu tel quel, à la tête. */
+    v = -3;
+    setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v);
+    verifier(peek_lu(b) == -3, "SO_PEEK_OFF negatif : relu tel quel");
+    r = recv(b, o, 10, MSG_PEEK);
+    verifier(r == 0 && peek_lu(b) == -3, "SO_PEEK_OFF negatif : la tete, sans y toucher");
+    close(a);
+    close(b);
+    /* Ping n'en a pas. */
+    int p = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    verifier(p >= 0, "une seconde socket de ping, permise");
+    if (p >= 0) {
+        v = 1;
+        verifier(setsockopt(p, SOL_SOCKET, SO_PEEK_OFF, &v, sizeof v) < 0 && errno == EOPNOTSUPP, "ping : SO_PEEK_OFF, EOPNOTSUPP");
+        verifier(peek_lu(p) == -1000 - EOPNOTSUPP, "ping : relu, EOPNOTSUPP");
+        close(p);
+    }
+}
+
 /* Le datagramme reçu par `r` dans la seconde : sa taille (-1 : rien), qui l'a
  * envoyé, et son IP_PKTINFO. */
 static ssize_t recu_avec_pktinfo(int r, struct sockaddr_in *de, struct in_pktinfo *pi, int ms)
@@ -1879,6 +2000,17 @@ static void sommes_par_lo(void)
     envoyer_bouche(s, d, 100, port);
     ok = ok && recevoir_controles(r, o, 100, 0, 512, t, sizeof t, &f, &l) == 100 && strstr(t, somme);
     verifier(ok, "IP_CHECKSUM apres FIONREAD, ou un poll bloquant : la somme, a toute lecture");
+    /* Regardé plus loin que son début (SO_PEEK_OFF) : sans celle des octets passés. */
+    int quarante = 40, moins = -1;
+    char reste[64] = "23:4:";
+    v = somme_moins(v, somme_linux(d, 40));
+    en_hexa(reste, &v, 4);
+    envoyer_bouche(s, d, 100, port);
+    setsockopt(r, SOL_SOCKET, SO_PEEK_OFF, &quarante, sizeof quarante);
+    ok = recevoir_controles(r, o, 100, MSG_PEEK, 512, t, sizeof t, &f, &l) == 60 && strstr(t, reste);
+    setsockopt(r, SOL_SOCKET, SO_PEEK_OFF, &moins, sizeof moins);
+    ok = ok && recevoir_controles(r, o, 100, 0, 512, t, sizeof t, &f, &l) == 100 && strstr(t, somme);
+    verifier(ok, "IP_CHECKSUM, MSG_PEEK a l'octet 40 : la somme sans les 40 premiers octets");
     /* L'en-tête d'un datagramme bouché : le TOS de la socket au premier
      * envoi (`ipcm_init_sk`), son TTL quand il part (`__ip_make_skb`). */
     tous_les_controles(r);
@@ -4221,7 +4353,9 @@ static long trames_recues(const char *nom)
  *     comme FIONREAD ; `sommes_par_lo` a les mêmes règles, par lo, sur
  *     l'hôte aussi), mais RECVFRAGSIZE 1 500 ;
  *   - 3 000 octets regardés (MSG_PEEK) : pas de somme ; puis, FIONREAD
- *     l'ayant fait vérifier, regardés et lus : la somme des données ;
+ *     l'ayant fait vérifier, regardés, regardés 100 octets plus loin
+ *     (SO_PEEK_OFF) et lus : la somme des données, celle des 100 premiers
+ *     octets ôtée pour le deuxième ;
  *   - 3 000 octets lus dans 10 octets : coupé, la somme.
  * Pas de vérification sur l'hôte : sa carte vérifie les sommes elle-même.
  * Puis une écoute TCP sur le port 4001 (IP_TTL 33, IP_TOS 0x20), sans
@@ -4297,7 +4431,7 @@ static int carte(void)
     /* 3 000 octets lus en entier. */
     n = recevoir_controles(r, o, sizeof o, 0, 512, t, sizeof t, &f, &l);
     verifier(n == 3000 && !strstr(t, "23:4:") && strstr(t, "25:4:dc050000"), "carte, 3 000 octets lus : pas de somme, RECVFRAGSIZE 1 500");
-    /* Regardés, puis, vérifiés par FIONREAD, regardés et lus. */
+    /* Regardés, puis, vérifiés par FIONREAD, regardés, regardés plus loin et lus. */
     n = recevoir_controles(r, o, sizeof o, MSG_PEEK, 512, t, sizeof t, &f, &l);
     uint32_t s = n == 3000 ? somme_linux(o, 3000) : 0;
     strcpy(attendu, "23:4:");
@@ -4306,8 +4440,19 @@ static int carte(void)
     ok = n == 3000 && !strstr(t, "23:4:") && ioctl(r, FIONREAD, &q) == 0 && q == 3000;
     n = recevoir_controles(r, o, sizeof o, MSG_PEEK, 512, t, sizeof t, &f, &l);
     ok = ok && n == 3000 && strstr(t, attendu);
+    int cent = 100;
+    setsockopt(r, SOL_SOCKET, SO_PEEK_OFF, &cent, sizeof cent);
+    n = recevoir_controles(r, o + 100, 64, MSG_PEEK, 512, t, sizeof t, &f, &l);
+    uint32_t s100 = somme_moins(s, somme_linux(o, 100));
+    strcpy(attendu, "23:4:");
+    en_hexa(attendu, &s100, 4);
+    ok = ok && n == 64 && strstr(t, attendu);
+    int moins = -1;
+    setsockopt(r, SOL_SOCKET, SO_PEEK_OFF, &moins, sizeof moins);
     n = recevoir_controles(r, o, sizeof o, 0, 512, t, sizeof t, &f, &l);
-    verifier(ok && n == 3000 && strstr(t, attendu), "carte, 3 000 octets regardes : aucune ; apres FIONREAD, regardes et lus : la somme");
+    strcpy(attendu, "23:4:");
+    en_hexa(attendu, &s, 4);
+    verifier(ok && n == 3000 && strstr(t, attendu), "carte, 3 000 octets regardes : aucune ; apres FIONREAD, regardes (et 100 plus loin) et lus : la somme");
     /* Coupé. */
     n = recevoir_controles(r, o, 10, 0, 512, t, sizeof t, &f, &l);
     verifier(n == 10 && f == MSG_TRUNC && strstr(t, "23:4:"), "carte, 3 000 octets lus dans 10 : coupe, la somme");
@@ -4487,6 +4632,7 @@ int main(int argc, char **argv)
     aller_retour();
     routes_et_messages();
     icmp();
+    decalage_de_peek();
     diffusion_de_la_carte();
     sndbuf_attend();
     bouchon();
