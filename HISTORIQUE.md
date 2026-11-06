@@ -17,7 +17,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
    - 6e. Ordonnanceur, APIC et IO-APIC, fils (`clone3`, `futex`) (fait) → [le récit](historique/06e.md), [`06e-ordonnanceur/`](06e-ordonnanceur/LISEZMOI.md), [le plan](plans/06e-ordonnanceur/)
    - 6f. Signaux, `epoll`, `eventfd`, tubes (fait) → [le récit](historique/06f.md), [`06f-signaux/`](06f-signaux/LISEZMOI.md), [le plan](plans/06f-signaux/)
    - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS (fait) → [le récit](historique/06g.md), [`06g-reseau/`](06g-reseau/LISEZMOI.md), [le plan](plans/06g-reseau/)
-   - 6h. TCP, sockets, générateur aléatoire (ChaCha20) → [le plan](plans/06h-tcp/)
+   - 6h. TCP, sockets, générateur aléatoire (ChaCha20) (fait) → [le récit](historique/06h.md), [`06h-tcp/`](06h-tcp/LISEZMOI.md), [le plan](plans/06h-tcp/)
    - 6i. `claude -p "bonjour"` : la première réponse de Claude ; le verrou du processus devient un verrou qui dort (le `mmap_lock` de Linux)
    - 6j. Le multiprocesseur : les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur ; la liste de ce qui suppose un seul processeur : `grep -rn UNIPROCESSEUR`
    - 6k. Le port série devient un vrai terminal (termios, `/dev/tty`)
@@ -50,4 +50,4 @@ Plus tard :
 
 ## Prochaine étape
 
-Sous-étape 6h : TCP, les sockets de flux, AF_UNIX et le générateur aléatoire ChaCha20 (qui servira aussi aux identifiants IP et aux numéros de séquence) : `claude -p` ouvrira sa connexion à l'API (le TLS est l'affaire de Bun, dans le programme). Son plan sera écrit et relu au début de son fil, avec ce que 6g a appris (`plans/06a-memoire/plan.md` pour le découpage).
+Sous-étape 6i : `claude -p "bonjour"`, la première vraie réponse de Claude, et le verrou du processus qui dort (le `mmap_lock` de Linux). Son plan sera écrit et relu au début de son fil, avec ce que 6h a appris (`plans/06a-memoire/plan.md` pour le découpage).

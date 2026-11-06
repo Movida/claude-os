@@ -20,8 +20,8 @@ Un OS x86 écrit de zéro, brique par brique, pour apprendre comment tout foncti
 ## Architecture
 
 - **Démarrage** : notre propre chargeur en assembleur (BIOS legacy), passage du mode réel 16 bits au mode protégé 32 bits puis au mode long 64 bits.
-- **Noyau Rust** `no_std` : interruptions, APIC, pagination W^X, allocateur buddy, mémoire virtuelle à la demande, système de fichiers en mémoire, ordonnanceur EEVDF et fils, signaux, `epoll`, tubes, pile réseau (PCI, virtio-net, IPv4, UDP, TCP, DNS), générateur aléatoire de Linux (ChaCha20). Aucune crate qui fait le travail à notre place : seulement `core` et `alloc`, avec notre propre allocateur. `unsafe` est réservé aux modules d'abstraction de bas niveau, et aucune allocation du noyau ne panique : le compilateur et `cargo clippy` le vérifient.
-- **WebAssembly est le format natif des programmes** : le noyau embarque un interpréteur Wasm, testé contre la suite officielle de WebAssembly, avec WASI comme interface système (isolation à la façon de Nebulet).
+- **Noyau Rust** `no_std` : interruptions, APIC, pagination W^X, allocateur buddy, mémoire virtuelle à la demande, système de fichiers en mémoire, ordonnanceur EEVDF et fils, signaux, `epoll`, tubes, pile réseau (PCI, virtio-net, IPv4, UDP, TCP, DNS, AF_UNIX), générateur aléatoire de Linux (ChaCha20). Aucune crate qui fait le travail à notre place : seulement `core` et `alloc`, avec notre propre allocateur. `unsafe` est réservé aux modules d'abstraction de bas niveau, et aucune allocation du noyau ne panique : le compilateur et `cargo clippy` le vérifient.
+- **WebAssembly est le format natif des programmes** : le noyau embarque un interpréteur Wasm, testé contre la suite officielle de WebAssembly, avec WASI comme interface système, sockets comprises (isolation à la façon de Nebulet).
 - **Une couche de compatibilité Linux minimale**, uniquement pour exécuter `claude` tel quel : chargeur ELF, anneau 3, appels système de Linux, programmes dynamiques.
 
 ## Les étapes
@@ -42,13 +42,13 @@ Chaque étape est un dossier autonome avec son propre `Makefile`, et un tag `eta
 | `06e-ordonnanceur/` | Ordonnanceur EEVDF, APIC et IO-APIC, fils (`clone3`, `futex`) |
 | `06f-signaux/` | Signaux, `epoll`, `eventfd`, tubes, `/proc` à la demande |
 | `06g-reseau/` | PCI, virtio-net, Ethernet, IPv4, UDP, ICMP, DNS |
-| `06h-tcp/` | Le générateur aléatoire de Linux, TCP, sockets (en cours) |
+| `06h-tcp/` | Le générateur aléatoire de Linux, TCP, AF_UNIX, les sockets de WASI |
 
 Chaque dossier a son `LISEZMOI.md` : comment le construire, le tester et l'observer. La feuille de route complète (la première réponse de Claude, le multiprocesseur, le terminal, le shell, le disque…) et le récit de chaque étape sont dans [`HISTORIQUE.md`](HISTORIQUE.md), et tous les choix de conception, une ligne chacun, dans [`DECISIONS.md`](DECISIONS.md).
 
 ## Essayer
 
-Outils : `nasm`, `qemu-system-x86_64`, `make`, `curl` et `dpkg-deb`, `gcc` et `libc6-dev` (pour ce que `cargo` compile pour la machine elle-même), et Rust via `rustup` (la version est figée dans `rust-toolchain.toml`). À partir de l'étape 5, la première construction télécharge la chaîne C qui fait l'image (`outils/chaine-c.sh`) : un commit donne la même image sur toute machine. Le `LISEZMOI.md` de chaque étape dit ce qu'il lui faut.
+Outils : `nasm`, `qemu-system-x86_64` (8.2.3 ou plus : `outils/construire-qemu.sh` ; le paquet d'Ubuntu 24.04 a un bogue qui fait planter `claude`), `make`, `curl` et `dpkg-deb`, `gcc` et `libc6-dev` (pour ce que `cargo` compile pour la machine elle-même), et Rust via `rustup` (la version est figée dans `rust-toolchain.toml`). À partir de l'étape 5, la première construction télécharge la chaîne C qui fait l'image (`outils/chaine-c.sh`) : un commit donne la même image sur toute machine. Le `LISEZMOI.md` de chaque étape dit ce qu'il lui faut.
 
 ```sh
 cd 03-noyau-rust

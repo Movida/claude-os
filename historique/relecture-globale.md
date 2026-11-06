@@ -10,3 +10,7 @@ Pendant 6h, à la demande de David, une relecture du projet entier face à ses v
    - le **verrou du processus qui dort** (le `mmap_lock` de Linux) en 6i : il coupe encore les interruptions, et les tics perdus pendant un gros `munmap` retarderaient les minuteries de TCP (Bun rend d'un coup 54 Mio par `madvise`) ;
    - **plus tard** : un compilateur WebAssembly dans le noyau, la voie Nebulet du format natif, restée sans étape depuis la 4, puis les flottants du processeur ; et les pilotes du vrai matériel, la deuxième volonté de départ (`historique/debut.md`), que la feuille de route ne citait pas.
 5. **La documentation** : « Reste à faire » en deux listes, les dettes chacune avec son étape et les écarts voulus avec Linux à part (`historique/reste-a-faire.md`) ; le README, arrêté à 6d, à jour, et désormais dans chaque fin d'étape (skill `fin-d-etape`) ; trois règles de `CLAUDE.md` écrites comme elles se pratiquent (un choix de conception dans le message de son commit, une correction tardive dans l'étape courante seulement, les dossiers de l'étape 2). Les tests du démarrage qui ne pouvaient pas échouer ont été corrigés dès les premiers commits de 6h (« Outillage » : `verifier.sh` échoue sur tout ECHEC ou PANIQUE).
+
+## Depuis la refonte de l'historique
+
+Le récit ci-dessus est celui du moment. Dans l'historique refait en décembre 2026, ces commits « Reste de 6g » portent le nom de 6h, l'étape où ils ont été faits, et `verifier.sh` échoue sur tout ECHEC ou PANIQUE dès le premier commit qui l'écrit.

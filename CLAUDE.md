@@ -52,9 +52,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 6g (`HISTORIQUE.md`). La suite :
+Fait : 1 à 6h (`HISTORIQUE.md`). La suite :
 
-- 6h. TCP, sockets, générateur aléatoire (ChaCha20)
 - 6i. `claude -p "bonjour"` : la première réponse de Claude ; le verrou du processus devient un verrou qui dort (le `mmap_lock` de Linux)
 - 6j. Le multiprocesseur : les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur ; la liste de ce qui suppose un seul processeur : `grep -rn UNIPROCESSEUR`
 - 6k. Le port série devient un vrai terminal (termios, `/dev/tty`)

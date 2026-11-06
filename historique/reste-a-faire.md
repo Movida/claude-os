@@ -4,16 +4,10 @@ Deux listes, depuis la relecture globale (`historique/relecture-globale.md`) : l
 
 ## Les dettes
 
-**6h** (en cours)
-
-- **L'identifiant IP** d'un paquet d'une socket non connectée (sauf IP_PMTUDISC_DO et PROBE) et de chaque réponse ou erreur ICMP vient d'un compteur global : un tiers peut y compter, par deux pings, les ICMP que la machine envoie aux autres. Linux hache la destination avec une clé secrète (`__ip_select_ident`) : avec le générateur ChaCha20 de 6h, qui servira aussi aux numéros de séquence de TCP.
-- **Le détecteur d'interblocage** épargne un programme bloqué pour toujours dès qu'une de ses sockets est dans un epoll, même que personne n'attend (épargner trop rejoint Linux, qui ne tue jamais personne) : à revoir en 6h si la boucle de Bun le montre.
-- **AF_UNIX** (6h).
-
 **6i** (`claude -p`)
 
 - **Le verrou du processus coupe les interruptions** : un munmap ou la fin d'un programme qui a touché des centaines de Mio rend ses cadres d'un trait, et des tics d'horloge se perdent ; il sérialise aussi les fautes de page de tous les fils. Un verrou qui dort, en lecture et écriture (le `mmap_lock` de Linux).
-- **Ce que `claude -p` demande encore** : `socketpair`, `copy_file_range`, `sendfile`, `fadvise64`, `inotify_init1`, qui rendent ENOSYS et dont il se passe (copies par read et write, pas de surveillance des fichiers). Sa vérification « memoire rendue » (`make claude-p`) échoue, à raison : les fichiers qu'il laisse dans HOME restent dans le tmpfs ; mieux : faire lister par `arbre` ce qu'il y laisse, et vérifier que l'écart de mémoire correspond exactement.
+- **Ce que `claude -p` demande encore** : `copy_file_range`, `sendfile`, `fadvise64`, `inotify_init1`, qui rendent ENOSYS et dont il se passe (copies par read et write, pas de surveillance des fichiers). Sa vérification « memoire rendue » (`make claude-p`) échoue, à raison : les fichiers qu'il laisse dans HOME restent dans le tmpfs ; mieux : faire lister par `arbre` ce qu'il y laisse, et vérifier que l'écart de mémoire correspond exactement.
 - **Le dossier courant du lanceur** est `/`, que l'utilisateur 1000 ne peut pas écrire (à revoir pour `claude`).
 
 **6j** (le multiprocesseur)
@@ -61,15 +55,19 @@ Deux listes, depuis la relecture globale (`historique/relecture-globale.md`) : l
 - **La recherche d'un nom dans un dossier** parcourt ses entrées ; une table de hachage (le dcache de Linux) si une mesure le demande.
 - **RENAME_WHITEOUT** : refusé (EINVAL) ; il ne sert qu'à overlayfs.
 - **/proc** (6f) : fabriqué à la demande, avec ce que demandent nos programmes et `claude` (maps, statm, comm, exe, task, fd), et ce que lisent les outils de Linux (stat, status, /proc/version, /proc/net/snmp, igmp, mcfilter et dev_mcast) ; pas `ns/`, que `claude -p` cherche et dont il se passe. **/proc et /sys** (6d) : root ne peut pas changer les droits de la racine de /proc ni d'un nœud de sysfs (Linux le permet).
-- **Ni fragmentation ni réassemblage** : un datagramme plus grand que la MTU du chemin rend EMSGSIZE (Linux le fragmente avec IP_PMTUDISC_WANT, le réglage par défaut), un fragment reçu est jeté. Une « fragmentation nécessaire » reçue n'est pas retenue pour la route (la MTU du chemin). Slirp n'en envoie pas.
+- **Le détecteur d'interblocage** épargne un programme bloqué pour toujours dès qu'une de ses sockets est dans un epoll, même que personne n'attend (épargner trop rejoint Linux, qui ne tue jamais personne) : à revoir si la boucle de Bun le montre.
 
 ## Les écarts voulus avec Linux
 
 - **Les programmes** : un interpréteur passe par toutes les vérifications du programme (Linux ne vérifie son genre et ses segments qu'après le point de non-retour, et tue le processus), et un interpréteur qui chevauche le programme est refusé (Linux le pose par-dessus). Écrits en commentaire.
 - **La mémoire** : MAP_FIXED est refusé à une zone du maximum même quand les fusions l'auraient fait tenir (défaire un retrait ne sert qu'à 65 530 zones) ; une zone anonyme jamais écrite qui perd l'écriture perd sa promesse (VM_ACCOUNT) et la reprend ensuite (Linux la garde tant que la zone a un `anon_vma`, que nous n'avons pas). Écrits en commentaire.
 - **Un seul utilisateur** (1000, root pour le noyau), sans groupes supplémentaires ni setuid : `protected_symlinks` et `protected_regular` ne sont pas suivis, ils ne protégeraient de rien.
+- **Les filles d'une écoute TCP** restent de petites valeurs dans sa file jusqu'à `accept` (Linux en fait des sockets entières dès la poignée de main finie, la `request_sock` ne vivant que jusque-là) : la socket ne naît que dans l'appel système, où sa mémoire peut manquer sans rien perdre, et un client du dehors ne fait allouer au noyau que la petite valeur, sous la borne de la file. Ce qui concerne une fille établie (poll, un RST, une erreur ICMP) passe par son écoute. Choix de 6h, écrit en tête de `reseau/tcp.rs`.
 - **Pas d'espaces de noms réseau** : /proc/net est un dossier fixe (Linux : un lien vers self/net). Pas d'IPv6, ni d'AF_NETLINK : la glibc s'en passe.
 - **Le DHCP est dans le noyau**, comme l'`ipconfig.c` de Linux, qui ne sert chez lui qu'à démarrer sur le réseau (d'habitude, c'est un programme qui le fait) : faute de shell avant 6l. Il pourra passer dans un programme ensuite.
+- **SIOCINQ d'AF_UNIX** dit ce qui reste à lire. Linux 6.18 tient un compte à part (`inq_len`), qui ne descend qu'à la fin d'un message (6 octets à lire, 1 lu : il dit 6), et qui oublie l'octet urgent sauté : il dit 1 sur une file vide, pour toujours. Pas un comportement sur lequel un programme peut compter.
+- **Le ramasse-miettes d'AF_UNIX** numérote de vraies composantes : la forme où le `scc_index` de Linux se trompe (r → a → b → a, a → r) fuit chez lui, pas chez nous.
+- **Un message d'AF_UNIX sort de sa file pendant sa copie vers le programme** (chez Linux, le paquet y reste) : une copie peut fauter et dormir, et les octets ne se prêtent pas hors du verrou. Il revient à sa place s'il n'est pas tout lu, et un `poll` qui aurait vu la file vide entre-temps est réveillé.
 - **Les archives cpio** : une archive dont la fin manque est refusée (Linux démarre sur ce qu'il a lu) ; les archives compressées ne sont pas lues (la nôtre vient d'`archive.sh`). Écrits en tête de `formats/src/cpio.rs`.
 - **Le temps de calcul sans TSC fiable** avance par tics : Linux garde pour `sched_clock` le TSC même non constant, recalé à chaque tic, ce que nous n'avons pas (`clock_getres` dit 1 ns, comme lui). Écrit dans `noyau/src/temps.rs`.
 - **/proc/<pid>/fd d'un processus parti** rend EACCES (ses fichiers sont à root, comme ceux d'un zombie) ; Linux rend ENOENT à son propriétaire. Écrit en commentaire.
@@ -80,5 +78,6 @@ Deux listes, depuis la relecture globale (`historique/relecture-globale.md`) : l
 - **Le bouchon d'UDP avec une route source** (IP_OPTIONS) : le datagramme bouché part vers la première étape, comme sans bouchon ; Linux l'adresse alors à la destination finale, un accident de `udp_sendmsg`. Et un `recv` d'un autre fil sur la socket attend la fin d'un envoi bouché qui attend de la place (Linux ne prend pas son verrou pour recevoir) : le prix d'un bouchon posé sous le `Mutex` de la socket. Décidé avec David le 15 novembre 2026, écrit dans `noyau/src/reseau/udp.rs`.
 - **IP_IPSEC_POLICY et IP_XFRM_POLICY** répondent comme un Linux sans IPsec (CONFIG_XFRM) : EPERM sans root, puis ENOPROTOOPT. **virtio-net** n'a pas CTRL_VLAN : la carte laisse passer tous les VLAN.
 - **La mémoire des sockets** : ce que fait la machine a la taille vraie des `sk_buff` de Linux (960 octets pour un datagramme de 100 octets par lo), avec l'avance par pages (FWD_ALLOC) et le report par lots d'UDP ; une trame venue de la carte garde la taille de notre tampon (plus un surcoût fixe), là où Linux compte celle des tampons de réception de son pilote. Écrit dans `noyau/src/reseau/paquet.rs`.
-- **Pas de GRO depuis une carte** (UDP_SEGMENT) : Linux ne regroupe qu'au NAPI, à son gré ; un récepteur doit le tolérer.
-- **Pas d'eBPF** : les filtres des sockets sont en BPF classique, interprété ; SO_ATTACH_BPF et SO_ATTACH_REUSEPORT_EBPF répondent comme sans appel bpf (EBADF ou EINVAL), d'où pas de membres fermées d'un groupe SO_REUSEPORT.
+- **Pas de GRO depuis une carte** (UDP_SEGMENT) : Linux ne regroupe qu'au NAPI, à son gré ; un récepteur doit le tolérer. Et **pas de /proc/net/netstat** : les compteurs des SYN cookies (SyncookiesSent…) et des fusions de TCP (TCPRcvCoalesce…) ne se voient pas.
+- **Pas d'eBPF** : les filtres des sockets sont en BPF classique, interprété ; SO_ATTACH_BPF et SO_ATTACH_REUSEPORT_EBPF répondent comme sans appel bpf (EBADF ou EINVAL), d'où ni la migration des demandes d'une écoute fermée vers une autre membre du groupe, ni les membres fermées d'un groupe SO_REUSEPORT. Le hachage des flux est SipHash, celui que nous avons déjà (Linux : jhash).
+- **MSG_ZEROCOPY** copie toujours, et l'avis le dit (COPIED, ce que Linux dit sur lo) : un avis de pages jamais parties dit COPIED chez nous, pas chez Linux. Sa taille vraie compte pourtant les pages qu'épinglerait Linux, puisque SO_MEMINFO et SO_RCVBUF les voient.

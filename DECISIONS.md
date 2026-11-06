@@ -191,3 +191,88 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Une seule file de réception par socket, dont le début est celle du lecteur ; la mémoire d'UDP comptée exactement
 - UDP_SEGMENT : un mode de plus de l'assemblage existant ; écarté : une taille calculée à part
 - La découpe d'UDP_SEGMENT au départ de l'interface, comme validate_xmit_skb ; écartées : dans UDP, à l'émission d'IP
+
+## Étape 06h ([le récit](historique/06h.md))
+
+- Nos propres ChaCha20, BLAKE2s et SipHash, testés sur l'hôte ; écartées : les crates
+- Le générateur aléatoire de Linux ; écarté : un ChaCha20 réensemencé par RDRAND
+- Le scénario sans carte a la mémoire de la machine de l'étape ; écartée : une archive réduite pour lui
+- Les échéances du réseau : une liste triée, réservée au démarrage ; écartés : la roue de Linux, un tas aux entrées périmées
+- La livraison par lo attend la fin du contexte réseau, comme un softirq
+- La pile du noyau mesurée par un motif, à chaque démarrage ; écartée : une limite vérifiée à chaque appel
+- TCP dans la bibliothèque inet, testée sur l'hôte ; écarté : TCP entier dans le noyau
+- La liaison à une interface d'une fille est celle de son SYN
+- Chaque segment porte ce qu'il compte dans les statistiques ; écarté : un compteur posé avant chaque envoi
+- Le nombre de connexions établies est une jauge, que redescend aussi une connexion lâchée
+- Les réponses de TCP se vérifient par une machine que joue l'hôte ; écartés : une socket brute sous sudo, python ou scapy
+- L'état de la socket à côté de celui de TCP ; écartés : le tirer de TCP, deux booléens
+- Une fille hérite de son écoute à sa naissance, d'un miroir de ses options ; écartés : à l'accept, sous le Mutex qui dort
+- Le bloc d'une connexion dans le tas, jamais déplacé ; écartée : une pile de 32 Kio
+- Aucune allocation du noyau ne panique, comme Rust pour Linux ; écartés : recompiler alloc, Box::try_new, une revue à la main (accepté par David)
+- Notre propre Arc, faillible, que Rust stable n'a pas
+- Clippy, lancé par make, refuse les allocations qui paniquent
+- Ce qui suppose un seul processeur le dit par une ligne UNIPROCESSEUR (accepté par David)
+- Le multiprocesseur en 6j, juste après la première réponse de Claude ; écartés : à la fin de l'étape 6, après Claude Code (accepté par David)
+- Le verrou du processus deviendra un verrou qui dort en 6i, avant les minuteries de TCP
+- Plus tard : un compilateur WebAssembly dans le noyau, et les pilotes du vrai matériel
+- Unsafe permis aux seuls modules d'abstraction, et vérifié par le compilateur ; écartée : la règle d'avant, « ce qui touche le matériel » (accepté par David)
+- Trois fichiers sortent d'unsafe par des interfaces sûres, plutôt que par une exception
+- Ce qui reste à faire en deux listes : les dettes, avec leur étape, et les écarts voulus
+- Un choix de conception vit dans le message du commit qui l'implémente ; écarté : un commit à part
+- Une correction tardive ne touche que l'étape courante
+- TCP sait avant d'émettre si le segment a une route ; écarté : défaire l'envoi après coup
+- /proc/net/tcp reprend par le rang d'entrée dans la table, jamais redonné ; écartés : un compte de lignes, tout le fichier sous le verrou
+- La place d'un message AF_UNIX sorti de sa file pour être copié lui est gardée ; écarté : la redemander à son retour
+- Les écoutes d'un programme WebAssembly sont ouvertes par le lanceur, non bloquantes, après ses dossiers
+- QEMU 8.2.10, compilé à une version figée, contre un bogue de la 8.2.2 ; écartés : la dernière version, relancer claude quand il plante
+- La retransmission sur une file de segments marqués, comme Linux ; écarté : reculer SND.NXT, le modèle de BSD
+- Les horodatages décalés par quadruplet, comme Linux 6.18.33 ; écartés : par couple d'adresses, au hasard
+- SACK et RACK ensemble, comme dans Linux 6.18 ; écartée : la RFC 6675, à jeter ensuite
+- F-RTO et l'annulation d'une fausse perte ; écarté : croire chaque RTO
+- CUBIC, entier par entier, dans une énumération ; écartés : un dyn par connexion, BBR
+- Ce qui survit à une connexion dans sa socket est une liste nommée ; écarté : garder tout son bloc
+- La fenêtre de réception de Linux, fonction par fonction ; écarté : la moitié de la place libre
+- Ce que la carte a encore d'une connexion se compte comme pour les datagrammes ; la fin d'émission la rappelle par une échéance
+- La fragmentation dans les deux sens, comme Linux ; écarté : refuser l'envoi trop grand
+- La MTU apprise se garde par destination ; écartée : une MTU par socket
+- La MTU se vérifie par un auto-test au démarrage ; écartée : une interface de test pour les programmes
+- Une fille qui attend a son minuteur à elle ; écarté : la traiter comme une perte
+- Une fille prend les réglages de son écoute à sa naissance, prêtés avec chaque segment ; écartés : au SYN, à l'accept
+- /proc/sys/net ne montre que ce que le noyau applique, à sa vraie valeur
+- Le débit de TCP_INFO calculé comme tcp_rate.c ; écarté : le laisser à 0
+- Le passage de descripteurs dès 6h, sans attendre fork
+- Le ramasse-miettes d'AF_UNIX par composantes fortement connexes, comme Linux 6.10 ; écarté : le parcours de toutes les files
+- SIOCINQ d'AF_UNIX dit ce qui reste à lire ; écarté : imiter le défaut de Linux
+- Sur AF_UNIX, une lecture qui attend compte les dépôts ; écarté : une file plus longue que ce qu'elle a regardé
+- La roue des minuteurs dans une bibliothèque à part ; écartés : dans inet, attendre 6j
+- La roue à 250 Hz, comme Linux par défaut ; écarté : 1000 Hz
+- Un minuteur désigné par un numéro ; écartée : l'entrée dans l'objet, comme la timer_list
+- Le propriétaire d'un fichier (F_SETOWN) est un objet à part, alloué à la première demande
+- La place rendue d'une socket de datagrammes réveille tout de suite, et SIGIO part de la tâche du réseau ; écarté : lui confier aussi le réveil, elle ne retrouve la socket que par son port
+- SO_PEEK_OFF : un atomique de la socket ; écarté : un champ par protocole
+- UDP aussi attend un dépôt de plus au bout de SO_PEEK_OFF ; écarté : une file plus longue, qu'un autre lecteur raccourcit
+- La file de lo se vide sur une pile à part, celle des softirqs ; écartées : des piles de tâche plus grandes
+- Pas d'option acceptée sans l'effet qu'elle promet ; SO_PEERSEC rend ENOPROTOOPT, comme un Linux sans module de sécurité
+- Les groupes d'une identité sont dits vides en un seul endroit ; écartée : une liste vide copiée partout
+- Une charge jetée compte pour un segment, puisque rien n'est fondu à l'arrivée (revu par la réception en sk_buff)
+- L'heure d'arrivée prise pour chaque paquet (revu par SO_TIMESTAMPING, qui ne la prend que si une socket la veut)
+- L'heure d'une lecture de TCP est celle du dernier segment en ordre ; écartée : une heure par segment
+- L'heure d'arrivée n'est prise que si une socket la veut, comme Linux, sans sa course ; écartées : toujours, une clé par socket
+- La demande d'horodatage voyage avec le paquet, son avis passe par la file de lo ; écarté : l'écrire sous les verrous de la carte
+- La connexion garde les demandes d'horodatage jusqu'à l'ACK (revu par la file d'envoi en sk_buff) ; écartée : une copie à l'émission
+- Les statistiques d'un horodatage se font au départ du segment ; écarté : les lire au passage, un interblocage
+- MSG_ZEROCOPY copie toujours, et l'avis le dit ; écarté : l'avis dès la fin de l'envoi
+- Un avis s'allonge avec les envois qui le suivent, comme Linux ; écarté : un avis par envoi
+- Le rythme interne de TCP, sans ordonnanceur de paquets ; écartés : le modèle de fq, un minuteur de la roue
+- Un paquet tient en 120 octets, ce que vérifie une assertion ; une fille prend le filtre de son écoute à sa naissance
+- Un groupe SO_REUSEPORT choisit d'après le même compte que Linux, et hache par SipHash ; écarté : jhash
+- Les droits d'AF_UNIX tiennent l'entrée du processus ; écarté : son seul numéro
+- Les règles de TCP testées par leurs états aussi ; écarté : tout par les segments, de l'extérieur
+- La file d'envoi en tranches, une par sk_buff de Linux, à côté des octets ; écartés : des blocs de stockage qui seraient les sk_buff
+- Les horodatages et les avis vivent sur ces tranches ; écarté : les rattacher après coup par leurs octets
+- La réception garde la suite des charges qu'un sk_buff aurait réunies ; écartée : une charge qui grandit en recopiant
+- Lo recolle les segments d'un morceau en un paquet ; écarté : des envois entiers que le noyau découperait pour la carte
+- Le partage d'un paquet de lo dit qui tient la tête et la page des copies ; écartées : une référence par page
+- TCP prend sa mémoire par pages d'avance, aux mêmes moments que Linux ; écarté : déduire l'avance de ce qui est chargé
+- Un SYN cookie passe par le code d'une demande ordinaire ; écartés : un SYN-ACK fabriqué à la main, une fille née établie
+- MSG_ZEROCOPY compte les pages qu'épinglerait Linux, sans les épingler
