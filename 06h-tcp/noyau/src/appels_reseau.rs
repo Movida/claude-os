@@ -1404,7 +1404,7 @@ pub fn recvmsg(fd: u64, message: u64, drapeaux: u64) -> i64 {
 /// (TCP avec sa connexion, AF_UNIX avec son état).
 fn prendre_erreur(s: &Socket) -> i32 {
     match s.protocole {
-        Protocole::Tcp => tcp::prendre_erreur(s),
+        Protocole::Tcp => tcp::prendre_erreur_seule(s),
         Protocole::Unix => unix::prendre_erreur(s),
         Protocole::Udp | Protocole::Ping => s.prendre_erreur(),
     }
@@ -1990,7 +1990,7 @@ fn options_tcp(s: &Arc<Socket>, option: i32, valeur: u64, longueur: i32) -> Resu
             TCP_QUICKACK => {
                 op.quickack = v != 0;
                 if let Some(t) = tcb.as_deref_mut() {
-                    t.quickack(v != 0);
+                    t.quickack_valeur(v, crate::temps::ns_monotone());
                 }
             }
             TCP_USER_TIMEOUT => {
@@ -2033,7 +2033,8 @@ fn lire_option_tcp(s: &Arc<Socket>, option: i32) -> Result<([u8; TAILLE_INFO], u
             TCP_LINGER2 => if op.linger2 == 0 { 60 } else { op.linger2 },
             TCP_DEFER_ACCEPT => essais_en_secondes(op.defer_accept),
             TCP_WINDOW_CLAMP => tcb.map_or(op.window_clamp, |t| t.window_clamp) as i32,
-            TCP_QUICKACK => op.quickack as i32,
+            // L'état vivant (`inet_csk_in_pingpong_mode`) : une conversation y entre d'elle-même.
+            TCP_QUICKACK => tcb.map_or(op.quickack, |t| t.hors_du_ping_pong()) as i32,
             TCP_USER_TIMEOUT => op.user_timeout as i32,
             TCP_CONGESTION => {
                 // Le nom, complété de zéros (`TCP_CA_NAME_MAX`, mesuré).

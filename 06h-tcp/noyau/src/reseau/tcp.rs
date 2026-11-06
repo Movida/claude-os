@@ -58,7 +58,7 @@ use super::socket::{self, Protocole, Socket};
 use crate::attente::{FileAttente, Possede, Possession, Sommeil};
 use crate::faillible::{self, FileFaillible, VecFaillible};
 use crate::partage::{Arc, ArcVide};
-use crate::sondage::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDNORM, POLLWRBAND, POLLWRNORM};
+use crate::sondage::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDNORM, POLLWRNORM};
 use crate::tache::Reveil;
 use crate::verrou::Verrou;
 use alloc::boxed::Box;
@@ -485,13 +485,18 @@ fn ranger_filles(filles: &mut VecDeque<Fille>) {
 /// interrompu par un signal (encore en cours : le suivant rend 0 quand elle est établie).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EtatSocket {
-    /// SS_UNCONNECTED : neuve, une écoute, ou défaite (AF_UNSPEC, un `connect` qui a vu
-    /// l'échec).
+    /// SS_UNCONNECTED : neuve, une écoute, ou défaite (AF_UNSPEC, `shutdown` en SYN_SENT, un
+    /// `connect` qui a vu l'échec).
     NonConnectee,
     /// SS_CONNECTING : un `connect` l'a lancée, et aucun ne l'a encore vue aboutir ou échouer.
     EnConnexion,
-    /// SS_CONNECTED : un `connect` l'a vue établie, ou c'est une fille rendue par `accept`.
+    /// SS_CONNECTED : un `connect` l'a vue établie (ou `shutdown`, pendant qu'elle était en
+    /// cours), ou c'est une fille rendue par `accept`.
     Connectee,
+    /// SS_DISCONNECTING : `shutdown` pendant qu'elle était en cours sans être établie
+    /// (SYN_RECEIVED, ou déjà fermée) : `connect` et `listen` refusent (EINVAL) jusqu'à
+    /// AF_UNSPEC.
+    EnDeconnexion,
 }
 
 /// Ce que garde une écoute, à côté de ses filles : la longueur de sa file (`listen`), et le
@@ -539,6 +544,9 @@ pub struct Partie {
     echeance_armee: Option<u64>,
     /// La mémoire que la socket a comptée dans celle de TCP (`MEMOIRE`).
     memoire_comptee: usize,
+    /// L'erreur d'une socket redevenue neuve (`sk_err`, après `tcp_disconnect`) : plus de connexion
+    /// pour la tenir, mais SO_ERROR, `poll` et la lecture la disent encore.
+    erreur_seule: i32,
     /// Ce que la carte a encore d'elle (`sk_wmem_alloc`, TSQ).
     retenue: Arc<Retenue>,
     /// La route de la connexion a été oubliée (`sk_dst_reset`, par SO_BINDTODEVICE,
@@ -706,7 +714,7 @@ impl Partie {
         let (etat, lisibles, fin_recue, erreur, place, sndbuf, rcvbuf, urgent, fenetre_basse) = match &self.mode {
             Mode::Connexion(t) => (Some(t.etat()), t.lisibles_dans_le_flux(), t.fin_recue(), t.erreur(), t.place(), t.sndbuf, t.rcvbuf, t.urgent_a_lire(),
                                    t.fenetre_presque_fermee()),
-            _ => (None, 0, false, 0, sndbuf, sndbuf, rcvbuf, false, false),
+            _ => (None, 0, false, self.erreur_seule, sndbuf, sndbuf, rcvbuf, false, false),
         };
         let (ecoute, pretes, file) = match &self.mode {
             Mode::Ecoute { filles, ecoute } => (true, filles.iter().filter(|f| f.prete()).count(), ecoute.backlog),
@@ -795,9 +803,8 @@ impl Partie {
     /// Ce qu'une connexion devient après un événement : TIME_WAIT (ou
     /// orpheline en FIN_WAIT_2) : une entrée de TIME_WAIT, la socket n'a
     /// plus d'entrée dans la table ; fermée et orpheline : l'entrée rendue.
-    /// (Fermée, le programme la tenant encore : l'entrée reste, son
-    /// quadruplet pris, jusqu'au `close`, jusqu'à ce qu'elle redevienne
-    /// neuve, `redevenir_neuve`, ou qu'un `bind` la lie de nouveau, `lier`.)
+    /// (Fermée, le programme la tenant encore : elle quitte son quadruplet, et
+    /// rend son port s'il n'est pas de `bind`.)
     fn apres_l_etat(&mut self) {
         let Mode::Connexion(t) = &self.mode else {
             self.armer();
@@ -874,6 +881,23 @@ impl Partie {
             }
             self.desarmer();
             self.quitter_la_table();
+        } else if etat == Etat::Fermee {
+            // Finie, mais le programme tient le descripteur (`tcp_done`, `tcp_set_state`) : elle ne
+            // garde pas son quadruplet : un SYN du même client irait à une connexion morte. Son port
+            // reste s'il vient de `bind` ; sinon, il est rendu (`inet_put_port`).
+            if let Some(t) = TABLE.verrouiller().as_mut() {
+                if self.adresses.port_choisi {
+                    t.redevenir_liee(self.numero, self.adresses.source);
+                } else {
+                    t.retirer(self.numero);
+                    self.quitter_la_table();
+                }
+            }
+            if self.hors_table {
+                self.desarmer();
+            } else {
+                self.armer();
+            }
         } else {
             self.armer();
         }
@@ -939,19 +963,12 @@ impl Partie {
         }
     }
 
-    /// Un `connect` voit que la connexion n'a pas abouti (`__inet_stream_connect` :
-    /// `sock_error`) : la socket redevient neuve, et c'est une déconnexion
-    /// (`sk_disconnects`).
-    fn voir_l_echec(&mut self, s: &Arc<Socket>) {
-        self.redevenir_neuve(s);
-        self.deconnexions = self.deconnexions.wrapping_add(1);
-    }
-
-    /// La socket redevient neuve (`tcp_disconnect` : TCP_CLOSE), et peut se
-    /// connecter à nouveau ou écouter : après un `connect` qui n'a pas
-    /// abouti (refusé, abandonné), ou `connect(AF_UNSPEC)`. Son entrée de la
-    /// table est rendue ; un port choisi par `bind` est gardé
-    /// (SOCK_BINDPORT_LOCK), lié de nouveau à son adresse.
+    /// La socket redevient neuve (TCP_CLOSE), et peut se connecter à nouveau
+    /// ou écouter : après un `connect` qui n'a pas abouti (refusé, abandonné),
+    /// ou `connect(AF_UNSPEC)` (`oublier_la_connexion`, qui efface aussi ce
+    /// qu'efface `tcp_disconnect`). Son entrée de la table est rendue ; un
+    /// port choisi par `bind` est gardé (SOCK_BINDPORT_LOCK), lié de nouveau
+    /// à son adresse.
     fn redevenir_neuve(&mut self, s: &Arc<Socket>) {
         // Ce que les tampons sont devenus reste (`tcp_disconnect` n'y touche pas), et ce
         // que la connexion laisse du MSS.
@@ -960,8 +977,6 @@ impl Partie {
             s.sndbuf.store(t.sndbuf.min(i32::MAX as usize) as u32, Ordering::Relaxed);
             self.options.hors_connexion = t.restes();
         }
-        // Puis ce qu'en fait `tcp_disconnect` (`Restes::deconnecte`).
-        self.options.hors_connexion = self.options.hors_connexion.deconnecte(maintenant());
         let a = self.adresses;
         // L'adresse du moment, gardée si `bind` en a nommé une (SOCK_BINDADDR_LOCK) : celle d'une
         // connexion est sa source, même quand `bind` avait nommé une diffusion.
@@ -972,12 +987,17 @@ impl Partie {
         };
         // Le port d'une socket déjà fermée, et liée depuis (`lier`), lui reste, choisi ou non :
         // `tcp_disconnect` ne repasse pas par `tcp_set_state`, qui l'aurait rendu.
-        let garde = self.liee();
-        if !garde
-            && !self.hors_table
+        let garde = a.port_choisi || self.liee();
+        let dans_la_table = !self.hors_table;
+        if dans_la_table
             && let Some(t) = TABLE.verrouiller().as_mut()
         {
-            t.retirer(self.numero);
+            // Le port de `bind` n'a jamais été rendu (une fille n'en a pas : voir `accepter`).
+            if garde {
+                t.redevenir_liee(self.numero, adresse);
+            } else {
+                t.retirer(self.numero);
+            }
         }
         self.desarmer();
         self.mode = Mode::Neuve;
@@ -988,7 +1008,7 @@ impl Partie {
         // `inet_put_port` ne remet pas à 0 : mesuré), sans que la socket le tienne (`lie` faux :
         // IP_PROTOCOL dit 0, et `bind`, `listen` ou `connect` en prendra un).
         self.adresses = Adresses { adresse, adresse_choisie: a.adresse_choisie, port: a.port, ..Adresses::default() };
-        if garde {
+        if garde && dans_la_table {
             self.adresses = Adresses { lie: true, port_choisi: a.port_choisi, ..self.adresses };
         } else if a.port_choisi {
             let op = s.appels.verrouiller().options;
@@ -1001,18 +1021,72 @@ impl Partie {
                 self.adresses = Adresses { lie: true, port, port_choisi: true, ..self.adresses };
             }
         }
+        // Ce qu'elle tenait est rendu : `tcp_mem` n'a plus à le compter.
+        self.compter();
     }
 
-    /// La socket ne tient plus d'entrée dans la table.
+    /// `tcp_disconnect`, depuis `connect(AF_UNSPEC)` et `shutdown` : plus rien de la connexion ou de
+    /// l'écoute ; un RST s'il en faut un, et l'erreur que verra le programme.
+    fn deconnecter(&mut self, s: &Arc<Socket>) {
+        let _contexte = contexte::entrer();
+        let ip = Ip::de(&self.options);
+        match &mut self.mode {
+            Mode::Connexion(t) => {
+                let (rst, erreur) = t.deconnexion();
+                if erreur {
+                    self.erreur_seule = inet::tcp::ECONNRESET;
+                } else {
+                    self.erreur_seule = t.prendre_erreur();
+                }
+                if rst {
+                    t.avorter_sur_donnees();
+                    self.emettre();
+                }
+            }
+            Mode::Ecoute { filles, .. } => arreter_les_filles(filles, ip),
+            Mode::Neuve => {}
+        }
+        self.oublier_la_connexion(s);
+    }
+
+    /// `tcp_disconnect` : la socket redevient neuve, et oublie `rx_opt` (TCP_MAXSEG :
+    /// mesuré, la connexion suivante annonce le MSS de sa route) ; ce qu'elle garde de la
+    /// connexion devient ce qu'en laisse `tcp_disconnect` (`Restes::deconnecte`), une fois
+    /// de plus si elle n'en avait déjà plus (AF_UNSPEC sur une socket neuve, ou défaite par un
+    /// autre fil : la suite des numéros saute encore, comme chez Linux). Ce que fait aussi
+    /// `connect`, quand il voit qu'une connexion n'a pas abouti (`__inet_stream_connect`,
+    /// `sock_error`).
+    fn oublier_la_connexion(&mut self, s: &Arc<Socket>) {
+        self.redevenir_neuve(s);
+        self.options.maxseg = 0;
+        self.options.hors_connexion = self.options.hors_connexion.deconnecte(maintenant());
+    }
+
+    /// Un `connect` voit que la connexion n'a pas abouti (`sock_error`) : la socket est
+    /// défaite (`tcp_disconnect`, une déconnexion de plus), SS_UNCONNECTED.
+    fn voir_l_echec(&mut self, s: &Arc<Socket>) {
+        self.oublier_la_connexion(s);
+        self.deconnexions = self.deconnexions.wrapping_add(1);
+    }
+
+    /// La socket ne tient plus d'entrée dans la table : une connexion finie,
+    /// ou passée à TIME_WAIT. Un port qui n'était pas de `bind` est rendu
+    /// (`tcp_set_state`, TCP_CLOSE : `inet_put_port` sans SOCK_BINDPORT_LOCK) :
+    /// IP_PROTOCOL dit 0 (`lie` faux), getsockname le montre encore (mesuré,
+    /// coupée par un RST comme en TIME_WAIT) ; un port de `bind` se dit
+    /// encore tenu (en TIME_WAIT, l'entrée de la table le tient pour elle).
     fn quitter_la_table(&mut self) {
         self.hors_table = true;
+        if !self.adresses.port_choisi {
+            self.adresses.lie = false;
+        }
         if self.orpheline {
             ORPHELINES.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     /// Son entrée de la table est-elle celle d'un `bind`, sans plus ? D'une connexion finie, cela dit
-    /// que la socket a été liée de nouveau depuis (`lier`).
+    /// que la socket a été liée de nouveau depuis (`lier`), ou que son port vient de `bind`.
     fn liee(&self) -> bool {
         TABLE.verrouiller().as_ref().and_then(|t| t.lien(self.numero)).is_some_and(|l| l.sorte == Sorte::Liee)
     }
@@ -1103,11 +1177,16 @@ fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifi
     let mut a_envoyer: Vec<itcp::Sortant> = Vec::new();
     let mut route_trouvee = false;
     t.emettre_route(maintenant(), route.is_some(), |s| {
-        // Sans place, le segment ne part pas : la retransmission y pourvoira. Il
-        // compte comme un paquet que Linux n'a pas pu faire.
-        let compte = s.compte;
+        // Sans place, le segment ne part pas : la retransmission y pourvoira, et personne ne doit
+        // le croire encore dans la carte. Il compte comme un paquet que Linux n'a pas pu faire.
+        let (numero, compte) = (s.numero, s.compte);
         if a_envoyer.ajouter(s).is_err() {
             compte.compter(&MIB, true, false);
+            if let Some(r) = retenue
+                && numero != 0
+            {
+                r.envoi_perdu(numero);
+            }
         }
     });
     for s in a_envoyer {
@@ -1434,6 +1513,7 @@ impl Partie {
     fn traiter_ecoute(&mut self, mut s: Segment) {
         let ip = Ip::de(&self.options);
         let defer = self.options.defer_accept;
+        let numero_ecoute = self.numero;
         let Mode::Ecoute { filles, ecoute: e } = &mut self.mode else { return };
         let (backlog, miroir) = (e.backlog, &e.miroir);
         // Sa connexion est peut-être née depuis que la table l'a donné à l'écoute.
@@ -1497,16 +1577,18 @@ impl Partie {
         if h.drapeaux & ftcp::RST != 0 {
             return;
         }
-        if h.drapeaux & ftcp::ACK != 0 || h.drapeaux & ftcp::SYN == 0 {
-            // Un ACK pour une fille qu'on n'a plus : RST (`tcp_v4_rcv`), par la
-            // liaison de l'écoute.
+        if h.drapeaux & ftcp::ACK != 0 {
+            // Un ACK pour une fille qu'on n'a plus : RST (`tcp_rcv_state_process`, TCP_LISTEN),
+            // par la liaison de l'écoute.
             repondre_rst(&h, s.charge.longueur(), s.destination, s.source, &s.ip, ip.oif, ip.transparent);
             return;
         }
-        // Un SYN vers une diffusion ou un groupe : rien (`tcp_v4_conn_request`).
-        // (Un ACK vers eux a tenté plus haut son RST : il n'a pas de route,
-        // sauf de la diffusion d'un réseau pour une écoute IP_TRANSPARENT.)
-        if s.diffusion {
+        // Ni un SYN, ni un SYN|FIN : rien, pas même un RST : ce que distinguent les balayages FIN et
+        // NULL (`TCP_FLAGS`). Un SYN vers une diffusion ou un groupe : rien non plus
+        // (`tcp_v4_conn_request`, ListenDrops). (Un ACK vers eux a tenté plus haut son RST : il
+        // compte, mais n'a pas de route, sauf de la diffusion d'un réseau pour une écoute
+        // IP_TRANSPARENT.)
+        if h.drapeaux & ftcp::SYN == 0 || h.drapeaux & ftcp::FIN != 0 || s.diffusion {
             return;
         }
         // Un SYN : jeté si la file d'acceptation est pleine, ou s'il y a
@@ -1565,11 +1647,18 @@ impl Partie {
         tcb.memoire = niveau_memoire();
         tcb.poser_controle(self.options.controle);
         tcb.sans_file = sans_carte(vers, ip.oif, ip.portee);
-        let lien = Lien {
-            sorte: Sorte::Connectee, adresse: s.destination, port: h.destination, distante: s.source, port_distant: h.source,
-            reuseaddr: false, reuseport: false, uid: 0, par_connect: false, plage: 0, interface: ip.oif,
-        };
-        let ajoutee = TABLE.verrouiller().as_mut().is_some_and(|t| t.ajouter_fille(numero, lien, Cible::Fille(moi, numero)).is_ok());
+        // Elle hérite de ce que l'écoute permet (`sk_clone_lock`) : un serveur SO_REUSEADDR doit
+        // pouvoir redémarrer tant que vivent ses connexions, et jusqu'en TIME_WAIT (`tw_reuse`) ;
+        // et de sa liaison à une interface.
+        let ajoutee = TABLE.verrouiller().as_mut().is_some_and(|t| {
+            let (reuseaddr, reuseport, uid, plage) =
+                t.lien(numero_ecoute).map_or((false, false, 0, 0), |l| (l.reuseaddr, l.reuseport, l.uid, l.plage));
+            let lien = Lien {
+                sorte: Sorte::Connectee, adresse: s.destination, port: h.destination, distante: s.source, port_distant: h.source,
+                reuseaddr, reuseport, uid, par_connect: false, plage, interface: ip.oif,
+            };
+            t.ajouter_fille(numero, lien, Cible::Fille(moi, numero)).is_ok()
+        });
         if !ajoutee {
             return;
         }
@@ -1878,7 +1967,7 @@ pub fn nouvelle(numero: u64) -> Option<Possession<Partie>> {
     SOCKETS.fetch_add(1, Ordering::Relaxed);
     let partie = Partie {
         numero, mode: Mode::Neuve, adresses: Adresses::default(), identifiant: 0, orpheline: false, hors_table: false,
-        options: OptionsTcp::DEFAUT, etat_socket: EtatSocket::NonConnectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, retenue,
+        options: OptionsTcp::DEFAUT, etat_socket: EtatSocket::NonConnectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, erreur_seule: 0, retenue,
         route_oubliee: false,
     };
     let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
@@ -1934,15 +2023,6 @@ pub fn lier(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
     }
     let mut g = flux(s).posseder();
     let p = g.donnee();
-    // Le port d'une connexion finie n'est plus à elle, sauf celui de `bind` (`tcp_set_state`,
-    // TCP_CLOSE : `inet_put_port` sans SOCK_BINDPORT_LOCK) ; notre table le lui gardait encore.
-    if t_ferme(p) && !p.adresses.port_choisi && !p.liee() {
-        if !p.hors_table && let Some(t) = TABLE.verrouiller().as_mut() {
-            t.retirer(p.numero);
-        }
-        p.quitter_la_table();
-        p.adresses.lie = false;
-    }
     if p.adresses.lie || !(matches!(p.mode, Mode::Neuve) || t_ferme(p)) {
         return Err(-EINVAL);
     }
@@ -1984,7 +2064,8 @@ pub fn lier(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
 /// ou qui écoute déjà (le backlog change) ; une socket connectée, ou dont un `connect`
 /// n'a pas encore vu la fin (SS_CONNECTING, même refusée) : EINVAL.
 pub fn ecouter(s: &Arc<Socket>, backlog: i32) -> Result<(), i64> {
-    let backlog = (backlog.max(0) as usize).min(SOMAXCONN);
+    // Comparé sans signe : un négatif, le plus grand permis (`__sys_listen_socket`).
+    let backlog = (backlog as u32 as usize).min(SOMAXCONN);
     let mut g = flux(s).posseder();
     let p = g.donnee();
     if p.etat_socket != EtatSocket::NonConnectee {
@@ -1993,6 +2074,7 @@ pub fn ecouter(s: &Arc<Socket>, backlog: i32) -> Result<(), i64> {
     match &mut p.mode {
         Mode::Ecoute { ecoute, .. } => {
             ecoute.backlog = backlog;
+            g.publier(|p, c| p.rafraichir(c));
             return Ok(());
         }
         // Ni CLOSE ni LISTEN (`__inet_listen_sk`) ; une connexion est toujours vue d'un
@@ -2023,6 +2105,8 @@ pub fn ecouter(s: &Arc<Socket>, backlog: i32) -> Result<(), i64> {
         return Err(-EADDRINUSE);
     }
     p.mode = Mode::Ecoute { filles: VecDeque::new(), ecoute };
+    // `inet_csk_listen_start` efface l'état des ACK : TCP_QUICKACK à 0 ne survit pas à `listen`.
+    p.options.quickack = true;
     g.publier(|p, c| p.rafraichir(c));
     Ok(())
 }
@@ -2036,17 +2120,16 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
         return Err(-EINVAL);
     }
     if socket::famille(o) == Some(socket::AF_UNSPEC) {
-        // Déconnecter : RST, et la socket redevient neuve (`tcp_disconnect`) ; un `connect`
-        // bloquant qui dort sur elle le verra (`sk_disconnects`).
+        // Déconnecter (`tcp_disconnect`), une connexion ou une écoute ; un `connect` bloquant
+        // qui dort sur elle le verra (`sk_disconnects`).
         let mut g = flux(s).posseder();
         let p = g.donnee();
-        if let Mode::Connexion(t) = &mut p.mode {
-            t.avorter();
-            p.emettre();
-            p.redevenir_neuve(s);
-        }
+        p.deconnecter(s);
         p.deconnexions = p.deconnexions.wrapping_add(1);
+        g.avec_court(|_, c| c.arret = 0);
         g.publier(|p, c| p.rafraichir(c));
+        // Un `accept` en attente n'a pas d'état qui change à voir (`sk_error_report`).
+        flux(s).file().reveiller_toutes();
         return Ok(());
     }
     let delai = s.appels.verrouiller().options.sndtimeo;
@@ -2054,11 +2137,13 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
     let mut deja = false;
     {
         let p = g.donnee();
-        // Selon ce que les `connect` d'avant ont vu (`__inet_stream_connect`) : vue établie :
-        // EISCONN, même fermée depuis (l'erreur reste en attente, mesuré) ; une écoute :
-        // EISCONN.
-        if p.etat_socket == EtatSocket::Connectee {
-            return Err(-EISCONN);
+        // Selon ce que les `connect` d'avant ont vu (`__inet_stream_connect`) : défaite par
+        // `shutdown` pendant qu'elle était en cours : EINVAL ; vue établie : EISCONN, même
+        // fermée depuis (l'erreur reste en attente, mesuré) ; une écoute : EISCONN.
+        match p.etat_socket {
+            EtatSocket::EnDeconnexion => return Err(-EINVAL),
+            EtatSocket::Connectee => return Err(-EISCONN),
+            EtatSocket::NonConnectee | EtatSocket::EnConnexion => {}
         }
         match &mut p.mode {
             Mode::Ecoute { .. } => return Err(-EISCONN),
@@ -2200,6 +2285,8 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
                 p.mode = Mode::Connexion(t);
                 p.identifiant = crate::aleatoire::u32() as u16;
                 p.etat_socket = EtatSocket::EnConnexion;
+                // Une connexion neuve repart sans erreur (`tcp_connect_init`).
+                p.erreur_seule = 0;
                 let _contexte = contexte::entrer();
                 p.emettre();
                 p.apres();
@@ -2221,22 +2308,35 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8], non_bloquant: bool) -> Result<(), i6
         Reveil::Echeance => return Err(if deja { -EALREADY } else { -EINPROGRESS }),
         Reveil::Signal => return Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS }),
     }
-    // Défaite par AF_UNSPEC d'un autre fil pendant qu'on dormait : EPIPE (mesuré).
+    // Défaite par AF_UNSPEC d'un autre fil pendant qu'on dormait : EPIPE, et son erreur
+    // (ECONNRESET) reste en attente (mesuré).
     if p.deconnexions != deconnexions {
         return Err(-EPIPE);
     }
-    let Mode::Connexion(t) = &mut p.mode else { return Err(-ECONNABORTED) };
-    if t.etat() == Etat::Fermee {
+    match &mut p.mode {
+        // Défaite par `shutdown` d'un autre fil (en SYN_SENT : `tcp_disconnect`) : son erreur.
+        Mode::Neuve => {
+            let e = core::mem::take(&mut p.erreur_seule);
+            p.voir_l_echec(s);
+            g.publier(|p, c| p.rafraichir(c));
+            Err(if e != 0 { -(e as i64) } else { -ECONNABORTED })
+        }
         // Un connect bloquant qui échoue remet la socket à neuf
         // (`tcp_disconnect`) : elle peut se reconnecter, et poll ne dit
         // plus que POLLOUT | POLLHUP. Son erreur déjà lue par un autre fil : ECONNABORTED.
-        let e = t.prendre_erreur();
-        p.voir_l_echec(s);
-        g.publier(|p, c| p.rafraichir(c));
-        return Err(if e != 0 { -(e as i64) } else { -ECONNABORTED });
+        Mode::Connexion(t) if t.etat() == Etat::Fermee => {
+            let e = t.prendre_erreur();
+            p.voir_l_echec(s);
+            g.publier(|p, c| p.rafraichir(c));
+            Err(if e != 0 { -(e as i64) } else { -ECONNABORTED })
+        }
+        // Établie. Ou, défaite puis mise à l'écoute par d'autres fils avant que celui-ci ne
+        // reprenne la main : ni fermée ni en cours, Linux la dit connectée aussi, et rend 0.
+        Mode::Connexion(_) | Mode::Ecoute { .. } => {
+            p.etat_socket = EtatSocket::Connectee;
+            Ok(())
+        }
     }
-    p.etat_socket = EtatSocket::Connectee;
-    Ok(())
 }
 
 impl Possession<Partie> {
@@ -2275,7 +2375,7 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             let (numero, h) = (f.numero, f.heritage);
             let enfant = enfant.avec_numero(numero);
             // Une fille fermée avant l'accept (un RST) a déjà quitté la
-            // table : sa lecture dira son erreur.
+            // table, et rendu son port : sa lecture dira son erreur.
             let hors_table = f.tcb.etat() == Etat::Fermee;
             let mut tcb = f.tcb;
             tcb.attachee = true;
@@ -2288,10 +2388,10 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
                 // que l'écoute tient (mesuré : l'écoute fermée, un `bind` de ce port est permis,
                 // la fille ouverte). Écarté : le lui laisser tenir : un serveur relancé ne
                 // retrouverait pas son port tant qu'une connexion finie garde son descripteur.
-                adresses: Adresses { lie: true, port, distante, port_distant, source: locale, port_choisi: false, ..p.adresses },
+                adresses: Adresses { lie: !hors_table, port, distante, port_distant, source: locale, port_choisi: false, ..p.adresses },
                 identifiant: f.identifiant, orpheline: false, hors_table,
                 // Celles de son écoute à sa naissance (`Heritage`, `Fille::naitre`).
-                options: h.tcp, etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, retenue,
+                options: h.tcp, etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, erreur_seule: 0, retenue,
                 route_oubliee: false,
             };
             let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
@@ -2398,7 +2498,12 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, refus: Option<i6
     loop {
         let arret = g.avec_court(|_, c| c.arret);
         let p = g.donnee();
-        let Mode::Connexion(t) = &mut p.mode else { return Err(-EPIPE) };
+        let Mode::Connexion(t) = &mut p.mode else {
+            // Une socket neuve, l'erreur de sa déconnexion d'abord.
+            let e = core::mem::take(&mut p.erreur_seule);
+            g.publier(|p, c| p.rafraichir(c));
+            return Err(if e != 0 { -(e as i64) } else { -EPIPE });
+        };
         // Établie ou CLOSE_WAIT, la poignée de main finie (`sk_stream_wait_connect`) :
         // le refus du message de contrôle, avant l'erreur de la connexion.
         if let Some(e) = refus
@@ -2407,10 +2512,14 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, refus: Option<i6
         {
             return Err(e);
         }
-        let e = t.prendre_erreur();
-        if e != 0 {
+        // Des octets déjà pris : rendus ; l'erreur attend l'appel suivant (`do_error`).
+        if t.erreur() != 0 {
+            if fait > 0 {
+                return Ok(fait);
+            }
+            let e = t.prendre_erreur();
             g.publier(|p, c| p.rafraichir(c));
-            return if fait > 0 { Ok(fait) } else { Err(-(e as i64)) };
+            return Err(-(e as i64));
         }
         if arret & socket::ARRET_ECRITURE != 0 || !matches!(t.etat(), Etat::Etablie | Etat::AttenteFermeture | Etat::SynEnvoye | Etat::SynRecu) {
             return if fait > 0 { Ok(fait) } else { Err(-EPIPE) };
@@ -2550,7 +2659,7 @@ pub fn recevoir_programme(s: &Arc<Socket>, longueur: usize, drapeaux: u64, non_b
                 Some(_) => return Ok(fait),
                 None => {}
             }
-            if fait == longueur || fait >= cible.max(1) || peek {
+            if fait == longueur || fait >= cible.max(1) {
                 return Ok(fait);
             }
             continue;
@@ -2558,10 +2667,18 @@ pub fn recevoir_programme(s: &Arc<Socket>, longueur: usize, drapeaux: u64, non_b
         if fait >= cible.max(1) {
             return Ok(fait);
         }
-        let e = t.prendre_erreur();
-        if e != 0 {
+        let p = g.donnee();
+        let Mode::Connexion(t) = &mut p.mode else { return Ok(fait) };
+        // Rien de copié : le FIN d'abord (SOCK_DONE), puis l'erreur : un RST après le FIN laisse
+        // lire la fin (`tcp_recvmsg_locked`), SO_ERROR dira l'erreur. Des octets copiés : ils sont
+        // rendus, l'erreur attend l'appel suivant.
+        if t.erreur() != 0 && !t.fin_recue() {
+            if fait > 0 {
+                return Ok(fait);
+            }
+            let e = t.prendre_erreur();
             g.publier(|p, c| p.rafraichir(c));
-            return if fait > 0 { Ok(fait) } else { Err(-(e as i64)) };
+            return Err(-(e as i64));
         }
         if t.fin_recue() || arret & socket::ARRET_LECTURE != 0 || t.etat() == Etat::Fermee {
             if !peek {
@@ -2579,6 +2696,9 @@ pub fn recevoir_programme(s: &Arc<Socket>, longueur: usize, drapeaux: u64, non_b
             c.lisibles > 0 || c.fin_recue || c.erreur != 0 || c.arret & socket::ARRET_LECTURE != 0 || c.etat == Some(Etat::Fermee)
         });
         match r {
+            // Une place de 0 : un seul tour, attente comprise (le `while (len > 0)` de
+            // `tcp_recvmsg_locked`), et 0 quoi qu'il en sorte, même si le délai est passé (mesuré).
+            Reveil::Reveillee | Reveil::Echeance if longueur == 0 => return Ok(0),
             Reveil::Reveillee => {}
             _ if fait > 0 => return Ok(fait),
             Reveil::Echeance => return Err(-EAGAIN),
@@ -2596,6 +2716,7 @@ pub fn recevoir_urgent(s: &Arc<Socket>, drapeaux: u64, place: usize, copier: imp
     const MSG_TRUNC: u64 = 0x20;
     const EINVAL_: i64 = 22;
     let mut g = flux(s).posseder();
+    let arret = g.avec_court(|_, c| c.arret);
     let p = g.donnee();
     let t = match &mut p.mode {
         Mode::Ecoute { .. } => return Err(-ENOTCONN),
@@ -2606,6 +2727,8 @@ pub fn recevoir_urgent(s: &Arc<Socket>, drapeaux: u64, place: usize, copier: imp
         Ok(Some(o)) if place > 0 && drapeaux & MSG_TRUNC == 0 => copier(o).map(|()| Some(1)),
         Ok(Some(_)) => Ok(Some(0)),
         Ok(None) => Ok(None),
+        // Pas encore là, et la lecture est fermée : il ne viendra plus (`tcp_recv_urg`).
+        Err(inet::tcp::EAGAIN) if arret & socket::ARRET_LECTURE != 0 => Ok(None),
         Err(e) => Err(-(e as i64)),
     };
     g.publier(|p, c| p.rafraichir(c));
@@ -2614,11 +2737,40 @@ pub fn recevoir_urgent(s: &Arc<Socket>, drapeaux: u64, place: usize, copier: imp
 
 /// shutdown (`inet_shutdown`, `tcp_shutdown`) : les drapeaux posés ;
 /// SHUT_WR d'une connexion envoie FIN. Pas connectée : ENOTCONN, mais les
-/// drapeaux posés (mesuré) ; une écoute : SHUT_RD la défait.
+/// drapeaux posés (mesuré). Une écoute : SHUT_RD la défait, SHUT_WR ne fait rien ; en
+/// SYN_SENT, la connexion est défaite (`tcp_disconnect`), et ce n'est pas une erreur.
 pub fn arreter(s: &Arc<Socket>, arret: u8) -> Result<(), i64> {
     let mut g = flux(s).posseder();
+    let p = g.donnee();
+    let (ecoute, etat) = match &p.mode {
+        Mode::Ecoute { .. } => (true, None),
+        Mode::Connexion(t) => (false, Some(t.etat())),
+        Mode::Neuve => (false, None),
+    };
+    let en_syn = etat == Some(Etat::SynEnvoye);
+    // Une connexion en cours aux yeux de `connect` : établie, elle le devient pour lui
+    // (SS_CONNECTED) ; sinon, défaite pour lui (SS_DISCONNECTING, sauf en SYN_SENT, défaite
+    // plus bas), il refusera (EINVAL) jusqu'à AF_UNSPEC (`inet_shutdown`, mesuré). Une
+    // connexion en TIME_WAIT est TCP_CLOSE pour la socket (`pair`).
+    if p.etat_socket == EtatSocket::EnConnexion {
+        p.etat_socket = if matches!(etat, Some(Etat::SynEnvoye | Etat::SynRecu | Etat::Fermee | Etat::TempsAttente)) {
+            EtatSocket::EnDeconnexion
+        } else {
+            EtatSocket::Connectee
+        };
+    }
+    if en_syn || (ecoute && arret & socket::ARRET_LECTURE != 0) {
+        g.donnee().deconnecter(s);
+        g.avec_court(|_, c| c.arret = 0);
+        g.publier(|p, c| p.rafraichir(c));
+        flux(s).file().reveiller_toutes();
+        return Ok(());
+    }
+    if ecoute {
+        return Ok(());
+    }
     // TCP_CLOSE, TIME_WAIT compris (`pair`) : l'arrêt est noté, mais ENOTCONN.
-    let connectee = matches!(&g.donnee().mode, Mode::Connexion(t) if !matches!(t.etat(), Etat::Fermee | Etat::SynEnvoye | Etat::TempsAttente));
+    let connectee = matches!(&g.donnee().mode, Mode::Connexion(t) if !matches!(t.etat(), Etat::Fermee | Etat::TempsAttente));
     g.avec_court(|_, c| c.arret |= arret);
     if arret & socket::ARRET_LECTURE != 0
         && let Mode::Connexion(t) = &mut g.donnee().mode
@@ -2654,7 +2806,9 @@ pub fn fermer(s: &Arc<Socket>) {
     {
         let p = g.donnee();
         if let Mode::Connexion(t) = &mut p.mode {
-            if t.lisibles() > 0 || (linger.0 && linger.1 == 0) {
+            if t.lisibles() > 0 {
+                t.avorter_sur_donnees();
+            } else if linger.0 && linger.1 == 0 {
                 t.avorter();
             } else {
                 t.fermer_envoi();
@@ -2684,23 +2838,7 @@ pub fn fermer(s: &Arc<Socket>) {
             p.hors_table = true;
         }
         Mode::Ecoute { filles, .. } => {
-            // L'écoute s'arrête (`inet_csk_listen_stop`) : les filles dont la
-            // poignée de main a abouti (la file d'accept) reçoivent un RST
-            // (`inet_child_forget`, `tcp_disconnect`) ; pas une fille encore en
-            // SYN_RECEIVED : chez Linux, une demande (`request_sock`), que
-            // l'arrêt de l'écoute ne touche pas, et qui s'en va sans rien dire
-            // à son prochain minuteur (`reqsk_timer_handler`) ; l'ACK qui
-            // arrivera trouvera le RST d'un port fermé.
-            for f in filles.iter_mut() {
-                if f.tcb.etat() != Etat::SynRecu {
-                    f.tcb.avorter();
-                    f.emettre(ip, None);
-                }
-                if let Some(t) = TABLE.verrouiller().as_mut() {
-                    t.retirer(f.numero);
-                }
-            }
-            filles.clear();
+            arreter_les_filles(filles, ip);
             if let Some(t) = TABLE.verrouiller().as_mut() {
                 t.retirer(p.numero);
             }
@@ -2730,6 +2868,24 @@ pub fn fermer(s: &Arc<Socket>) {
     }
     drop(_contexte);
     g.publier(|p, c| p.rafraichir(c));
+}
+
+/// Les filles d'une écoute qui s'arrête (`inet_csk_listen_stop`) : coupées, rendues.
+/// Celles de la file d'accept reçoivent un RST (`inet_child_forget`, `tcp_disconnect`) ;
+/// pas une fille encore en SYN_RECEIVED : chez Linux, une demande, qui s'en va sans
+/// rien dire à son prochain minuteur (`reqsk_timer_handler`) ; l'ACK qui arrivera
+/// trouvera le RST d'un port fermé.
+fn arreter_les_filles(filles: &mut VecDeque<Fille>, ip: Ip) {
+    for f in filles.iter_mut() {
+        if f.tcb.etat() != Etat::SynRecu {
+            f.tcb.avorter();
+            f.emettre(ip, None);
+        }
+        if let Some(t) = TABLE.verrouiller().as_mut() {
+            t.retirer(f.numero);
+        }
+    }
+    filles.clear();
 }
 
 /// La connexion est-elle finie ? TIME_WAIT compris : sa socket est alors déjà à TCP_CLOSE
@@ -2781,7 +2937,7 @@ fn masque(c: &Premier) -> u32 {
         if c.arret & ARRET_ECRITURE == 0 {
             // Un tiers de SO_SNDBUF libre (`__sk_stream_is_writeable`).
             if fermee || c.place >= c.sndbuf / 3 {
-                m |= POLLOUT | POLLWRNORM | POLLWRBAND;
+                m |= POLLOUT | POLLWRNORM;
             }
         } else {
             m |= POLLOUT | POLLWRNORM;
@@ -2796,11 +2952,26 @@ fn masque(c: &Premier) -> u32 {
     m
 }
 
+/// L'erreur en attente seule, lue et effacée (`sock_error`) : sans l'erreur douce d'un ICMP,
+/// que SO_ERROR y ajoute (`prendre_erreur`).
+pub fn prendre_erreur_seule(s: &Socket) -> i32 {
+    let mut g = flux(s).posseder();
+    let p = g.donnee();
+    let e = match &mut p.mode {
+        Mode::Connexion(t) => t.prendre_erreur(),
+        _ => core::mem::take(&mut p.erreur_seule),
+    };
+    g.publier(|p, c| p.rafraichir(c));
+    e
+}
+
 /// Repose l'erreur `erreur`, que l'appel suivant rendra (recvmmsg).
 pub fn poser_erreur(s: &Socket, erreur: i32) {
     let mut g = flux(s).posseder();
-    if let Mode::Connexion(t) = &mut g.donnee().mode {
-        t.poser_erreur(erreur);
+    let p = g.donnee();
+    match &mut p.mode {
+        Mode::Connexion(t) => t.poser_erreur(erreur),
+        _ => p.erreur_seule = erreur,
     }
     g.publier(|p, c| p.rafraichir(c));
 }
@@ -2808,9 +2979,10 @@ pub fn poser_erreur(s: &Socket, erreur: i32) {
 /// SO_ERROR : l'erreur en attente, lue et effacée.
 pub fn prendre_erreur(s: &Socket) -> i32 {
     let mut g = flux(s).posseder();
-    let e = match &mut g.donnee().mode {
-        Mode::Connexion(t) => t.prendre_erreur(),
-        _ => 0,
+    let p = g.donnee();
+    let e = match &mut p.mode {
+        Mode::Connexion(t) => t.prendre_erreur_so(),
+        _ => core::mem::take(&mut p.erreur_seule),
     };
     g.publier(|p, c| p.rafraichir(c));
     e
