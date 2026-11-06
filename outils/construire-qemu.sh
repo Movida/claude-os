@@ -8,7 +8,7 @@
 # page d'un bloc traduit à cheval sur deux pages n'est jamais enregistrée, et écrire
 # dans cette page n'invalide pas le bloc. Le compilateur à la volée de `claude` patche
 # ainsi ses appels directs : il plantait une fois sur quarante environ, sous notre
-# noyau comme sous le vrai Linux (HISTORIQUE.md, 6h).
+# noyau comme sous le vrai Linux (HISTORIQUE.md, 6h ; le test : linux/autocode.c).
 # Corrigé en amont dès la 8.2.3, jamais repris par Ubuntu.
 #
 # Pourquoi la 8.2.10 : la dernière de cette même série, qui ne reçoit que des

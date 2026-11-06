@@ -64,8 +64,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 61, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 68 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 63, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 70 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -196,10 +196,10 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
-~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] ajout a : 300 lignes ecrites : ok
+~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
+~ [linux] ajout a : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
 [linux] clone : toutes les verifications : ok
 [noyau] clone : termine, code de sortie 0 ; memoire rendue : ok.
@@ -227,6 +227,14 @@
 [noyau] options-socket : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] syncookies : toutes les verifications : ok
 [noyau] syncookies : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] proprietaire : toutes les verifications : ok
+[noyau] proprietaire : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] autocode : une seule page : 0 lectures perimees sur 1000 : ok
+[linux] autocode : l'operande sur la page suivante : 0 lectures perimees sur 1000 : ok
+[linux] autocode : l'operande coupee en deux : 0 lectures perimees sur 1000 : ok
+[linux] autocode : le call coupe apres son premier octet : 0 lectures perimees sur 1000 : ok
+[linux] autocode : toutes les verifications : ok
+[noyau] autocode : termine, code de sortie 0 ; memoire rendue : ok.
 ~ [wasm] bonjour-tcp : ecoute pre-ouverte en 3 : SOCKET_STREAM, non bloquante, pas un dossier : ok
 ~ [wasm] bonjour-tcp : connexion 1 (poll_oneoff, sock_recv, sock_send, sock_shutdown) : recu 'bonjour', rendu 'ruojnob', puis 'merci' apres sock_shutdown : ok
 [linux] client-tcp : echange 1 avec bonjour-tcp.wasm : envoye 'bonjour', recu 'ruojnob' : ok
