@@ -1228,7 +1228,9 @@ static void diffusion_de_la_carte(void)
  * POLLOUT ; un envoi bloquant attend SO_SNDTIMEO (200 ms), puis rend EAGAIN ;
  * sans délai, un envoi (vers lo : il ne laisse rien dans la file du voisin)
  * attend, dans un autre fil, pendant que poll attend POLLOUT : les deux
- * reviennent à l'échec de la résolution. Le nombre d'envois avant EAGAIN
+ * reviennent à l'échec de la résolution, même si la socket a perdu entre-temps
+ * son port automatique (AF_UNSPEC : la place rendue réveille par la socket,
+ * `sock_wfree`, pas par sa table des ports). Le nombre d'envois avant EAGAIN
  * n'est pas comparé : il dépend de la taille vraie des paquets, qui n'est
  * pas la même chez nous. */
 struct envoi_bloquant {
@@ -1288,12 +1290,16 @@ static void sndbuf_attend(void)
     pthread_t f;
     pthread_create(&f, NULL, envoyer_en_attendant, &b);
     t = maintenant();
+    dormir_ms(50);
+    struct sockaddr rien = { .sa_family = AF_UNSPEC };
+    int defaite = connect(s, &rien, sizeof rien);
     int pr = poll(&p, 1, 10000);
     duree = maintenant() - t;
     pthread_join(f, NULL);
     verifier(pr == 1 && (p.revents & POLLOUT) && duree >= 0.5 && duree <= 8,
              "POLLOUT revient a l'echec de la resolution (de 0,5 a 8 s)");
-    verifier(b.n == 100 && b.duree >= 0.5 && b.duree <= 8, "sans delai, un envoi attend l'echec de la resolution, puis part");
+    verifier(defaite == 0 && b.n == 100 && b.duree >= 0.5 && b.duree <= 8,
+             "sans delai, un envoi attend l'echec de la resolution, puis part, la socket sans port (AF_UNSPEC)");
     close(r);
     close(s);
 }

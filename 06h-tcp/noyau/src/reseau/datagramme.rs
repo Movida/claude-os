@@ -15,6 +15,7 @@ use inet::assemblage::Assemblage;
 use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
+use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::{cpu, tache, temps};
 use crate::partage::Arc;
 use core::sync::atomic::Ordering;
@@ -669,8 +670,12 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
         if r.place() {
             break Ok(());
         }
-        // SOCK_NOSPACE, tel que le lit `udp_sendmsg` : posé à chaque place
-        // manquée, il ne s'efface pas (`place_manquee`).
+        // SOCKWQ_ASYNC_NOSPACE et SOCK_NOSPACE : la place rendue le dira par
+        // SIGIO (asynchrone.rs) et rappellera la socket (paquet.rs), revue
+        // derrière chaque drapeau ; et SOCK_NOSPACE tel que le lit
+        // `udp_sendmsg`, qui ne s'efface pas (`place_manquee`).
+        s.asynchrone.marquer_sans_place(|| !r.place());
+        r.marquer_sans_place(|| !r.place());
         s.place_manquee.store(true, Ordering::Relaxed);
         if non_bloquant {
             break Err(-EAGAIN);
@@ -681,6 +686,9 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
         if echeance.is_some_and(|e| e <= temps::ns_monotone()) {
             break Err(-EAGAIN);
         }
+        // Qui attend dans l'appel n'a pas de SIGIO à la place rendue :
+        // SOCKWQ_ASYNC_NOSPACE effacé avant d'attendre (`sock_wait_for_wmem`).
+        s.asynchrone.oublier_sans_place();
         s.attente.inscrire();
         attente::dormir(echeance, Sommeil::Interruptible);
         s.attente.retirer(t);
@@ -696,6 +704,38 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
 pub fn attacher(s: &Socket, p: &mut Paquet) {
     if let Some(r) = &s.envois {
         p.attacher(r, 0);
+    }
+}
+
+/// La place rendue d'une socket de datagrammes, dans la tâche du réseau
+/// (rappelée par `Proprietaire::rendre`, paquet.rs, qui a réveillé qui
+/// attendait ; la socket de numéro `n`, si elle est encore liée) : SIGIO pour
+/// qui a vu la place manquer (`signaler_la_place`). Vrai si c'était une
+/// socket de datagrammes.
+pub fn place_rendue(n: u64) -> bool {
+    let Some(s) = super::udp::par_numero(n).or_else(|| super::ping::par_numero(n)) else { return false };
+    signaler_la_place(&s);
+    true
+}
+
+/// `sk_write_space` quand SO_SNDBUF grandit (setsockopt) : qui attend la
+/// place est réveillé, puis SIGIO, s'il y a de quoi progresser.
+pub fn reveiller_les_ecrivains(s: &Socket) {
+    if s.envois.as_ref().is_some_and(|r| r.ecriture_possible()) {
+        s.attente.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
+        signaler_la_place(s);
+    }
+}
+
+/// SIGIO pour qui a vu la place de `s` manquer (le `sk_wake_async` de
+/// `sock_def_write_space`), si moins de la moitié de SO_SNDBUF est en route.
+/// Sinon (d'autres envois l'ont reprise depuis le rappel) le drapeau de la
+/// `Retenue` reste, comme SOCKWQ_ASYNC_NOSPACE chez Linux : la prochaine
+/// place rendue rappellera la socket.
+fn signaler_la_place(s: &Socket) {
+    if let Some(r) = s.envois.as_ref().filter(|r| r.ecriture_possible()) {
+        r.rappelee();
+        s.asynchrone.place();
     }
 }
 

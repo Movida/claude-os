@@ -1107,6 +1107,20 @@ pub fn signaler(s: &Socket, e: &ErreurRecue, errno: i32, fatale: bool, port: u16
     s.signaler_erreur(errno);
 }
 
+/// La socket UDP de numéro `n`, si elle est liée (pour lui rendre sa place :
+/// datagramme::place_rendue).
+pub fn par_numero(n: u64) -> Option<Arc<Socket>> {
+    let mut trouvee = None;
+    if let Some(t) = PORTS.verrouiller().as_ref() {
+        t.pour_chaque(|s| {
+            if s.numero == n {
+                trouvee = Some(s.clone());
+            }
+        });
+    }
+    trouvee
+}
+
 /// Le nombre de sockets dont quelqu'un attend une lecture (le détecteur
 /// d'interblocage : attente.rs).
 pub fn attentes() -> usize {

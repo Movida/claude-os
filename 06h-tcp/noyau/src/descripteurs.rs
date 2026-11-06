@@ -187,6 +187,8 @@ pub struct FichierOuvert {
     pub prive: Prive,
     /// Les éléments d'epoll qui le surveillent (le `f_ep` de Linux).
     pub surveillants: Vec<Arc<crate::epoll::Element>>,
+    /// Son propriétaire (F_SETOWN, F_SETSIG, O_ASYNC), à la première demande (`f_owner`).
+    pub proprietaire: Option<Arc<crate::asynchrone::Proprietaire>>,
     /// Le nom de base du chemin par lequel il a été ouvert, pour les
     /// messages (« dans libc.so.6[...] »).
     pub nom: NomCourt,
@@ -219,7 +221,7 @@ impl FichierOuvert {
         let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::Socket | Sorte::EventFd
                                            | Sorte::TimerFd | Sorte::SignalFd);
         FichierOuvert { sorte, tenu, lecture, ecriture, drapeaux, sans_attente, position: 0, donnees: Donnees::Aucune, prive: Prive::Aucun,
-                       surveillants: Vec::new(), nom, chemin: Vec::new(), references: 1 }
+                       surveillants: Vec::new(), proprietaire: None, nom, chemin: Vec::new(), references: 1 }
     }
 
     /// Le même, avec son chemin canonique.
@@ -377,14 +379,14 @@ impl Ouverts {
             crate::verrous_de_fichiers::derniere_fermeture(f);
             crate::epoll::fichier_ferme(self, o);
             if ouvert {
-                crate::tube::fichier_ferme(o);
+                crate::tube::fichier_ferme(o, f);
             } else {
                 crate::tube::fichier_jamais_ouvert(o);
             }
             if let Tenu::Noyau(objet @ Objet::Monte(..)) = o.tenu {
                 crate::inodes_du_noyau::lacher(objet);
             }
-            crate::reseau::socket::fichier_ferme(o);
+            crate::reseau::socket::fichier_ferme(o, f);
             if let Some(n) = inode_de_pidfs(o) {
                 crate::pidfd::lacher_inode(n);
             }

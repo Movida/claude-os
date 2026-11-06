@@ -560,6 +560,9 @@ pub struct Socket {
     /// touche pas) : toute erreur d'un envoi UDP compte alors un
     /// SndbufErrors (udp.rs).
     pub place_manquee: AtomicBool,
+    /// Ceux qui veulent un signal (O_ASYNC) et le propriétaire de son fichier ; pour TCP, ils sont
+    /// avec sa possession : voir `liste_async`.
+    pub asynchrone: crate::asynchrone::ListeAsync,
     /// Ce qu'une socket de datagrammes (UDP, ping) a encore en route, borné par
     /// SO_SNDBUF (le `sk_wmem_alloc`, paquet.rs). TCP a la sienne, dans son flux ;
     /// AF_UNIX, ce qu'elle a envoyé que son pair n'a pas lu (unix.rs, `en_route`).
@@ -626,6 +629,7 @@ impl Socket {
             gro: AtomicBool::new(false),
             mc_all: AtomicBool::new(true),
             adhesions: Verrou::new(inet::multidiffusion::Adhesions::new()),
+            asynchrone: crate::asynchrone::ListeAsync::new(),
             hachage: AtomicU32::new(0),
             filtre: Verrou::new(None),
             inode: AtomicU32::new(0),
@@ -633,6 +637,14 @@ impl Socket {
             flux: None,
             unix: None,
         })
+    }
+
+    /// La liste O_ASYNC de la socket : celle qui suit la réception (`socket_wq`).
+    pub fn liste_async(&self) -> &crate::asynchrone::ListeAsync {
+        match &self.flux {
+            Some(f) => &f.asynchrone,
+            None => &self.asynchrone,
+        }
     }
 
     /// Une socket AF_UNIX de sorte `sorte`. None : plus de mémoire.
@@ -702,6 +714,7 @@ impl Socket {
             r.octets += taille;
         }
         self.attente.reveiller(POLLIN | POLLRDNORM, 1);
+        self.asynchrone.lecture(crate::asynchrone::Raison::Entree);
         Ok(())
     }
 
@@ -716,6 +729,7 @@ impl Socket {
     /// posé sk_err avec elle : `mettre_en_file`).
     pub fn rapporter_erreur(&self) {
         self.attente.reveiller(POLLERR, 1);
+        self.asynchrone.evenement(crate::asynchrone::Raison::Erreur);
     }
 
     /// Met l'erreur `e` dans la file d'erreurs, s'il y a la place
@@ -736,6 +750,8 @@ impl Socket {
     /// l'appelant de poser sk_err (`signaler_erreur`), comme Linux le fait
     /// alors aussi.
     pub fn mettre_en_file(&self, e: ErreurEnFile) -> bool {
+        // (`sock_queue_err_skb` : `sk_error_report`.)
+        let raison = crate::asynchrone::Raison::Erreur;
         let rcvbuf = self.rcvbuf.load(Ordering::Relaxed) as usize;
         {
             let mut r = self.reception.verrouiller();
@@ -750,6 +766,7 @@ impl Socket {
             r.octets += taille;
         }
         self.attente.reveiller(POLLERR, 1);
+        self.asynchrone.evenement(raison);
         true
     }
 
@@ -772,6 +789,7 @@ impl Socket {
         };
         if reste {
             self.attente.reveiller(POLLERR, 1);
+            self.asynchrone.evenement(crate::asynchrone::Raison::Erreur);
         }
         Some(e)
     }
@@ -793,7 +811,8 @@ impl Socket {
     /// de Linux) : une erreur en attente ou en file (POLLERR), l'arrêt de la lecture (POLLRDHUP,
     /// et POLLIN : un recv rendra 0), les deux arrêts (POLLHUP), un
     /// datagramme en file (POLLIN), et l'écriture si moins de la moitié de
-    /// SO_SNDBUF est en route (`sock_writeable`).
+    /// SO_SNDBUF est en route (`sock_writeable` ; sinon, la place a manqué :
+    /// SOCKWQ_ASYNC_NOSPACE, pour SIGIO).
     pub fn sonder(&self, table: &mut Table, tenu: &FichierTenu) -> u32 {
         if let Some(f) = &self.flux {
             table.attendre(&f.file, tenu);
@@ -804,8 +823,17 @@ impl Socket {
             return super::unix::sonder(self);
         }
         table.attendre(&self.attente, tenu);
-        let mut m = if self.envois.as_ref().is_none_or(|e| e.ecriture_possible()) { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
+        let ecriture = match &self.envois {
+            Some(e) if !e.ecriture_possible() => {
+                // La place revue derrière chaque drapeau (asynchrone.rs, paquet.rs).
+                self.asynchrone.marquer_sans_place(|| !e.ecriture_possible());
+                e.marquer_sans_place(|| !e.ecriture_possible());
+                0
+            }
+            _ => POLLOUT | POLLWRNORM | POLLWRBAND,
+        };
         let mut r = self.reception.verrouiller();
+        let mut m = ecriture;
         // UDP, un fichier bloquant à lire, la lecture pas arrêtée (`udp_poll`) : Linux
         // cherche le premier datagramme, pour ne pas annoncer un datagramme faux.
         if self.protocole == Protocole::Udp && tenu.drapeaux as u64 & SOCK_NONBLOCK == 0 && r.arret & ARRET_LECTURE == 0 {
@@ -1039,8 +1067,9 @@ fn somme_lue(somme: Somme, donnees: &[u8]) -> Option<u32> {
 /// socket TCP (envoyer FIN, attendre SO_LINGER) ; une socket UDP s'en
 /// passerait, mais toutes suivent le même chemin, comme chez Linux. Sans
 /// allocation : la liste est chaînée par les sockets elles-mêmes.
-pub fn fichier_ferme(ferme: &FichierOuvert) {
+pub fn fichier_ferme(ferme: &FichierOuvert, fichier: crate::descripteurs::Fichier) {
     if let Prive::Socket(s) = &ferme.prive {
+        s.liste_async().fichier_ferme(fichier);
         let t = tache::courante();
         let mut tete = t.fermetures.verrouiller();
         *s.suivante.verrouiller() = tete.take();
@@ -1055,6 +1084,7 @@ pub fn fichier_ferme(ferme: &FichierOuvert) {
 /// `udp_lib_unhash`) : elle ne reçoit plus rien, et ce qui restait dans sa
 /// file est rendu avec elle.
 pub fn fermer_les_differees() {
+    crate::tube::signaler_les_fermes();
     let t = tache::courante();
     loop {
         let s = {

@@ -76,8 +76,6 @@ struct info {
 };
 
 static int echecs;
-/* Chez nous (/etc/bonjour.txt n'existe que dans notre image). */
-static int chez_nous;
 static const char *role = "";
 static char dossier[200];
 
@@ -270,10 +268,9 @@ static void un_processus(void)
     vu_sig = 0;
     verifier(psig(ft, SIGUSR1, 0, PIDFD_SIGNAL_THREAD_GROUP) == 0 && attendre_signal() && vu_code == SI_USER,
              "PIDFD_SIGNAL_THREAD_GROUP sur le fil : le processus, SI_USER");
-    /* Le groupe : le processus le mène (chez nous toujours, chaque programme
-     * menant le sien, sans getpgrp ni setpgid, que notre noyau n'a pas ; sur
-     * l'hôte, lancé par un shell, il le devient). */
-    if (!chez_nous && getpgrp() != getpid())
+    /* Le groupe : le processus le mène (chez nous toujours ; sur l'hôte,
+     * lancé par un shell, il le devient). */
+    if (getpgrp() != getpid())
         setpgid(0, 0);
     vu_sig = 0;
     verifier(psig(p, SIGUSR1, 0, PIDFD_SIGNAL_PROCESS_GROUP) == 0 && attendre_signal() && vu_code == SI_USER,
@@ -498,7 +495,6 @@ static void processus_b(void)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, 0, _IOLBF, 0);
-    chez_nous = access("/etc/bonjour.txt", F_OK) == 0;
     snprintf(dossier, sizeof dossier, "%s", argc > 1 ? argv[1] : "/tmp");
     if (argc > 2) {
         role = argv[2];

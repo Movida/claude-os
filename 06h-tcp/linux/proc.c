@@ -1895,11 +1895,8 @@ static void stat_et_status(void)
     long pages = statm(sm) ? sm[0] : -1;
     verifier(n == 52 && c[1] == (unsigned long long)getpid() && strcmp(nom, "proc") == 0 && etat == 'R',
              "stat : 52 champs, le numero, le nom, R");
-    /* Chez nous, pas encore de groupes ni de sessions (getpgrp et getsid :
-     * ENOSYS) : chaque programme est le chef des siens, ce que dit stat. */
-    unsigned long long groupe = chez_nous ? (unsigned long long)getpid() : (unsigned long long)getpgrp();
-    unsigned long long session = chez_nous ? (unsigned long long)getpid() : (unsigned long long)getsid(0);
-    verifier(c[4] == (unsigned long long)getppid() && c[5] == groupe && c[6] == session, "stat : ppid, pgrp, session");
+    verifier(c[4] == (unsigned long long)getppid() && c[5] == (unsigned long long)getpgrp() && c[6] == (unsigned long long)getsid(0),
+             "stat : ppid, pgrp, session");
     verifier(tics_de(r1.ru_utime) <= (long long)c[14] && (long long)c[14] <= tics_de(r2.ru_utime)
              && tics_de(r1.ru_stime) <= (long long)c[15] && (long long)c[15] <= tics_de(r2.ru_stime)
              && (unsigned long long)r1.ru_minflt <= c[10] && c[10] <= (unsigned long long)r2.ru_minflt,

@@ -19,8 +19,8 @@
 //! dise tout de suite s'il vient d'une file du réseau.
 
 use crate::attente::FileAttente;
-use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::partage::Arc;
+use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::faillible::{self, VecFaillible};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -81,9 +81,14 @@ pub const SURCOUT: usize = 576;
 ///     programme qui envoie (les cases reprises avant la sienne, un paquet
 ///     jeté). Le réveil d'une file d'attente se fait sous n'importe quel
 ///     `Verrou` (celui de la carte, celui des voisins), comme depuis une
-///     interruption. Une socket TCP, elle, est rappelée par une échéance tout
-///     de suite (`rappeler`, le `tcp_wfree` de Linux) : sa connexion ne se
-///     travaille que sous sa possession.
+///     interruption. SIGIO à qui l'a vue manquer (O_ASYNC) prend, lui, les
+///     verrous des processus (asynchrone.rs) : il part de la tâche du réseau
+///     (datagramme::place_rendue), rappelée par une échéance tout de suite
+///     comme une socket TCP (`rappeler`, le `tcp_wfree` de Linux), dont la
+///     connexion ne se travaille que sous sa possession. Écarté : lui confier
+///     aussi le réveil. Elle retrouve la socket par la table des ports, qu'une
+///     socket déconnectée (AF_UNSPEC) d'un port automatique a quittée : un
+///     envoi qui attendait dans un autre fil n'aurait jamais été réveillé.
 pub struct Retenue {
     octets: AtomicUsize,
     etranglee: AtomicBool,
@@ -99,6 +104,9 @@ pub struct Retenue {
     /// de celui de la socket, que la fin d'émission lit sans elle).
     attente: Option<Arc<FileAttente>>,
     limite: AtomicUsize,
+    /// La place a manqué à un envoi, ou à `poll` (SOCKWQ_ASYNC_NOSPACE) : la place
+    /// rendue le dira aussi par SIGIO (O_ASYNC).
+    sans_place: AtomicBool,
 }
 
 impl Retenue {
@@ -106,7 +114,7 @@ impl Retenue {
     pub const fn new(socket: u64) -> Retenue {
         Retenue {
             octets: AtomicUsize::new(0), etranglee: AtomicBool::new(false), a_pousser: AtomicBool::new(false), rendu: AtomicU64::new(0),
-            socket, attente: None, limite: AtomicUsize::new(0),
+            socket, attente: None, limite: AtomicUsize::new(0), sans_place: AtomicBool::new(false),
         }
     }
 
@@ -154,18 +162,22 @@ impl Retenue {
         self.octets() + 1 + pris <= 2 * self.limite()
     }
 
-    /// `sk_write_space` (le `sock_def_write_space` de Linux) : s'il y a de
-    /// quoi progresser vraiment (« Do not wake up a writer until he can make
-    /// "significant" progress », moins de la moitié de SO_SNDBUF en route),
-    /// et que quelqu'un attend (`skwq_has_sleeper`), le réveiller. Rien pour
-    /// TCP (sans file ici : `rappeler`).
-    pub fn reveiller_les_ecrivains(&self) {
-        if let Some(a) = &self.attente
-            && self.ecriture_possible()
-            && a.active()
-        {
-            a.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
+    /// La place a manqué (SOCKWQ_ASYNC_NOSPACE) : la place rendue rappellera la
+    /// socket même si personne n'attend dans sa file (pour SIGIO). `encore_sans_place`
+    /// le revérifie après le drapeau, comme `etrangler` : la place rendue entre les
+    /// deux (`Proprietaire::rendre`) ne voyait pas encore le drapeau, on se rappelle
+    /// soi-même.
+    pub fn marquer_sans_place(&self, encore_sans_place: impl FnOnce() -> bool) {
+        self.sans_place.store(true, Ordering::Relaxed);
+        if !encore_sans_place() && self.sans_place.swap(false, Ordering::Relaxed) {
+            super::tache::armer_precis(self.socket, 0);
         }
+    }
+
+    /// Le rappel d'une socket de datagrammes est venu (la tâche du réseau) : le drapeau
+    /// « sans place » effacé (asynchrone.rs garde le sien, pour SIGIO).
+    pub fn rappelee(&self) {
+        self.sans_place.store(false, Ordering::Relaxed);
     }
 
     pub fn rendu(&self) -> u64 {
@@ -216,21 +228,34 @@ pub struct Proprietaire {
 impl Proprietaire {
     /// La carte a fini (`tcp_wfree`, `sock_wfree`) ; ou le paquet n'attend pas
     /// (`skb_orphan`), ou il est jeté : sa place rendue, sa socket TCP rappelée
-    /// si elle était étranglée, et qui attend la place d'une socket de
-    /// datagrammes réveillé.
+    /// si elle était étranglée ; qui attend la place d'une socket de
+    /// datagrammes réveillé, et la socket rappelée si on l'a vue manquer.
     /// UNIPROCESSEUR : sans perte, qui attend la place la revoyant
     /// interruptions coupées avant de s'inscrire et de dormir
-    /// (datagramme::attendre_place), et la file d'attente étant lue ici sous
-    /// son verrou, après la place rendue ; avec plusieurs, il faudra l'ordre
-    /// du sommeil posé avant la condition (datagramme::attendre_place).
+    /// (datagramme::attendre_place), et la file d'attente étant lue ici après
+    /// la place rendue ; avec plusieurs, il faudra l'ordre du sommeil posé
+    /// avant la condition (datagramme::attendre_place).
     pub fn rendre(self) {
         let r = &self.retenue;
-        r.octets.fetch_sub(self.taille, Ordering::Relaxed);
+        let reste = r.octets.fetch_sub(self.taille, Ordering::Relaxed) - self.taille;
         r.rendu.fetch_max(self.numero, Ordering::Relaxed);
         if r.etranglee.swap(false, Ordering::Relaxed) {
             r.rappeler();
         }
-        r.reveiller_les_ecrivains();
+        // Une socket de datagrammes (`sock_wfree`, puis `sock_def_write_space`), quand elle a
+        // assez de place pour un progrès « significatif » (moins de la moitié de SO_SNDBUF en
+        // route, à l'octet près de `ecriture_possible` : « Should agree with poll ») : qui attend dans sa file est réveillé ici même ; pour SIGIO, si quelqu'un a
+        // vu la place manquer, elle est rappelée dans la tâche du réseau (voir `Retenue`).
+        if let Some(a) = &r.attente
+            && reste + 1 < r.limite.load(Ordering::Relaxed) / 2
+        {
+            if a.active() {
+                a.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
+            }
+            if r.sans_place.load(Ordering::Relaxed) {
+                super::tache::armer_precis(r.socket, 0);
+            }
+        }
     }
 }
 

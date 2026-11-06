@@ -377,6 +377,14 @@ static void sur_alarme(int sig)
     alarmes++;
 }
 
+static volatile sig_atomic_t sigio_recus;
+
+static void sur_sigio(int sig)
+{
+    (void)sig;
+    sigio_recus++;
+}
+
 /* SIGALRM toutes les `us` microsecondes (0 : plus rien). */
 static void alarme(long us)
 {
@@ -425,6 +433,36 @@ static void attendre_l_autre_bout(void)
     errno = 0;
     r = open(fifo, O_WRONLY | O_NONBLOCK);
     verifier(r == -1 && errno == ENXIO, "le lecteur interrompu ne compte plus (ENXIO)");
+
+    /* Une ouverture interrompue ne ferme pas de bout (`err_rd`, `err_wr` de
+     * Linux, pas `pipe_release`) : ni fin à dire, ni SIGIO au bout resté
+     * en O_ASYNC ; un écrivain, puis un lecteur. */
+    struct sigaction sio = { 0 };
+    sio.sa_handler = sur_sigio;
+    sigaction(SIGIO, &sio, NULL);
+    int resultats = 1;
+    for (int lecteur = 0; lecteur < 2; lecteur++) {
+        sigio_recus = 0;
+        int lu_ = open(fifo, O_RDONLY | O_NONBLOCK);
+        int ecrit = open(fifo, O_WRONLY | O_NONBLOCK);
+        int reste = lecteur ? lu_ : ecrit;
+        fcntl(reste, F_SETOWN, getpid());
+        fcntl(reste, F_SETFL, fcntl(reste, F_GETFL) | O_ASYNC);
+        /* Le côté qui va attendre perd son seul bout : SIGIO au bout resté. */
+        close(lecteur ? ecrit : lu_);
+        usleep(10000);
+        int apres_close = sigio_recus;
+        alarme(20000);
+        errno = 0;
+        int attendu_ = open(fifo, lecteur ? O_RDONLY : O_WRONLY);
+        e = errno;
+        alarme(0);
+        usleep(10000);
+        resultats &= apres_close == 1 && attendu_ == -1 && e == EINTR && sigio_recus == 1;
+        close(reste);
+    }
+    signal(SIGIO, SIG_DFL);
+    verifier(resultats, "une ouverture interrompue : pas de SIGIO au bout reste en O_ASYNC");
 
     /* Avec SA_RESTART, open reprend après chaque signal, jusqu'au lecteur. */
     sa.sa_flags = SA_RESTART;

@@ -263,6 +263,19 @@ pub fn erreur(e: &ErreurRecue) {
     super::udp::signaler(&s, e, errno, fatale, 0, 0);
 }
 
+/// La socket de ping de numéro `n`, si elle est liée (datagramme::place_rendue).
+pub fn par_numero(n: u64) -> Option<Arc<Socket>> {
+    let mut trouvee = None;
+    if let Some(t) = IDENTS.verrouiller().as_ref() {
+        t.pour_chaque(|s| {
+            if s.numero == n {
+                trouvee = Some(s.clone());
+            }
+        });
+    }
+    trouvee
+}
+
 /// Le nombre de sockets de ping dont quelqu'un attend une lecture.
 pub fn attentes() -> usize {
     let mut n = 0;
