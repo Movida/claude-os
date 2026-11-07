@@ -258,7 +258,8 @@ enum Action {
     /// pendant le groupe, il reviendrait à sa fin en « +1 pages libres »
     /// quand il est seul sur sa page du tas (selon ce que le tas a fait
     /// avant), et à coup sûr pour un `{` assez long pour que son tampon
-    /// prenne des pages à lui.
+    /// prenne des pages à lui : celui de /etc/demarrage-claude-p, long
+    /// exprès, le vérifie.
     DebutDeGroupe(usize, usize),
     /// `}` : la fin d'un groupe.
     FinDeGroupe,
