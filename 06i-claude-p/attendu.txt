@@ -65,8 +65,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 68, liens symboliques 6, liens physiques 4 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 84 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 70, liens symboliques 6, liens physiques 4 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 97 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -198,8 +198,8 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
-~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
+~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
@@ -226,6 +226,17 @@
 [noyau] dossier : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] dossier : getcwd = /tmp, PWD = /tmp, OLDPWD = / : ok
 [linux] dossier : getcwd = /home/utilisateur, PWD = /home/utilisateur, OLDPWD = /tmp : ok
+[linux] effacer : /tmp/groupe cree, 12 fichiers : ok
+[noyau] effacer : termine, code de sortie 0.
+[linux] arbre : - 0644 1000 1000    40964 /tmp/groupe/fichier-10
+[linux] arbre : - 0644 1000 1000    36868 /tmp/groupe/sous-dossier/fichier-9
+[linux] effacer : /tmp/groupe efface : ok
+[noyau] Groupe des lignes 124 a 128 : memoire rendue : ok.
+[linux] effacer : /tmp/fuite cree, 4 fichiers : ok
+[noyau] prog : ouvert en ecriture, ne peut pas etre execute (ETXTBSY)
+[linux] redirections : /tmp/prog tenu en ecriture : ok
+[linux] effacer : /tmp/fuite efface : ok
+[noyau] Groupe des lignes 132 a 139 : memoire rendue : ok.
 [linux] reseau : toutes les verifications : ok
 [noyau] reseau : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] dns : toutes les verifications : ok
@@ -254,10 +265,10 @@
 [noyau] autocode : termine, code de sortie 0 ; memoire rendue : ok.
 ~ [wasm] bonjour-tcp : ecoute pre-ouverte en 3 : SOCKET_STREAM, non bloquante, pas un dossier : ok
 ~ [wasm] bonjour-tcp : connexion 1 (poll_oneoff, sock_recv, sock_send, sock_shutdown) : recu 'bonjour', rendu 'ruojnob', puis 'merci' apres sock_shutdown : ok
+~ [wasm] bonjour-tcp : connexion 2 (accept bloquant, fd_read, fd_write) : recu 'Claude Code', rendu 'edoC edualC' : ok
 [linux] client-tcp : echange 1 avec bonjour-tcp.wasm : envoye 'bonjour', recu 'ruojnob' : ok
 [linux] client-tcp : echange 2 avec bonjour-tcp.wasm : envoye 'Claude Code', recu 'edoC edualC' : ok
 [linux] client-tcp : les deux echanges : ok
-~ [wasm] bonjour-tcp : connexion 2 (accept bloquant, fd_read, fd_write) : recu 'Claude Code', rendu 'edoC edualC' : ok
 [noyau] client-tcp : termine, code de sortie 0.
 ~ [wasm] bonjour-tcp : sans client : EAGAIN, et poll_oneoff ne publie que l'horloge : ok
 ~ [wasm] bonjour-tcp : refus : ENOTCONN, ESPIPE, ENOTSOCK, EINVAL : ok

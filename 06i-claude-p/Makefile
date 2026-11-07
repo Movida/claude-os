@@ -293,6 +293,10 @@ boot.bin: programmes.cpio FORCE
 #     descripteurs 0 et 3 sont ces fichiers, et /proc/self/fd/3 d'un
 #     fichier sans droits rend EACCES, le descripteur restant lisible ; sur
 #     l'hôte aussi ;
+#   - effacer : gcc -static, efface comme `rm -rf` (6i), ou seulement le
+#     contenu d'un dossier, ou en crée un pour l'essayer : ce qu'un groupe
+#     de /etc/demarrage a laissé, pour qu'il rende toute sa mémoire ; sur
+#     l'hôte aussi ;
 #   - dossier : gcc -static, son dossier courant, PWD et OLDPWD, après un
 #     `cd` de /etc/demarrage (6i) ; sur l'hôte, la même suite de `cd`,
 #     jouée par dash (/bin/sh), sans environnement, doit donner ce que
@@ -495,6 +499,10 @@ $(LINUX)/redirections: linux/redirections.c $(LINUX)/.chaine
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/dossier: linux/dossier.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/effacer: linux/effacer.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
@@ -874,7 +882,10 @@ tests.cpio: archive.sh tests-demarrage.txt $(addprefix $(LINUX)/tests/,$(TESTS_L
 # n'est pas lancé ; 12 : une redirection d'un fichier absent ; 13 : une
 # redirection pour un programme WebAssembly ; 14 : `<<`, une autre
 # redirection de sh, refusée ; 15 : cd vers un dossier absent ; 16 : cd
-# vers un fichier ; 17 : cd par un chemin relatif) ; puis chaque programme de TESTS_LINUX et de
+# vers un fichier ; 17 : cd par un chemin relatif ; 18-19 : un groupe vide ;
+# 20-23 : un groupe dont une ligne est refusée, refusé en entier ; 24-27 : un
+# programme lancé par & sans wait dans un groupe ; 28 : } seul) ; puis chaque
+# programme de TESTS_LINUX et de
 # TESTS_INTERP, ceux de TESTS_PARALLELES par deux, un fil qui fait une
 # faute (fils faute : tout le groupe meurt), les courses entre fils et les
 # gestionnaires de signaux (sous qemu64 et max, en plus de Nehalem au
@@ -900,6 +911,10 @@ tests-demarrage.txt: Makefile
 	  echo "cd /absent"; \
 	  echo "cd /etc/demarrage"; \
 	  echo "cd tmp"; \
+	  echo "{"; echo "}"; \
+	  echo "{"; echo "/bin/lecteur.wasm groupe-refuse"; echo "/bin/bonjour-asm \"pas ferme"; echo "}"; \
+	  echo "{"; echo "/bin/lecteur.wasm groupe-refuse &"; echo "/bin/lecteur.wasm groupe-refuse"; echo "}"; \
+	  echo "}"; \
 	  for p in $(TESTS_LINUX) $(TESTS_INTERP); do echo "/bin/$$p"; done; \
 	  echo "/bin/lignes a 200 &"; \
 	  echo "/bin/lignes b 200 &"; \
@@ -968,7 +983,7 @@ $(CLAUDE):
 # programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
 # remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
 # de bonjour-c le rendrait trop grand pour être lu).
-programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/client-tcp $(LINUX)/telecharger $(LINUX)/passerelle \
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/effacer $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/client-tcp $(LINUX)/telecharger $(LINUX)/passerelle \
               racine/etc/hosts racine/etc/nsswitch.conf FORCE
 	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
 	cd bonjour && cargo build --release
@@ -1065,8 +1080,9 @@ texte: boot.bin
 # 150. Avec les options de SOL_SOCKET (options-socket, 10 s), 75,7 s :
 # d'où 180 ; 87,0 s à la fin de l'étape. En 6i, les fautes disputées par
 # des fils (fautes, quatre fois) et les troncatures (3 s) : 93,1 s en tout,
-# mesurées ; d'où 200. verifier.sh le demande par `make duree` ; ne pas le
-# lancer sur une machine saturée.
+# mesurées ; puis un programme ouvert en écriture qu'un groupe attend
+# (1,5 s, mesurées) : 94,6 s ; d'où 200. verifier.sh le demande par
+# `make duree` ; ne pas le lancer sur une machine saturée.
 DUREE = 200
 
 duree:
@@ -1156,7 +1172,7 @@ SHELL = /bin/bash
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
             $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
-            $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode
+            $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/effacer $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -1215,6 +1231,9 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	  | tee /dev/stderr | grep -q "redirections : .* : ok"
 	env -i /bin/sh -c "cd / && $(CURDIR)/$(LINUX)/dossier / / '*' && cd /tmp && $(CURDIR)/$(LINUX)/dossier /tmp /tmp / \
 	  && cd /etc/../tmp// && $(CURDIR)/$(LINUX)/dossier /tmp /tmp /tmp" | tee /dev/stderr | test $$(grep -c "dossier : .* : ok") = 3
+	./$(LINUX)/effacer --creer $(LINUX)/effacer.d 6 && ./$(LINUX)/effacer --contenu $(LINUX)/effacer.d \
+	  && ./$(LINUX)/effacer --creer $(LINUX)/effacer.d 3 && ./$(LINUX)/effacer $(LINUX)/effacer.d \
+	  && test ! -e $(LINUX)/effacer.d
 	timeout 60 ./$(LINUX)/reseau | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/dns | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/snmp | tee /dev/stderr | grep -q "snmp : toutes les verifications : ok"
@@ -1284,10 +1303,11 @@ $(WAST2JSON):
 #     le défaut lui-même, le chemin, si. Avec, en plus, les lignes propres
 #     à chacun (tests-attendu-qemu64.txt, tests-attendu-max.txt,
 #     tests-attendu-EPYC.txt).
-#     Et aucun ECHEC dans le journal (depuis 6e : « memoire rendue » de
-#     plusieurs groupes de programmes en parallèle s'écrit pareil, un ECHEC
-#     serait caché par un ok ; cible dit ECHEC si le signal ne l'a pas
-#     réveillée).
+#     Rien des lignes d'un groupe refusé (6i : elles lancent lecteur.wasm
+#     avec l'argument « groupe-refuse », qu'il afficherait). Et aucun ECHEC
+#     dans le journal (depuis 6e : « memoire rendue » de plusieurs groupes de
+#     programmes en parallèle s'écrit pareil, un ECHEC serait caché par un
+#     ok ; cible dit ECHEC si le signal ne l'a pas réveillée).
 #   - sans tables ACPI (-machine pc,acpi=off), le noyau ordinaire sur
 #     l'archive vide (vide.bin) : il doit revenir au 8259 et au PIT, le
 #     dire, et le clavier doit être prêt (depuis 6e) ; sans HPET ni PM
@@ -1511,6 +1531,7 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	  done < tests-attendu-$$cpu.txt; \
 	  [ $$cpu != EPYC ] || grep -qE '^\[noyau\] Processeur AMD : SS recharge a [1-9][0-9]* bascules' $$journal \
 	    || { echo "-cpu EPYC : SS jamais recharge a une bascule"; exit 1; }; \
+	  ! grep -n groupe-refuse $$journal || { echo "-cpu $$cpu : une ligne d'un groupe refuse a ete lancee"; exit 1; }; \
 	  ! grep -n ECHEC $$journal || { echo "-cpu $$cpu : un ECHEC dans le journal"; exit 1; }; \
 	done
 
