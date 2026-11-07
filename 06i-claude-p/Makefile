@@ -289,6 +289,10 @@ boot.bin: programmes.cpio FORCE
 #     aussi ;
 #   - courses : gcc -static, quatre fils qui ferment, changent de dossier et
 #     se servent en même temps des mêmes descripteurs ; sur l'hôte aussi ;
+#   - redirections : gcc -static, lancé avec `< f` et `3< g` (6i) : ses
+#     descripteurs 0 et 3 sont ces fichiers, et /proc/self/fd/3 d'un
+#     fichier sans droits rend EACCES, le descripteur restant lisible ; sur
+#     l'hôte aussi ;
 #   - fautes : gcc -static, la mémoire disputée par ses fils (6i) : quatre
 #     qui fautent pendant qu'un autre rend des pages et qu'un autre projette,
 #     protège et retire des zones, la pile qui grandit ; puis exit_group au
@@ -479,6 +483,10 @@ $(LINUX)/fautes: linux/fautes.c $(LINUX)/.chaine
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/troncature: linux/troncature.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/redirections: linux/redirections.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
@@ -855,7 +863,9 @@ tests.cpio: archive.sh tests-demarrage.txt $(addprefix $(LINUX)/tests/,$(TESTS_L
 # le droit d'exécution ; 9 : --tcplisten= devant un programme Linux ; 10 :
 # --tcplisten= sans port ; 11 : deux écoutes à la même adresse, la seconde
 # refusée par EADDRINUSE, et la première fermée avec elle, le programme
-# n'est pas lancé) ; puis chaque programme de TESTS_LINUX et de
+# n'est pas lancé ; 12 : une redirection d'un fichier absent ; 13 : une
+# redirection pour un programme WebAssembly ; 14 : `<<`, une autre
+# redirection de sh, refusée) ; puis chaque programme de TESTS_LINUX et de
 # TESTS_INTERP, ceux de TESTS_PARALLELES par deux, un fil qui fait une
 # faute (fils faute : tout le groupe meurt), les courses entre fils et les
 # gestionnaires de signaux (sous qemu64 et max, en plus de Nehalem au
@@ -875,6 +885,9 @@ tests-demarrage.txt: Makefile
 	  echo "--tcplisten=127.0.0.1:8080 /bin/bonjour-asm"; \
 	  echo "--tcplisten=127.0.0.1 /bin/lecteur.wasm"; \
 	  echo "--tcplisten=127.0.0.1:8080 --tcplisten=127.0.0.1:8080 /bin/lecteur.wasm"; \
+	  echo "/bin/bonjour-asm < /absent"; \
+	  echo "/bin/lecteur.wasm < /etc/demarrage"; \
+	  echo "/bin/bonjour-asm <<x"; \
 	  for p in $(TESTS_LINUX) $(TESTS_INTERP); do echo "/bin/$$p"; done; \
 	  echo "/bin/lignes a 200 &"; \
 	  echo "/bin/lignes b 200 &"; \
@@ -943,7 +956,7 @@ $(CLAUDE):
 # programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
 # remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
 # de bonjour-c le rendrait trop grand pour être lu).
-programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/client-tcp $(LINUX)/telecharger $(LINUX)/passerelle \
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/client-tcp $(LINUX)/telecharger $(LINUX)/passerelle \
               racine/etc/hosts racine/etc/nsswitch.conf FORCE
 	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
 	cd bonjour && cargo build --release
@@ -1131,7 +1144,7 @@ SHELL = /bin/bash
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
             $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
-            $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode
+            $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -1185,6 +1198,9 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	./$(LINUX)/fautes fin
 	./$(LINUX)/troncature lecture 1500 /dev/shm | tee /dev/stderr | grep -q "troncature : .* : ok"
 	./$(LINUX)/troncature copie 1500 /dev/shm | tee /dev/stderr | grep -q "troncature : .* : ok"
+	mkdir -p $(LINUX)/redirige && echo bonjour > $(LINUX)/redirige/a && echo jeton > $(LINUX)/redirige/b && \
+	  ./$(LINUX)/redirections $(LINUX)/redirige/a $(LINUX)/redirige/b < $(LINUX)/redirige/a 3< $(LINUX)/redirige/b \
+	  | tee /dev/stderr | grep -q "redirections : .* : ok"
 	timeout 60 ./$(LINUX)/reseau | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/dns | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/snmp | tee /dev/stderr | grep -q "snmp : toutes les verifications : ok"

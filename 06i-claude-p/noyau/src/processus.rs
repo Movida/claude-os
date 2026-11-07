@@ -217,12 +217,7 @@ impl Drop for Processus {
         // Ses verrous POSIX : ses descripteurs fermés, chacun l'aurait fait
         // (verrous_de_fichiers.rs).
         crate::verrous_de_fichiers::fin_du_processus(self.pid);
-        loop {
-            let Some(fd) = self.descripteurs.ouverts(0, u64::MAX).next() else { break };
-            if let Some(d) = self.descripteurs.retirer(fd) {
-                vfs::avec_systeme(|s, cadres| s.lacher(d.fichier, cadres));
-            }
-        }
+        self.descripteurs.fermer_tous();
         vfs::avec(|fs, cadres| {
             for o in [self.dossier, self.racine] {
                 vfs::lacher_objet(fs, o, cadres);
