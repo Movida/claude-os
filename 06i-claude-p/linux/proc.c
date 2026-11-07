@@ -23,6 +23,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -458,7 +459,7 @@ static void arborescence(void)
              && DANS_L_ORDRE("/proc/net", "arp", "dev", "pnp", "tcp", "unix", "route")
              && DANS_L_ORDRE("/proc/self", "task", "fd", "fdinfo", "status", "comm", "stat", "statm", "maps", "exe")
              && DANS_L_ORDRE("/proc/sys", "fs", "kernel", "net", "vm")
-             && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
+             && DANS_L_ORDRE("/proc/sys/fs", "inotify", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
              && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory")
              && DANS_L_ORDRE("/proc/sys/net/ipv4", "ip_default_ttl", "ip_local_port_range", "ipfrag_time", "route",
                              "tcp_fin_timeout"),
@@ -1399,8 +1400,8 @@ static void inodes(void)
  * O_CLOEXEC si le descripteur l'a), le numéro de son montage (celui de
  * statx, STATX_MNT_ID), son inode ; ses verrous ; puis ce que sa sorte a à
  * dire. Ce qui dépend de la machine (les numéros d'eventfd, l'ordre de deux
- * fichiers dans un epoll) est lu, pas imposé ; nos numéros de montage, chez
- * nous. */
+ * fichiers dans un epoll, la poignée qu'inotify ajoute pour un système qui
+ * en fait) est lu, pas imposé ; nos numéros de montage, chez nous. */
 static int fdinfo_de(int fd, char *t, size_t n)
 {
     char chemin[64];
@@ -1486,7 +1487,7 @@ static void recevoir_fds(int s)
             close(((int *)CMSG_DATA(h))[i]);
 }
 
-/* Où mettre un fichier dont fdinfo écrit le périphérique (la ligne `lock:`), que
+/* Où mettre un fichier dont fdinfo écrit le périphérique (la ligne `lock:`, le `sdev:` d'inotify), que
  * ce test compare à celui de `stat` : le `s_dev` de son superbloc, que Linux écrit, et le `st_dev`
  * de `stat` ne sont les mêmes que sur un système de fichiers simple. Sur un overlay sans `xino` dont
  * les couches sont de systèmes de fichiers différents (la racine de la machine de référence, donc
@@ -1626,6 +1627,66 @@ static void fdinfo(void)
     close(r2);
     verifier(strcmp(apres_entete(ep, t, sizeof t), le) == 0, "les deux fermes : leurs lignes s'en vont");
     (void)ancien;
+    /* inotify : la surveillance la plus récente d'abord ; IN_ONESHOT dans le masque ; puis la
+     * poignée de l'inode (`show_mark_fhandle`, toujours là sous Linux 6.18) : tmpfs, type 1,
+     * une génération et le numéro sur 8 octets ; /sys (génération 1) et /proc (0), type 0x81, le
+     * numéro sur 8 octets puis la génération. */
+    int in = inotify_init1(IN_NONBLOCK);
+    struct stat ds;
+    stat("/tmp", &ds);
+    int w1 = inotify_add_watch(in, "/tmp", IN_CREATE | IN_DELETE);
+    int w2 = inotify_add_watch(in, nom, IN_MODIFY | IN_ONESHOT);
+    char i1[160], i2[160];
+    snprintf(i2, sizeof i2, "inotify wd:%x ino:%lx sdev:%x mask:80000002 ignored_mask:0 ", w2, (unsigned long)st.st_ino,
+             major(st.st_dev) << 20 | minor(st.st_dev));
+    snprintf(i1, sizeof i1, "inotify wd:%x ino:%lx sdev:%x mask:300 ignored_mask:0 ", w1, (unsigned long)ds.st_ino,
+             major(ds.st_dev) << 20 | minor(ds.st_dev));
+    x = apres_entete(in, t, sizeof t);
+    const char *y = strchr(x, '\n');
+    const char *poignee_tmpfs = "fhandle-bytes:c fhandle-type:1 f_handle:";
+    verifier(fdinfo_est(in, 04000, 17, NULL) && strncmp(x, i2, strlen(i2)) == 0 && y && strncmp(y + 1, i1, strlen(i1)) == 0
+             && strncmp(x + strlen(i2), "fhandle-bytes:", 14) == 0 && strncmp(y + 1 + strlen(i1), "fhandle-bytes:", 14) == 0,
+             "fdinfo d'inotify : la plus recente d'abord, wd, ino, sdev, mask, poignee");
+    if (chez_nous) {
+        /* Notre /tmp est un tmpfs : la génération au hasard (8 chiffres), puis le numéro, petit-boutiste. */
+        char ino_en_hex[17];
+        for (int k = 0; k < 8; k++)
+            snprintf(ino_en_hex + 2 * k, 3, "%02x", (unsigned)((st.st_ino >> (8 * k)) & 0xff));
+        char premier[512];
+        snprintf(premier, sizeof premier, "%s", x);
+        const char *p = premier + strlen(i2);
+        verifier(strncmp(p, poignee_tmpfs, strlen(poignee_tmpfs)) == 0 && strncmp(p + strlen(poignee_tmpfs) + 8, ino_en_hex, 16) == 0
+                 && p[strlen(poignee_tmpfs) + 24] == '\n' && strcmp(apres_entete(in, t, sizeof t), premier) == 0,
+                 "fdinfo d'inotify, un tmpfs : poignee de type 1, generation puis numero, la meme a chaque lecture");
+    }
+    /* Une surveillance d'un objet de /sys et d'un de /proc : le texte de Linux, mot pour mot. */
+    struct stat ss, ps;
+    if (stat("/sys/devices/system/cpu/present", &ss) == 0 && stat("/proc/version", &ps) == 0) {
+        int in2 = inotify_init1(IN_NONBLOCK);
+        inotify_add_watch(in2, "/proc/version", IN_MODIFY | IN_ONESHOT);
+        char voulu[256];
+        snprintf(voulu, sizeof voulu,
+                 "inotify wd:1 ino:%lx sdev:%x mask:80000002 ignored_mask:0 fhandle-bytes:c fhandle-type:81 f_handle:%02lx%02lx%02lx%02lx%02lx%02lx%02lx%02lx00000000\n",
+                 (unsigned long)ps.st_ino, major(ps.st_dev) << 20 | minor(ps.st_dev), (unsigned long)ps.st_ino & 0xff,
+                 (unsigned long)(ps.st_ino >> 8) & 0xff, (unsigned long)(ps.st_ino >> 16) & 0xff, (unsigned long)(ps.st_ino >> 24) & 0xff,
+                 (unsigned long)(ps.st_ino >> 32) & 0xff, (unsigned long)(ps.st_ino >> 40) & 0xff, (unsigned long)(ps.st_ino >> 48) & 0xff,
+                 (unsigned long)(ps.st_ino >> 56) & 0xff);
+        char *lu = (char *)apres_entete(in2, t, sizeof t);
+        int proc_ok = strcmp(lu, voulu) == 0;
+        int in3 = inotify_init1(IN_NONBLOCK);
+        inotify_add_watch(in3, "/sys/devices/system/cpu/present", IN_MODIFY | IN_ONESHOT);
+        snprintf(voulu, sizeof voulu,
+                 "inotify wd:1 ino:%lx sdev:%x mask:80000002 ignored_mask:0 fhandle-bytes:c fhandle-type:81 f_handle:%02lx%02lx%02lx%02lx%02lx%02lx%02lx%02lx01000000\n",
+                 (unsigned long)ss.st_ino, major(ss.st_dev) << 20 | minor(ss.st_dev), (unsigned long)ss.st_ino & 0xff,
+                 (unsigned long)(ss.st_ino >> 8) & 0xff, (unsigned long)(ss.st_ino >> 16) & 0xff, (unsigned long)(ss.st_ino >> 24) & 0xff,
+                 (unsigned long)(ss.st_ino >> 32) & 0xff, (unsigned long)(ss.st_ino >> 40) & 0xff, (unsigned long)(ss.st_ino >> 48) & 0xff,
+                 (unsigned long)(ss.st_ino >> 56) & 0xff);
+        lu = (char *)apres_entete(in3, t, sizeof t);
+        verifier(proc_ok && strcmp(lu, voulu) == 0,
+                 "fdinfo d'inotify, /proc et /sys : poignee de type 81, le numero sur 8 octets puis la generation (0 : procfs, 1 : kernfs)");
+        close(in2);
+        close(in3);
+    }
     /* signalfd, timerfd, pidfd. */
     sigset_t m;
     sigemptyset(&m);
@@ -1718,7 +1779,7 @@ static void fdinfo(void)
         /* Chez nous, aucun processus 1 et une seule identité : rien à comparer ; sur l'hôte, en root ou
          * avec un processus 1 du même utilisateur (un conteneur). Le dire, plutôt que de passer sans rien. */
         printf("[linux] proc : fdinfo d'un processus d'un autre utilisateur : saute (aucun processus d'une autre identite)\n");
-    int fermer[] = { f, g, d, p, tube[1], udp, nul, pr, e2, e3, ep, sf, tf, tf2, tf3, pidfd, paire[0], paire[1], dg[0], dg[1],
+    int fermer[] = { f, g, d, p, tube[1], udp, nul, pr, e2, e3, ep, in, sf, tf, tf2, tf3, pidfd, paire[0], paire[1], dg[0], dg[1],
                      ecoute, seule, client, fille };
     for (size_t k = 0; k < sizeof fermer / sizeof *fermer; k++)
         close(fermer[k]);

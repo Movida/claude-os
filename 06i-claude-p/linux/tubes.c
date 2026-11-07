@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -394,18 +395,26 @@ static void alarme(long us)
 
 static void attendre_l_autre_bout(void)
 {
-    /* Un fil ouvre en lecture : il attend un écrivain. */
+    /* Un fil ouvre en lecture : il attend un écrivain, et inotify ne voit
+     * pas encore l'ouverture (`fsnotify_open` suit `fifo_open`). */
+    int in = inotify_init1(IN_NONBLOCK);
+    inotify_add_watch(in, dossier, IN_OPEN | IN_CLOSE);
+    char ev[256];
     pthread_t f;
     void *lu;
     lecteur_ouvert = 0;
     pthread_create(&f, NULL, lire_le_tube, NULL);
     usleep(50000);
-    verifier(!lecteur_ouvert, "open(O_RDONLY) attend un ecrivain");
+    errno = 0;
+    long n = read(in, ev, sizeof ev);
+    verifier(!lecteur_ouvert && n == -1 && errno == EAGAIN, "open(O_RDONLY) attend un ecrivain, rien pour inotify");
     int w = open(fifo, O_WRONLY);
     verifier(w >= 0 && write(w, "abc", 3) == 3, "open(O_WRONLY) face a lui, write");
     close(w);
     pthread_join(f, &lu);
     verifier(lecteur_ouvert && (long)lu == 3, "le lecteur ouvert lit les 3 octets");
+    while (read(in, ev, sizeof ev) > 0)
+        ;
 
     /* Un signal sans SA_RESTART interrompt l'attente (EINTR), et le bout
      * qui attendait ne compte plus : un lecteur non bloquant lit la fin (0),
@@ -433,6 +442,14 @@ static void attendre_l_autre_bout(void)
     errno = 0;
     r = open(fifo, O_WRONLY | O_NONBLOCK);
     verifier(r == -1 && errno == ENXIO, "le lecteur interrompu ne compte plus (ENXIO)");
+    /* Les ouvertures interrompues ou refusées ne se voient pas d'inotify :
+     * seul le lecteur non bloquant, ouvert puis fermé. */
+    n = read(in, ev, sizeof ev);
+    struct inotify_event *e1 = (struct inotify_event *)ev;
+    struct inotify_event *e2 = (struct inotify_event *)(ev + sizeof *e1 + e1->len);
+    verifier(n == (long)(2 * sizeof *e1 + e1->len + e2->len) && e1->mask == IN_OPEN && e2->mask == IN_CLOSE_NOWRITE
+             && strcmp(e1->name, "f") == 0, "inotify : IN_OPEN et IN_CLOSE_NOWRITE du seul lecteur non bloquant");
+    close(in);
 
     /* Une ouverture interrompue ne ferme pas de bout (`err_rd`, `err_wr` de
      * Linux, pas `pipe_release`) : ni fin à dire, ni SIGIO au bout resté

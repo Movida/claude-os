@@ -155,6 +155,11 @@ const RANDOM_POOLSIZE: u32 = 33;
 /// Linux 5.18, mais montrés à tous (256 et 60).
 const RANDOM_WAKEUP: u32 = 34;
 const RANDOM_RESEED: u32 = 35;
+/// /proc/sys/fs/inotify (6i) : max_queued_events, max_user_instances,
+/// max_user_watches (surveillance.rs).
+const INOTIFY_EVENEMENTS: u32 = 36;
+const INOTIFY_INSTANCES: u32 = 37;
+const INOTIFY_SURVEILLANCES: u32 = 38;
 /// /proc/sys/net (6h, reseau/proc.rs, `REGLAGES`) : ce numéro, plus le rang du réglage.
 const SYSCTL_NET: u32 = 100;
 /// /proc/net/pnp, route, dev et arp (6g, reseau/proc.rs).
@@ -199,6 +204,12 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     p.ajouter(fs, b"pipe-max-size", 0o644, (0, 0), reglage(PIPE_MAX_SIZE), maintenant)?;
     p.ajouter(fs, b"pipe-user-pages-hard", 0o644, (0, 0), reglage(PIPE_USER_PAGES_HARD), maintenant)?;
     p.ajouter(fs, b"pipe-user-pages-soft", 0o644, (0, 0), reglage(PIPE_USER_PAGES_SOFT), maintenant)?;
+    // Les limites d'inotify (`inotify_table`), dans l'ordre de Linux, en
+    // 0644 à root : root seul pourrait les changer.
+    let inotify = p.ajouter(fs, b"inotify", 0o555, (0, 0), Contenu::Dossier, maintenant)?;
+    p.ajouter(inotify, b"max_queued_events", 0o644, (0, 0), reglage(INOTIFY_EVENEMENTS), maintenant)?;
+    p.ajouter(inotify, b"max_user_instances", 0o644, (0, 0), reglage(INOTIFY_INSTANCES), maintenant)?;
+    p.ajouter(inotify, b"max_user_watches", 0o644, (0, 0), reglage(INOTIFY_SURVEILLANCES), maintenant)?;
     // Le générateur aléatoire (le `random_table` de drivers/char/random.c) :
     // ses six fichiers ; les deux réglages sans effet depuis Linux 5.18,
     // que root peut y écrire, en 0644 à root comme chez lui (nos programmes
@@ -718,12 +729,10 @@ impl Monte for ProcVue<'_> {
     /// pipe:[123]). Le chemin d'un fichier ouvert est celui de son
     /// ouverture (Linux montre le nouveau nom d'un fichier renommé : voir
     /// FichierOuvert::chemin, l'écart), et « (deleted) » se décide par son
-    /// nombre de liens : vrai de tout fichier qui n'a plus de nom. Linux le
-    /// décide par le nom qui l'a ouvert (son dentry), et le dit aussi quand
-    /// ce nom est effacé mais qu'un autre lien physique garde l'inode, un
-    /// cas qu'aucun de nos programmes ne voit ; il faudrait au tmpfs ce
-    /// nom, le même écart. Une tâche sans mémoire n'a plus d'`exe`, un
-    /// descripteur fermé plus de lien : vide (readlink rend ENOENT).
+    /// lieu (`FichierOuvert::efface` : le nom qui l'a ouvert a disparu, même
+    /// si un autre lien physique garde l'inode). Une tâche sans mémoire n'a
+    /// plus d'`exe`, un descripteur fermé plus de lien : vide (readlink rend
+    /// ENOENT).
     fn cible<'b>(&'b self, lien: u64, lecteur: &'b [u8], fil: &'b [u8]) -> Texte<'b> {
         let (chemin, efface) = match decoder(lien) {
             (0, _, _) => return self.fixe.cible(base(lien), lecteur, fil),
@@ -734,11 +743,7 @@ impl Monte for ProcVue<'_> {
             (LIEN_FD, n, fd) => {
                 let Some(f) = self.ouvert(n, fd) else { return Texte::Emprunte(&[]) };
                 let chemin = if f.chemin.is_empty() { f.nom.octets() } else { &f.chemin[..] };
-                // Un tube ou une socket sans nom n'est jamais « effacé » ;
-                // un tube nommé, oui.
-                let efface = f.numero().filter(|&i| !self.fs.est_tube(i) && !self.fs.est_socket(i))
-                    .is_some_and(|i| self.fs.attributs(i).nlink == 0);
-                (Texte::Emprunte(chemin), efface)
+                (Texte::Emprunte(chemin), f.efface(self.fs))
             }
             _ => return Texte::Emprunte(&[]),
         };
@@ -934,7 +939,8 @@ pub fn lecture(source: u32) -> Lecture {
     match source {
         s if s >= SYSCTL_NET => Lecture::Valeur,
         OVERCOMMIT_MEMORY | MMAP_MIN_ADDR | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | PIPE_USER_PAGES_HARD | RANDOM_BOOT_ID
-        | RANDOM_UUID | RANDOM_ENTROPY_AVAIL | RANDOM_POOLSIZE | RANDOM_WAKEUP | RANDOM_RESEED | YAMA_PTRACE_SCOPE => Lecture::Valeur,
+        | RANDOM_UUID | RANDOM_ENTROPY_AVAIL | RANDOM_POOLSIZE | RANDOM_WAKEUP | RANDOM_RESEED | INOTIFY_EVENEMENTS
+        | INOTIFY_INSTANCES | INOTIFY_SURVEILLANCES | YAMA_PTRACE_SCOPE => Lecture::Valeur,
         MAPS | MAPS_SANS_MEMOIRE | STATM | COMM | STAT | STAT_FIL | STATUS | FDINFO | BANNIERE | STAT_NOYAU | UPTIME | CPUINFO | NET_PNP
         | NET_ROUTE
         | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_UNIX | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => Lecture::Sequence,
@@ -943,6 +949,18 @@ pub fn lecture(source: u32) -> Lecture {
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
         _ => unreachable!("source de fichier du noyau inconnue"),
     }
+}
+
+/// Le fichier ouvert que désigne le lien magique `lien` (/proc/<pid>/fd/N),
+/// s'il en est un (6i : appels_fichiers::saut, le lieu d'un fichier qu'on
+/// rouvre par lui).
+pub fn fichier_du_saut(lien: Objet) -> Option<crate::descripteurs::Fichier> {
+    let Objet::Monte(fichiers::montages::Systeme(s), i) = lien else { return None };
+    let (genre, n, fd) = decoder(i);
+    if s as usize != crate::vfs::PROC || genre != LIEN_FD {
+        return None;
+    }
+    processus::descripteur(processus_de(n)?, fd as u64)
 }
 
 /// La fin du processus `pid`, à son recueil : les inodes de /proc/<pid> et
@@ -1150,6 +1168,9 @@ fn valeur(source: u32) -> Result<Vec<u8>, Erreur> {
         RANDOM_WAKEUP => writeln!(t, "256"),
         RANDOM_RESEED => writeln!(t, "60"),
         YAMA_PTRACE_SCOPE => writeln!(t, "1"),
+        INOTIFY_EVENEMENTS => writeln!(t, "{}", crate::surveillance::EVENEMENTS_MAX),
+        INOTIFY_INSTANCES => writeln!(t, "{}", crate::surveillance::INSTANCES_MAX),
+        INOTIFY_SURVEILLANCES => writeln!(t, "{}", crate::surveillance::surveillances_max()),
         // La plus petite adresse qu'un programme peut projeter.
         _ => writeln!(t, "{}", ADRESSE_MIN),
     };
@@ -1487,8 +1508,8 @@ fn status(n: u32) -> Result<Vec<u8>, Erreur> {
 ///     `ino`, celui que montre fstat ;
 ///   - ses verrous (`show_fd_locks` : verrous_de_fichiers::fdinfo) ;
 ///   - ce que sa sorte a à dire (`show_fdinfo`) : un eventfd, un epoll,
-///     un signalfd, un timerfd, un pidfd, une socket AF_UNIX ; rien pour le
-///     reste (un fichier, un tube, une socket inet, /dev/null, /proc).
+///     inotify, un signalfd, un timerfd, un pidfd, une socket AF_UNIX ; rien
+///     pour le reste (un fichier, un tube, une socket inet, /dev/null, /proc).
 fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
     const O_CLOEXEC: u32 = 0o2000000;
     let (n, fd) = ((argument >> 32) as u32, argument & 0xff_ffff);
@@ -1506,6 +1527,7 @@ fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
         match &o.prive {
             Prive::EventFd(x) => x.fdinfo(&mut e),
             Prive::Epoll(x) => x.fdinfo(&mut e),
+            Prive::Inotify(x) => crate::surveillance::fdinfo(x, &mut e),
             Prive::SignalFd(x) => x.fdinfo(&mut e),
             Prive::TimerFd(x) => x.fdinfo(&mut e),
             Prive::PidFd(x) => x.fdinfo(&mut e),
@@ -1525,7 +1547,7 @@ pub fn peripherique_de(vue: &fichiers::montages::Vue<'_, vfs::Montage<'_>>, o: O
 
 /// Un périphérique comme Linux le garde dans le noyau (le `dev_t` de
 /// MKDEV : le majeur sur 12 bits au-dessus d'un mineur de 20), que
-/// fdinfo écrit en hexadécimal (`sdev:` d'epoll).
+/// fdinfo écrit en hexadécimal (`sdev:` d'epoll et d'inotify).
 pub fn dev_noyau((majeur, mineur): (u32, u32)) -> u32 {
     majeur << 20 | mineur
 }
@@ -1616,7 +1638,7 @@ fn fichier_de_zone(z: &Zone) -> Result<Option<(Vec<u8>, u32, bool, u64)>, Erreur
         let source = if f.chemin.is_empty() { f.nom.octets() } else { &f.chemin[..] };
         let chemin = faillible::copie(source)?;
         let numero = f.numero();
-        let efface = numero.is_some_and(|n| s.fs.attributs(n).nlink == 0);
+        let efface = f.efface(&s.fs);
         Ok(Some((chemin, numero.map_or(0, |n| n.0), efface, projection.page * 4096)))
     })
 }

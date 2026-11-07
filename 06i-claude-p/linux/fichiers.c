@@ -22,6 +22,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <signal.h>
@@ -1422,6 +1423,9 @@ static void vecteurs_a_une_position(void)
     errno = 0;
     verifier(ERREUR(readv(ep, &au_noyau, 1), EINVAL) && ERREUR(readv(ep, &vide, 1), EINVAL) && ERREUR(writev(tf, &au_noyau, 1), EINVAL),
              "readv d'un epoll, writev d'un timerfd : EINVAL avant les morceaux, meme vides");
+    int in = inotify_init1(IN_NONBLOCK);
+    verifier(ERREUR(v2(in, 0, lu, 16, -1, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(in, 0, lu, 16, -1, V_HIPRI), EAGAIN),
+             "inotify (read) : RWF_HIPRI seul");
     /* /proc et /sys : par read (/proc/<pid>) ou par read_iter ; aucun sans
      * attendre ; pwrite, ESPIPE pour un seq_file (même en lecture seule),
      * EBADF pour /proc/sys. */
@@ -1458,7 +1462,7 @@ static void vecteurs_a_une_position(void)
              && sigpipes == 1, "socket sans pair : de meme");
     sigaction(SIGPIPE, &ancien, NULL);
     sigprocmask(SIG_SETMASK, &avant, NULL);
-    int tous[] = {fd, ro, aj, d, nul, plein, p[1], fi, so, sp[0], ev, tf, sf, ep, ma, ve, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, p[1], fi, so, sp[0], ev, tf, sf, ep, in, ma, ve, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0 && unlink(f) == 0, "preadv : effacer le fichier et le tube nomme");
@@ -1488,8 +1492,8 @@ static int monte_en_lecture_seule(const char *chemin)
 /* O_TMPFILE : un fichier ordinaire sans nom, dans un dossier (le
  * `do_o_tmpfile` de Linux). Mesuré sous Linux 6.18.33 : les drapeaux, le
  * chemin (un dossier, même effacé), le fichier (nlink 0, droits sous
- * l'umask avec les bits spéciaux, F_GETFL), son nom dans /proc
- * (« #<inode> (deleted) »), linkat (une fois, jamais avec O_EXCL), et les
+ * l'umask avec les bits spéciaux, F_GETFL), son nom dans /proc (« #<inode>
+ * (deleted) », même lié), linkat (une fois, jamais avec O_EXCL), et les
  * systèmes montés, qui ne savent pas en faire. */
 static void temporaires(void)
 {
@@ -1550,12 +1554,13 @@ static void temporaires(void)
     snprintf(attendu, sizeof attendu, "%s/#%lu (deleted)", d, (unsigned long)st.st_ino);
     verifier(nomme(t, attendu), "O_TMPFILE : /proc/self/fd : <dossier>/#<inode> (deleted)");
 
-    /* linkat : par AT_EMPTY_PATH, une fois. */
+    /* linkat : par AT_EMPTY_PATH, une fois ; le nom de /proc ne change pas. */
     snprintf(x, sizeof x, "%s/lie", d);
     struct stat sl;
     verifier(linkat(t, "", AT_FDCWD, x, AT_EMPTY_PATH) == 0 && stat(x, &sl) == 0 && sl.st_ino == st.st_ino && sl.st_nlink == 1
                  && sl.st_size == 3,
              "O_TMPFILE : linkat(AT_EMPTY_PATH) lui donne un nom");
+    verifier(nomme(t, attendu), "O_TMPFILE : lie, /proc/self/fd dit encore #<inode> (deleted)");
     unlink(x);
     errno = 0;
     verifier(ERREUR(linkat(t, "", AT_FDCWD, x, AT_EMPTY_PATH), ENOENT), "O_TMPFILE : lie puis efface, plus de lien : ENOENT");

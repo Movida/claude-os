@@ -170,6 +170,7 @@ mod signaux;
 mod pidfd;
 mod signalfd;
 mod statistiques;
+mod surveillance;
 mod sysfs;
 mod tube;
 mod timerfd;

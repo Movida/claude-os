@@ -199,12 +199,18 @@ const SIGNALFD4: u64 = 289;
 const PIDFD_SEND_SIGNAL: u64 = 424;
 const PIDFD_OPEN: u64 = 434;
 const PIDFD_GETFD: u64 = 438;
+// inotify (6i, surveillance.rs).
+const INOTIFY_INIT: u64 = 253;
+const INOTIFY_ADD_WATCH: u64 = 254;
+const INOTIFY_RM_WATCH: u64 = 255;
+const INOTIFY_INIT1: u64 = 294;
 // Les minuteurs POSIX (minuteurs_posix.rs).
 const TIMER_CREATE: u64 = 222;
 const TIMER_SETTIME: u64 = 223;
 const TIMER_GETTIME: u64 = 224;
 const TIMER_GETOVERRUN: u64 = 225;
 const TIMER_DELETE: u64 = 226;
+
 const EPOLL_CREATE1: u64 = 291;
 const EPOLL_PWAIT2: u64 = 441;
 const POLL: u64 = 7;
@@ -351,6 +357,11 @@ pub fn appel(numero: u64, a: [u64; 6], cadre: &mut Cadre) -> i64 {
         PIDFD_OPEN => crate::pidfd::pidfd_open(a[0], a[1]),
         PIDFD_SEND_SIGNAL => crate::pidfd::pidfd_send_signal(a[0], a[1], a[2], a[3]),
         PIDFD_GETFD => crate::pidfd::pidfd_getfd(a[0], a[1], a[2]),
+        INOTIFY_INIT => crate::surveillance::inotify_init(),
+        INOTIFY_INIT1 => crate::surveillance::inotify_init1(a[0]),
+        INOTIFY_ADD_WATCH => crate::surveillance::inotify_add_watch(a[0], a[1], a[2]),
+        INOTIFY_RM_WATCH => crate::surveillance::inotify_rm_watch(a[0], a[1]),
+
         EPOLL_CREATE => crate::epoll::epoll_create(a[0]),
         EPOLL_CREATE1 => crate::epoll::epoll_create1(a[0]),
         EPOLL_CTL => crate::epoll::epoll_ctl(a[0], a[1], a[2], a[3]),
@@ -559,6 +570,11 @@ fn tracer(numero: u64, a: [u64; 6], resultat: Option<i64>) {
         PIDFD_OPEN => ("pidfd_open", 2),
         PIDFD_SEND_SIGNAL => ("pidfd_send_signal", 4),
         PIDFD_GETFD => ("pidfd_getfd", 3),
+        INOTIFY_INIT => ("inotify_init", 0),
+        INOTIFY_INIT1 => ("inotify_init1", 1),
+        INOTIFY_ADD_WATCH => ("inotify_add_watch", 3),
+        INOTIFY_RM_WATCH => ("inotify_rm_watch", 2),
+
         EPOLL_CREATE => ("epoll_create", 1),
         EPOLL_CREATE1 => ("epoll_create1", 1),
         EPOLL_CTL => ("epoll_ctl", 4),

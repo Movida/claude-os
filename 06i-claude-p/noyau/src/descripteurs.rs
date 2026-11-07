@@ -42,7 +42,7 @@ use crate::partage::Arc;
 use crate::programmes::NomCourt;
 use fichiers::montages::Objet;
 use fichiers::noyaufs::Sequence;
-use fichiers::tmpfs::{Numero, Ouvert};
+use fichiers::tmpfs::{Numero, Ouvert, Tmpfs};
 
 /// Ce que font les appels sur un fichier ouvert (les file_operations).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +79,8 @@ pub enum Sorte {
     /// Une socket (6g) : son objet dans `Prive::Socket`, son inode dans le
     /// tmpfs (sans nom, celui de sockfs chez Linux).
     Socket,
+    /// Une instance d'inotify (6i) : son objet dans `Prive::Inotify`.
+    Inotify,
     /// Un minuteur (timerfd, 6f) : son objet dans `Prive::TimerFd`.
     TimerFd,
     /// Des signaux lus comme un fichier (signalfd, 6f) : son masque dans
@@ -120,7 +122,7 @@ impl Sorte {
     /// /dev/random et les terminaux acceptés.
     pub fn sait_attendre(self) -> bool {
         matches!(self, Sorte::Aleatoire { random: true } | Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::Tube
-                       | Sorte::Socket | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd
+                       | Sorte::Socket | Sorte::Inotify | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd
                        | Sorte::Noyau { lecture: Lecture::Valeur | Lecture::Attribut })
     }
 }
@@ -151,6 +153,7 @@ pub enum Prive {
     /// écriture (le `f_pipe` de Linux, voir `Tube::sonder`).
     Tube(Arc<crate::tube::Tube>, u32),
     Socket(Arc<crate::reseau::socket::Socket>),
+    Inotify(Arc<crate::surveillance::Groupe>),
     TimerFd(Arc<crate::timerfd::TimerFd>),
     SignalFd(Arc<crate::signalfd::SignalFd>),
     PidFd(Arc<crate::pidfd::PidFd>),
@@ -200,6 +203,11 @@ pub struct FichierOuvert {
     /// voulu : il faudrait au tmpfs le parent de chaque fichier, qu'un lien
     /// physique rend ambigu (Linux tient le `dentry` de l'ouverture).
     pub chemin: Vec<u8>,
+    /// Le dossier et l'entrée par lesquels il a été ouvert, s'il est du
+    /// tmpfs et a un nom (6i) : à qui inotify adresse ses événements, comme
+    /// au parent de son `dentry` chez Linux. Un renommage le suit (vfs.rs).
+    /// Il tient son dossier : rendu à la fermeture (`Systeme::lacher`).
+    pub lieu: Option<crate::surveillance::Lieu>,
     /// Combien le tiennent : ses descripteurs, les zones qui le projettent,
     /// et les appels système qui s'en servent (appels_fichiers::FichierTenu).
     references: u32,
@@ -221,7 +229,7 @@ impl FichierOuvert {
         let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::Socket | Sorte::EventFd
                                            | Sorte::TimerFd | Sorte::SignalFd);
         FichierOuvert { sorte, tenu, lecture, ecriture, drapeaux, sans_attente, position: 0, donnees: Donnees::Aucune, prive: Prive::Aucun,
-                       surveillants: Vec::new(), proprietaire: None, nom, chemin: Vec::new(), references: 1 }
+                       surveillants: Vec::new(), proprietaire: None, nom, chemin: Vec::new(), lieu: None, references: 1 }
     }
 
     /// Le même, avec son chemin canonique.
@@ -243,6 +251,22 @@ impl FichierOuvert {
         match self.tenu {
             Tenu::Tmpfs(o) => Some(o.numero),
             Tenu::Noyau(_) => None,
+        }
+    }
+
+    /// Le nom qui l'a ouvert a-t-il disparu (le `d_unlinked` de son dentry,
+    /// que /proc dit « (deleted) ») ? Par son lieu, s'il en a un au tmpfs :
+    /// son entrée n'est plus, même si un autre lien physique garde l'inode,
+    /// et un fichier O_TMPFILE n'en a jamais eu, même lié ensuite par
+    /// linkat (mesuré : « /tmp/#123 (deleted) » après le lien). Sans lieu
+    /// (un dossier rouvert par « . » une fois effacé, la racine, ce
+    /// qu'ouvre le noyau), par le nombre de liens de l'inode. Un tube ou une
+    /// socket sans nom, jamais : leur inode a un lien (pipefs, sockfs).
+    pub fn efface(&self, fs: &Tmpfs) -> bool {
+        let Some(n) = self.numero() else { return false };
+        match &self.lieu {
+            Some(l) if let Objet::Tmpfs(d) = l.dossier => !fs.a_l_entree(d, l.cookie, n),
+            _ => fs.attributs(n).nlink == 0,
         }
     }
 
@@ -338,6 +362,17 @@ impl Ouverts {
         self.cases.get_mut(f.0 as usize).and_then(Option::as_mut)
     }
 
+    /// Tous les fichiers ouverts (pour suivre un renommage : vfs.rs).
+    pub fn tous(&mut self) -> impl Iterator<Item = &mut FichierOuvert> {
+        self.cases.iter_mut().flatten()
+    }
+
+    /// Un fichier ouvert tient-il l'entrée `cookie` du dossier `dossier`
+    /// (son lieu) : le `dentry` de Linux est-il encore tenu ?
+    pub fn tient_l_entree(&self, dossier: Numero, cookie: u64) -> bool {
+        self.cases.iter().flatten().any(|f| f.lieu.as_ref().is_some_and(|l| l.dossier == Objet::Tmpfs(dossier) && l.cookie == cookie))
+    }
+
     /// Combien le tiennent (`file_count`).
     pub fn references(&self, f: Fichier) -> u32 {
         self.voir(f).map_or(0, |o| o.references)
@@ -387,6 +422,7 @@ impl Ouverts {
                 crate::inodes_du_noyau::lacher(objet);
             }
             crate::reseau::socket::fichier_ferme(o, f);
+            crate::surveillance::fichier_ferme(o, f);
             if let Some(n) = inode_de_pidfs(o) {
                 crate::pidfd::lacher_inode(n);
             }

@@ -132,6 +132,7 @@ impl<'a> Table<'a> {
 pub fn sonder(o: &FichierTenu, table: &mut Table) -> u32 {
     match o.sorte {
         Sorte::EventFd => o.eventfd().sonder(table, o),
+        Sorte::Inotify => o.inotify().expect("une instance").sonder(table, o),
         Sorte::TimerFd => o.timerfd().sonder(table, o),
         Sorte::SignalFd => o.signalfd().sonder(table, o),
         Sorte::PidFd => o.pidfd().sonder(table, o),
