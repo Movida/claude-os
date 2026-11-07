@@ -975,6 +975,14 @@ pub fn refus_de_stat(o: Objet) -> Result<(), Erreur> {
     if s as usize == vfs::PROC && genre == DOSSIER_FD && processus_de(n).is_none() { Err(Erreur::ENOENT) } else { Ok(()) }
 }
 
+/// sendfile a lu l'objet `o` de /proc ou de /sys (appels_fichiers.rs,
+/// `marquer_lu`) : l'heure d'accès de son inode suit (le `file_accessed` de
+/// `splice_direct_to_actor`, même quand la lecture rend EINVAL :
+/// /proc/<pid>/stat, mesuré).
+pub fn lu(o: Objet, maintenant: Temps) {
+    inodes_du_noyau::acceder(o, maintenant);
+}
+
 /// Le numéro du dossier /proc/<n> qu'est l'objet `o`, s'il en est un : un
 /// processus, ou un fil (/proc/<tid>, que Linux ouvre de la même façon).
 /// Un tel dossier ouvert tient lieu de pidfd du processus pour

@@ -109,13 +109,20 @@ pub struct Systeme {
     pub ouverts: Ouverts,
     pub montes: Vec<(Numero, NoyauFs)>,
     /// La naissance des systèmes de fichiers, au démarrage : celle du tmpfs
-    /// de la racine, et les dates de l'inode anonyme (celui d'un eventfd,
-    /// d'un epoll, de tout fichier sans nom : `Objet::Anonyme`), que Linux
-    /// crée au démarrage (`anon_inode_init`, un `fs_initcall` : mesuré sous
-    /// Linux 6.18.33, 1,3 s après le démarrage).
-    /// Ses dates ne changent plus : son `setattr` refuse tout, et rien
-    /// d'autre ne les touche.
+    /// de la racine, et les dates de l'inode anonyme (eventfd, epoll,
+    /// timerfd, signalfd : `Objet::Anonyme`), que Linux crée au démarrage
+    /// (`anon_inode_init`, un `fs_initcall` : mesuré sous Linux 6.18.33,
+    /// 1,3 s après le démarrage). Ses dates de modification ne changent
+    /// plus : son `setattr` refuse tout, et rien d'autre ne les touche.
     pub naissance: Temps,
+    /// L'heure d'accès de l'inode anonyme : sa naissance, puis l'heure de
+    /// chaque sendfile qui le lit (`appels_fichiers::marquer_lu`, le
+    /// `file_accessed` de `splice_direct_to_actor`), même s'il rend EINVAL
+    /// ou 0 octet. À chaque fois : le montage interne de l'anon_inodefs n'a
+    /// pas `relatime` (mesuré sous Linux 6.18 : poussée à chaque appel,
+    /// alors qu'elle est déjà plus récente que ses dates de modification).
+    /// Une seule pour toute la machine, comme l'inode.
+    pub acces_anonyme: Temps,
 }
 
 /// La place de procfs dans la table des montages (sysfs est la suivante).
@@ -426,6 +433,34 @@ pub fn copier_depuis_programme(cadre: u64, decalage: usize, n: usize, source: u6
     unsafe { copie_utilisateur::copier_depuis_utilisateur_brut(destination, source, n) }
 }
 
+/// Copie `destination.len()` octets de la page `cadre` d'un fichier, que
+/// l'appelant tient, à partir de `decalage`, dans un tampon du noyau
+/// (sendfile, copy_file_range, 6i). Par `rep movsb`, comme les copies vers
+/// un programme : une autre tâche peut écrire la page en même temps.
+pub fn copier_page_vers_noyau(cadre: u64, decalage: usize, destination: &mut [u8]) {
+    assert!(decalage + destination.len() <= PAGE as usize);
+    let source = (espace::virtuelle(cadre) as *const u8).wrapping_add(decalage);
+    // SAFETY: le cadre est une page allouée, tenue par l'appelant, vue par
+    // la projection directe, et qu'aucune référence Rust ne désigne (un
+    // write du même fichier peut l'écrire pendant la copie) ; on reste dans
+    // la page (vérifié) ; la destination est un tampon du noyau, désigné
+    // seulement par l'emprunt exclusif d'où vient son pointeur.
+    unsafe { copie_utilisateur::copier_dans_le_noyau(destination.as_mut_ptr(), source, destination.len()) }
+}
+
+/// Copie `source`, octets du noyau, dans la page `cadre` d'un fichier, que
+/// l'appelant tient, à `decalage` (sendfile, copy_file_range, 6i).
+pub fn copier_noyau_vers_page(cadre: u64, decalage: usize, source: &[u8]) {
+    assert!(decalage + source.len() <= PAGE as usize);
+    let destination = (espace::virtuelle(cadre) as *mut u8).wrapping_add(decalage);
+    // SAFETY: comme `copier_page_vers_noyau`, en écriture : la page n'est
+    // désignée par aucune référence Rust (une lecture du même fichier peut
+    // la lire pendant la copie : voir `copier_vers_programme`) ; la source
+    // est un tampon du noyau, désigné seulement par l'emprunt partagé d'où
+    // vient son pointeur.
+    unsafe { copie_utilisateur::copier_dans_le_noyau(destination, source.as_ptr(), source.len()) }
+}
+
 /// La page numéro `index` du fichier ouvert `f`, pour une faute de page
 /// dans une zone qui le projette : créée si c'est un trou (comme le
 /// `shmem_fault` de Linux, pour qu'une page privée pas encore copiée soit
@@ -526,6 +561,7 @@ pub fn initialiser(archive: Option<&[u8]>) -> Result<Bilan, Erreur> {
         ouverts: Ouverts::default(),
         montes: Vec::new(),
         naissance,
+        acces_anonyme: naissance,
     });
     let mut bilan = Bilan::default();
     if let Some(octets) = archive {

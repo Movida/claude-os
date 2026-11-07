@@ -45,8 +45,9 @@
  *     et leurs messages de contrôle, ne comptent pas), SIOCOUTQ le voit
  *     grandir, plus de 65 507 octets en tout le vident (EMSGSIZE, l'erreur
  *     locale), un shutdown ne l'arrête pas, une déconnexion lui laisse le
- *     port d'alors (0 sans nouvel envoi), close le perd ; MSG_PROBE ne
- *     cherche que la route ;
+ *     port d'alors (0 sans nouvel envoi), close le perd, sendfile bouche
+ *     ses rondes et pousse à la fin du fichier ; MSG_PROBE ne cherche que
+ *     la route ;
  *   - les options de SOL_IP, une à une, pour UDP et ping, puis
  *     IP_FREEBIND (et la source qui n'est pas à nous : ENETUNREACH),
  *     IP_BIND_ADDRESS_NO_PORT, IP_LOCAL_PORT_RANGE ;
@@ -115,6 +116,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1592,6 +1594,34 @@ static void bouchon(void)
     n = datagramme_de(ra, o, sizeof o, &de);
     verifier(n == 2 && de == 0, "UDP_CORK, deconnectee, puis retire : le datagramme part du port 0");
     close(s);
+
+    /* sendfile : ses rondes bouchent ; la fin du fichier pousse, sauf
+     * UDP_CORK ; plus de 65 507 octets : EMSGSIZE. */
+    char chemin[] = "/tmp/reseau-XXXXXX";
+    int f = mkstemp(chemin);
+    unlink(chemin);
+    memset(o, 'q', 3000);
+    int ecrit = write(f, o, 3000) == 3000;
+    s = connectee_a(pa);
+    off_t pos = 0;
+    ssize_t kf = sendfile(s, f, &pos, 100000);
+    n = datagramme_de(ra, o, sizeof o, NULL);
+    verifier(ecrit && kf == 3000 && n == 3000 && datagramme_de(ra, o, sizeof o, NULL) < 0,
+             "sendfile de 100 000 octets d'un fichier de 3 000 : un datagramme de 3 000");
+    bouchee(s, 1);
+    pos = 0;
+    kf = sendfile(s, f, &pos, 100000);
+    vide = datagramme_de(ra, o, sizeof o, NULL) < 0;
+    bouchee(s, 0);
+    n = datagramme_de(ra, o, sizeof o, NULL);
+    verifier(kf == 3000 && vide && n == 3000, "avec UDP_CORK, sendfile attend qu'on le retire");
+    memset(o, 1, sizeof o);
+    ecrit = ftruncate(f, 0) == 0 && pwrite(f, o, 65536, 0) == 65536 && pwrite(f, o, 34464, 65536) == 34464;
+    pos = 0;
+    int egros = erreur(sendfile(s, f, &pos, 100000));
+    verifier(ecrit && egros == EMSGSIZE && datagramme_de(ra, o, sizeof o, NULL) < 0, "sendfile d'un fichier de 100 000 octets : EMSGSIZE");
+    close(s);
+    close(f);
 
     /* MSG_PROBE (tracepath) : la route seulement, rien ne part, sans
      * regarder la taille (65 508 octets passent) ; bouchée, sans MSG_MORE,

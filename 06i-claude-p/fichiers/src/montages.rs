@@ -61,7 +61,7 @@ pub enum Objet {
 /// lien, une taille nulle. Le même pour tous les fichiers qui le
 /// tiennent : un eventfd et un epoll ont le même numéro d'inode. Ses
 /// dates, que le noyau tient (noyau/src/vfs.rs : celles de sa création, au
-/// démarrage) : 0 ici.
+/// démarrage, et l'heure d'accès que pousse sendfile) : 0 ici.
 pub const ANONYME: Attributs = Attributs {
     numero: 1,
     mode: 0o600,

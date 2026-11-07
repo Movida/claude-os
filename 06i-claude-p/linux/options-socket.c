@@ -1,8 +1,8 @@
 /*
  * Les options de SOL_SOCKET : ce que chaque option garde, refuse et fait, pour UDP, TCP,
  * ping et AF_UNIX, comme sous Linux 6.18. Ce que d'autres programmes vérifient déjà
- * (SO_RCVTIMEO et le SO_REUSEADDR de ping dans reseau, SO_PEEK_OFF dans unix, SO_SNDBUF
- * qui grandit dans tcp...) n'est pas refait ici.
+ * (SO_RCVTIMEO dans reseau et copies, le SO_REUSEADDR de ping dans reseau, SO_PEEK_OFF
+ * dans unix, SO_SNDBUF qui grandit dans tcp...) n'est pas refait ici.
  *   - SO_PEERCRED : sans pair (toute socket d'Internet ; AF_UNIX neuve, liée, ou en
  *     datagrammes même connectée), pas de pid, et -1 pour l'utilisateur et le groupe ;
  *     une écoute AF_UNIX a les siens, une paire et une connexion ceux de l'autre bout ;

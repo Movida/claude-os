@@ -214,6 +214,10 @@ pub struct Tache {
     /// root exercé). Relaxed : des indications, posées par la tâche
     /// elle-même et lues par /proc.
     drapeaux: AtomicU32,
+    /// Les cases de son tube interne, celui de sendfile et copy_file_range
+    /// vers autre chose qu'un tube (le `splice_pipe` de Linux, 6i : voir
+    /// `tube::cases_du_tube_interne`), 0 tant qu'elle n'en a pas eu besoin.
+    pub tube_interne: AtomicU32,
     /// Son temps de calcul, en nanosecondes : compté par l'ordonnanceur à
     /// chaque tic et à chaque bascule, d'après le temps monotone (le TSC
     /// quand il est fiable : le `sum_exec_runtime` de Linux), en anneau 3
@@ -378,6 +382,7 @@ impl Tache {
             code_sortie: AtomicI32::new(0),
             debut: crate::temps::ns_monotone(),
             drapeaux: AtomicU32::new(0),
+            tube_interne: AtomicU32::new(0),
             calcul: AtomicU64::new(0),
             lag: AtomicI64::new(0),
             // (La tâche inactive n'attend personne : elle ne doit jamais
@@ -710,6 +715,7 @@ pub fn initialiser() {
         // Née au démarrage, l'origine du temps monotone.
         debut: 0,
         drapeaux: AtomicU32::new(0),
+        tube_interne: AtomicU32::new(0),
         calcul: AtomicU64::new(0),
         lag: AtomicI64::new(0),
         attendant: Verrou::new(None),
@@ -1232,6 +1238,9 @@ pub fn terminer(statut: i32) -> ! {
         // leurs sockets, maintenant (la fermeture différée, socket.rs).
         crate::reseau::socket::fermer_les_differees();
     }
+    // Son tube interne n'est plus compté à l'utilisateur (`do_exit` :
+    // `free_pipe_info(tsk->splice_pipe)`).
+    crate::tube::rendre_le_tube_interne(t.tube_interne.swap(0, Ordering::Relaxed));
     cpu::couper_interruptions();
     t.poser_drapeaux(PF_NOFREEZE);
     // Morte, puis retirée de TOUTES, interruptions coupées : sur notre seul

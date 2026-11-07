@@ -501,9 +501,10 @@ fn ajouter(s: &Arc<Socket>, inet: &mut Inet, longueur: usize, bouche: bool, sond
 }
 
 /// Le bouchon de la socket part, s'il y en a un (`udp_push_pending_frames`) :
-/// la fin d'un envoi sans MSG_MORE ni UDP_CORK, ou UDP_CORK retiré. Sous le
-/// `Mutex`. Rend ce que refuse son départ (`emettre`) ; UDP_CORK retiré ne le
-/// dit à personne.
+/// la fin d'un envoi sans MSG_MORE ni UDP_CORK, UDP_CORK retiré, la fin
+/// d'un sendfile (`fin_d_episse`). Sous le `Mutex`. Rend ce que refuse son
+/// départ (`emettre`) ; UDP_CORK retiré et la fin d'un sendfile ne le disent à
+/// personne.
 fn pousser(inet: &mut Inet) -> Result<(), i64> {
     match inet.bouchon.take() {
         Some(b) => emettre(inet, &b.depart, b.port, b.paquet, true),
@@ -589,6 +590,15 @@ pub fn boucher(s: &Socket, oui: bool) {
     inet.options.udp_cork = oui;
     if !oui {
         // (Son erreur n'est rendue à personne : `udp_lib_setsockopt`.)
+        let _ = pousser(&mut inet);
+    }
+}
+
+/// La fin d'un sendfile vers la socket (`udp_splice_eof`) : sans UDP_CORK,
+/// le bouchon des rondes envoyées avec MSG_MORE part.
+pub fn fin_d_episse(s: &Socket) {
+    let mut inet = s.appels.verrouiller();
+    if !inet.options.udp_cork {
         let _ = pousser(&mut inet);
     }
 }

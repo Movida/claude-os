@@ -32,6 +32,7 @@
 #include <sys/prctl.h>
 #include <sys/auxv.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sched.h>
 #include <signal.h>
@@ -1236,25 +1237,34 @@ static int en_lecture_seule(const char *point)
     return ro;
 }
 
-/* L'heure d'accès d'un dossier de /sys : getdents la pousse (kernfs n'a pas
- * SB_NODIRATIME), au réglage relatime (si elle n'est pas déjà plus récente que ses
- * autres dates) ; rien si le montage est en lecture seule (`mnt_get_write_access`
- * refuse : le conteneur de développement). Ses dates restent d'une recherche à
- * l'autre. */
+/* Un chemin à vérifier par `acces_du_noyau`, et s'il se lit comme un dossier. */
+struct acces { const char *chemin; int dossier; };
+
+/* L'heure d'accès d'un inode de /proc/sys ou de /sys : sendfile la pousse, au réglage
+ * relatime (si elle n'est pas déjà plus récente que ses autres dates), et getdents
+ * celle d'un dossier de /sys (kernfs n'a pas SB_NODIRATIME) ; rien si le montage est
+ * en lecture seule (`mnt_get_write_access` refuse : le conteneur de développement). Ses
+ * dates restent d'une recherche à l'autre. */
 static void acces_du_noyau(int base, const void *arg)
 {
     (void)base;
-    const char *chemin = arg;
+    const char *chemin = ((const struct acces *)arg)->chemin;
+    int dossier = ((const struct acces *)arg)->dossier;
     struct stat avant, apres;
-    int ro = en_lecture_seule("/sys");
+    int ro = en_lecture_seule(strncmp(chemin, "/sys/", 5) == 0 ? "/sys" : "/proc/sys");
     int r = stat(chemin, &avant);
     un_dixieme();
-    int f = open(chemin, O_RDONLY);
-    char liste[4096];
-    while (syscall(SYS_getdents64, f, liste, sizeof liste) > 0) {}
+    int f = open(chemin, O_RDONLY), vers = open("/dev/null", O_WRONLY);
+    if (dossier) {
+        char liste[4096];
+        while (syscall(SYS_getdents64, f, liste, sizeof liste) > 0) {}
+    } else {
+        sendfile(vers, f, NULL, 100);
+    }
     close(f);
+    close(vers);
     char quoi[160];
-    snprintf(quoi, sizeof quoi, "getdents de %s : dates gardees, heure d'acces %s", chemin,
+    snprintf(quoi, sizeof quoi, "%s de %s : dates gardees, heure d'acces %s", dossier ? "getdents" : "sendfile", chemin,
              ro ? "inchangee (lecture seule)" : "poussee");
     verifier(r == 0 && stat(chemin, &apres) == 0 && meme_date(apres.st_mtim, avant.st_mtim)
              && (ro ? meme_date(apres.st_atim, avant.st_atim)
@@ -1267,8 +1277,8 @@ static void acces_du_noyau(int base, const void *arg)
  * recherche ou au readdir de leur dossier, datés de cet instant, et gardés ; fd/N
  * fermé, la recherche qui ne le trouve plus rend son inode invalide, et le suivant
  * est neuf (une autre date, un autre numéro) ; sous /proc/net (6g), un inode neuf à
- * chaque recherche, sous le même numéro ; l'heure d'accès poussée par readlink,
- * pas par read ni getdents. Chaque groupe est un essai
+ * chaque recherche, sous le même numéro ; l'heure d'accès poussée par sendfile (même
+ * en EINVAL) et readlink, pas par read ni getdents. Chaque groupe est un essai
  * (`avec_essais`) sur des descripteurs neufs, à des numéros que le groupe d'avant n'a
  * pas cherchés : un lecteur étranger de /proc/<pid>/fd peut les trouver avant nous. */
 static void inodes_des_descripteurs(int base, const void *arg)
@@ -1309,6 +1319,15 @@ static void inodes_des_descripteurs(int base, const void *arg)
     verifier(readlink(fd, texte, sizeof texte) > 0 && lstat(fd, &s2) == 0 && meme_date(s2.st_mtim, s1.st_mtim)
              && en_secondes(s2.st_atim) >= en_secondes(s1.st_mtim) + 0.05,
              "readlink de fd/N : son heure d'acces suit");
+    /* fdinfo/N, retrouvé par sa recherche (le descripteur est là) : le même inode. */
+    int f = open(fdinfo, O_RDONLY), vers = open("/dev/null", O_WRONLY);
+    un_dixieme();
+    errno = 0;
+    long envoye = sendfile(vers, f, NULL, 100);
+    int e = errno;
+    verifier(envoye == -1 && e == EINVAL && fstat(f, &s1) == 0 && meme_date(s1.st_mtim, info.st_mtim)
+             && en_secondes(s1.st_atim) >= en_secondes(info.st_mtim) + 0.05,
+             "sendfile de fdinfo/N : EINVAL, et son heure d'acces suit (file_accessed)");
     int w = dup2(nul, base + 1);
     snprintf(autre_fdinfo, sizeof autre_fdinfo, "/proc/self/fdinfo/%d", w);
     int g = open(autre_fdinfo, O_RDONLY);
@@ -1335,6 +1354,8 @@ static void inodes_des_descripteurs(int base, const void *arg)
     close(z);
     close(g);
     close(w);
+    close(f);
+    close(vers);
     close(x);
     close(nul);
 }
@@ -1367,7 +1388,10 @@ static void inodes(void)
 {
     avec_essais(inodes_des_descripteurs, NULL);
     avec_essais(inodes_de_net, NULL);
-    avec_essais(acces_du_noyau, "/sys/devices/system/cpu");
+    static const struct acces chemins[] = { { "/proc/sys/vm/overcommit_memory", 0 }, { "/sys/devices/system/cpu/present", 0 },
+                                          { "/sys/devices/system/cpu", 1 } };
+    for (int i = 0; i < 3; i++)
+        avec_essais(acces_du_noyau, &chemins[i]);
 }
 
 /* /proc/self/fdinfo (6f), mesuré sous Linux 6.18 : pour
