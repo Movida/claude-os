@@ -1,0 +1,534 @@
+//! Les adresses du noyau à la demande : une région de la moitié haute où
+//! le noyau projette, quand il en a besoin, des pages qui ne sont pas
+//! d'un seul tenant en mémoire physique (le vmalloc de Linux).
+//!
+//! Jusqu'ici, le noyau ne voyait que deux choses : son image, et la
+//! projection directe de la mémoire vive (espace.rs). Il lui faut
+//! maintenant :
+//!   - des PILES pour ses tâches (une par fil, 6e), chacune sous une page
+//!     de garde NON PROJETÉE : une pile qui déborde y fait une faute au lieu
+//!     d'écraser en silence ce qui est en dessous. Dans la projection
+//!     directe, c'est impossible : chaque adresse y désigne un cadre, la
+//!     page sous une pile est la mémoire de quelqu'un d'autre. Ici, une
+//!     garde ne coûte qu'une adresse (le VMAP_STACK de Linux, par défaut
+//!     depuis 4.9). Option écartée : des blocs de 16 Kio du buddy, dans la
+//!     projection directe, sans garde (le Linux d'avant 4.9) ;
+//!   - les REGISTRES des périphériques (l'APIC, 6e), qui ne sont pas de la
+//!     mémoire vive : projetés sans cache (`ioremap`), pour que chaque
+//!     lecture et chaque écriture atteigne vraiment le périphérique ;
+//!   - les TABLES du micrologiciel (ACPI, 6e), dans une étendue que la
+//!     carte E820 dit « réservée » : projetées avec cache, en lecture
+//!     seule (`memremap`) ;
+//!   - les GRANDS BLOCS du tas : au-delà de 4 Mio,
+//!     le plus grand bloc d'un seul tenant de l'allocateur de pages, des
+//!     pages éparses projetées d'un seul tenant (le `vmalloc` de Linux) ;
+//!     et en secours, quand la mémoire est trop morcelée pour donner un
+//!     bloc de plusieurs pages (le `kvmalloc` de Linux, voir tas.rs).
+//!
+//! La région commence à l'adresse de Linux (VMALLOC_START sur x86_64 à
+//! quatre niveaux, 0xffffc90000000000) et tient dans UNE entrée de la PML4
+//! (512 Gio). Sa PDPT est créée au démarrage, avant le premier espace
+//! d'adressage : chaque programme recopie la moitié haute de la PML4 du
+//! noyau (espace_utilisateur.rs) et partage donc cette PDPT ; tout ce
+//! qu'on projette ensuite dans la région, il le voit aussitôt. Sans
+//! cela, une entrée de PML4 créée après la naissance d'un programme lui
+//! manquerait (le `preallocate_vmalloc_pages` de Linux, « Reste à faire »
+//! de 6c et 6d).
+//!
+//! Deux parties, plutôt qu'un seul allocateur de plages comme Linux :
+//!   - la zone des PILES, en cases de taille fixe (une page de garde, puis
+//!     16 Kio de pile, le THREAD_SIZE de Linux), autant que le noyau
+//!     permettra de fils (`max_threads`, la règle de Linux, voir plus
+//!     bas). Ses tables sont toutes créées au démarrage : une pile prise et
+//!     rendue pendant un programme ne laisse aucune table derrière elle (le
+//!     contrôle « memoire rendue » des programmes le verrait), et la
+//!     création d'un fil n'a jamais à en allouer ;
+//!   - la zone des PROJECTIONS (ioremap, memremap) et des grands blocs du
+//!     tas, des plages de taille quelconque, chacune suivie d'une page de
+//!     garde, prises dans une liste triée de plages libres (la première
+//!     qui convient : le vmap_area de Linux, sans son arbre). Les
+//!     projections servent au démarrage, quelques-unes ; les grands blocs
+//!     sont des mémoires de programmes WebAssembly, quelques-uns à la
+//!     fois : une liste suffit (Linux, qui en tient des milliers, a deux
+//!     arbres : les plages par adresse, et les libres par taille).
+//! Les cases de taille fixe rendent la recherche d'une pile immédiate, et
+//! disent sans calcul à quelle pile appartient une garde touchée.
+
+use crate::pagination::{self, ECRITURE, SANS_CACHE};
+use crate::faillible::VecFaillible;
+use crate::{cpu, pages};
+use crate::verrou::Verrou;
+use alloc::vec::Vec;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const PAGE: u64 = 4096;
+
+/// Le début de la région, et sa taille : l'entrée 402 de la PML4.
+pub const DEBUT: u64 = 0xffff_c900_0000_0000;
+const TAILLE: u64 = 512 << 30;
+
+/// La taille d'une pile de tâche : 16 Kio (le THREAD_SIZE de Linux sur
+/// x86_64). Mesuré sur 6d : la pile du lanceur, qui décode, valide et
+/// exécute aussi les programmes WebAssembly, ne descend que de 8 Kio, et
+/// celle d'un programme (appels système, fautes, interruptions) de 3 Kio.
+pub const TAILLE_PILE: u64 = 16 << 10;
+/// Une case de la zone des piles : la garde, puis la pile.
+const CASE: u64 = PAGE + TAILLE_PILE;
+
+/// Le nombre de piles, fixé au démarrage (voir `max_threads`).
+static PILES: AtomicUsize = AtomicUsize::new(0);
+
+/// Le nombre maximal de fils, la règle de Linux (`set_max_threads`,
+/// kernel/fork.c) : que les piles noyau de tous les fils ne prennent pas
+/// plus d'un huitième de la mémoire, soit mémoire / (8 × 16 Kio) ; au
+/// moins 20 (MIN_THREADS). 1024 pour 128 Mio, 16 384 pour 2 Gio. Moins la
+/// pile des softirqs (`garder_pour_les_softirqs`), prise dans la même zone.
+pub fn max_threads() -> usize {
+    PILES.load(Ordering::Relaxed) - usize::from(SOFTIRQS.load(Ordering::Relaxed) != 0)
+}
+
+/// La case prise pour toujours par la pile des softirqs (interruptions.rs),
+/// plus un (0 : aucune). Pour nommer un débordement (`garde_touchee` : « la
+/// pile des softirqs », pas « la pile noyau d'une tache »), et pour la
+/// retrancher de `max_threads`.
+static SOFTIRQS: AtomicU64 = AtomicU64::new(0);
+
+/// Donne la pile `p` pour toujours aux softirqs ; rend son sommet. Jamais
+/// rendue : le noyau s'en sert jusqu'à l'arrêt.
+pub fn garder_pour_les_softirqs(p: Pile) -> u64 {
+    SOFTIRQS.store(p.case as u64 + 1, Ordering::Relaxed);
+    let haut = p.haut();
+    core::mem::forget(p);
+    haut
+}
+
+/// La zone des projections commence après celle des piles, à 1 Gio
+/// près, et va jusqu'à la fin de la région.
+fn debut_projections(piles: usize) -> u64 {
+    (DEBUT + piles as u64 * CASE).next_multiple_of(1 << 30)
+}
+
+struct Region {
+    /// Les numéros des cases de pile libres (une pile, à prendre).
+    piles_libres: Vec<u32>,
+    /// Les plages libres de la zone des projections, triées, sans
+    /// chevauchement : (début, fin).
+    plages: Vec<(u64, u64)>,
+}
+
+static REGION: Verrou<Region> = Verrou::new(Region { piles_libres: Vec::new(), plages: Vec::new() });
+
+/// Ce que l'initialisation a fait, pour l'afficher.
+pub struct Bilan {
+    pub piles: usize,
+    /// Les tables créées d'avance, en octets.
+    pub tables: u64,
+}
+
+/// Crée la région : sa PDPT, les tables de toute la zone des piles, les
+/// listes. Après l'allocateur de pages, avant le premier espace
+/// d'adressage d'un programme. Au démarrage, sans mémoire pour ces
+/// tables, rien ne peut marcher : on s'arrête.
+pub fn initialiser() -> Bilan {
+    let piles = (pages::total() / 32).max(20);
+    let pml4 = pagination::pml4_noyau();
+    let avant = pages::libres();
+    // Une table de dernier niveau (PT) couvre 2 Mio : en préparer une
+    // adresse tous les 2 Mio crée toutes les tables de la zone ; la
+    // première adresse de la région crée aussi la PDPT.
+    let fin_piles = DEBUT + piles as u64 * CASE;
+    for v in (DEBUT..fin_piles).step_by(2 << 20).chain([fin_piles - 1]) {
+        pagination::preparer(pml4, v).expect("plus de memoire pour les tables de vmalloc");
+    }
+    let tables = (avant - pages::libres()) as u64 * PAGE;
+    let mut r = REGION.verrouiller();
+    // Les numéros dans l'ordre inverse : `pop` donne d'abord la case 0. La
+    // liste a la place de toutes les piles : une pile rendue y retrouve
+    // toujours la sienne.
+    r.piles_libres.try_reserve_exact(piles).expect("plus de memoire pour la liste des piles");
+    r.piles_libres.ajouter_tout((0..piles as u32).rev()).expect("plus de memoire pour la liste des piles");
+    r.plages.try_reserve_exact(16).expect("plus de memoire pour la liste des plages");
+    r.plages.ajouter_dans_la_place((debut_projections(piles), DEBUT + TAILLE));
+    PILES.store(piles, Ordering::Relaxed);
+    Bilan { piles, tables }
+}
+
+/// Une pile de tâche : ses 16 Kio projetés, sous leur page de garde. Rendue
+/// par `Drop` (ses pages rendues au buddy, ses traductions oubliées).
+pub struct Pile {
+    case: u32,
+}
+
+impl Pile {
+    /// Une pile neuve, ou None : plus de case (le maximum de fils), ou
+    /// plus de mémoire pour ses pages (rien ne reste alors).
+    pub fn allouer() -> Option<Pile> {
+        let case = REGION.verrouiller().piles_libres.pop()?;
+        let pile = Pile { case };
+        let pml4 = pagination::pml4_noyau();
+        for v in (pile.bas()..pile.haut()).step_by(PAGE as usize) {
+            // Une page qui manque : `pile` est lâchée, Drop rend celles déjà
+            // projetées et la case.
+            let cadre = pages::allouer(0)?;
+            // Les tables existent (initialiser) : rien à allouer ici.
+            pagination::projeter(pml4, v, cadre, ECRITURE | pagination::non_executable())
+                .expect("table de la zone des piles absente");
+        }
+        Some(pile)
+    }
+
+    /// La première adresse de la pile (juste au-dessus de sa garde).
+    pub fn bas(&self) -> u64 {
+        DEBUT + self.case as u64 * CASE + PAGE
+    }
+
+    /// Le sommet de la pile : sa première adresse après elle (une pile x86
+    /// descend).
+    pub fn haut(&self) -> u64 {
+        self.bas() + TAILLE_PILE
+    }
+}
+
+impl Drop for Pile {
+    fn drop(&mut self) {
+        let pml4 = pagination::pml4_noyau();
+        for v in (self.bas()..self.haut()).step_by(PAGE as usize) {
+            if let Some(cadre) = pagination::retirer(pml4, v) {
+                // Oublier la traduction AVANT de rendre le cadre : sinon une
+                // écriture par une traduction restée en cache irait dans un
+                // cadre déjà donné à quelqu'un d'autre. Les autres espaces
+                // n'ont pas de traduction de cette page en cache : chaque
+                // changement de CR3 vide le cache (pas de pages globales).
+                pagination::invalider(v);
+                pages::liberer(cadre, 0);
+            }
+        }
+        REGION.verrouiller().piles_libres.ajouter_dans_la_place(self.case);
+    }
+}
+
+/// Si `adresse` est dans la garde d'une case de la zone des piles : ce
+/// qu'elle garde, la pile d'une tâche ou celle des softirqs, pour le
+/// message d'un débordement (voir pagination::garde_touchee).
+pub fn garde_touchee(adresse: u64) -> Option<&'static str> {
+    let piles = PILES.load(Ordering::Relaxed) as u64;
+    if !(adresse >= DEBUT && adresse < DEBUT + piles * CASE && (adresse - DEBUT) % CASE < PAGE) {
+        return None;
+    }
+    if (adresse - DEBUT) / CASE + 1 == SOFTIRQS.load(Ordering::Relaxed) {
+        Some("la pile des softirqs")
+    } else {
+        Some("la pile noyau d'une tache")
+    }
+}
+
+/// Comment projeter une plage de la zone des projections.
+#[derive(Clone, Copy)]
+enum Genre {
+    /// Des registres : inscriptibles, sans cache.
+    Registres,
+    /// Des tables du micrologiciel : en lecture seule, avec cache.
+    Tables,
+}
+
+/// Une plage projetée de la zone des projections, rendue par `Drop`.
+pub struct Projection {
+    debut: u64,
+    /// Les pages réservées pour elle (la garde, après, n'en est pas), et
+    /// celles déjà projetées : une projection interrompue par une table qui
+    /// manque n'en a projeté qu'une partie.
+    reservees: u64,
+    projetees: u64,
+    /// L'adresse que demandait l'appelant (dans la première page).
+    adresse: u64,
+}
+
+impl Projection {
+    /// L'adresse virtuelle de la première adresse physique demandée.
+    pub fn adresse(&self) -> u64 {
+        self.adresse
+    }
+}
+
+/// Projette [physique, physique + longueur[ dans la zone des projections,
+/// des pages entières qui la couvrent. None : plus de place, ou plus de
+/// mémoire pour une table (rien ne reste alors).
+fn projeter(physique: u64, longueur: u64, genre: Genre) -> Option<Projection> {
+    // Une adresse que le processeur ne sait pas former (au-delà de
+    // MAXPHYADDR : une table de l'ACPI abîmée, une BAR mal lue) : refusée,
+    // comme le `phys_addr_valid` de `__ioremap_caller` (Linux le dit, et
+    // rend NULL). La projeter ferait poser des bits réservés dans une
+    // entrée de table : une faute à la première lecture.
+    if physique >> cpu::bits_physiques() != 0 {
+        afficherln!("[noyau] projection refusee : {:#x} est au-dela des {} bits d'adresse physique.", physique, cpu::bits_physiques());
+        return None;
+    }
+    let premiere = physique / PAGE * PAGE;
+    let fin = physique.checked_add(longueur.max(1))?.next_multiple_of(PAGE);
+    let pages = (fin - premiere) / PAGE;
+    // La place des pages, plus une page de garde après elles.
+    let debut = prendre_plage(pages + 1)?;
+    let mut p = Projection { debut, reservees: pages, projetees: 0, adresse: debut + physique % PAGE };
+    let droits = match genre {
+        Genre::Registres => ECRITURE | SANS_CACHE | pagination::non_executable(),
+        Genre::Tables => pagination::non_executable(),
+    };
+    let pml4 = pagination::pml4_noyau();
+    for i in 0..pages {
+        // Une table qui manque : `p` est lâchée, Drop retire ce qui est déjà
+        // projeté et rend la plage.
+        projeter_en_comptant(pml4, debut + i * PAGE, premiere + i * PAGE, droits)?;
+        p.projetees += 1;
+    }
+    Some(p)
+}
+
+/// Projette des registres de périphérique, sans cache (le `ioremap` de
+/// Linux).
+pub fn ioremap(physique: u64, longueur: u64) -> Option<Projection> {
+    projeter(physique, longueur, Genre::Registres)
+}
+
+/// Projette des tables du micrologiciel, en lecture seule, avec cache (le
+/// `memremap(MEMREMAP_WB)` de Linux). Seulement hors de la mémoire vive
+/// donnée aux allocateurs : une étendue réservée, ou ACPI, de la carte
+/// E820 (QEMU met ses tables dans une étendue « réservée », mesuré), ou
+/// le premier Mio. Projeter une page de la mémoire vive deux fois, avec
+/// des types de cache différents, aurait un comportement indéfini (manuel
+/// d'Intel, vol. 3A, 11.12.4) ; et ce serait lire la mémoire de quelqu'un.
+pub fn memremap(physique: u64, longueur: u64) -> Option<Projection> {
+    let fin = physique.checked_add(longueur)?;
+    let mut libre = false;
+    crate::carte_memoire::etendues_libres(|d, f| libre |= physique < f && d < fin && d >= 1 << 20);
+    if libre {
+        return None;
+    }
+    projeter(physique, longueur, Genre::Tables)
+}
+
+impl Drop for Projection {
+    fn drop(&mut self) {
+        let pml4 = pagination::pml4_noyau();
+        for i in 0..self.projetees {
+            // Les pages projetées ne sont pas à nous : rien à rendre au buddy.
+            let _ = pagination::retirer(pml4, self.debut + i * PAGE);
+            pagination::invalider(self.debut + i * PAGE);
+        }
+        // La plage et sa garde reviennent à la liste.
+        rendre_plage(self.debut, self.debut + (self.reservees + 1) * PAGE);
+    }
+}
+
+/// Prend `pages` pages d'adresses (la garde comprise) dans la zone des
+/// projections : au début de la première plage libre assez grande (la
+/// première qui convient). None : plus de place. N'alloue rien : appelable
+/// de partout, comme le tas qui s'en sert.
+fn prendre_plage(pages: u64) -> Option<u64> {
+    let taille = pages.checked_mul(PAGE)?;
+    let mut r = REGION.verrouiller();
+    let i = r.plages.iter().position(|&(d, f)| f - d >= taille)?;
+    let debut = r.plages[i].0;
+    r.plages[i].0 += taille;
+    if r.plages[i].0 == r.plages[i].1 {
+        r.plages.remove(i);
+    }
+    Some(debut)
+}
+
+/// Rend la plage [debut, fin[ à la liste, recollée à ses voisines. La liste
+/// peut devoir grandir (une plage libre de plus qu'elle n'a de place) :
+/// HORS de son verrou, puis elle est échangée, comme Linux prépare d'avance
+/// le nœud d'une plage (`preload_this_cpu_lock`, mm/vmalloc.c). Pas sous le
+/// verrou : la nouvelle liste pourrait elle-même être un grand bloc
+/// (`prendre_plage`, qui prend REGION). Sans mémoire pour elle, la plage est
+/// perdue : des adresses seulement (la zone en a des centaines de Gio), pas
+/// de la mémoire ; et on le dit.
+fn rendre_plage(debut: u64, fin: u64) {
+    loop {
+        let capacite = {
+            let mut r = REGION.verrouiller();
+            let i = r.plages.partition_point(|&(d, _)| d < debut);
+            let colle_avant = i > 0 && r.plages[i - 1].1 == debut;
+            let colle_apres = i < r.plages.len() && r.plages[i].0 == fin;
+            match (colle_avant, colle_apres) {
+                (true, true) => {
+                    r.plages[i - 1].1 = r.plages[i].1;
+                    r.plages.remove(i);
+                    return;
+                }
+                (true, false) => {
+                    r.plages[i - 1].1 = fin;
+                    return;
+                }
+                (false, true) => {
+                    r.plages[i].0 = debut;
+                    return;
+                }
+                (false, false) if r.plages.len() < r.plages.capacity() => {
+                    r.plages.inserer_dans_la_place(i, (debut, fin));
+                    return;
+                }
+                (false, false) => r.plages.capacity(),
+            }
+        };
+        let Ok(mut neuve) = crate::faillible::avec_capacite::<(u64, u64)>(capacite * 2) else {
+            afficherln!("[noyau] vmalloc : plus de memoire pour la liste des plages, {} Kio d'adresses perdus.", (fin - debut) >> 10);
+            return;
+        };
+        // Échangée si personne ne l'a fait grandir entre-temps ; l'ancienne
+        // (ou la neuve, inutile) rendue hors du verrou.
+        let a_rendre = {
+            let mut r = REGION.verrouiller();
+            if r.plages.capacity() == capacite {
+                for &p in r.plages.iter() {
+                    neuve.ajouter_dans_la_place(p);
+                }
+                core::mem::swap(&mut r.plages, &mut neuve);
+            }
+            neuve
+        };
+        drop(a_rendre);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Les grands blocs du tas : vmalloc et vfree.
+//
+// Jusque-là, un bloc du tas ne dépassait pas 4 Mio (pages::ORDRE_MAX) : un
+// programme WebAssembly ne pouvait avoir ni plus de 4 Mio de mémoire, ni un
+// module plus gros. Au-delà, le tas (tas.rs) demande ici des pages éparses,
+// projetées d'un seul tenant dans la zone des projections, chaque bloc
+// suivi d'une page de garde (un débordement y fait faute, au lieu d'écrire
+// chez le voisin).
+//
+// Rendre un bloc : chaque page est retirée de la région, sa traduction
+// oubliée, PUIS son cadre rendu, comme pour une pile (`Pile::drop`) : sans
+// cela, une écriture par une traduction restée dans le TLB irait dans un
+// cadre donné à quelqu'un d'autre. Linux rend de même les pages aussitôt
+// (`vfree`) et ne diffère que le réemploi des ADRESSES, derrière un vidage
+// groupé des TLB de tous les processeurs (`__purge_vmap_area_lazy`).
+// UNIPROCESSEUR : oublier la traduction (`invalider`) est un geste local,
+// qui se fait sur place, où qu'on rende le bloc (le tas rend les siens de
+// partout, sous un verrou court ou non), et le nôtre rend ses adresses
+// aussitôt ; avec plusieurs, tous doivent l'oublier, ce qui ne se fait
+// pas d'où le tas rend ses blocs : les rendre plus tard, par un vidage
+// groupé.
+// Un bloc d'un grand nombre de pages ne vide pas plus : chaque page
+// a son `invlpg`, quelques milliers au plus (Linux, lui, vide tout le TLB
+// au-delà de 33 pages) ; un programme n'en rend que quelques-uns.
+//
+// Les tables créées pour la zone restent, comme chez Linux : un bloc pris
+// plus tard aux mêmes adresses les retrouve. Elles sont comptées
+// (`tables_gardees`), et « memoire rendue » (programmes.rs) les compte avec
+// les pages libres : une table gardée n'est pas une page perdue.
+
+/// Les tables de la zone des projections créées depuis le démarrage, en
+/// pages (voir plus haut).
+static TABLES_GARDEES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn tables_gardees() -> usize {
+    TABLES_GARDEES.load(Ordering::Relaxed)
+}
+
+/// Le verrou des tables de pages du noyau (le `init_mm.page_table_lock` de
+/// Linux) : le noyau est préemptible (ordonnanceur.rs), deux tâches qui
+/// prennent ou rendent un grand bloc en même temps écrivent dans les mêmes
+/// tables ; chacune sa propre entrée, mais la création d'une table qui
+/// manque (pagination::suivante) écrit l'entrée du niveau au-dessus, et deux
+/// créateurs en perdraient une. Pris le temps d'une page, pas d'un bloc
+/// (tenu pour toute une projection de plusieurs Mio, il couperait les
+/// interruptions des millisecondes).
+static TABLES_NOYAU: Verrou<()> = Verrou::new(());
+
+/// Projette la page `virtuelle` de la zone des projections sur `physique`,
+/// en comptant les tables créées (TABLES_GARDEES). Pour un grand bloc,
+/// sous TABLES_NOYAU : personne d'autre n'en crée pendant ce temps. Les
+/// projections d'`ioremap` et de `memremap` se font au démarrage, avant
+/// qu'aucune tâche puisse en prendre une autre de vitesse.
+fn projeter_en_comptant(pml4: u64, virtuelle: u64, physique: u64, droits: u64) -> Option<()> {
+    let manquantes = pagination::tables_manquantes(pml4, virtuelle);
+    let r = pagination::projeter(pml4, virtuelle, physique, droits);
+    let creees = manquantes - pagination::tables_manquantes(pml4, virtuelle);
+    TABLES_GARDEES.fetch_add(creees as usize, Ordering::Relaxed);
+    r
+}
+
+/// Un grand bloc du tas : `taille` octets en pages éparses, projetées d'un
+/// seul tenant, suivies d'une page de garde (le `vmalloc` de Linux). Aligné
+/// sur une page : un alignement plus grand est refusé (personne ne le
+/// demande ; un bloc du buddy, aligné sur sa taille, le donne jusqu'à
+/// 4 Mio). Null : plus de mémoire, ou plus d'adresses ; rien ne reste alors.
+/// Appelable de partout, comme le tas : rien n'y attend.
+pub fn allouer(taille: usize, alignement: usize) -> *mut u8 {
+    if alignement > PAGE as usize || taille == 0 {
+        return null_mut();
+    }
+    let pages = (taille as u64).div_ceil(PAGE);
+    // Plus que la mémoire : refusé d'emblée, comme Linux (`totalram_pages`,
+    // `__vmalloc_node_range`) ; et plus que ce qui est libre aussi : le
+    // prendre cadre par cadre jusqu'à l'échec viderait toute la mémoire,
+    // réserve du noyau comprise, avant de tout rendre.
+    if pages > pages::total() as u64 || pages > pages::libres() as u64 {
+        return null_mut();
+    }
+    let Some(debut) = prendre_plage(pages + 1) else { return null_mut() };
+    let pml4 = pagination::pml4_noyau();
+    let droits = ECRITURE | pagination::non_executable();
+    let mut projetees = 0;
+    while projetees < pages {
+        let Some(cadre) = pages::allouer(0) else { break };
+        // Le verrou des tables page par page (voir TABLES_NOYAU).
+        let tables = TABLES_NOYAU.verrouiller();
+        let projetee = projeter_en_comptant(pml4, debut + projetees * PAGE, cadre, droits).is_some();
+        drop(tables);
+        if !projetee {
+            // Une table qui manque : ce cadre n'a jamais été projeté.
+            pages::liberer(cadre, 0);
+            break;
+        }
+        projetees += 1;
+    }
+    if projetees < pages {
+        // Plus de mémoire en chemin : ce qui est pris est rendu.
+        rendre_les_pages(debut, pages, projetees);
+        return null_mut();
+    }
+    debut as *mut u8
+}
+
+/// Vrai si `adresse` est dans la région : pour le tas, un grand bloc (il
+/// ne reçoit jamais d'autres adresses de la région).
+pub fn contient(adresse: u64) -> bool {
+    (DEBUT..DEBUT + TAILLE).contains(&adresse)
+}
+
+/// Rend le grand bloc `debut`, de `taille` octets. Appelable de partout,
+/// comme le tas.
+///
+/// # Safety
+/// Le bloc vient d'`allouer`, avec cette taille, et ne sert plus.
+pub unsafe fn rendre(debut: u64, taille: usize) {
+    let pages = (taille as u64).div_ceil(PAGE);
+    rendre_les_pages(debut, pages, pages);
+}
+
+/// Retire de la région les `projetees` premières pages du bloc `debut` (de
+/// `reservees` pages d'adresses, sans sa garde), oublie leurs traductions
+/// PUIS rend leurs cadres, et rend les adresses.
+fn rendre_les_pages(debut: u64, reservees: u64, projetees: u64) {
+    let pml4 = pagination::pml4_noyau();
+    for i in 0..projetees {
+        let v = debut + i * PAGE;
+        let tables = TABLES_NOYAU.verrouiller();
+        let cadre = pagination::retirer(pml4, v);
+        drop(tables);
+        if let Some(cadre) = cadre {
+            // Oublier la traduction AVANT de rendre le cadre (voir plus
+            // haut).
+            pagination::invalider(v);
+            pages::liberer(cadre, 0);
+        }
+    }
+    rendre_plage(debut, debut + (reservees + 1) * PAGE);
+}

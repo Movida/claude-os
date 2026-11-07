@@ -8,6 +8,7 @@ test-*.log
 test-*.pcap
 claude-p.log
 trace.log
+verrous.log
 capture.log
 qemu.log
 ecran.png
