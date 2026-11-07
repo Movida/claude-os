@@ -51,6 +51,7 @@
 [reseau] eth0 : virtio-net 52:54:00:12:34:56, mtu 1500, lien actif.
 [noyau] Ordonnanceur EEVDF : tranche de 0.70 ms, preemption du noyau.
 [noyau] Ordonnanceur : deux taches du noyau qui calculent 20 ms chacune se partagent le processeur : ok (… bascules).
+[noyau] Verrou qui dort en lecture et ecriture : les lecteurs passent ensemble, un ecrivain qui attend n'est pas double, retrogradation : ok (EeLLllFfMmGDNdn).
 [noyau] TSC affine contre le PM timer de l'ACPI : …
 [reseau] eth0 : 10.0.2.15/24, passerelle 10.0.2.2, DNS 10.0.2.3 (DHCP de 10.0.2.2, … ms).
 [reseau] eth0 : voisin 10.0.2.2 : 52:55:0a:00:02:02, joignable (ARP).
