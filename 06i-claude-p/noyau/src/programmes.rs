@@ -796,7 +796,6 @@ fn executer_elf(l: &mut Lanceur, nom: NomCourt, n: Numero, lancement: &Lancement
     let entree = crate::signaux::Signaux::new().zip(crate::alarmes::Alarmes::nouvelles(pid)).and_then(|(signaux, alarmes)| {
         processus::ajouter(processus::Processus {
             pid,
-            memoire: programme.memoire,
             descripteurs,
             dossier: Objet::Tmpfs(racine),
             racine: Objet::Tmpfs(racine),
@@ -808,7 +807,7 @@ fn executer_elf(l: &mut Lanceur, nom: NomCourt, n: Numero, lancement: &Lancement
             minuteurs: crate::minuteurs_posix::Minuteurs::new(),
             fils: Vec::new(),
             fin_de_groupe: None,
-        }, nom)
+        }, programme.memoire, nom)
     });
     // Son exécutable, pour /proc/<pid>/exe (procfs.rs fabrique son dossier
     // d'après la table des processus) : son chemin, et son inode, tenu par

@@ -74,8 +74,9 @@
 //! (celui de la résolution des chemins), et y prend celui de la table des
 //! processus, puis d'un processus. L'inverse se fait aussi : le verrou des
 //! fichiers pris sous celui d'un processus, pour le dossier de départ d'une
-//! résolution (appels_fichiers.rs, rendu avant de résoudre), getcwd, la
-//! faute de page d'une projection, et ici `ligne_maps` (le chemin du
+//! résolution (appels_fichiers.rs, rendu avant de résoudre) et getcwd ; et
+//! sous la mémoire d'un processus (un verrou qui dort, processus.rs), pour
+//! la faute de page d'une projection et ici `ligne_maps` (le chemin du
 //! fichier d'une zone). Aucun de ces endroits ne résout de chemin ni
 //! n'entre dans une vue de /proc : le verrou d'un processus n'est jamais
 //! pris deux fois.
@@ -1232,8 +1233,8 @@ fn comm(tid: u32) -> Result<Vec<u8>, Erreur> {
 /// jamais l'un sous l'autre (`produire` est hors du verrou des fichiers) :
 /// la tâche (son Arc, cloné sous la table des tâches ou sous l'entrée de
 /// son processus), la vue de son processus (sous son verrou), l'identité du
-/// lecteur, puis sa mémoire et sa table des descripteurs si elle a encore
-/// sa mémoire (sous le verrou du processus, qui les tient).
+/// lecteur, sa mémoire en lecture si elle l'a encore, sa table des
+/// descripteurs.
 struct DeLaTache {
     t: Arc<Tache>,
     pid: u32,
@@ -1247,8 +1248,8 @@ struct DeLaTache {
 }
 
 /// La mémoire d'une tâche, telle que la montrent stat et status (ses
-/// compteurs, lus sous le verrou des tables, et sa carte, sous celui du
-/// processus).
+/// compteurs, lus sous le verrou des tables, et sa carte, mémoire tenue en
+/// lecture).
 struct DeLaMemoire {
     resume: Resume,
     /// Pages anonymes, de fichiers, le plus grand RSS, les tables.
@@ -1290,20 +1291,15 @@ fn de_la_tache(n: u32) -> Option<DeLaTache> {
     let vue = processus::vue(pid, n)?;
     let permis = observable(processus::essayer_avec(|p| (p.pid, p.identite)), pid, vue.identite);
     let a_sa_memoire = t.a_sa_memoire();
-    let (memoire, descripteurs) = if a_sa_memoire {
-        processus::avec_pid(pid, |p| {
-            let m = &p.memoire;
-            let e = m.espace.verrouiller();
-            let memoire = DeLaMemoire {
-                resume: m.resume(), anonymes: e.pages() as u64, fichiers: e.pages_fichier() as u64, pic_resident: e.pic() as u64,
-                tables: e.tables() as u64, code: m.code, donnees: m.donnees, debut_tas: m.debut_tas, pile_de_depart: m.pile_de_depart,
-                arguments: m.arguments, environnement: m.environnement,
-            };
-            (Some(memoire), p.descripteurs.taille_linux())
-        }).unwrap_or((None, 0))
-    } else {
-        (None, 0)
-    };
+    let memoire = a_sa_memoire.then(|| processus::memoire_du_pid(pid, |m| {
+        let e = m.espace.verrouiller();
+        DeLaMemoire {
+            resume: m.resume(), anonymes: e.pages() as u64, fichiers: e.pages_fichier() as u64, pic_resident: e.pic() as u64,
+            tables: e.tables() as u64, code: m.code, donnees: m.donnees, debut_tas: m.debut_tas, pile_de_depart: m.pile_de_depart,
+            arguments: m.arguments, environnement: m.environnement,
+        }
+    })).flatten();
+    let descripteurs = if a_sa_memoire { processus::avec_pid(pid, |p| p.descripteurs.taille_linux()).unwrap_or(0) } else { 0 };
     Some(DeLaTache { t, pid, vue, permis, memoire, descripteurs })
 }
 
@@ -1580,11 +1576,13 @@ pub fn ecrire(source: u32, argument: u64, octets: &[u8], longueur: u64) -> Resul
 /// où la pile est toute zone qui grandit vers le bas, inscriptible ou non,
 /// VM_STACK : ceux de `Memoire::resume`) ; 0. Les compteurs du résident sont
 /// ceux que tient déjà l'espace d'adressage (les `rss_stat` de Linux) ; le
-/// reste, sommé sur les zones.
+/// reste, sommé sur les zones. UNIPROCESSEUR : Linux les lit sans le
+/// mmap_lock (`task_statm`, des compteurs) ; nous, mémoire tenue en
+/// lecture : sur un seul processeur, elle ne fait attendre personne de
+/// plus. En 6j.
 fn statm(n: u32) -> Result<Vec<u8>, Erreur> {
     let pid = processus_de(n).filter(|_| crate::tache::a_sa_memoire(n));
-    let (taille, resident, partage, code, donnees) = pid.and_then(|pid| processus::avec_pid(pid, |p| {
-        let m = &p.memoire;
+    let (taille, resident, partage, code, donnees) = pid.and_then(|pid| processus::memoire_du_pid(pid, |m| {
         let (debut, fin) = m.code;
         let code = if fin > debut { (fin.next_multiple_of(4096) - (debut & !4095)) / 4096 } else { 0 };
         let r = m.resume();
@@ -1601,7 +1599,8 @@ fn statm(n: u32) -> Result<Vec<u8>, Erreur> {
 
 /// Ce que montre maps du fichier que projette la zone `z` (s'il y en a un) :
 /// son chemin, son inode, s'il est effacé, et le décalage de la projection
-/// en octets. Sous le verrou du processus de la zone (`ligne_maps`).
+/// en octets. Sous la mémoire du processus de la zone, tenue en lecture
+/// (`ligne_maps`).
 fn fichier_de_zone(z: &Zone) -> Result<Option<(Vec<u8>, u32, bool, u64)>, Erreur> {
     let Some(projection) = z.fichier else { return Ok(None) };
     vfs::avec_systeme(|s, _| {
@@ -1628,13 +1627,13 @@ fn fichier_de_zone(z: &Zone) -> Result<Option<(Vec<u8>, u32, bool, u64)>, Erreur
 fn ligne_maps(pid: u32, curseur: u64) -> Result<Enregistrement, Erreur> {
     // La zone, et le fichier qu'elle projette : son chemin (copié : les
     // verrous ne restent pas pris), son inode, s'il a encore un nom. Lus
-    // sous le verrou du processus, celui des fichiers pris dedans : la zone
-    // tient son fichier tant qu'elle existe, mais le processus peut la
-    // retirer (munmap) dès qu'on rend son verrou, et le numéro du fichier
-    // servir à un autre. Linux lit de même maps sous le verrou de la
-    // mémoire du processus (`mmap_read_lock`).
-    let Some(lu) = processus::avec_pid(pid, |p| {
-        let z = p.memoire.zones.zones().iter().find(|z| z.fin > curseur).copied()?;
+    // mémoire du processus tenue en lecture, celui des fichiers pris
+    // dedans : la zone tient son fichier tant qu'elle existe, mais le
+    // processus peut la retirer (munmap) dès qu'on rend la mémoire, et le
+    // numéro du fichier servir à un autre. Linux lit de même maps sous le
+    // verrou de la mémoire du processus (`mmap_read_lock`).
+    let Some(lu) = processus::memoire_du_pid(pid, |m| {
+        let z = m.zones.zones().iter().find(|z| z.fin > curseur).copied()?;
         Some(fichier_de_zone(&z).map(|fichier| (z, fichier)))
     })
     .flatten() else {
