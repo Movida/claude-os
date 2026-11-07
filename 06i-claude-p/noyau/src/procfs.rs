@@ -1247,7 +1247,8 @@ struct DeLaTache {
 }
 
 /// La mémoire d'une tâche, telle que la montrent stat et status (ses
-/// compteurs et sa carte, lus sous le verrou du processus).
+/// compteurs, lus sous le verrou des tables, et sa carte, sous celui du
+/// processus).
 struct DeLaMemoire {
     resume: Resume,
     /// Pages anonymes, de fichiers, le plus grand RSS, les tables.
@@ -1292,7 +1293,7 @@ fn de_la_tache(n: u32) -> Option<DeLaTache> {
     let (memoire, descripteurs) = if a_sa_memoire {
         processus::avec_pid(pid, |p| {
             let m = &p.memoire;
-            let e = &m.espace;
+            let e = m.espace.verrouiller();
             let memoire = DeLaMemoire {
                 resume: m.resume(), anonymes: e.pages() as u64, fichiers: e.pages_fichier() as u64, pic_resident: e.pic() as u64,
                 tables: e.tables() as u64, code: m.code, donnees: m.donnees, debut_tas: m.debut_tas, pile_de_depart: m.pile_de_depart,
@@ -1587,7 +1588,10 @@ fn statm(n: u32) -> Result<Vec<u8>, Erreur> {
         let (debut, fin) = m.code;
         let code = if fin > debut { (fin.next_multiple_of(4096) - (debut & !4095)) / 4096 } else { 0 };
         let r = m.resume();
-        let (pages, fichier) = (m.espace.pages() as u64, m.espace.pages_fichier() as u64);
+        let (pages, fichier) = {
+            let e = m.espace.verrouiller();
+            (e.pages() as u64, e.pages_fichier() as u64)
+        };
         (r.taille / 4096, pages + fichier, fichier, code, (r.donnees + r.pile) / 4096)
     })).unwrap_or((0, 0, 0, 0, 0));
     let mut t = Ecrit(Vec::new());
