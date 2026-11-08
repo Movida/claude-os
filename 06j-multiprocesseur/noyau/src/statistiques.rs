@@ -38,8 +38,9 @@
 //!     numéro après les broches des IO-APIC ;
 //!   - par processeur, les interruptions propres à x86 (`irq_stats`,
 //!     arch/x86/kernel/irq.c, que /proc/interrupts détaille) : le timer de
-//!     l'APIC (LOC), les NMI, les fantômes de l'APIC (SPU) ; et pour la
-//!     machine, les erreurs (ERR : celles de l'APIC, les fantômes du 8259) ;
+//!     l'APIC (LOC), les NMI, les fantômes de l'APIC (SPU), les IPI de
+//!     reprogrammation (RES) ; et pour la machine, les erreurs (ERR : celles
+//!     de l'APIC, les fantômes du 8259) ;
 //!   - par processeur, ses softirqs, par sorte (les dix de Linux) ; pour la
 //!     machine, les tâches créées (`total_forks`) ; les bascules d'une tâche
 //!     à une autre se comptent dans ordonnanceur.rs (`bascules`).
@@ -103,6 +104,8 @@ pub enum Evenement {
     Nmi,
     /// Un fantôme de son APIC (SPU, `irq_spurious_count`).
     Fantome,
+    /// Une IPI de reprogrammation (RES).
+    Reprogrammation,
 }
 
 /// Le repos d'un processeur (les `idle_sleeptime`, `idle_entrytime`,
@@ -173,7 +176,7 @@ struct ParProcesseur {
     softirqs_en_cours: AtomicU32,
     softirqs: [AtomicU64; SORTES],
     /// Les événements, dans l'ordre de `Evenement`.
-    evenements: [AtomicU64; 3],
+    evenements: [AtomicU64; 4],
 }
 
 impl ParProcesseur {
@@ -183,7 +186,7 @@ impl ParProcesseur {
             repos: Repos::new(),
             softirqs_en_cours: AtomicU32::new(0),
             softirqs: [const { AtomicU64::new(0) }; SORTES],
-            evenements: [const { AtomicU64::new(0) }; 3],
+            evenements: [const { AtomicU64::new(0) }; 4],
         }
     }
 }
@@ -364,7 +367,7 @@ pub fn ecrire_stat(t: &mut impl Write) -> fmt::Result {
         for (s, c) in softirqs.iter_mut().zip(&p.softirqs) {
             *s += c.load(Ordering::Relaxed);
         }
-        // `arch_irq_stat_cpu` : LOC, NMI, SPU.
+        // `arch_irq_stat_cpu` : LOC, NMI, SPU, RES.
         interruptions += p.evenements.iter().map(|e| e.load(Ordering::Relaxed)).sum::<u64>();
     }
     t.write_str("cpu ")?;

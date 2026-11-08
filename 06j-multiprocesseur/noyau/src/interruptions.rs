@@ -18,10 +18,10 @@
 //!   4. Au retour, il restaure les registres et exécute `iretq`, qui
 //!      dépile RIP, CS, RFLAGS, RSP, SS : le code interrompu reprend.
 //!
-//! Les interruptions des périphériques et de l'APIC (les vecteurs 32 et
-//! au-delà) s'exécutent sur la PILE D'INTERRUPTION du processeur (voir
-//! `sur_la_pile_d_interruption`), les exceptions sur la pile de la tâche
-//! (ou leur pile de l'IST).
+//! Les interruptions des périphériques, de l'APIC et des autres
+//! processeurs (les vecteurs 32 et au-delà) s'exécutent sur la PILE
+//! D'INTERRUPTION du processeur (voir `sur_la_pile_d_interruption`), les
+//! exceptions sur la pile de la tâche (ou leur pile de l'IST).
 //!
 //! C'est la même organisation que Linux (arch/x86/entry/entry_64.S). On
 //! n'utilise pas l'ABI `extern "x86-interrupt"` de Rust : elle n'existe que
@@ -540,6 +540,18 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
             // `preempt_schedule_irq`).
             dans_une_interruption.fetch_sub(1, Ordering::Relaxed);
         }
+        // Un NMI pendant qu'un autre processeur panique : il nous
+        // l'envoie parce que nous ne répondions pas à son IPI d'arrêt
+        // (interruptions coupées) ; on s'arrête sans rien dire (smp.rs).
+        2 if crate::smp::arret_demande() => {
+            // Sauf si c'est NOUS qui paniquons (le NMI du moniteur de QEMU
+            // va à tous les processeurs, le nôtre compris) : on l'ignore,
+            // et le message continue ; la sortie du chemin paranoïaque
+            // rend la base de GS qu'il avait trouvée.
+            if !crate::console::je_panique() {
+                crate::smp::s_arreter();
+            }
+        }
         2 | 8 | 18 => exception_fatale(cadre),
         // La faute de page, d'où qu'elle vienne : le plus souvent servie
         // (la pagination à la demande), sinon le programme sera arrêté, ou
@@ -606,6 +618,13 @@ fn gerer_un_vecteur(vecteur: usize, depuis_programme: bool, rip: u64) {
         }
         irq::Source::Isa(clavier::IRQ) => clavier::interruption(),
         irq::Source::Isa(_) => {}
+        irq::Source::Fonction => crate::smp::recevoir_appel(),
+        // Rien à faire que la compter (RES) : la sortie de l'interruption
+        // regarde si la tâche courante doit céder (gerer_interruption), et
+        // un processeur endormi dans `hlt` est réveillé par l'interruption
+        // même.
+        irq::Source::Reprogrammation => crate::statistiques::compter(crate::statistiques::Evenement::Reprogrammation),
+        irq::Source::Arret => crate::smp::s_arreter(),
     });
     // L'instant d'une interruption de périphérique, pour le générateur
     // aléatoire (le `add_interrupt_randomness` que Linux appelle de
