@@ -318,7 +318,8 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     gdt::initialiser(processeur::zone(0), gdt::piles_ist_du_premier());
     interruptions::initialiser();
     appel_systeme::initialiser();
-    afficherln!("[noyau] Processeur 0 : GDT, TSS et IDT en place, sa zone dans GS ; syscall pret (swapgs).");
+    afficherln!("[noyau] Processeur 0 : GDT, TSS et IDT en place, sa zone dans GS ; syscall pret (swapgs) ; {} processeur en service.",
+                processeur::nombre());
     if cpu::bogue_sysret_ss() {
         afficherln!("[noyau] Processeur AMD : SS recharge a chaque bascule, pour sysretq (X86_BUG_SYSRET_SS_ATTRS).");
     }
@@ -600,17 +601,19 @@ extern "C" fn noyau_main(infos: u64) -> ! {
 /// avancer pendant son propre calcul, ce qui n'arrive que si le tic l'a
 /// préemptée.
 ///
-/// Sans dépendre de l'instant : sous une machine hôte chargée, QEMU perd
-/// le processeur des millisecondes durant, et le tic suivant compte d'un
-/// coup tout ce temps à la tâche courante (comme un noyau qui ne retranche
-/// pas le temps volé, le « steal time » de Linux) :
-/// « 20 ms de calcul » peuvent tenir en un seul tic, avant que l'autre
-/// tâche ait pu passer, sans que la préemption y soit pour rien. Chaque
-/// tâche calcule donc jusqu'à avoir vu l'autre avancer, mille tics au
-/// plus : au-delà, ECHEC, la préemption ne fait pas son travail. Des tics
-/// de l'horloge, et non du temps de calcul : après un retard, si long
-/// soit-il, QEMU ne donne qu'un tic et saute ceux qu'il a manqués (mesuré
-/// en arrêtant QEMU 3 s par SIGSTOP : 288 tics comptés en 3,29 s).
+/// Aucun de ces tests ne dépend de l'instant. Sous une machine hôte
+/// chargée, QEMU perd le processeur des millisecondes durant, et le tic
+/// suivant compte d'un coup tout ce temps à la tâche courante (comme un
+/// noyau qui ne retranche pas le temps volé, le « steal time » de Linux) :
+/// « 20 ms de calcul » peuvent tenir en un seul tic, et une tâche peut
+/// prendre sur l'autre une avance que l'EEVDF lui fait rendre ensuite, sans
+/// que la préemption y soit pour rien. Chaque tâche calcule donc jusqu'à ce
+/// que ce qu'elle attend soit arrivé, un nombre borné de tics (mille pour
+/// les deux qui se partagent le processeur) : au-delà, ECHEC, la préemption
+/// ne fait pas son travail. Des tics de l'horloge, et non du temps de
+/// calcul : après un retard, si long soit-il, QEMU ne donne qu'un tic et
+/// saute ceux qu'il a manqués (mesuré en arrêtant QEMU 3 s par SIGSTOP :
+/// 288 tics comptés en 3,29 s).
 fn tester_ordonnanceur() {
     use core::sync::atomic::AtomicU64;
     static COMPTEURS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -649,6 +652,95 @@ fn tester_ordonnanceur() {
     let ok = a.is_some() && b.is_some() && VU.iter().all(|v| v.load(Ordering::Relaxed));
     afficherln!("[noyau] Ordonnanceur : deux taches du noyau qui calculent 20 ms chacune se partagent le processeur : {} ({} bascules).",
                 if ok { "ok" } else { "ECHEC" }, ordonnanceur::bascules() - bascules);
+
+    // Le compte de préemption (processeur.rs) : une tâche qui calcule 10 ms
+    // préemption coupée ne doit pas être remplacée (le compteur d'une
+    // autre, prête, ne bouge pas : sur un seul processeur, l'autre n'a pas
+    // d'autre moyen de s'exécuter ; avec plusieurs, les deux sont
+    // épinglées sur le même, 6j), puis l'est dès qu'elle la rétablit : au
+    // tic suivant (`preempter`, à la fin de son interruption). Le tic, lui,
+    // passe encore (il compte le temps de calcul qui sert ici).
+    //
+    // Sans dépendre de l'instant (voir plus haut) :
+    // - les deux lectures du témoin, préemption coupée : un tic tombé entre
+    //   la première et la coupure, ou entre le rétablissement et la
+    //   seconde, laisserait D le bouger, et C se croirait remplacée pendant
+    //   son calcul ;
+    // - D lancée la première : prête pendant tout le calcul de C. Lancée
+    //   après, elle n'entrerait dans la file qu'une fois init revenue la
+    //   lancer, peut-être après les 10 ms de C ;
+    // - C dort 1 ms avant chacun de ses calculs. D a pu prendre de l'avance
+    //   (un tic en retard qui lui compte 20 ms d'un coup), que l'EEVDF fait
+    //   d'abord rattraper à C, à juste titre : C garderait le processeur
+    //   après avoir rétabli la préemption. En dormant, C quitte la file avec
+    //   un retard borné à deux tranches (`retirer`, l'`update_entity_lag` de
+    //   Linux), qu'elle retrouve grossi au réveil (`ajouter`) : au plus
+    //   2,8 ms derrière D, que ses 10 ms dépassent ;
+    // - la préemption rétablie, C calcule jusqu'à voir D bouger le témoin,
+    //   dix tics au plus (des tics, comme plus haut, et non du temps de
+    //   calcul) ;
+    // - et C recommence, trois fois au plus, si l'ordonnanceur l'a gardée :
+    //   il y faut un tic en retard tombé sur D entre le réveil de C et son
+    //   calcul, quelques instructions. Une préemption qui ne se ferait pas
+    //   dans les dix tics qui suivent le rétablissement échouerait à chaque
+    //   fois.
+    const ESSAIS: usize = 3;
+    static TEMOIN: AtomicU64 = AtomicU64::new(0);
+    static FINI: AtomicBool = AtomicBool::new(false);
+    static RESULTAT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    let d = tache::lancer_noyau(programmes::NomCourt::de(b"calcul-d"), || {
+        while !FINI.load(Ordering::Relaxed) {
+            TEMOIN.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let c = d.as_ref().and_then(|_| tache::lancer_noyau(programmes::NomCourt::de(b"calcul-c"), || {
+        let mut jamais_remplacee = true;
+        let mut remplacee = false;
+        for _ in 0..ESSAIS {
+            dormir_ms(1);
+            let (avant, pendant) = processeur::sans_preemption(|| {
+                let avant = TEMOIN.load(Ordering::Relaxed);
+                let debut = tache::temps_de_calcul();
+                while tache::temps_de_calcul() - debut < 10_000_000 {
+                    core::hint::spin_loop();
+                }
+                (avant, TEMOIN.load(Ordering::Relaxed))
+            });
+            jamais_remplacee &= pendant == avant;
+            // Dès qu'elle la rétablit : D, si son tour est venu, passe au
+            // tic suivant, avant que C n'en ait compté dix.
+            let tic_du_debut = horloge::tics();
+            while TEMOIN.load(Ordering::Relaxed) == pendant && horloge::tics() - tic_du_debut < 10 {
+                core::hint::spin_loop();
+            }
+            if TEMOIN.load(Ordering::Relaxed) != pendant {
+                remplacee = true;
+                break;
+            }
+        }
+        RESULTAT[0].store(jamais_remplacee, Ordering::Relaxed);
+        RESULTAT[1].store(remplacee, Ordering::Relaxed);
+        FINI.store(true, Ordering::Relaxed);
+    }));
+    // Sans C, D tournerait pour rien jusqu'à la fin des temps.
+    if c.is_none() {
+        FINI.store(true, Ordering::Relaxed);
+    }
+    for t in c.iter().chain(d.iter()) {
+        tache::attendre(t);
+    }
+    let ok = c.is_some() && d.is_some() && RESULTAT.iter().all(|r| r.load(Ordering::Relaxed));
+    afficherln!("[noyau] Preemption coupee : une tache qui calcule 10 ms n'est pas remplacee, puis l'est des qu'elle la retablit : {}.",
+                if ok { "ok" } else { "ECHEC" });
+}
+
+/// Dort `ms` millisecondes (pour les tests).
+fn dormir_ms(ms: u64) {
+    let interruptions = cpu::couper_interruptions();
+    attente::dormir(Some(temps::ns_monotone() + ms * 1_000_000), attente::Sommeil::Ininterruptible);
+    if interruptions {
+        cpu::activer_interruptions();
+    }
 }
 
 /// Vérifie le verrou qui dort en lecture et en écriture (attente.rs,
@@ -680,13 +772,6 @@ fn tester_verrou_le() {
         let i = PAS.fetch_add(1, Ordering::Relaxed);
         if let Some(j) = JOURNAL.get(i) {
             j.store(lettre, Ordering::Relaxed);
-        }
-    }
-    fn dormir_ms(ms: u64) {
-        let interruptions = cpu::couper_interruptions();
-        attente::dormir(Some(temps::ns_monotone() + ms * 1_000_000), attente::Sommeil::Ininterruptible);
-        if interruptions {
-            cpu::activer_interruptions();
         }
     }
     // Attend (une seconde au plus) que `vrai` le devienne.
