@@ -984,9 +984,6 @@ pub fn mettre_en_file_prealloue(p: &mut Processus, a: Destinataire, info: Info) 
 /// sauf pour SIGKILL, il s'exécute en ce moment, ou n'a pas déjà un signal
 /// à prendre (TIF_SIGPENDING) : un fil occupé à en prendre un n'en reçoit
 /// pas un second, un autre s'en charge.
-/// UNIPROCESSEUR : le fil qui s'exécute est la tâche courante (le
-/// `task_curr` de Linux), celle qui envoie le signal ou que le tic a
-/// interrompue ; avec plusieurs, celle de n'importe quel processeur.
 fn veut(f: &fil::Fil, sig: u64) -> Option<Arc<Tache>> {
     let s = &f.signaux;
     if s.bloques & bit(sig) != 0 {
@@ -994,8 +991,7 @@ fn veut(f: &fil::Fil, sig: u64) -> Option<Arc<Tache>> {
     }
     let t = f.tache.upgrade().filter(|t| !t.fin_prevue())?;
     let deja = s.prevenu || s.attente.ensemble & !s.bloques != 0;
-    let s_execute = t.tid() == tache::courante().tid();
-    (sig == SIGKILL || s_execute || !deja).then_some(t)
+    (sig == SIGKILL || t.est_sur_processeur() || !deja).then_some(t)
 }
 
 /// Choisit le fil qui prendra le signal `sig` envoyé au processus, le

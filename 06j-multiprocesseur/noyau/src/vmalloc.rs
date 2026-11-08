@@ -150,6 +150,10 @@ pub fn initialiser() -> Bilan {
     r.piles_libres.ajouter_tout((0..piles as u32).rev()).expect("plus de memoire pour la liste des piles");
     r.plages.try_reserve_exact(16).expect("plus de memoire pour la liste des plages");
     r.plages.ajouter_dans_la_place((debut_projections(piles), DEBUT + TAILLE));
+    CACHE_PILES
+        .verrouiller()
+        .try_reserve_exact(PILES_EN_CACHE_PAR_PROCESSEUR * crate::processeur::MAX)
+        .expect("plus de memoire pour le cache des piles");
     PILES.store(piles, Ordering::Relaxed);
     Bilan { piles, tables }
 }
@@ -160,10 +164,63 @@ pub struct Pile {
     case: u32,
 }
 
+/// Les piles rendues gardées projetées, prêtes à resservir (le cache de
+/// `NR_CACHED_STACKS` piles par processeur de Linux, `kernel/fork.c`) :
+/// une pile reprise pour un fil neuf garde ses adresses et ses cadres, rien
+/// à projeter, et surtout rien à faire oublier aux autres processeurs (6j :
+/// retirer une pile de la région demande une interruption entre
+/// processeurs). Deux par processeur ; au-delà, la pile est vraiment rendue
+/// (`Drop`). « Memoire rendue » (programmes.rs) vide le cache avant de
+/// compter : ces cadres ne sont pas libres.
+///
+/// Sa place, deux piles pour chacun des processeurs possibles
+/// (processeur::MAX : 512 octets), est prise au démarrage (`initialiser`),
+/// comme le tableau par processeur de Linux : ranger une pile n'alloue
+/// jamais, ni sous le verrou du cache, ni pendant un programme. Une liste
+/// qui grandirait à la demande le ferait la première fois que plus de
+/// quatre tâches meurent ensemble, pendant le programme qui les fait
+/// mourir, et garderait sa place neuve après lui : de la mémoire du tas
+/// qu'il ne rendrait pas (« memoire rendue » la verrait), sans fuite.
+/// Écarté : rendre la place quand le cache se vide, une allocation de plus
+/// à chaque fois que le rendeur le remplit.
+static CACHE_PILES: Verrou<Vec<Pile>> = Verrou::new(Vec::new());
+const PILES_EN_CACHE_PAR_PROCESSEUR: usize = 2;
+
+/// Range la pile `p`, rendue par le rendeur (tache.rs) : dans le cache
+/// s'il a de la place, sinon vraiment rendue.
+pub fn ranger_pile(p: Pile) {
+    let rendue = {
+        let mut cache = CACHE_PILES.verrouiller();
+        if cache.len() < PILES_EN_CACHE_PAR_PROCESSEUR * crate::processeur::nombre() {
+            cache.ajouter_dans_la_place(p);
+            None
+        } else {
+            Some(p)
+        }
+    };
+    // Vraiment rendue HORS du verrou du cache (le cache plein) : rendre une
+    // pile vide les TLB des autres processeurs, ce qui attend leurs
+    // réponses, interdit sous un Verrou (smp.rs).
+    drop(rendue);
+}
+
+/// Vide le cache des piles : chacune est vraiment rendue. Avant de compter
+/// la mémoire rendue d'un programme.
+pub fn vider_le_cache_des_piles() {
+    loop {
+        let Some(p) = CACHE_PILES.verrouiller().pop() else { return };
+        drop(p);
+    }
+}
+
 impl Pile {
     /// Une pile neuve, ou None : plus de case (le maximum de fils), ou
-    /// plus de mémoire pour ses pages (rien ne reste alors).
+    /// plus de mémoire pour ses pages (rien ne reste alors). Une pile du
+    /// cache d'abord (voir CACHE_PILES) : déjà projetée.
     pub fn allouer() -> Option<Pile> {
+        if let Some(p) = CACHE_PILES.verrouiller().pop() {
+            return Some(p);
+        }
         let case = REGION.verrouiller().piles_libres.pop()?;
         let pile = Pile { case };
         let pml4 = pagination::pml4_noyau();
