@@ -145,7 +145,8 @@ start:
     ; démarrage qui veulent passer partout (syslinux, GRUB, le secteur
     ; d'amorçage de Linux d'autrefois) : un saut court par-dessus, `nop`,
     ; puis la place d'un BPB de FAT32 (jusqu'à 0x5A), laissée à zéro, que le
-    ; BIOS peut écrire.
+    ; BIOS peut écrire. Vérifié par `make tests-qemu` : une image dont ces
+    ; octets sont abîmés exprès démarre pareil (test-bpb).
     jmp short .apres_bpb
     nop
     times 0x5A - ($ - $$) db 0

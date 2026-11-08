@@ -1752,17 +1752,14 @@ static void reception_tcp(void)
  * au même port, la cible au milieu : ni la plus ancienne, ni la plus récente (celle que
  * prennent à égalité Linux, `udp_lib_get_port` la met en tête, et notre noyau) ; et un
  * émetteur neuf à chaque envoi (un autre port source), pour que le hachage d'un groupe
- * ne tombe pas sur elle par hasard. Notre noyau n'a qu'un processeur, le 0, le seul que
- * permette sched_getaffinity : le programme y est déjà épinglé (sched_setaffinity
- * n'existe pas encore chez nous). */
+ * ne tombe pas sur elle par hasard. */
 static void reception_processeur(void)
 {
     cpu_set_t avant, zero;
     sched_getaffinity(0, sizeof avant, &avant);
     CPU_ZERO(&zero);
     CPU_SET(0, &zero);
-    int deja = CPU_EQUAL(&avant, &zero);
-    if (!deja && sched_setaffinity(0, sizeof zero, &zero) < 0) {
+    if (sched_setaffinity(0, sizeof zero, &zero) < 0) {
         verifier(0, "SO_INCOMING_CPU : epingle sur le processeur 0");
         return;
     }
@@ -1791,8 +1788,7 @@ static void reception_processeur(void)
                             : "SO_INCOMING_CPU : a egalite (SO_REUSEADDR), celle du processeur");
         close(x), close(y), close(z);
     }
-    if (!deja)
-        sched_setaffinity(0, sizeof avant, &avant);
+    sched_setaffinity(0, sizeof avant, &avant);
 }
 
 /* SO_TIMESTAMPING relue sous la forme `forme` : 0 si ce sont `drapeaux` et un
@@ -4333,25 +4329,20 @@ static int rp_repartis(int *s, int n, unsigned a, int port, int fois)
 }
 
 /* Épingle le programme sur le processeur 0, d'où se mesure SO_INCOMING_CPU (lo livre sur le
- * processeur de l'envoi) : 0, ou -1 si c'est refusé. Notre noyau n'en a qu'un, le 0, le seul
- * que permette sched_getaffinity : le programme y est déjà (sched_setaffinity n'existe pas
- * encore chez nous). `avant` : son affinité d'avant, que `rp_rendre` lui rend. */
+ * processeur de l'envoi) : 0, ou -1 si c'est refusé. `avant` : son affinité d'avant, que
+ * `rp_rendre` lui rend. */
 static int rp_processeur(cpu_set_t *avant)
 {
     cpu_set_t zero;
     sched_getaffinity(0, sizeof *avant, avant);
     CPU_ZERO(&zero);
     CPU_SET(0, &zero);
-    return CPU_EQUAL(avant, &zero) || sched_setaffinity(0, sizeof zero, &zero) == 0 ? 0 : -1;
+    return sched_setaffinity(0, sizeof zero, &zero) == 0 ? 0 : -1;
 }
 
 static void rp_rendre(cpu_set_t *avant)
 {
-    cpu_set_t zero;
-    CPU_ZERO(&zero);
-    CPU_SET(0, &zero);
-    if (!CPU_EQUAL(avant, &zero))
-        sched_setaffinity(0, sizeof *avant, avant);
+    sched_setaffinity(0, sizeof *avant, avant);
 }
 
 /* Les options, pour AF_UNIX (ni SO_REUSEPORT, ni groupe) et TCP (celles d'UDP et de ping :

@@ -69,39 +69,137 @@
 //! d'un démarrage à l'autre) ; s'il la change entre la première mesure et
 //! l'affinage, garder la première est la bonne issue. Le temps ne saute
 //! pas : la nouvelle fréquence part de l'heure de l'ancienne à l'instant
-//! du changement (le DÉCALAGE).
+//! du changement (le DÉCALAGE, voir SEQUENCE).
 //!
 //! La conversion en nanosecondes ne fait pas de division à chaque lecture :
 //! ns = (cycles × mult) >> 32, avec mult = 10^6 × 2^32 / fréquence en kHz
 //! (le `mult` et le `shift` des clocksources de Linux) ; le produit est
 //! calculé sur 128 bits, il ne déborde jamais.
+//!
+//! PLUSIEURS PROCESSEURS (6j) : `ns_monotone` lit le TSC du processeur où
+//! elle est ; il faut que tous disent la même heure. Sous QEMU, les TSC des
+//! processeurs virtuels viennent de la même horloge ; sur une vraie
+//! machine, presque toujours (le TSC invariant), mais on VÉRIFIE, comme
+//! Linux (`check_tsc_sync_source` et `_target`, tsc_sync.c) : au départ de
+//! chaque secondaire, lui et le premier lisent chacun leur TSC à tour de
+//! rôle pendant 20 ms, en se passant la main sous un verrou ; si l'un voit
+//! l'heure de l'autre dépasser la sienne lue après (le temps recule), les
+//! TSC ne sont pas accordés (`verifier_accord`). Alors, comme Linux, le MSR
+//! TSC_ADJUST d'abord, si le processeur l'a (CPUID.7:EBX bit 1) : l'écart
+//! mesuré y est écrit (`ajuster`), et la vérification refaite ; sinon
+//! seulement, le TSC est DÉCLASSÉ (`declasser`) : l'heure passe au compteur
+//! de la carte mère s'il y en a un (HPET ou PM timer, compteur.rs : il
+//! reprend l'heure du TSC à cet instant), au tic sinon, avec le décalage
+//! entre le temps du TSC et celui des tics à cet instant, que garde le temps
+//! de calcul de l'ordonnanceur (`temps::ns_de_calcul`) : ni l'un ni l'autre
+//! ne recule ni ne saute. Les paramètres changent alors pendant que
+//! d'autres processeurs lisent l'heure : un seqlock les publie (voir
+//! SEQUENCE).
 
 use crate::port;
-use core::arch::asm;
 use crate::verrou::Verrou;
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::arch::asm;
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
-/// La fréquence mesurée, en kHz ; 0 : pas de TSC fiable. Écrite en
-/// dernier par l'étalonnage, après MULT et ORIGINE, puis une fois par
-/// l'affinage (voir ORIGINE) : des paramètres du démarrage, que tous les
-/// processeurs lisent (Relaxed ; les secondaires les reçoivent par la
-/// poignée de main de leur départ, 6j). S'ils devaient changer pendant que
-/// d'autres processeurs lisent l'heure (l'affinage après le départ des
-/// secondaires, un TSC déclassé en marche parce qu'un secondaire n'a pas
-/// le même), il faudrait un « seqlock » (le `tk_core.seq` de Linux), ou un
-/// seul mot publié qui désigne une structure immuable.
+/// Les paramètres de l'horloge du TSC : la fréquence mesurée en kHz (0 :
+/// pas de TSC fiable, ou déclassé), le facteur de conversion en
+/// nanosecondes (voir l'en-tête), le TSC à l'instant pris pour origine, et
+/// le DÉCALAGE : tant que le TSC sert, l'heure du noyau à cette origine (0
+/// à l'étalonnage, celle de l'instant où la fréquence a été affinée
+/// ensuite) ; une fois le TSC déclassé (`declasser`), ce qu'on ajoute au
+/// temps des tics. Écrits ensemble par l'étalonnage, puis au plus une fois
+/// par l'affinage et une fois par le déclassement ; lus par tous les
+/// processeurs à chaque lecture de l'heure. Un SEQLOCK les publie (le
+/// `tk_core.seq` de Linux) : l'écrivain rend le compteur impair, écrit les
+/// quatre mots, le rend pair ; un lecteur lit le compteur, les quatre mots,
+/// le compteur encore, et recommence s'il était impair ou a changé. Sans
+/// lui, un lecteur pourrait voir une fréquence nulle avec un décalage encore
+/// nul, et l'heure sauter en arrière d'une seconde. Option écartée : un
+/// seul mot atomique qui désigne une structure immuable (le motif RCU) :
+/// il faudrait une allocation, et savoir rendre l'ancienne quand plus
+/// personne ne la lit.
+static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static KHZ: AtomicU64 = AtomicU64::new(0);
-/// Le facteur de conversion en nanosecondes (voir l'en-tête).
 static MULT: AtomicU64 = AtomicU64::new(0);
-/// Le TSC à l'instant pris pour origine, et l'heure du noyau à cette
-/// origine : le DÉCALAGE, 0 à l'étalonnage, l'heure de l'instant où la
-/// fréquence a été affinée ensuite. Publiés ensemble par l'affinage, une
-/// seule fois, interruptions coupées.
-/// UNIPROCESSEUR : personne d'autre ne lit l'heure à ce moment du
-/// démarrage (avant le premier programme) ; avec plusieurs processeurs,
-/// les publier sous un seqlock (le `tk_core.seq` de Linux).
 static ORIGINE: AtomicU64 = AtomicU64::new(0);
 static DECALAGE: AtomicI64 = AtomicI64::new(0);
+
+/// Les quatre paramètres et le TSC, lus dans une même fenêtre du compteur
+/// (Linux lit son horloge dans la boucle du seqcount, `timekeeping_get_ns`) :
+/// un TSC lu après, par un lecteur retardé (une interruption), compterait
+/// avec d'anciens paramètres un instant d'après leur changement (l'affinage,
+/// pendant que les autres processeurs lisent l'heure), et l'heure pourrait
+/// reculer à la lecture suivante.
+fn lire_parametres_et_tsc() -> ((u64, u64, u64, i64), u64) {
+    loop {
+        // Acquire : les lectures viennent après celle du compteur.
+        let s1 = SEQUENCE.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let p = (KHZ.load(Ordering::Relaxed), MULT.load(Ordering::Relaxed), ORIGINE.load(Ordering::Relaxed),
+                 DECALAGE.load(Ordering::Relaxed));
+        let tsc = lire_dans_l_ordre();
+        core::sync::atomic::fence(Ordering::Acquire);
+        if SEQUENCE.load(Ordering::Relaxed) == s1 {
+            return (p, tsc);
+        }
+    }
+}
+
+/// Le TSC, comme `lire`, mais sans `nomem` : le compilateur ne peut pas le
+/// sortir de la fenêtre du compteur (`lire_parametres_et_tsc`) ; LFENCE
+/// l'ordonne pour le processeur (le `rdtsc_ordered` de Linux).
+fn lire_dans_l_ordre() -> u64 {
+    let (bas, haut): (u32, u32);
+    // SAFETY: LFENCE et RDTSC ne font que lire ; RDTSC est permis en
+    // anneau 0 quel que soit CR4.TSD.
+    unsafe { asm!("lfence", "rdtsc", out("eax") bas, out("edx") haut, options(nostack, preserves_flags)) };
+    (haut as u64) << 32 | bas as u64
+}
+
+/// Les quatre paramètres, d'un même état (voir SEQUENCE) : kHz, mult,
+/// origine, décalage.
+fn lire_parametres() -> (u64, u64, u64, i64) {
+    loop {
+        // Acquire : les quatre lectures viennent après celle du compteur.
+        let s1 = SEQUENCE.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let p = (KHZ.load(Ordering::Relaxed), MULT.load(Ordering::Relaxed), ORIGINE.load(Ordering::Relaxed),
+                 DECALAGE.load(Ordering::Relaxed));
+        // Et elles sont faites avant la relecture du compteur (une barrière
+        // Acquire : sur x86, pour le compilateur seul, les lectures ne se
+        // dépassent pas).
+        core::sync::atomic::fence(Ordering::Acquire);
+        if SEQUENCE.load(Ordering::Relaxed) == s1 {
+            return p;
+        }
+    }
+}
+
+/// Publie de nouveaux paramètres (voir SEQUENCE). Un seul écrivain à la
+/// fois : l'étalonnage, puis le déclassement, tous deux sur le premier
+/// processeur pendant le démarrage, puis l'affinage, après eux, sous
+/// AFFINAGE (que le déclassement prend aussi).
+fn publier(khz: u64, mult: u64, origine: u64, decalage: i64) {
+    let s = SEQUENCE.load(Ordering::Relaxed);
+    SEQUENCE.store(s.wrapping_add(1), Ordering::Relaxed);
+    // Une barrière complète de part et d'autre des quatre écritures : un
+    // lecteur qui a vu le compteur impair ne lit rien d'à moitié écrit, et
+    // celui qui le voit pair après coup voit les quatre mots (le tampon
+    // d'écriture de x86 garde l'ordre des écritures ; le compilateur, non).
+    core::sync::atomic::fence(Ordering::SeqCst);
+    KHZ.store(khz, Ordering::Relaxed);
+    MULT.store(mult, Ordering::Relaxed);
+    ORIGINE.store(origine, Ordering::Relaxed);
+    DECALAGE.store(decalage, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    SEQUENCE.store(s.wrapping_add(2), Ordering::Release);
+}
 
 /// Lit le TSC. LFENCE avant RDTSC : sinon le processeur peut exécuter la
 /// lecture en avance, avant les instructions qui la précèdent, et deux
@@ -142,8 +240,8 @@ const PORTE: u16 = 0x61;
 /// haut-parleur, le mode 0 (« compte à rebours, puis la sortie monte »),
 /// comptage binaire, décompte en deux octets, dont le premier est écrit ;
 /// le canal compte dès l'écriture du second (`lancer_canal2`), rendu ici.
-/// Le canal 2 ne sert qu'aux mesures : celle du TSC, et celle des
-/// compteurs de la carte mère (compteur.rs).
+/// Le canal 2 ne sert qu'aux mesures : celle du TSC, celle des compteurs de
+/// la carte mère (compteur.rs) et celle du timer de l'APIC (horloge.rs).
 fn preparer_canal2(ms: u64) -> u8 {
     let decompte = (crate::horloge::FREQUENCE_PIT as u64 * ms / 1000) as u16;
     // SAFETY: registres documentés du PIT et de sa porte.
@@ -171,7 +269,8 @@ fn canal2_fini() -> bool {
 /// Fait compter le canal 2 du PIT pendant `ms` millisecondes et attend sa
 /// fin ; faux si sa porte a été lue moins de 1000 fois pendant ce temps
 /// (un PIT qui ne répond pas, ou une machine trop lente pour la mesure).
-/// Pour vérifier un compteur de la carte mère contre le PIT (compteur.rs).
+/// Pour vérifier un compteur de la carte mère (compteur.rs) et mesurer le
+/// timer de l'APIC (horloge.rs) contre le PIT.
 pub fn attendre_canal2(ms: u64) -> bool {
     let haut = preparer_canal2(ms);
     lancer_canal2(haut);
@@ -279,9 +378,7 @@ pub fn etalonner() -> Bilan {
     if khz == 0 || proches < 3 {
         return Bilan::Mesure;
     }
-    MULT.store(((1_000_000u128 << 32) / khz as u128) as u64, Ordering::Relaxed);
-    ORIGINE.store(lire(), Ordering::Relaxed);
-    KHZ.store(khz, Ordering::Relaxed);
+    publier(khz, ((1_000_000u128 << 32) / khz as u128) as u64, lire(), 0);
     Bilan::Fiable { khz, essais: proches as u32, faits: 5 * faites }
 }
 
@@ -305,31 +402,78 @@ fn serie() -> (u64, usize) {
 
 /// La fréquence du TSC en kHz, s'il sert d'horloge.
 pub fn khz() -> Option<u64> {
-    Some(KHZ.load(Ordering::Relaxed)).filter(|&k| k != 0)
+    Some(lire_parametres().0).filter(|&k| k != 0)
 }
 
 /// Des cycles du TSC en nanosecondes. Le facteur ne change qu'une fois
-/// après l'étalonnage, de moins de 1 % (l'affinage).
+/// après l'étalonnage, de moins de 1 % (l'affinage ; le déclassement le
+/// garde : des durées mesurées sur un seul processeur, comme l'attente d'un
+/// verrou, se convertissent encore) : lisible sans le seqlock.
 pub fn en_nanosecondes(cycles: u64) -> u64 {
     ((cycles as u128 * MULT.load(Ordering::Relaxed) as u128) >> 32) as u64
 }
 
 /// Les nanosecondes depuis l'étalonnage, si le TSC sert d'horloge :
-/// l'heure à l'origine (le décalage), plus le temps depuis.
+/// l'heure à l'origine (le décalage), plus le temps depuis. L'origine est
+/// soustraite sans passer en dessous : un secondaire dont le TSC serait
+/// d'un cycle en retard sur l'origine (lue sur un autre) rendrait sinon un
+/// temps énorme.
 pub fn nanosecondes() -> Option<u64> {
-    khz()?;
-    Some(heure(MULT.load(Ordering::Relaxed), ORIGINE.load(Ordering::Relaxed), DECALAGE.load(Ordering::Relaxed), lire()))
+    let ((khz, mult, origine, decalage), tsc) = lire_parametres_et_tsc();
+    if khz == 0 {
+        return None;
+    }
+    Some(heure(mult, origine, decalage, tsc))
 }
 
 /// L'heure du TSC `tsc` selon les paramètres donnés (voir `nanosecondes`).
 fn heure(mult: u64, origine: u64, decalage: i64, tsc: u64) -> u64 {
-    (decalage as u64).wrapping_add(((tsc.wrapping_sub(origine) as u128 * mult as u128) >> 32) as u64)
+    (decalage as u64).saturating_add(((tsc.saturating_sub(origine) as u128 * mult as u128) >> 32) as u64)
 }
+
+/// Le décalage à ajouter au temps des tics (temps.rs), quand le TSC ne sert
+/// pas : nul s'il n'a jamais servi, celui du déclassement sinon.
+pub fn decalage() -> i64 {
+    let (khz, _, _, decalage) = lire_parametres();
+    if khz == 0 { decalage } else { 0 }
+}
+
+/// Déclasse le TSC (voir l'en-tête) : l'heure passe au compteur de la carte
+/// mère s'il y en a un (compteur.rs : il reprend l'heure du TSC à cet
+/// instant), au tic sinon ; le temps de calcul de l'ordonnanceur revient
+/// toujours au tic, avec le décalage qui fait qu'il ne recule ni ne saute :
+/// à cet instant, le temps du TSC moins celui des tics ; le temps des tics
+/// plus ce décalage prend la suite (temps.rs). `clock_getres` dit le tic si
+/// plus rien ne donne l'heure fine (temps::resolution). Rend ce décalage, en
+/// ns. Sur le premier processeur, interruptions actives (les tics avancent),
+/// au plus une fois (smp.rs).
+pub fn declasser() -> i64 {
+    let _seul = AFFINAGE.verrouiller();
+    let (khz, mult, origine, base) = lire_parametres();
+    assert!(khz != 0, "TSC declasse sans etre en service");
+    // Les heures lues au même instant : interruptions coupées, un tic ne
+    // tombe pas entre elles. Celle du compteur (compteur.rs) reprend l'heure
+    // du TSC, pour que ns_monotone ne saute pas en passant à lui : son
+    // origine est replacée sur celle que lit ce TSC, qu'on rend ici.
+    let interruptions = crate::cpu::couper_interruptions();
+    let ns_tsc = crate::compteur::raccorder_a(|| heure(mult, origine, base, lire())) as i64;
+    let ns_tics = crate::horloge::nanosecondes(crate::horloge::tics()) as i64;
+    let decalage = ns_tsc - ns_tics;
+    publier(0, mult, origine, decalage);
+    if interruptions {
+        crate::cpu::activer_interruptions();
+    }
+    decalage
+}
+
+/// L'affinage et le déclassement, l'un après l'autre : chacun lit les
+/// paramètres puis les publie (voir SEQUENCE).
+static AFFINAGE: Verrou<()> = Verrou::new(());
 
 /// Le TSC et le PM timer lus au même instant (`tsc_read_refs`) : le PM timer
 /// entre deux lectures du TSC distantes de moins de 1/32 de milliseconde
-/// (`tsc_khz >> 5` cycles) ; plus, une interruption les a séparées, et
-/// l'échantillon est refait, cinq fois au plus.
+/// (`tsc_khz >> 5` cycles) ; plus, une interruption ou une préemption les a
+/// séparées, et l'échantillon est refait, cinq fois au plus.
 fn references(port: u16, khz: u64) -> Option<(u64, u32)> {
     for _ in 0..5 {
         let t1 = lire();
@@ -358,8 +502,8 @@ pub enum Affinage {
     Fait { khz: u64, avant: u64 },
     /// À plus de 1 % de la première : gardée la première.
     Rejete { khz: u64, avant: u64 },
-    /// Le PM timer ne bouge pas, ou ses échantillons sont toujours
-    /// dérangés : rien.
+    /// Le TSC ne sert plus (déclassé entre-temps), le PM timer ne bouge pas,
+    /// ou ses échantillons sont toujours dérangés : rien.
     Abandonne,
 }
 
@@ -413,7 +557,7 @@ pub fn finir_affinage() -> Option<Affinage> {
         essais <= 3
     };
     loop {
-        let avant = khz()?;
+        let Some(avant) = khz() else { return Some(Affinage::Abandonne) };
         let ecoule = lire().wrapping_sub(tsc1) / avant;
         if tsc1 == 0 || ecoule > AFFINAGE_MAX_MS {
             let Some(r) = references(port, avant) else {
@@ -427,7 +571,10 @@ pub fn finir_affinage() -> Option<Affinage> {
         } else if ecoule < AFFINAGE_MIN_MS {
             dormir((AFFINAGE_MIN_MS - ecoule) * 1_000_000);
         }
+        let _seul = AFFINAGE.verrouiller();
+        let Some(avant) = khz() else { return Some(Affinage::Abandonne) };
         let Some((tsc2, pm2)) = references(port, avant) else {
+            drop(_seul);
             if !encore() {
                 return Some(Affinage::Abandonne);
             }
@@ -443,17 +590,117 @@ pub fn finir_affinage() -> Option<Affinage> {
         if khz.abs_diff(avant) > avant / 100 {
             return Some(Affinage::Rejete { khz, avant });
         }
-        // Les quatre mots d'un coup, interruptions coupées (voir ORIGINE).
         let interruptions = crate::cpu::couper_interruptions();
+        let (_, mult, origine, decalage) = lire_parametres();
         let maintenant = lire();
-        let base = heure(MULT.load(Ordering::Relaxed), ORIGINE.load(Ordering::Relaxed), DECALAGE.load(Ordering::Relaxed), maintenant);
-        DECALAGE.store(base as i64, Ordering::Relaxed);
-        ORIGINE.store(maintenant, Ordering::Relaxed);
-        MULT.store(((1_000_000u128 << 32) / khz as u128) as u64, Ordering::Relaxed);
-        KHZ.store(khz, Ordering::Relaxed);
+        let base = heure(mult, origine, decalage, maintenant);
+        publier(khz, ((1_000_000u128 << 32) / khz as u128) as u64, maintenant, base as i64);
         if interruptions {
             crate::cpu::activer_interruptions();
         }
         return Some(Affinage::Fait { khz, avant });
+    }
+}
+
+/// Quel côté de la vérification de l'accord des TSC on tient : le premier
+/// processeur (la source), ou le secondaire qui démarre (la cible).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Source,
+    Cible,
+}
+
+/// La vérification en cours : combien de processeurs y sont entrés (les
+/// deux doivent y être avant de mesurer), et la dernière heure lue, par
+/// l'un ou l'autre, sous son verrou (le `sync_lock` et le `last_tsc` de
+/// Linux). Remis à zéro entre deux secondaires (`fin_de_verification`).
+static PARTICIPANTS: AtomicU32 = AtomicU32::new(0);
+static DERNIERE_HEURE: Verrou<u64> = Verrou::new(0);
+
+/// La durée de la mesure : celle de Linux pour des cœurs sans
+/// hyper-threading (`loop_timeout` : 20 ms ; 2 ms entre deux fils d'un
+/// même cœur, qui partagent leur TSC), les seuls que nous sachions
+/// reconnaître. Et l'attente de l'autre processeur : 1 s au plus.
+const DUREE_MESURE_MS: u64 = 20;
+const ATTENTE_AUTRE_MS: u64 = 1000;
+
+/// Un côté de la vérification de l'accord du TSC de deux processeurs (voir
+/// l'en-tête) : attend l'autre, puis, pendant 20 ms, lit son TSC sous le
+/// verrou et le compare à la dernière heure qu'y a laissée l'un ou l'autre.
+/// Rend le plus grand RECUL vu de ce côté, en cycles : 0 si l'heure de
+/// l'autre n'a jamais dépassé la sienne (de ce côté ; l'autre a pu voir un
+/// recul, lui). Un recul vu par la cible : elle est en retard sur la
+/// source ; vu par la source : la cible est en avance. None si l'autre
+/// n'est pas venu en une seconde : rien n'a été comparé, et le premier processeur ne conclut pas
+/// « accordés » (il abandonne le secondaire, smp.rs ; jusqu'à la relecture
+/// de 6j, 0 était rendu, et valait un accord). Interruptions actives ou
+/// non ; sur les deux processeurs à la fois (smp.rs).
+pub fn verifier_accord(role: Role) -> Option<u64> {
+    let khz = khz().unwrap_or(1);
+    PARTICIPANTS.fetch_add(1, Ordering::AcqRel);
+    let arrivee = lire();
+    while PARTICIPANTS.load(Ordering::Acquire) < 2 {
+        if lire().wrapping_sub(arrivee) > khz * ATTENTE_AUTRE_MS {
+            // Renoncer en reprenant sa place (1 → 0) : l'autre, s'il arrive
+            // en retard, trouve le rendez-vous vide et renonce à son tour,
+            // au lieu de le passer seul et de ne se comparer qu'à lui-même
+            // (« accordés », rien comparé). La source est init, une tâche
+            // que l'ordonnanceur peut faire attendre : elle peut arriver
+            // après que la cible a renoncé. Perdu (2 : il arrive à
+            // l'instant), on mesure avec lui.
+            // Linux évite le rendez-vous périmé autrement : c'est la cible
+            // qui appelle la source (`smp_call_function_single`, depuis
+            // `check_tsc_sync_target`).
+            if PARTICIPANTS.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return None;
+            }
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let _ = role;
+    let debut = lire();
+    let mut recul = 0;
+    loop {
+        let (precedente, maintenant) = {
+            let mut d = DERNIERE_HEURE.verrouiller();
+            let maintenant = lire();
+            (core::mem::replace(&mut *d, maintenant), maintenant)
+        };
+        if precedente > maintenant {
+            recul = recul.max(precedente - maintenant);
+        }
+        if maintenant.wrapping_sub(debut) >= khz * DUREE_MESURE_MS {
+            return Some(recul);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Après une vérification, des deux côtés finis : prête pour la suivante.
+/// Sur le premier processeur, une fois que la cible a dit avoir fini.
+pub fn fin_de_verification() {
+    PARTICIPANTS.store(0, Ordering::Relaxed);
+    *DERNIERE_HEURE.verrouiller() = 0;
+}
+
+/// Le processeur a-t-il le MSR TSC_ADJUST (CPUID.7.0:EBX, bit 1) ? Un
+/// décalage qu'on y écrit s'ajoute à son TSC sans toucher au compteur
+/// lui-même (Ivy Bridge et plus ; QEMU sans KVM ne l'imite pas).
+pub fn a_tsc_adjust() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 << 1 != 0
+}
+
+/// Ajoute `correction` cycles au TSC de ce processeur, par TSC_ADJUST
+/// (smp.rs, sur la cible). Seulement si `a_tsc_adjust`.
+pub fn ajuster(correction: i64) {
+    const TSC_ADJUST: u32 = 0x3B;
+    assert!(a_tsc_adjust(), "TSC_ADJUST absent");
+    // SAFETY: le MSR existe (CPUID vient de le dire) ; toute valeur signée
+    // y a un sens (un décalage).
+    unsafe {
+        let v = crate::cpu::lire_msr(TSC_ADJUST) as i64;
+        crate::cpu::ecrire_msr(TSC_ADJUST, v.wrapping_add(correction) as u64);
     }
 }

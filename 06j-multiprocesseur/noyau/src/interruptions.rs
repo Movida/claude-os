@@ -18,6 +18,11 @@
 //!   4. Au retour, il restaure les registres et exécute `iretq`, qui
 //!      dépile RIP, CS, RFLAGS, RSP, SS : le code interrompu reprend.
 //!
+//! Les interruptions des périphériques et de l'APIC (les vecteurs 32 et
+//! au-delà) s'exécutent sur la PILE D'INTERRUPTION du processeur (voir
+//! `sur_la_pile_d_interruption`), les exceptions sur la pile de la tâche
+//! (ou leur pile de l'IST).
+//!
 //! C'est la même organisation que Linux (arch/x86/entry/entry_64.S). On
 //! n'utilise pas l'ABI `extern "x86-interrupt"` de Rust : elle n'existe que
 //! dans la version expérimentale (nightly) du compilateur, et elle cache ce
@@ -27,7 +32,7 @@ use crate::{clavier, faute_de_page, gdt, horloge, irq, linux, ordonnanceur, proc
 use crate::verrou::Verrou;
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 /// Une entrée de l'IDT : 16 octets, l'adresse du gestionnaire éclatée en
 /// trois morceaux (encore un héritage des formats 16 puis 32 bits).
@@ -432,7 +437,15 @@ pub fn initialiser() {
         let dpl = if vecteur == 3 { 3 } else { 0 };
         idt[vecteur] = Entree::new(adresse, ist, dpl);
     }
+    drop(idt);
+    charger_idt();
+}
 
+/// Charge l'IDT, commune à tous les processeurs, dans celui qui exécute
+/// ceci : le premier au démarrage (`initialiser`), chaque secondaire à son
+/// départ (smp.rs). Interruptions coupées.
+pub fn charger_idt() {
+    let idt = IDT.verrouiller();
     #[repr(C, packed)]
     struct Descripteur {
         limite: u16,
@@ -457,17 +470,13 @@ pub fn initialiser() {
 /// interrompue, qui peut dormir. Un compteur par processeur, dans sa zone
 /// (processeur.rs), écrit interruptions coupées par le gestionnaire.
 ///
-/// Une interruption est-elle en cours de traitement, matérielle ou un
-/// softirq (le `in_interrupt()` de Linux, que lit `might_sleep`) ? Un
-/// softirq ne dort pas plus qu'un gestionnaire : le vidage de `lo` se fait
-/// pour aucune tâche en particulier, sur la pile des softirqs. Lu
+/// Une interruption matérielle est-elle en cours de traitement ? Lu
 /// interruptions actives aussi (les verrous qui dorment, avant de
-/// s'endormir) : si l'un des deux comptes n'est pas nul, c'est que NOUS
-/// sommes dans un gestionnaire ou un softirq, qui ne peut pas être déplacé ;
-/// s'ils sont nuls, ils le restent pour nous (l'exception écrite dans
-/// processeur.rs).
+/// s'endormir) : s'il n'est pas nul, c'est que NOUS sommes dans un
+/// gestionnaire, qui ne peut pas être déplacé ; s'il est nul, il le reste
+/// pour nous (l'exception écrite dans processeur.rs).
 pub fn dans_une_interruption() -> bool {
-    crate::processeur::interruptions_en_cours() != 0 || crate::processeur::softirqs_en_cours() != 0
+    crate::processeur::interruptions_en_cours() != 0
 }
 
 /// Appelée par le code commun pour chaque interruption.
@@ -515,25 +524,16 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
             // repos (statistiques.rs ; le `tick_nohz_irq_enter` de Linux).
             crate::statistiques::sortir_du_repos();
             let dans_une_interruption = &zone.dans_une_interruption;
-            dans_une_interruption.fetch_add(1, Ordering::Relaxed);
-            irq::gerer(vecteur as u8, |source| match source {
-                irq::Source::TimerApic | irq::Source::Isa(horloge::IRQ) => {
-                    horloge::tic();
-                    // LOC : le timer de l'APIC (celui du PIT, sans APIC,
-                    // compte comme l'IRQ 0, irq.rs).
-                    if source == irq::Source::TimerApic {
-                        crate::statistiques::compter(crate::statistiques::Evenement::Timer);
-                    }
-                    tache::tic(depuis_programme);
-                }
-                irq::Source::Isa(clavier::IRQ) => clavier::interruption(),
-                irq::Source::Isa(_) => {}
-            });
-            // L'instant d'une interruption de périphérique, pour le
-            // générateur aléatoire (le `add_interrupt_randomness` que
-            // Linux appelle de `handle_irq_event_percpu`).
-            if irq::est_un_peripherique(vecteur as u8) {
-                crate::aleatoire::ajouter_interruption(vecteur as u64, cadre.rip);
+            let premiere = dans_une_interruption.fetch_add(1, Ordering::Relaxed) == 0;
+            let rip = cadre.rip;
+            let mut corps = || gerer_un_vecteur(vecteur, depuis_programme, rip);
+            // Sur la pile d'interruption, sauf venue de l'anneau 3 (la pile
+            // de la tâche est vide), déjà dessus (une interruption imbriquée :
+            // aucun gestionnaire ne rétablit les interruptions aujourd'hui,
+            // mais rien ne l'interdit) ou un processeur qui n'en a pas encore.
+            match zone.pile_irq.load(Ordering::Relaxed) {
+                sommet if premiere && sommet != 0 && !depuis_programme => sur_la_pile_d_interruption(sommet, &mut corps),
+                _ => corps(),
             }
             // Avant la préemption éventuelle (plus bas) : la tâche suivante
             // ne doit pas hériter du compte (Linux : `irq_exit`, avant
@@ -579,53 +579,77 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
     // l'interruption l'a trouvé interruptions actives, donc sans verrou
     // (ordonnanceur.rs) : après l'EOI, déjà envoyé par irq::gerer. Jamais
     // après une exception à pile IST : les interruptions des périphériques
-    // n'en ont pas.
+    // n'en ont pas. Ni depuis une interruption imbriquée, qui s'exécute sur
+    // la pile d'interruption : la bascule la laisserait à une tâche endormie
+    // (le `preempt_count` de Linux compte les interruptions en cours).
     if depuis_programme {
         tache::verifier_au_retour(cadre);
-    } else if vecteur >= 32 && cadre.rflags & 1 << 9 != 0 {
+    } else if vecteur >= 32 && cadre.rflags & 1 << 9 != 0 && !dans_une_interruption() {
         ordonnanceur::preempter();
     }
 }
 
-/// Le sommet de la pile des softirqs (`donner_la_pile_des_softirqs`), 0
-/// tant qu'elle n'est pas faite.
-static PILE_DES_SOFTIRQS: AtomicU64 = AtomicU64::new(0);
-
-/// Un softirq est-il en cours sur ce processeur ? Son compte (le champ
-/// `softirqs` de la zone, la part SOFTIRQ du `preempt_count` de Linux, que
-/// lit `in_softirq()`) sert à ce qu'un softirq commencé dans un autre (une
-/// interruption qui arrive pendant le premier) reste sur la pile où il est,
-/// au lieu de repartir du sommet de la pile des softirqs, que le premier
-/// occupe ; et à ce qu'un tic sache qu'il en interrompt un
-/// (statistiques.rs). Le contexte réseau empêche déjà qu'un vidage de `lo`
-/// commence dans un autre (reseau/contexte.rs) : ce compte ne le décide
-/// pas, il dit seulement où l'on est. Lu interruptions actives aussi, comme
-/// `dans_une_interruption`.
-pub fn dans_un_softirq() -> bool {
-    crate::processeur::softirqs_en_cours() != 0
+/// Ce que fait une interruption des vecteurs 32 et au-delà, sur la pile
+/// d'interruption du processeur (`gerer_interruption`) : rien qui dorme ni
+/// qui cède le processeur (la préemption attend le retour sur la pile de
+/// la tâche).
+fn gerer_un_vecteur(vecteur: usize, depuis_programme: bool, rip: u64) {
+    irq::gerer(vecteur as u8, |source| match source {
+        irq::Source::TimerApic | irq::Source::Isa(horloge::IRQ) => {
+            horloge::tic();
+            // LOC : le timer de l'APIC (celui du PIT, sans APIC, compte comme
+            // l'IRQ 0, irq.rs).
+            if source == irq::Source::TimerApic {
+                crate::statistiques::compter(crate::statistiques::Evenement::Timer);
+            }
+            tache::tic(depuis_programme);
+        }
+        irq::Source::Isa(clavier::IRQ) => clavier::interruption(),
+        irq::Source::Isa(_) => {}
+    });
+    // L'instant d'une interruption de périphérique, pour le générateur
+    // aléatoire (le `add_interrupt_randomness` que Linux appelle de
+    // `handle_irq_event_percpu`).
+    if irq::est_un_peripherique(vecteur as u8) {
+        crate::aleatoire::ajouter_interruption(vecteur as u64, rip);
+    }
 }
 
-/// Exécute `corps` sur la pile de sommet `sommet`, puis revient sur la
-/// pile courante (le `call_on_stack` de Linux). Interruptions coupées.
+/// Exécute `corps` sur la pile d'interruption de ce processeur, de sommet
+/// `sommet`, puis revient sur la pile courante (le `call_on_irqstack` de
+/// Linux). Interruptions coupées.
 ///
-/// Le passage se fait ici, en Rust, autour d'un seul appel : l'ancien RSP
-/// est gardé dans R12, que la fonction appelée préserve (l'ABI) ; le
-/// sommet est aligné sur 16 octets (une page), comme l'ABI le veut avant
-/// un `call`. Écarté : basculer dans l'assembleur de l'entrée des
-/// interruptions, qui ne sert pas ici (un softirq commence dans le code du
-/// noyau, pas dans une interruption).
-fn sur_la_pile_des_softirqs(sommet: u64, corps: &mut dyn FnMut()) {
+/// Pourquoi une pile à part : sans elle, chaque interruption s'empile sur
+/// la pile de la tâche qu'elle interrompt, au pire au plus profond d'un
+/// appel système ; la pile de chaque tâche doit alors garder la place du
+/// pire gestionnaire d'interruption (jusqu'à 8,5 Kio mesurés, interruptions
+/// comprises, sur 16). Avec elle, une
+/// seule pile par processeur la garde (Linux : IRQ_STACK_SIZE, 16 Kio, sous
+/// une page de garde comme les nôtres). Les exceptions restent sur la pile
+/// de la tâche : une faute de page sert la tâche, et peut dormir. Une
+/// interruption venue de l'anneau 3 reste aussi sur la pile de la tâche,
+/// comme chez Linux (`call_on_irqstack_cond` ne bascule pas pour elle) :
+/// cette pile n'a alors que le cadre, toute sa place est libre.
+///
+/// Le passage se fait ici, en Rust, plutôt que dans l'assembleur de
+/// l'entrée : seuls les vecteurs des périphériques changent de pile, et la
+/// préemption, à la sortie, doit se faire de retour sur la pile de la tâche
+/// (une bascule de tâche depuis la pile d'interruption la laisserait à
+/// une tâche endormie). L'ancien RSP est gardé dans R12, que la fonction
+/// appelée préserve (l'ABI) ; le sommet est aligné sur 16 octets (une
+/// page), comme l'ABI le veut avant un `call`.
+fn sur_la_pile_d_interruption(sommet: u64, corps: &mut dyn FnMut()) {
     extern "C" fn appeler(corps: *mut &mut dyn FnMut()) {
         // SAFETY: `corps` désigne la référence ci-dessous, vivante pendant
         // tout l'appel.
         unsafe { (*corps)() }
     }
     let mut corps = corps;
-    // SAFETY: `sommet` est le sommet de la pile des softirqs, 16 Kio
-    // projetés pour toujours (vmalloc.rs), et inutilisée : aucun softirq
-    // n'était en cours (`comme_un_softirq`) ; RSP est rétabli avant la fin
-    // du bloc ; le noyau n'a pas de zone rouge (la cible
-    // x86_64-unknown-none), rien sous RSP n'est donc écrasé par le `call`.
+    // SAFETY: `sommet` est le sommet d'une pile de 16 Kio projetée, à ce
+    // processeur seul, et inutilisée (le compte des interruptions en cours
+    // était nul : `gerer_interruption`) ; RSP est rétabli avant la fin du
+    // bloc ; le noyau n'a pas de zone rouge (la cible x86_64-unknown-none),
+    // rien sous RSP n'est donc écrasé par le `call`.
     unsafe {
         asm!(
             "mov r12, rsp",
@@ -642,36 +666,38 @@ fn sur_la_pile_des_softirqs(sommet: u64, corps: &mut dyn FnMut()) {
 }
 
 /// Exécute `corps` comme le softirq de Linux qu'exécute `local_bh_enable`
-/// (`do_softirq_own_stack`) : sur la pile des softirqs, interruptions
-/// permises (si elles l'étaient), sans préemption ni sommeil (une section
-/// sans préemption, ordonnanceur.rs : un tic qui y tombe ne fait que lever
-/// « besoin de céder », et la tâche cède une fois revenue sur sa pile ;
-/// `ordonnancer` refuse d'y basculer). Sur la pile courante si un softirq
-/// est déjà en cours (une interruption arrivée pendant lui reste sur sa
-/// pile) ou si la pile des softirqs n'est pas encore faite. Pour le vidage
-/// de la file de `lo` (reseau/boucle.rs). Compté comme un softirq de la
-/// sorte `sorte` (/proc/stat, statistiques.rs), et le tic qui l'interrompt
-/// compte son temps comme tel.
+/// (`do_softirq_own_stack`) : sur la pile d'interruption de ce processeur,
+/// interruptions permises, sans préemption ni sommeil. Le compte des
+/// interruptions en cours est monté : une interruption qui arrive reste sur
+/// cette pile, la préemption attend le retour sur celle de la tâche, et un
+/// verrou qui dort refuse de s'y endormir (attente.rs). Le tout dans une
+/// section sans préemption (ordonnanceur.rs), dont la fin, de retour sur la
+/// pile de la tâche, est le point de préemption : la tâche cède si un tic
+/// tombé pendant le softirq a fini sa tranche (le `preempt_check_resched`
+/// de `local_bh_enable`) ; et ce que fait le softirq (le vidage, ses
+/// sections sans préemption) ne peut pas céder sur cette pile. Sur la pile courante
+/// si elle l'est déjà (une interruption en cours) ou si ce processeur n'en a
+/// pas encore. Pour le vidage de la file de `lo` (reseau/boucle.rs). Compté
+/// comme un softirq de la sorte `sorte` (/proc/stat, statistiques.rs), et le
+/// tic qui l'interrompt compte son temps comme tel.
 ///
-/// Pourquoi une pile à part : sans elle, la réception de ce qu'une tâche
-/// émet par `lo`, et ce que la socket qui le reçoit émet à son tour (un
-/// ACK, des données), s'empilent sur l'appel système qui a émis : la pile
-/// de chaque tâche devrait garder la place des deux. Linux a la même :
-/// sur x86_32, une pile des softirqs par processeur (`softirq_stack_ptr`,
-/// à côté de celle des interruptions) ; sur x86_64, une seule pile par
-/// processeur pour les deux. Ici, un seul processeur, et les interruptions
-/// restent sur la pile de la tâche qu'elles interrompent : une pile, pour
-/// les softirqs seuls. Écarté : des piles de tâche plus grandes (24 Kio),
-/// qui cachent la cause et coûtent à chaque fil.
+/// Pourquoi une autre pile que celle de la tâche : sans elle, la réception
+/// de ce qu'une tâche émet par `lo`, et ce que la socket qui le reçoit émet
+/// à son tour (un ACK, des données), s'empilent sur l'appel système qui a
+/// émis, et la pile de chaque tâche devrait garder la place des deux. La
+/// pile des softirqs de 6h, une seule pour la machine, devient ici celle
+/// des interruptions de chaque processeur : comme Linux sur x86_64, où
+/// `do_softirq_own_stack` passe sur la pile d'interruption
+/// (`hardirq_stack_ptr`), une seule pile par processeur pour les deux.
 pub fn comme_un_softirq(sorte: crate::statistiques::Softirq, corps: &mut dyn FnMut()) {
     ordonnanceur::sans_preemption(|| {
         let interruptions = crate::cpu::couper_interruptions();
         // Interruptions coupées, sans préemption : la zone est celle de ce
         // processeur jusqu'à la fin.
         let zone = crate::processeur::courant();
-        let premier = zone.softirqs.fetch_add(1, Ordering::Relaxed) == 0;
-        crate::statistiques::compter_softirq(sorte);
-        let sommet = PILE_DES_SOFTIRQS.load(Ordering::Relaxed);
+        let premiere = zone.dans_une_interruption.fetch_add(1, Ordering::Relaxed) == 0;
+        crate::statistiques::debut_de_softirq(sorte);
+        let sommet = zone.pile_irq.load(Ordering::Relaxed);
         let mut sur_la_pile = || {
             if interruptions {
                 crate::cpu::activer_interruptions();
@@ -679,38 +705,52 @@ pub fn comme_un_softirq(sorte: crate::statistiques::Softirq, corps: &mut dyn FnM
             corps();
             crate::cpu::couper_interruptions();
         };
-        if premier && sommet != 0 {
-            sur_la_pile_des_softirqs(sommet, &mut sur_la_pile);
+        if premiere && sommet != 0 {
+            sur_la_pile_d_interruption(sommet, &mut sur_la_pile);
         } else {
             sur_la_pile();
         }
-        zone.softirqs.fetch_sub(1, Ordering::Relaxed);
+        crate::statistiques::fin_de_softirq();
+        zone.dans_une_interruption.fetch_sub(1, Ordering::Relaxed);
         if interruptions {
             crate::cpu::activer_interruptions();
         }
     });
 }
 
-/// Fait la pile des softirqs : une pile de tâche (16 Kio sous sa garde,
-/// vmalloc.rs), marquée pour mesurer ce qu'elle a servi
-/// (`profondeur_de_la_pile_des_softirqs`), gardée pour toujours, et nommée
-/// par sa garde. Au démarrage, avant la première tâche. Faux : plus de
-/// pile.
-pub fn donner_la_pile_des_softirqs() -> bool {
+/// Donne au processeur `numero` sa pile d'interruption : une pile de tâche
+/// (16 Kio sous sa garde, vmalloc.rs), marquée pour mesurer ce qu'elle a
+/// servi (`profondeur_des_piles`), gardée pour toujours, et nommée par sa
+/// garde. Pour le premier au démarrage, avant qu'il rétablisse les
+/// interruptions ; pour un secondaire avant son réveil (smp.rs). Faux :
+/// plus de pile.
+pub fn donner_une_pile(numero: usize) -> bool {
     let Some(p) = crate::vmalloc::Pile::allouer() else { return false };
     tache::marquer_pile(&p);
-    let sommet = crate::vmalloc::garder_pour_les_softirqs(p);
-    PILE_DES_SOFTIRQS.store(sommet, Ordering::Release);
+    let sommet = crate::vmalloc::garder_pour_interruptions(p, numero);
+    crate::processeur::zone(numero).pile_irq.store(sommet, Ordering::Release);
     true
 }
 
-/// Ce que la pile des softirqs a servi au plus, en octets (0 : jamais
-/// servie, ou pas faite).
-pub fn profondeur_de_la_pile_des_softirqs() -> usize {
-    match PILE_DES_SOFTIRQS.load(Ordering::Acquire) {
-        0 => 0,
-        sommet => tache::profondeur_entre(sommet - crate::vmalloc::TAILLE_PILE, sommet),
-    }
+/// Vrai si ceci s'exécute sur la pile d'interruption de ce processeur (pour
+/// les tests du démarrage). Interruptions coupées.
+pub fn sur_sa_pile() -> bool {
+    let ici = 0u8;
+    let adresse = core::hint::black_box(&ici) as *const u8 as u64;
+    let sommet = crate::processeur::courant().pile_irq.load(Ordering::Relaxed);
+    sommet != 0 && adresse < sommet && adresse >= sommet - crate::vmalloc::TAILLE_PILE
+}
+
+/// La pile d'interruption descendue le plus bas, parmi celles des
+/// processeurs : ce qu'elle a servi, en octets, et son processeur.
+pub fn profondeur_des_piles() -> (usize, usize) {
+    (0..crate::processeur::MAX)
+        .filter_map(|n| match crate::processeur::zone(n).pile_irq.load(Ordering::Acquire) {
+            0 => None,
+            sommet => Some((tache::profondeur_entre(sommet - crate::vmalloc::TAILLE_PILE, sommet), n)),
+        })
+        .max()
+        .unwrap_or((0, 0))
 }
 
 /// DR6, le registre qui dit d'où vient un #DB, puis remis à sa valeur de

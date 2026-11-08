@@ -5,8 +5,8 @@
 //! que prend le processeur quand le programme entre dans le noyau, par un
 //! appel système ou une interruption) et son propre état des registres.
 //! Le noyau a aussi les siennes : la tâche inactive (le `noyau_main` du
-//! démarrage, sur la pile du démarrage), init (le lanceur de
-//! /etc/demarrage, programmes.rs), une par programme WebAssembly
+//! démarrage, sur la pile du démarrage), init (la fin du démarrage, puis le
+//! lanceur de /etc/demarrage : main.rs), une par programme WebAssembly
 //! (l'interpréteur tourne dans sa tâche). Chaque tâche, sauf l'inactive, a
 //! sa pile de 16 Kio dans la région vmalloc, sous une page de garde
 //! (vmalloc.rs). On passe le processeur d'une tâche à l'autre en BASCULANT
@@ -171,7 +171,12 @@ pub struct Tache {
     tid: u32,
     /// La tâche inactive d'un processeur (celle qui prend le processeur
     /// quand aucune autre n'est prête) : elle n'entre jamais dans une file
-    /// des prêtes ni dans la table des tâches, et n'attend personne.
+    /// des prêtes ni dans la table des tâches, et n'attend personne. Elle ne
+    /// dort donc jamais : son sommeil ne la sortirait d'aucune file, elle
+    /// « dormirait » en tournant, interruptions coupées, et qui la réveille
+    /// attendrait qu'elle quitte son processeur, ce qu'elle ne fait jamais (le
+    /// « scheduling from the idle thread » de Linux, `dequeue_task_idle`).
+    /// Ce qui attend, au démarrage, se fait dans init (main.rs).
     inactive: bool,
     /// Son nom, pour les messages : celui du programme (le `comm` de
     /// Linux), ou celui de la tâche du noyau.
@@ -213,6 +218,14 @@ pub struct Tache {
     /// Le processeur dont la file la tient, ou la tenait en dernier (le
     /// `task_cpu`) : écrit sous le verrou de cette file.
     processeur: AtomicU32,
+    /// Les processeurs où elle a le droit de s'exécuter (le `cpus_mask` de
+    /// Linux), un bit par numéro : tous (u64::MAX) pour une tâche née du
+    /// noyau, ceux de son créateur pour un fil (sched_setaffinity, linux.rs,
+    /// les pose tels quels, bits des processeurs absents compris ; avec les
+    /// processeurs en service, c'est le masque que rend sched_getaffinity).
+    /// Lu pour sa valeur seule (Relaxed) ; honoré par le placement des
+    /// tâches (6j, la file des prêtes par processeur).
+    affinite: AtomicU64,
     /// Une tâche du noyau qui exécute un programme WebAssembly (6h) : ses
     /// minuteries comptent pour le détecteur d'interblocage comme celles
     /// d'un programme Linux (attente.rs).
@@ -261,9 +274,11 @@ pub struct Tache {
     lag: AtomicI64,
     /// Pour une tâche du noyau, celle qui l'a créée, réveillée par
     /// `terminer` (elle attend sa fin, ou celle de l'une de ses tâches :
-    /// `attendre`, `dormir_tant_que`) ; None pour l'inactive. Un fil de
-    /// programme n'en a pas : c'est la fin de son processus qui réveille son
-    /// parent (processus::Entree::fil_disparu).
+    /// `attendre`, `dormir_tant_que`) ; None pour l'inactive et pour une
+    /// tâche détachée (`lancer_detachee` : init, le rendeur, les tâches des
+    /// pilotes), que personne n'attend. Un fil de programme n'en a pas :
+    /// c'est la fin de son processus qui réveille son parent
+    /// (processus::Entree::fil_disparu).
     attendant: Verrou<Option<Arc<Tache>>>,
     /// Son entrée de file d'attente, celle qu'elle inscrit dans la file de ce
     /// qu'elle attend (attente.rs) : une tâche n'attend qu'une chose à la
@@ -396,29 +411,50 @@ impl Tache {
     /// Une tâche, sans encore de premier départ, ni de place dans la table
     /// des tâches (`demarrer`) : jetée avant, elle rend sa pile. Ou ce qui
     /// manque : une pile (le maximum de fils), ou la mémoire de la tâche. Une
-    /// tâche du noyau attend sa créatrice (`attendant`), un fil de programme
-    /// a le numéro `tid` et l'état `programme`.
+    /// tâche du noyau attend sa créatrice (`attendant`), sauf `detachee`, un
+    /// fil de programme a le numéro `tid` et l'état `programme`.
     fn creer(nom: NomCourt, espace: u64, programme: Option<EtatProgramme>, processus: Option<Arc<crate::processus::Entree>>,
-             tid: u32) -> Result<Arc<Tache>, Manque> {
+             tid: u32, detachee: bool) -> Result<Arc<Tache>, Manque> {
         let pile = Pile::allouer().ok_or(Manque::Pile)?;
         marquer_pile(&pile);
         let haut = pile.haut();
         let programme = programme.map(UnsafeCell::new);
         let noyau = processus.is_none();
-        let t = Arc::new(Tache {
+        // (La tâche inactive n'attend personne : elle ne doit jamais
+        // quitter son rôle pour entrer dans la file des prêtes.)
+        let attendant = (noyau && !detachee && en_service() && !courante().inactive).then(courante_arc);
+        // Les processeurs permis : ceux de son créateur (le `copy_process`
+        // de Linux copie le `cpus_mask`) ; tous pour une tâche détachée,
+        // comme un kthread de Linux, qui tient le sien de kthreadd et non de
+        // qui l'a demandé ; tous aussi avant la première tâche.
+        let affinite = if en_service() && !detachee { courante().affinite() } else { u64::MAX };
+        Arc::new(Tache::brute(tid, false, nom, Some(pile), haut, espace, processus, programme, attendant, false, affinite))
+            .map_err(|_| Manque::Memoire)
+    }
+
+    /// Une tâche, champ par champ : ce que partagent l'inactive d'un
+    /// processeur (`initialiser`, `inactive_secondaire`) et une tâche
+    /// créée (`creer`). `sur_processeur` : vrai pour une inactive, qui
+    /// s'exécute déjà (c'est le code qui la crée, ou le processeur qui
+    /// démarre dessus).
+    fn brute(tid: u32, inactive: bool, nom: NomCourt, pile: Option<Pile>, haut: u64, espace: u64,
+             processus: Option<Arc<crate::processus::Entree>>, programme: Option<UnsafeCell<EtatProgramme>>,
+             attendant: Option<Arc<Tache>>, sur_processeur: bool, affinite: u64) -> Tache {
+        Tache {
             tid,
-            inactive: false,
+            inactive,
             nom: Verrou::new(nom),
             contexte: UnsafeCell::new(0),
-            pile: Verrou::new(Some(pile)),
+            pile: Verrou::new(pile),
             haut,
             espace: AtomicU64::new(espace),
             processus,
             programme,
             morte: AtomicBool::new(false),
-            sur_processeur: AtomicBool::new(false),
+            sur_processeur: AtomicBool::new(sur_processeur),
             en_file: AtomicBool::new(false),
             processeur: AtomicU32::new(0),
+            affinite: AtomicU64::new(affinite),
             webassembly: AtomicBool::new(false),
             ecrire_tid: AtomicU64::new(0),
             effacer_tid: AtomicU64::new(0),
@@ -429,9 +465,7 @@ impl Tache {
             tube_interne: AtomicU32::new(0),
             calcul: AtomicU64::new(0),
             lag: AtomicI64::new(0),
-            // (La tâche inactive n'attend personne : elle ne doit jamais
-            // quitter son rôle pour entrer dans la file des prêtes.)
-            attendant: Verrou::new((noyau && en_service() && !courante().inactive).then(courante_arc)),
+            attendant: Verrou::new(attendant),
             entree_attente: EntreeAttente::new(),
             etat: AtomicU8::new(etat::EN_COURS),
             futex: Verrou::new(None),
@@ -448,9 +482,27 @@ impl Tache {
             fermetures: Verrou::new(None),
             tubes_fermes: Verrou::new(None),
             instances_a_signaler: Verrou::new(None),
-        })
-        .map_err(|_| Manque::Memoire)?;
-        Ok(t)
+        }
+    }
+
+    /// Le sommet de sa pile noyau (pour le trampoline d'un processeur
+    /// secondaire, smp.rs : la pile de sa tâche inactive).
+    pub fn sommet_de_pile(&self) -> u64 {
+        self.haut
+    }
+
+    /// Est-ce la tâche inactive d'un processeur (voir `inactive`) ?
+    pub fn est_inactive(&self) -> bool {
+        self.inactive
+    }
+
+    /// Les processeurs où elle a le droit de s'exécuter (voir `affinite`).
+    pub fn affinite(&self) -> u64 {
+        self.affinite.load(Ordering::Relaxed)
+    }
+
+    pub fn poser_affinite(&self, masque: u64) {
+        self.affinite.store(masque, Ordering::Relaxed);
     }
 
     /// Son temps de calcul, en nanosecondes (CLOCK_THREAD_CPUTIME_ID).
@@ -835,53 +887,14 @@ impl Tache {
 static TOUTES: Verrou<Vec<Arc<Tache>>> = Verrou::new(Vec::new());
 
 /// Fait du code en cours (noyau_main, sur la pile du démarrage) la tâche
-/// inactive du premier processeur. Avant toute autre tâche, interruptions
-/// coupées.
+/// inactive du premier processeur : ce qui suit de noyau_main ne dort pas,
+/// et lance init pour le reste du démarrage (main.rs). Avant toute autre
+/// tâche, interruptions coupées.
 pub fn initialiser() {
-    let pile_demarrage = Tache {
-        tid: 0,
-        inactive: true,
-        nom: Verrou::new(NomCourt::de(b"inactive")),
-        contexte: UnsafeCell::new(0),
-        pile: Verrou::new(None),
-        haut: 0,
-        espace: AtomicU64::new(pagination::pml4_noyau()),
-        processus: None,
-        programme: None,
-        morte: AtomicBool::new(false),
-        // L'inactive s'exécute : c'est le code qui est en train de la créer.
-        sur_processeur: AtomicBool::new(true),
-        en_file: AtomicBool::new(false),
-        processeur: AtomicU32::new(0),
-        webassembly: AtomicBool::new(false),
-        ecrire_tid: AtomicU64::new(0),
-        effacer_tid: AtomicU64::new(0),
-        liste_robuste: AtomicU64::new(0),
-        code_sortie: AtomicI32::new(0),
-        // Née au démarrage, l'origine du temps monotone.
-        debut: 0,
-        drapeaux: AtomicU32::new(0),
-        tube_interne: AtomicU32::new(0),
-        calcul: AtomicU64::new(0),
-        lag: AtomicI64::new(0),
-        attendant: Verrou::new(None),
-        entree_attente: EntreeAttente::new(),
-        etat: AtomicU8::new(etat::EN_COURS),
-        futex: Verrou::new(None),
-        tient_sa_memoire: AtomicBool::new(false),
-        sans_faute: AtomicBool::new(false),
-        temps_a_verifier: AtomicBool::new(false),
-        a_tuer: AtomicBool::new(false),
-        fin: Verrou::new(None),
-        usage: crate::rusage::Compteurs::default(),
-        precedent: crate::rusage::Precedent::new(),
-        exception: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-        reprise: Verrou::new(None),
-        contexte_reseau: AtomicU32::new(0),
-        fermetures: Verrou::new(None),
-        tubes_fermes: Verrou::new(None),
-        instances_a_signaler: Verrou::new(None),
-    };
+    // L'inactive s'exécute : c'est le code qui est en train de la créer ;
+    // sans pile à elle (celle du démarrage, haut = 0 : la TSS n'en a pas
+    // besoin, rien ne vient de l'anneau 3 vers elle).
+    let pile_demarrage = Tache::brute(0, true, NomCourt::de(b"inactive"), None, 0, pagination::pml4_noyau(), None, None, None, true, u64::MAX);
     let t = Arc::into_raw(Arc::new(pile_demarrage).expect("plus de memoire pour la tache du demarrage")) as *mut Tache;
     let p = processeur::courant();
     p.inactive.store(t, Ordering::Relaxed);
@@ -890,12 +903,64 @@ pub fn initialiser() {
     MORTES.verrouiller().try_reserve_exact(crate::vmalloc::max_threads()).expect("plus de memoire pour la liste des taches mortes");
 }
 
-/// Appelle `f` sur chaque tâche vivante (sauf l'inactive), table tenue :
+/// La tâche inactive du processeur secondaire `numero` (smp.rs) : comme
+/// celle du premier (`initialiser`), mais avec sa propre pile, de vmalloc
+/// sous sa page de garde (le premier garde la pile du démarrage) ; le
+/// processeur l'exécute dès sa première instruction Rust (sa pile, sa
+/// tâche courante), et pour toujours. Ni dans la table des tâches ni dans
+/// une file. None : plus de pile, ou plus de mémoire.
+pub fn inactive_secondaire(numero: usize) -> Option<Arc<Tache>> {
+    let pile = Pile::allouer()?;
+    marquer_pile(&pile);
+    let haut = pile.haut();
+    // « inactive-N » (N < 64 : deux chiffres au plus).
+    let mut nom = *b"inactive-00";
+    let longueur = if numero < 10 {
+        nom[9] = b'0' + numero as u8;
+        10
+    } else {
+        nom[9] = b'0' + (numero / 10) as u8;
+        nom[10] = b'0' + (numero % 10) as u8;
+        11
+    };
+    let nom = NomCourt::de(&nom[..longueur]);
+    let t = Arc::new(Tache::brute(0, true, nom, Some(pile), haut, pagination::pml4_noyau(), None, None, None, true, u64::MAX)).ok()?;
+    // Linux la crée par `fork_idle`, qui passe par `copy_process` : elle
+    // compte parmi les tâches créées (/proc/stat, « processes »).
+    crate::statistiques::compter_creation();
+    Some(t)
+}
+
+/// Appelle `f` sur chaque tâche vivante (sauf les inactives), table tenue :
 /// `f` doit être court.
 pub fn pour_chaque(mut f: impl FnMut(&Arc<Tache>)) {
     for t in TOUTES.verrouiller().iter() {
         f(t);
     }
+}
+
+/// L'affinité du fil `tid` (sched_getaffinity), s'il vit.
+pub fn affinite_du_fil(tid: u32) -> Option<u64> {
+    let mut a = None;
+    pour_chaque(|t| {
+        if t.tid == tid {
+            a = Some(t.affinite());
+        }
+    });
+    a
+}
+
+/// Pose l'affinité du fil `tid` (sched_setaffinity) : faux s'il ne vit
+/// pas.
+pub fn poser_affinite_du_fil(tid: u32, masque: u64) -> bool {
+    let mut trouve = false;
+    pour_chaque(|t| {
+        if t.tid == tid {
+            t.poser_affinite(masque);
+            trouve = true;
+        }
+    });
+    trouve
 }
 
 /// Exécute `f` sans qu'une faute de page dans une copie de la tâche
@@ -1141,6 +1206,8 @@ const MOTIF_PILE: u64 = 0x5A5A_5A5A_5A5A_5A5A;
 /// La pile qui est descendue le plus bas, parmi celles des tâches finies.
 static PILE_LA_PLUS_PROFONDE: AtomicUsize = AtomicUsize::new(0);
 
+/// Pose le motif sur toute la pile `p` (aussi la pile d'interruption de
+/// chaque processeur, interruptions.rs).
 pub fn marquer_pile(p: &Pile) {
     // SAFETY: la pile vient d'être allouée, projetée tout entière, et à personne d'autre.
     unsafe { core::slice::from_raw_parts_mut(p.bas() as *mut u64, ((p.haut() - p.bas()) / 8) as usize) }.fill(MOTIF_PILE);
@@ -1155,9 +1222,10 @@ fn profondeur(p: &Pile) -> usize {
 /// servi, au plus.
 pub fn profondeur_entre(bas: u64, haut: u64) -> usize {
     let mut v = bas;
-    // SAFETY: une pile de vmalloc, projetée tout entière (l'appelant) ; sa partie basse
-    // n'est écrite que par sa tâche, finie ou qui nous exécute, ou par les softirqs, et
-    // un mot lu à part n'a pas à être cohérent.
+    // SAFETY: une pile de vmalloc, projetée tout entière (l'appelant) ; sa
+    // partie basse n'est écrite que par sa tâche, finie ou qui nous
+    // exécute, ou par les interruptions de son processeur, et un mot lu à
+    // part n'a pas à être cohérent.
     while v < haut && unsafe { (v as *const u64).read_volatile() } == MOTIF_PILE {
         v += 8;
     }
@@ -1167,7 +1235,7 @@ pub fn profondeur_entre(bas: u64, haut: u64) -> usize {
 /// La pile la plus profonde, parmi les tâches finies et celles qui vivent encore (la
 /// courante, et les tâches du noyau, qui ne finissent jamais : la tâche du réseau reçoit les
 /// trames de la carte sur sa pile, et finit ce qu'un vidage de `lo` a laissé ; depuis que ce
-/// vidage se fait sur la pile des softirqs, son chemin est plus long que celui d'un appel
+/// vidage se fait sur la pile d'interruption, son chemin est plus long que celui d'un appel
 /// système). Une tâche qui vit ne s'exécute pas pendant qu'on la lit : un seul processeur,
 /// et la table des tâches tenue, interruptions coupées.
 pub fn plus_grande_profondeur() -> usize {
@@ -1249,7 +1317,7 @@ fn rendeur() {
 
 /// Lance le rendeur, au démarrage, dès que les tâches existent.
 pub fn lancer_rendeur() {
-    if lancer_noyau(NomCourt::de(b"rendeur"), rendeur).is_none() {
+    if lancer_detachee(NomCourt::de(b"rendeur"), rendeur).is_none() {
         panic!("pas de pile pour le rendeur");
     }
 }
@@ -1316,7 +1384,7 @@ fn demarrer(t: &Arc<Tache>) {
 pub fn lancer_programme(nom: NomCourt, processus: Arc<crate::processus::Entree>, pml4: u64, entree: u64, pile: u64)
     -> Option<Arc<Tache>> {
     let tid = processus.pid();
-    let t = Tache::creer(nom, pml4, Some(EtatProgramme::initial()?), Some(processus.clone()), tid).ok()?;
+    let t = Tache::creer(nom, pml4, Some(EtatProgramme::initial()?), Some(processus.clone()), tid, false).ok()?;
     processus.attacher(&t).ok()?;
     t.preparer(premier_depart, 0, Some(Cadre {
         r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
@@ -1380,7 +1448,7 @@ pub fn lancer_fil(n: NouveauFil) -> Result<u32, i64> {
     }
     let tid = processus::numero_neuf();
     let espace = createur.espace.load(Ordering::Relaxed);
-    let t = Tache::creer(createur.nom(), espace, Some(etat), Some(processus.clone()), tid).map_err(|m| match m {
+    let t = Tache::creer(createur.nom(), espace, Some(etat), Some(processus.clone()), tid, false).map_err(|m| match m {
         Manque::Pile => -EAGAIN,
         Manque::Memoire => -ENOMEM,
     })?;
@@ -1473,21 +1541,40 @@ pub fn arreter_avec_le_groupe(t: Arc<Tache>, code: i32) {
     reveiller(t, Reveil::Signal);
 }
 
-/// Le nombre de tâches (sysinfo : `procs`, le `nr_threads` de Linux).
+/// Le nombre de tâches (sysinfo : `procs`, le `nr_threads` de Linux), les
+/// inactives comptées, une par processeur en service.
 pub fn nombre() -> usize {
-    TOUTES.verrouiller().len() + 1
+    TOUTES.verrouiller().len() + processeur::nombre()
 }
 
 /// La fonction d'une tâche du noyau.
 type FonctionNoyau = Box<dyn FnOnce() + Send>;
 
-/// Lance `f` dans une tâche du noyau nommée `nom`, prête aussitôt ; None :
-/// pas de pile pour la tâche, ou plus de mémoire.
+/// Lance `f` dans une tâche du noyau nommée `nom`, prête aussitôt, que sa
+/// créatrice peut attendre (`attendre`) et dont elle hérite les processeurs
+/// permis ; None : pas de pile pour la tâche, ou plus de mémoire.
 pub fn lancer_noyau(nom: NomCourt, f: impl FnOnce() + Send + 'static) -> Option<Arc<Tache>> {
+    lancer(nom, f, false)
+}
+
+/// Lance `f` dans une tâche du noyau DÉTACHÉE (un `kthread_run` de Linux) :
+/// personne n'attend sa fin, et elle peut s'exécuter partout, quelle que
+/// soit sa créatrice. Pour init et le rendeur, que lance l'inactive, et
+/// les tâches des pilotes, qu'init lance au démarrage : lancées par
+/// `lancer_noyau`, celles-ci garderaient pour toujours un Arc d'init
+/// (`attendant`), qui ne les attend pas.
+/// Les kthreads de Linux sont de même les enfants de kthreadd, et non de
+/// qui les demande. None : pas de pile, ou plus de mémoire.
+pub fn lancer_detachee(nom: NomCourt, f: impl FnOnce() + Send + 'static) -> Option<Arc<Tache>> {
+    lancer(nom, f, true)
+}
+
+/// `lancer_noyau` et `lancer_detachee`.
+fn lancer(nom: NomCourt, f: impl FnOnce() + Send + 'static, detachee: bool) -> Option<Arc<Tache>> {
     // Un pointeur simple vers la fermeture, pour r12 : une boîte de boîte.
     let f: FonctionNoyau = faillible::boite(f).ok()?;
     let f: Box<FonctionNoyau> = faillible::boite(f).ok()?;
-    let t = Tache::creer(nom, pagination::pml4_noyau(), None, None, 0).ok()?;
+    let t = Tache::creer(nom, pagination::pml4_noyau(), None, None, 0, detachee).ok()?;
     t.preparer(depart_noyau, Box::into_raw(f) as u64, None);
     demarrer(&t);
     Some(t)
@@ -1822,7 +1909,7 @@ pub fn renommer_fil(tid: u32, nom: NomCourt) -> Result<(), RefusNom> {
 /// tâche.
 pub fn tic(programme: bool) {
     let t = courante();
-    crate::statistiques::tic(programme, core::ptr::eq(t, inactive()));
+    crate::statistiques::tic(programme, t.inactive);
     if let Some(p) = &t.processus {
         t.usage.compter_tic(programme);
         p.compter_tic(programme);

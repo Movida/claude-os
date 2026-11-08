@@ -26,7 +26,7 @@
 [noyau] vmalloc : un Vec de 6 Mio en pages eparses, ecrit et relu : ok ; sa garde : ok ; rendu, toute sa memoire revenue : ok ; 3 pages : ok ; alignement de 8 Kio refuse : ok.
 [noyau] Espace d'un programme : page 0x400000 ecrite par son adresse (copie protegee), relue par le cadre … ; memoire rendue : ok.
 [noyau] ACPI : RSDP v0 (BOCHS), RSDT : FACP APIC HPET WAET.
-[noyau] ACPI : 1 processeur, APIC local a 0xfee00000, IO-APIC 0 a 0xfec00000 (GSI a partir de 0), 8259 present.
+[noyau] ACPI : 4 processeurs, APIC local a 0xfee00000, IO-APIC 0 a 0xfec00000 (GSI a partir de 0), 8259 present.
 [noyau] ACPI : IRQ ISA remplacees : 0 -> GSI 2 ; 5 -> GSI 5 en niveau ; 9 -> GSI 9 en niveau ; 10 -> GSI 10 en niveau ; 11 -> GSI 11 en niveau ; NMI sur LINT1.
 [pci] 8 fonctions sur le bus (ports 0xCF8 et 0xCFC).
 [pci] 00:00.0 8086:1237 pont hote.
@@ -36,11 +36,15 @@
 [noyau] Clavier : IRQ 1 sur le GSI 1, vecteur 0x31.
 [noyau] TSC : … MHz, constant (… essais sur … retenus) : l'heure a la nanoseconde.
 [noyau] Compteur d'horloge : HPET a … MHz, compteur de … bits lu sur 32, mesure contre le PIT a … ppm ; l'heure a la nanoseconde meme sans TSC.
-[noyau] Horloge : timer de l'APIC (… MHz apres le diviseur), 1000 Hz, vecteur 0xec ; PIT arrete.
+[noyau] Horloge : timer de l'APIC (… MHz apres le diviseur, mesure contre le TSC), 1000 Hz, vecteur 0xec ; PIT arrete.
+[noyau] Processeur 1 (APIC 1) en service.
+[noyau] Processeur 2 (APIC 2) en service.
+[noyau] Processeur 3 (APIC 3) en service.
+[noyau] 4 processeurs en service.
 [noyau] 100 ms plus tard : … tics comptes.
 [noyau] Compteur d'horloge : le tour, les 7/8 de tour et le recul du compteur se comptent juste, une seconde de PM timer vaut 10^9 ns, seul un retard sur les tics est une faute, un millieme d'ecart avec le temoin en est une, un tour manque se voit au TSC : ok.
 [noyau] Compteur d'horloge : HPET ne recule pas sur 2000 lectures ; 20 ms d'attente : … us comptes, … us au TSC : ok.
-[noyau] Vecteurs a la demande : 0x40 donne, IPI a soi-meme recue par son gestionnaire : ok ; rendu : ok.
+[noyau] Vecteurs a la demande : 0x40 donne, IPI a soi-meme recue par son gestionnaire : ok, sur la pile d'interruption : ok ; rendu : ok.
 [noyau] MSI-X de 00:03.0 : 4 entrees, entree 1 programmee et relue : ok.
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
@@ -67,8 +71,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 72, liens symboliques 6, liens physiques 4 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 111 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 73, liens symboliques 6, liens physiques 4 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 112 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -188,6 +192,8 @@
 [noyau] tubes : termine, code de sortie 141 ; memoire rendue : ok.
 [linux] systeme : toutes les verifications : ok
 [noyau] systeme : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] processeurs : toutes les verifications : ok
+[noyau] processeurs : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] evenements : ses dates : celles du demarrage, avant le programme, fixes : ok
 [linux] evenements : son heure d'acces : poussee par chaque sendfile (0 octet, EINVAL), pas par read : ok
 [linux] evenements : toutes les verifications : ok
@@ -234,12 +240,12 @@
 [linux] arbre : - 0644 1000 1000    40964 /tmp/groupe/fichier-10
 [linux] arbre : - 0644 1000 1000    36868 /tmp/groupe/sous-dossier/fichier-9
 [linux] effacer : /tmp/groupe efface : ok
-[noyau] Groupe des lignes 124 a 128 : memoire rendue : ok.
+[noyau] Groupe des lignes 126 a 130 : memoire rendue : ok.
 [linux] effacer : /tmp/fuite cree, 4 fichiers : ok
 [noyau] prog : ouvert en ecriture, ne peut pas etre execute (ETXTBSY)
 [linux] redirections : /tmp/prog tenu en ecriture : ok
 [linux] effacer : /tmp/fuite efface : ok
-[noyau] Groupe des lignes 132 a 139 : memoire rendue : ok.
+[noyau] Groupe des lignes 134 a 141 : memoire rendue : ok.
 [linux] copies : sendfile vers une socket : ok
 [linux] copies : copy_file_range de trois pages et 100 octets : ok
 [linux] copies : toutes les verifications : ok
@@ -317,4 +323,4 @@
 [noyau] claude : termine, code de sortie 0 ; memoire rendue : ok.
 [noyau] Compteur d'horloge : HPET et PM timer, … s apres le demarrage, different de … ppm, aucun tour manque : ok.
 [noyau] Piles du noyau : … octets au plus, sur …, il reste de la marge : ok.
-[noyau] Pile des softirqs : … octets au plus, sur …, il reste de la marge : ok.
+[noyau] Piles d'interruption : … octets au plus (processeur …), sur 16384, il reste de la marge : ok.

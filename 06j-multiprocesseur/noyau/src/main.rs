@@ -71,9 +71,13 @@ mod processeur;
 #[allow(unsafe_code)]
 mod serie;
 #[allow(unsafe_code)]
+mod smp;
+#[allow(unsafe_code)]
 mod sse;
 #[allow(unsafe_code)]
 mod temps;
+#[allow(unsafe_code)]
+mod trampoline;
 #[allow(unsafe_code)]
 mod tsc;
 #[allow(unsafe_code)]
@@ -207,7 +211,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 //   - à la place du noyau (PML4[511] puis PDPT[510], 0xffff_ffff_8000_0000).
 // Bits des entrées : 0x003 = présente, inscriptible ; 0x080 = page de 2 Mio.
 // Ce sont des tables provisoires, à grosses pages, sans protection : le
-// noyau les remplacera par les siennes, page par page.
+// noyau les remplacera par les siennes, page par page. Sauf la PDPT à
+// l'identique et sa PD, qui restent (6j) : elles sont la moitié basse de
+// la PML4 du trampoline des processeurs secondaires (trampoline.rs), qui
+// démarrent eux aussi à une adresse basse et doivent y lire quelques
+// instructions une fois leur pagination active ; d'où le symbole global.
 //
 // Une fois en haut, la base de GS du noyau reçoit l'adresse de la zone du
 // premier processeur (processeur.rs, ZONES_PROCESSEURS) : le premier
@@ -222,8 +230,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 //
 // Ce fichier n'est pas un module d'abstraction, mais le démarrage touche
 // le matériel et la mémoire physique avant que tout soit en place : son
-// entrée, `noyau_main` et les auto-tests qui lisent la mémoire par ses
-// adresses ont chacun leur #[allow(unsafe_code)].
+// entrée, `noyau_main`, l'extinction de QEMU à la fin d'`init` (le
+// scénario des programmes de `make tests-qemu`) et les auto-tests qui
+// lisent la mémoire par ses adresses ont chacun leur #[allow(unsafe_code)].
 #[allow(unsafe_code)]
 mod entree {
     core::arch::global_asm!(
@@ -285,6 +294,7 @@ haut:
 
     .section .bss.demarrage, "aw", @nobits
     .p2align 12
+    .global demarrage_pdpt_identite
 demarrage_pml4: .skip 4096
 demarrage_pdpt_identite: .skip 4096
 demarrage_pdpt_directe: .skip 4096
@@ -393,9 +403,9 @@ extern "C" fn noyau_main(infos: u64) -> ! {
                 bilan.piles, vmalloc::TAILLE_PILE >> 10, bilan.tables >> 10);
     tester_vmalloc();
     tester_grands_blocs();
-    // La pile des softirqs (interruptions.rs), avant la première tâche :
-    // prise dans la zone des piles, elle se retranche de `max_threads`.
-    assert!(interruptions::donner_la_pile_des_softirqs(), "pas de pile pour les softirqs");
+    // La pile des interruptions du premier processeur, avant qu'il les
+    // rétablisse (interruptions.rs).
+    assert!(interruptions::donner_une_pile(0), "pas de pile pour les interruptions");
     // Le code en cours devient la tâche inactive (tache.rs) ; la file des
     // tâches prêtes, réservée pour autant de tâches que de piles.
     tache::initialiser();
@@ -421,13 +431,6 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     // IRQ, et seulement alors sti. Dans l'autre ordre, une IRQ pourrait
     // arriver sur un vecteur d'exception.
     let bilan = irq::initialiser();
-    // L'identification du processeur (identification.rs, /proc/cpuinfo) :
-    // après sse.rs, dont elle reprend l'état (sans XSAVE), et le numéro de
-    // son APIC local, s'il sert (sinon, celui que dit CPUID).
-    identification::identifier_le_premier(match &bilan {
-        irq::Bilan::Apic { apic, .. } => Some(apic.id as u32),
-        _ => None,
-    });
     // Le TSC, étalonné contre le PIT avant que le PIT ne serve (ou ne soit
     // arrêté) ; puis le tic : le timer de l'APIC si l'APIC et le TSC le
     // permettent, le PIT sinon.
@@ -475,10 +478,80 @@ extern "C" fn noyau_main(infos: u64) -> ! {
         tsc::commencer_affinage(port);
     }
     match source {
-        horloge::Source::Apic(hz) => afficherln!("[noyau] Horloge : timer de l'APIC ({}.{:03} MHz apres le diviseur), {} Hz, vecteur {:#x} ; PIT arrete.",
-                                                 hz / 1_000_000, hz / 1000 % 1000, horloge::HZ, apic::VECTEUR_TIMER),
+        horloge::Source::Apic { hz, etalon } => afficherln!("[noyau] Horloge : timer de l'APIC ({}.{:03} MHz apres le diviseur, mesure contre le {}), {} Hz, vecteur {:#x} ; PIT arrete.",
+                                                            hz / 1_000_000, hz / 1000 % 1000, etalon, horloge::HZ, apic::VECTEUR_TIMER),
         horloge::Source::Pit => afficherln!("[noyau] Horloge : PIT, {} Hz, vecteur {:#x}.", horloge::HZ, irq::vecteur(horloge::IRQ)),
     }
+    // La suite du démarrage passe dans la tâche init (le `rest_init` de
+    // Linux), et le code en cours devient pour de bon la tâche inactive du
+    // processeur 0. Il l'est depuis `tache::initialiser`, et une inactive ne
+    // dort jamais (tache.rs, le champ `inactive`) : or la suite attend, la
+    // console qu'une tâche tient (un Mutex), les tâches de ses tests, la
+    // réponse du DHCP. Le `kernel_init` de Linux fait de même `smp_init` et
+    // les initcalls (les pilotes) avant de lancer /sbin/init.
+    // Une inactive qui dormirait sur la console quand une tâche la tient
+    // serait réveillée par cette tâche, qui, sur un autre processeur,
+    // attendrait sous le verrou du Mutex qu'elle ait quitté le sien, ce
+    // qu'une inactive qui s'exécute ne fait jamais ; l'inactive, elle,
+    // attendrait ce verrou pour voir si elle est toujours en file : un
+    // interblocage. Écartés : traiter l'inactive à part dans le réveil (elle
+    // dormirait encore, interruptions coupées : sur un seul processeur, une
+    // attente qui dépend d'une interruption n'y finirait jamais), ou la
+    // faire dormir par `sti ; hlt` (des cas à part de plus, pour ce que
+    // Linux ne fait pas).
+    //
+    // Le rendeur des piles des tâches mortes (tache.rs) d'abord, avant
+    // toute tâche qui puisse mourir. L'inactive leur cède le processeur au
+    // premier point de préemption (le tic suivant, ou sa boucle, qui cède à
+    // toute tâche prête), et ne tient rien entre-temps.
+    tache::lancer_rendeur();
+    if tache::lancer_detachee(programmes::NomCourt::de(b"init"), init).is_none() {
+        panic!("pas de pile pour la tache init");
+    }
+
+    // La boucle de l'inactive : elle prend le processeur quand aucune autre
+    // tâche n'est prête, regarde si des programmes ne sont pas bloqués pour
+    // toujours (attente::detecter_interblocage), et arrête le processeur
+    // (sti ; hlt) jusqu'à la prochaine interruption. Une interruption qui
+    // rend une tâche prête la préempte aussitôt (ordonnanceur.rs) ; on
+    // vérifie quand même la file interruptions coupées avant de dormir (voir
+    // cpu::attendre_interruption).
+    loop {
+        cpu::couper_interruptions();
+        if ordonnanceur::autres_pretes() || attente::detecter_interblocage() {
+            cpu::activer_interruptions();
+            ordonnanceur::ordonnancer(ordonnanceur::Bascule::Preemption);
+        } else {
+            // Le repos se mesure d'ici à l'interruption qui sort de `hlt`
+            // (elle le finit à son entrée, interruptions.rs).
+            statistiques::entrer_au_repos();
+            cpu::attendre_interruption();
+        }
+    }
+}
+
+/// La tâche init (le `kernel_init` de Linux) : la fin du démarrage, que
+/// l'inactive ne peut pas faire (voir la fin de `noyau_main`), puis le
+/// lanceur de /etc/demarrage (programmes.rs), et l'extinction du scénario
+/// des programmes de `make tests-qemu`. Les lignes du journal gardent
+/// l'ordre qu'elles avaient quand noyau_main en faisait la première moitié
+/// (attendu.txt est vérifié « dans l'ordre »). Les tests qu'elle appelle
+/// ne sont jamais inlinés (#[inline(never)], le `noinline_for_stack` de
+/// Linux) : appelés une seule fois, ils le seraient tous, et leurs
+/// variables resteraient dans le cadre d'init, sur sa pile de 16 Kio,
+/// pendant les auto-tests du réseau et tous les programmes. Les autres
+/// fonctions qu'elle n'appelle qu'une fois (le démarrage des secondaires,
+/// du réseau, des programmes) ne le sont pas aujourd'hui ; si elles le
+/// devenaient, « Piles du noyau » le dirait (ECHEC au-delà de 12 Kio).
+fn init() {
+    // Les processeurs secondaires (smp.rs) : maintenant que l'APIC, l'horloge,
+    // vmalloc et les tâches sont en place, et que les registres de contrôle
+    // du premier ont leur valeur finale, qu'ils doivent reprendre. Avant
+    // eux, l'identification du premier (identification.rs : après XCR0,
+    // sse.rs, et le numéro de son APIC) : les secondaires reprennent ses
+    // règles et ses défauts.
+    identification::identifier_le_premier(irq::apic().then(|| apic::id_du_premier() as u32));
+    smp::demarrer_secondaires();
     // Le compte affiché est celui depuis le démarrage de l'horloge : 100,
     // plus les tics passés à écrire les messages qui précèdent (sous QEMU,
     // un ou deux par ligne, le port série étant un fichier), plus parfois
@@ -504,7 +577,7 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     #[cfg(feature = "test-garde")]
     {
         afficherln!("[noyau] Test : debordement volontaire de la pile d'une tache.");
-        tache::lancer_noyau(programmes::NomCourt::de(b"test-garde"), || {
+        tache::lancer_detachee(programmes::NomCourt::de(b"test-garde"), || {
             deborder(0);
         });
     }
@@ -513,7 +586,7 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     // tapée, puis l'affiche.
     match clavier::initialiser() {
         Ok(()) => {
-            tache::lancer_noyau(programmes::NomCourt::de(b"clavier"), clavier::tache);
+            tache::lancer_detachee(programmes::NomCourt::de(b"clavier"), clavier::tache);
             afficherln!("[noyau] Clavier PS/2 pret : tapez du texte.")
         }
         Err(()) => afficherln!("[noyau] Pas de controleur clavier 8042 qui reponde."),
@@ -528,74 +601,41 @@ extern "C" fn noyau_main(infos: u64) -> ! {
 
     afficherln!("[noyau] Ordonnanceur EEVDF : tranche de {}.{:02} ms, preemption du noyau.",
                 ordonnanceur::TRANCHE / 1_000_000, ordonnanceur::TRANCHE / 10_000 % 100);
-    // init : vérifie l'ordonnanceur, finit l'affinage du TSC (il dort une
-    // seconde : le code du démarrage, devenu la tâche inactive, ne dort
-    // jamais), puis lance /etc/demarrage, dans sa tâche.
-    let init = || {
-        tester_ordonnanceur();
-        tester_sommeil();
-        tester_verrou_le();
-        // Retenue ou rejetée, la fréquence affinée se dit par le même début
-        // de ligne, que le démarrage attend (attendu.txt) : sous QEMU sans
-        // KVM, l'issue dépend de l'hôte (tsc.rs, l'en-tête), pas du noyau.
-        match tsc::finir_affinage() {
-            Some(tsc::Affinage::Fait { khz, avant }) => afficherln!(
-                "[noyau] TSC affine contre le PM timer de l'ACPI : {}.{:03} MHz ({} ppm de la premiere mesure).",
-                khz / 1000, khz % 1000, (khz as i64 - avant as i64) * 1_000_000 / avant as i64),
-            Some(tsc::Affinage::Rejete { khz, avant }) => afficherln!(
-                "[noyau] TSC affine contre le PM timer de l'ACPI : {}.{:03} MHz, a plus de 1 % des {}.{:03} mesures : rejete.",
-                khz / 1000, khz % 1000, avant / 1000, avant % 1000),
-            Some(tsc::Affinage::Abandonne) => afficherln!("[noyau] TSC : pas d'affinage (le PM timer ne bouge pas)."),
-            None => {}
-        }
-        reseau::configurer();
-        tester_voisins();
-        reseau::autotest::lancer();
-        programmes::demarrer();
-        // Le compte à la fin des programmes : le code du démarrage, devenu
-        // la tâche inactive, l'afficherait avant que rien n'ait tourné.
-        if cpu::bogue_sysret_ss() {
-            afficherln!("[noyau] Processeur AMD : SS recharge a {} bascules, pour sysretq.", cpu::ss_recharges());
-        }
-        // Le scénario des programmes de test de `make tests-qemu` : une
-        // fois l'archive exécutée, éteindre QEMU par son périphérique
-        // isa-debug-exit (présent seulement si on le demande à QEMU, à ce
-        // port-là). Jamais dans le noyau ordinaire : sur une vraie
-        // machine, ce port peut être n'importe quoi.
-        #[cfg(feature = "test-programmes")]
-        {
-            afficherln!("[noyau] Fin des tests : extinction de QEMU.");
-            // SAFETY: le port 0xf4 est celui d'isa-debug-exit dans
-            // `make tests-qemu` ; QEMU s'arrête aussitôt.
-            unsafe { port::ecrire(0xf4, 0) };
-        }
-    };
-    // Le rendeur des piles des tâches mortes (tache.rs), avant toute tâche
-    // qui puisse mourir.
-    tache::lancer_rendeur();
-    if tache::lancer_noyau(programmes::NomCourt::de(b"init"), init).is_none() {
-        afficherln!("[noyau] Pas de pile pour la tache init : rien a lancer.");
+    tester_ordonnanceur();
+    tester_sommeil();
+    tester_verrou_le();
+    // Retenue ou rejetée, la fréquence affinée se dit par le même début de
+    // ligne, que le démarrage attend (attendu.txt) : sous QEMU sans KVM,
+    // l'issue dépend de l'hôte (tsc.rs, l'en-tête), pas du noyau.
+    match tsc::finir_affinage() {
+        Some(tsc::Affinage::Fait { khz, avant }) => afficherln!(
+            "[noyau] TSC affine contre le PM timer de l'ACPI : {}.{:03} MHz ({} ppm de la premiere mesure).",
+            khz / 1000, khz % 1000, (khz as i64 - avant as i64) * 1_000_000 / avant as i64),
+        Some(tsc::Affinage::Rejete { khz, avant }) => afficherln!(
+            "[noyau] TSC affine contre le PM timer de l'ACPI : {}.{:03} MHz, a plus de 1 % des {}.{:03} mesures : rejete.",
+            khz / 1000, khz % 1000, avant / 1000, avant % 1000),
+        Some(tsc::Affinage::Abandonne) => afficherln!("[noyau] TSC : pas d'affinage (le TSC ne sert plus, ou le PM timer ne bouge pas)."),
+        None => {}
     }
-
-    // Le code du démarrage est maintenant la tâche inactive : elle prend le
-    // processeur quand aucune autre n'est prête, regarde si des programmes
-    // ne sont pas bloqués pour toujours (attente::detecter_interblocage),
-    // et arrête le processeur (sti ; hlt) jusqu'à la prochaine
-    // interruption. Une interruption qui rend une
-    // tâche prête la préempte aussitôt (ordonnanceur.rs) ; on vérifie
-    // quand même la file interruptions coupées avant de dormir (voir
-    // cpu::attendre_interruption).
-    loop {
-        cpu::couper_interruptions();
-        if ordonnanceur::autres_pretes() || attente::detecter_interblocage() {
-            cpu::activer_interruptions();
-            ordonnanceur::ordonnancer(ordonnanceur::Bascule::Preemption);
-        } else {
-            // Le repos se mesure d'ici à l'interruption qui sort de `hlt`
-            // (elle le finit à son entrée, interruptions.rs).
-            statistiques::entrer_au_repos();
-            cpu::attendre_interruption();
-        }
+    reseau::configurer();
+    tester_voisins();
+    reseau::autotest::lancer();
+    programmes::demarrer();
+    if cpu::bogue_sysret_ss() {
+        afficherln!("[noyau] Processeur AMD : SS recharge a {} bascules, pour sysretq.", cpu::ss_recharges());
+    }
+    // Le scénario des programmes de test de `make tests-qemu` : une
+    // fois l'archive exécutée, éteindre QEMU par son périphérique
+    // isa-debug-exit (présent seulement si on le demande à QEMU, à ce
+    // port-là). Jamais dans le noyau ordinaire : sur une vraie
+    // machine, ce port peut être n'importe quoi.
+    #[cfg(feature = "test-programmes")]
+    #[allow(unsafe_code)]
+    {
+        afficherln!("[noyau] Fin des tests : extinction de QEMU.");
+        // SAFETY: le port 0xf4 est celui d'isa-debug-exit dans
+        // `make tests-qemu` ; QEMU s'arrête aussitôt.
+        unsafe { port::ecrire(0xf4, 0) };
     }
 }
 
@@ -618,6 +658,7 @@ extern "C" fn noyau_main(infos: u64) -> ! {
 /// calcul : après un retard, si long soit-il, QEMU ne donne qu'un tic et
 /// saute ceux qu'il a manqués (mesuré en arrêtant QEMU 3 s par SIGSTOP :
 /// 288 tics comptés en 3,29 s).
+#[inline(never)] // Hors du cadre d'init (voir init).
 fn tester_ordonnanceur() {
     use core::sync::atomic::AtomicU64;
     static COMPTEURS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -757,6 +798,7 @@ fn dormir_ms(ms: u64) {
 /// dormir) voit son `dormir`
 /// revenir tout de suite, avec la raison. Les deux pannes que le protocole
 /// exclut : une tâche perdue, un réveil perdu.
+#[inline(never)] // Hors du cadre d'init (voir init).
 fn tester_sommeil() {
     static CONDITION: AtomicBool = AtomicBool::new(false);
     static RESULTAT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -833,6 +875,7 @@ fn tester_sommeil() {
 ///      l'écrivain passe, puis rétrograde (D) : le lecteur entre pendant
 ///      qu'il lit encore. L'écrivain attend de le voir entré pour rendre le
 ///      verrou (d), et le lecteur, de le voir rendu (n) : « MmGDNdn ».
+#[inline(never)] // Hors du cadre d'init (voir init).
 fn tester_verrou_le() {
     use core::sync::atomic::{AtomicU8, AtomicUsize};
     static V: attente::VerrouLE<()> = attente::VerrouLE::new(());
@@ -976,6 +1019,7 @@ fn tester_verrou_le() {
 /// donne ne recule jamais sur 2000 lectures de suite, et avance de ce que
 /// l'attente de 20 ms a duré, de même que le TSC quand il sert aussi (à 2 %
 /// près : la fréquence du TSC n'est pas encore affinée).
+#[inline(never)] // Hors du cadre d'init (voir init).
 fn tester_compteur() {
     const M24: u64 = 0xFF_FFFF;
     const M32: u64 = 0xFFFF_FFFF;
@@ -1057,6 +1101,7 @@ fn tester_compteur() {
 /// l'interruption de réception), puis part. Dans le noyau des tests, une
 /// adresse muette du réseau (10.0.2.99) : trois requêtes, l'échec au bout
 /// de trois secondes, et son paquet jeté. Sans adresse : rien.
+#[inline(never)] // Hors du cadre d'init (voir init).
 fn tester_voisins() {
     use reseau::arp;
     use inet::voisins::Etat;
@@ -1295,10 +1340,13 @@ fn tester_grands_blocs() {
 /// une, mise en service, une entrée programmée puis relue, et rendue (la
 /// table masquée, MSI-X coupé, la projection rendue). Sans APIC (le 8259
 /// de repli), ni l'un ni l'autre : on le dit.
+#[inline(never)] // Hors du cadre d'init (voir init).
 fn tester_vecteurs() {
     use core::sync::atomic::AtomicUsize;
     static RECU: AtomicUsize = AtomicUsize::new(0);
+    static SUR_SA_PILE: AtomicBool = AtomicBool::new(false);
     fn gestionnaire(argument: usize) {
+        SUR_SA_PILE.store(interruptions::sur_sa_pile(), Ordering::Relaxed);
         RECU.store(argument, Ordering::Relaxed);
     }
     let ok = |b: bool| if b { "ok" } else { "ECHEC" };
@@ -1315,8 +1363,8 @@ fn tester_vecteurs() {
             }
             let recu = RECU.load(Ordering::Relaxed) == 0x6789;
             irq::liberer(v);
-            afficherln!("[noyau] Vecteurs a la demande : {:#x} donne, IPI a soi-meme recue par son gestionnaire : {} ; rendu : {}.",
-                        v, ok(recu), ok(irq::libres() == libres));
+            afficherln!("[noyau] Vecteurs a la demande : {:#x} donne, IPI a soi-meme recue par son gestionnaire : {}, sur la pile d'interruption : {} ; rendu : {}.",
+                        v, ok(recu), ok(SUR_SA_PILE.load(Ordering::Relaxed)), ok(irq::libres() == libres));
         }
         None => afficherln!("[noyau] Vecteurs a la demande : pas d'APIC local, pas de vecteur."),
     }
@@ -1326,7 +1374,7 @@ fn tester_vecteurs() {
         match msix::MsiX::activer(f) {
             Ok(m) => {
                 let programme = m.programmer(1, 0x45);
-                let attendu = (0xfee0_0000 | (apic::id() as u64) << 12, 0x45, false);
+                let attendu = (0xfee0_0000 | (apic::id_du_premier() as u64) << 12, 0x45, false);
                 afficherln!("[noyau] MSI-X de {} : {} entrees, entree 1 programmee et relue : {}.",
                             f.adresse, m.entrees(), ok(programme && m.message(1) == Some(attendu)));
             }

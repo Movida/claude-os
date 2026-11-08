@@ -221,11 +221,11 @@ pub fn retirer_la_prochaine_trame() -> Option<Paquet> {
 /// fin du contexte réseau, ou d'un envoi hors de lui), `MAX` trames au
 /// plus ; s'il en reste, la tâche du réseau finira (voir l'en-tête).
 pub fn vider_en_attente() {
-    // Rien à livrer : pas de passage sur la pile des softirqs.
+    // Rien à livrer : pas de passage sur la pile d'interruption.
     if FILE.verrouiller().is_empty() {
         return;
     }
-    // Sur la pile des softirqs, comme le softirq de Linux
+    // Sur la pile d'interruption du processeur, comme le softirq de Linux
     // (`do_softirq_own_stack`), jamais sur celle de la tâche qui a émis : la
     // réception d'une trame, et ce que la socket qui la reçoit émet à son
     // tour (un ACK, des données), s'y empilaient sur l'envoi lui-même. Sans
@@ -234,7 +234,7 @@ pub fn vider_en_attente() {
     crate::interruptions::comme_un_softirq(crate::statistiques::Softirq::NetRx, &mut vider_ici);
 }
 
-/// Le vidage lui-même (`vider_en_attente`), sur la pile des softirqs.
+/// Le vidage lui-même (`vider_en_attente`), sur la pile d'interruption.
 fn vider_ici() {
     match interface() {
         Some(lo) => {

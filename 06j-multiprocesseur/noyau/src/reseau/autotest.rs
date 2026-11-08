@@ -377,7 +377,7 @@ fn segment(carte: &Interface, de: ([u8; 4], u16), vers: ([u8; 4], u16), seq: u32
         decalage: 0, ttl: 64, protocole: fipv4::TCP, source: de.0, destination: vers.0, longueur_entete: fipv4::ENTETE,
     };
     let recu = super::ipv4::EnteteRecu::de(&h, &[], fipv4::Options::AUCUNES, 0);
-    // Comme une trame arrivée par `lo` : dans le softirq, sur la pile des softirqs (`vider_ici`,
+    // Comme une trame arrivée par `lo` : dans le softirq, sur la pile d'interruption (`vider_ici`,
     // boucle.rs), et pas sur celle de la tâche du démarrage, que le chemin de réception le plus profond de
     // TCP (la fille d'un cookie) ferait passer pour la mesure d'une pile de tâche.
     let mut p = Some(p);

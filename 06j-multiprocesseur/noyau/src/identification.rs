@@ -1,7 +1,6 @@
 //! L'identification du processeur : sa fiche (le `struct cpuinfo_x86` de
-//! Linux), faite au démarrage par le processeur sur lui-même
-//! (`identify_cpu` ; un seul en 6d, chaque secondaire fera la sienne en
-//! 6j), et /proc/cpuinfo qui la montre (`show_cpuinfo`,
+//! Linux), faite par chaque processeur sur lui-même au démarrage
+//! (`identify_cpu`), et /proc/cpuinfo qui la montre (`show_cpuinfo`,
 //! arch/x86/kernel/cpu/proc.c).
 //!
 //! La fiche dit qui est le processeur (fabricant, famille, modèle, pas,
@@ -59,6 +58,7 @@
 //!   TSC (`lpj = tsc_khz * 1000 / HZ`), d'où khz / 500, quel que soit HZ.
 
 use crate::drapeaux_du_processeur::{self as d, intel, vmx};
+use crate::processeur;
 use crate::verrou::Verrou;
 use core::arch::x86_64::{CpuidResult, __cpuid, __cpuid_count};
 use core::fmt::{self, Write};
@@ -255,9 +255,8 @@ static COMMUNS: Verrou<Communs> = Verrou::new(Communs {
     tsx: EtatTsx::PasPrisEnCharge,
 });
 
-/// La fiche du processeur (un seul en 6d ; une par processeur en service en
-/// 6j).
-static FICHE: Verrou<Option<Fiche>> = Verrou::new(None);
+/// Les fiches, une par processeur en service.
+static FICHES: Verrou<[Option<Fiche>; processeur::MAX]> = Verrou::new([const { None }; processeur::MAX]);
 
 /// L'identification en cours : la fiche, les règles communes, et si c'est
 /// la fiche du premier processeur (le `boot_cpu_data` de Linux, où les
@@ -1427,6 +1426,18 @@ fn tsx_init(c: &mut Contexte) {
     c.effacer_partout(d::HLE);
 }
 
+/// `tsx_ap_init` : un secondaire refait les écritures de `tsx_init` sur lui.
+fn tsx_ap_init(c: &mut Contexte) {
+    tsx_dev_mode_disable(c);
+    match c.communs.tsx {
+        EtatTsx::Coupe => {
+            crate::cpu::couper_tsx();
+        }
+        EtatTsx::ToujoursAvorte => tsx_clear_cpuid(c),
+        EtatTsx::PasPrisEnCharge => {}
+    }
+}
+
 /// `tsx_dev_mode_disable` : seulement sur un processeur qui a le défaut TAA,
 /// IA32_TSX_CTRL et SRBDS_CTRL.
 fn tsx_dev_mode_disable(c: &mut Contexte) {
@@ -1463,8 +1474,8 @@ impl Write for Tampon {
 
 /// Le premier processeur : `early_identify_cpu` (les règles pour tous, la
 /// topologie du système, les défauts), puis `identify_cpu`. Après sse.rs
-/// (XCR0). `apic` : le numéro de son APIC local, s'il sert (sinon celui que
-/// dit CPUID).
+/// (XCR0) et avant les secondaires. `apic` : le numéro de son APIC local,
+/// s'il sert (sinon celui que dit CPUID).
 pub fn identifier_le_premier(apic: Option<u32>) {
     let mut communs = COMMUNS.verrouiller();
     let mut c = Contexte { f: Fiche::vide(), communs: &mut communs, premier: true, reference: Fiche::vide() };
@@ -1500,7 +1511,22 @@ pub fn identifier_le_premier(apic: Option<u32>) {
     echeance_tsc(&mut c);
     let fiche = c.f;
     drop(communs);
-    *FICHE.verrouiller() = Some(fiche);
+    FICHES.verrouiller()[0] = Some(fiche);
+}
+
+/// Un processeur secondaire, sur lui-même (`identify_secondary_cpu`), une
+/// fois en service : sa fiche, avec les règles du premier.
+pub fn identifier_ce_processeur(numero: u32, apic: u32) {
+    let Some(reference) = FICHES.verrouiller()[0] else { return };
+    let mut communs = COMMUNS.verrouiller();
+    let mut f = Fiche::vide();
+    f.numero = numero;
+    let mut c = Contexte { f, communs: &mut communs, premier: false, reference };
+    identifier(&mut c, Some(apic));
+    tsx_ap_init(&mut c);
+    let fiche = c.f;
+    drop(communs);
+    FICHES.verrouiller()[numero as usize] = Some(fiche);
 }
 
 /// Les noms de la ligne « power management » (`x86_power_flags`) : les
@@ -1512,11 +1538,27 @@ const PUISSANCE: [&str; 13] = [
 ];
 
 /// Le bloc de /proc/cpuinfo du processeur `n` (`show_cpuinfo`), s'il est en
-/// service et identifié : le seul, le 0 (les secondaires, 6j). Seul dans
-/// son paquet : un frère (lui-même), un cœur.
+/// service et identifié.
 pub fn ecrire_cpuinfo(t: &mut impl Write, n: usize) -> Option<fmt::Result> {
-    let f = (*FICHE.verrouiller()).filter(|_| n == 0)?;
-    Some(ecrire_le_bloc(t, &f, 1, 1))
+    let en_service = processeur::masque_en_service();
+    // Les frères (les processeurs en service du même paquet) et les cœurs
+    // du paquet (`booted_cores`), comptés sous le verrou : la table entière
+    // ne tiendrait pas sur la pile.
+    let (f, freres, coeurs) = {
+        let fiches = FICHES.verrouiller();
+        let f = fiches.get(n).copied().flatten().filter(|_| en_service & 1 << n != 0)?;
+        let du_paquet = |i: usize, g: &Option<Fiche>| g.as_ref().filter(|g| en_service & 1 << i != 0 && g.paquet == f.paquet).map(|g| g.coeur);
+        let (mut freres, mut coeurs) = (0, 0);
+        for (i, g) in fiches.iter().enumerate() {
+            let Some(coeur) = du_paquet(i, g) else { continue };
+            freres += 1;
+            if !fiches[..i].iter().enumerate().any(|(j, h)| du_paquet(j, h) == Some(coeur)) {
+                coeurs += 1;
+            }
+        }
+        (f, freres, coeurs)
+    };
+    Some(ecrire_le_bloc(t, &f, freres, coeurs))
 }
 
 fn texte(o: &[u8]) -> &str {

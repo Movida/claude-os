@@ -590,8 +590,8 @@ static void sys(void)
     verifier(compter(online) >= CPU_COUNT(&c) && compter(online) == get_nprocs() && compter(possible) == get_nprocs_conf()
              && compter(present) >= 1, "cpu/online, possible, present : des listes de Linux, celles de get_nprocs et get_nprocs_conf");
     if (chez_nous)
-        verifier(!strcmp(online, "0\n") && !strcmp(possible, "0\n") && !strcmp(present, "0\n") && get_nprocs() == 1
-                 && get_nprocs_conf() == 1, "chez nous : le processeur 0 seul");
+        verifier(!strcmp(online, "0-3\n") && !strcmp(possible, "0-3\n") && !strcmp(present, "0-3\n") && get_nprocs() == 4
+                 && get_nprocs_conf() == 4, "chez nous : quatre processeurs, 0-3");
     lire_tout("/sys/kernel/mm/transparent_hugepage/enabled", thp, sizeof thp, sizeof thp);
     const char *ouvre = strchr(thp, '['), *ferme = strchr(thp, ']');
     verifier(ouvre && ferme > ouvre && strchr(ouvre + 1, '[') == NULL, "transparent_hugepage/enabled : un choix entre crochets");
@@ -766,14 +766,15 @@ static void fils(void)
 
 /* /proc/cpuinfo : Bun le lit pour os.cpus() (« model name », « cpu MHz »).
  * Chaque bloc est confronté à CPUID, que le programme exécute lui-même sur
- * le processeur du bloc (sched_setaffinity ; chez nous, un seul processeur
- * et pas encore sched_setaffinity, 6j : CPUID est le sien) ; sous les
- * processeurs que QEMU imite pour nos machines, aux lignes mesurées sous
- * Linux 6.18.33 (le Linux de référence en -cpu Nehalem, EPYC et max, quatre
- * processeurs) ; chez nous sans ce qui dit ce que fait Linux et pas notre
- * noyau : pti (la séparation des tables du noyau, 6n), ospke (PKE n'est pas
- * dans CR4), mpx (pas dans XCR0). « ht » et « cmp_legacy » suivent CPUID
- * (QEMU ne les met qu'avec plusieurs processeurs). */
+ * le processeur du bloc (sched_setaffinity ; chez nous, tant que le fil n'est
+ * pas déplacé, 6j avant la file des prêtes par processeur, CPUID est celui
+ * du premier : tout sauf l'APIC) ; sous les processeurs que QEMU imite pour
+ * nos machines, aux lignes mesurées sous Linux 6.18.33 (le Linux de
+ * référence en -cpu Nehalem, EPYC et max, quatre processeurs) ; chez nous
+ * sans ce qui dit ce que fait Linux et pas notre noyau : pti (la séparation
+ * des tables du noyau, 6n), ospke (PKE n'est pas dans CR4), mpx (pas dans
+ * XCR0). « ht » et « cmp_legacy » suivent CPUID (QEMU ne les met qu'avec
+ * plusieurs processeurs). */
 static const struct modele_qemu {
     const char *nom, *drapeaux, *defauts;
     unsigned cache, tlb, microcode, niveau;
@@ -937,10 +938,15 @@ static void cpuinfo(void)
         cpu_set_t un;
         CPU_ZERO(&un);
         CPU_SET(i, &un);
-        if (sched_setaffinity(0, sizeof un, &un) != 0 && !(chez_nous && errno == ENOSYS && en_ligne == 1)) {
+        if (sched_setaffinity(0, sizeof un, &un) != 0) {
             cpuid_ok = 0;
             continue;
         }
+        /* Chez nous, sched_setaffinity garde le masque sans déplacer le fil
+         * tant que chaque processeur n'a pas sa file des prêtes : CPUID est
+         * alors celui du processeur 0, dont seul l'APIC diffère (les
+         * processeurs d'une machine de QEMU sont identiques). */
+        int ailleurs = chez_nous && sched_getcpu() != i;
         unsigned r[4], r1[4], e[4];
         cpuid_de(0, 0, r);
         char fabricant[13];
@@ -989,7 +995,7 @@ static void cpuinfo(void)
             || (unsigned)atoi(v[NIVEAU]) != niveau || !adresses || vu_virt != virtuels || vu_phys > physiques
             || (r1[3] & 1 << 19 && clflush && (unsigned)atoi(v[CLFLUSH]) != clflush)
             || (atoi(v[ALIGNEMENT]) != atoi(v[CLFLUSH]) && atoi(v[ALIGNEMENT]) != 2 * atoi(v[CLFLUSH]))
-            || (vu_apic != ap[0] && vu_apic != ap[1] && vu_apic != ap[2]) || atoi(v[APIC]) != (int)vu_apic) {
+            || (!ailleurs && vu_apic != ap[0] && vu_apic != ap[1] && vu_apic != ap[2]) || atoi(v[APIC]) != (int)vu_apic) {
             cpuid_ok = 0;
             printf("[linux] proc : /proc/cpuinfo, bloc %d : %s %u %u %u \"%s\" niveau %u, adresses %u/%u, apic %u\n", i,
                    fabricant, famille, modele, r1[0] & 0xF, nom, niveau, physiques, virtuels, ap[0]);
@@ -2213,7 +2219,7 @@ struct stat_noyau {
     int cpus;                           /* les lignes cpuN */
     unsigned long long somme_cpus[10];
     int colonnes_intr;
-    unsigned long long intr, irq0, somme_intr;
+    unsigned long long intr, somme_intr;
     unsigned long long ctxt, btime, processes, running, blocked;
     unsigned long long softirq[10], total_softirq, somme_softirq;
 };
@@ -2250,15 +2256,9 @@ static int lire_stat(struct stat_noyau *s)
             int k = etape - 2, c = -1;
             size_t lg = k < 7 ? strlen(suite[k]) : 0;
             if (k < 7 && !strncmp(l, suite[k], lg))
-                c = nombres(l + lg - 1, v, k == 6 ? 11 : k == 0 ? 2 : 1, &somme);
+                c = nombres(l + lg - 1, v, k == 6 ? 11 : 1, &somme);
             switch (k) {
-            case 0:
-                s->colonnes_intr = c - 1;
-                s->intr = v[0];
-                s->irq0 = c >= 2 ? v[1] : 0;
-                s->somme_intr = somme - v[0];
-                forme = c >= 1;
-                break;
+            case 0: s->colonnes_intr = c - 1; s->intr = v[0]; s->somme_intr = somme - v[0]; forme = c >= 1; break;
             case 1: s->ctxt = v[0]; break;
             case 2: s->btime = v[0]; break;
             case 3: s->processes = v[0]; break;
@@ -2361,11 +2361,7 @@ static void comptes_du_noyau(void)
         int irqs = 24 + 16 + 8 * n + 24 * 16;
         if (irqs > 256 * n)
             irqs = 256 * n;
-        /* Le tic : LOC (le timer de l'APIC, en plus des IRQ), ou l'IRQ 0
-         * (le PIT, quand le timer de l'APIC n'a pas pu être étalonné : sans
-         * TSC fiable). */
-        verifier(a.colonnes_intr == irqs && (a.intr > a.somme_intr || a.irq0 > 0),
-                 "chez nous, intr : une colonne par IRQ de Linux ; le tic, LOC en plus ou l'IRQ 0 (le PIT)");
+        verifier(a.colonnes_intr == irqs && a.intr > a.somme_intr, "chez nous, intr : une colonne par IRQ de Linux, LOC en plus");
         verifier(a.cpu[1] == 0 && a.cpu[4] == 0 && a.cpu[5] == 0 && a.cpu[7] == 0 && a.cpu[8] == 0 && a.cpu[9] == 0
                  && a.blocked == 0,
                  "chez nous, nice, iowait, irq, steal, guest, guest_nice et procs_blocked : 0");

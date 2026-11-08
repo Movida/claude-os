@@ -1671,7 +1671,7 @@ impl<P: Charge> Tcb<P> {
     /// état ni numéros). Le noyau l'écrit dans sa place du tas, puis y fait `naitre_du_syn` :
     /// la `Tcb` pèse plus d'un Kio, et la rendre par valeur de `depuis_syn` la ferait passer
     /// deux fois par la pile où naît une fille (le SYN, ou l'ACK d'un cookie ; celle de la
-    /// tâche du réseau, ou la pile des softirqs pour ce qui vient par `lo`) : une fois dans
+    /// tâche du réseau, ou la pile d'interruption pour ce qui vient par `lo`) : une fois dans
     /// `depuis_syn`, une fois chez qui l'appelle, avant la copie dans le tas. Écarté : une
     /// fonction qui écrit champ par champ dans une `MaybeUninit` (`addr_of_mut!`) : `unsafe`,
     /// et une centaine de champs à tenir à jour ici. Celle-ci est `#[inline]`, mais la valeur

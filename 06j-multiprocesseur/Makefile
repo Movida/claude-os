@@ -115,6 +115,7 @@
 #                  linux/dynamique (ld-linux, la glibc partagée, dlopen),
 #                  linux/signaux (nos codes d'erreur des signaux),
 #                  linux/systeme (uname, futex, prctl...),
+#                  linux/processeurs (sched_setaffinity, getcpu, 6j),
 #                  linux/evenements (eventfd, epoll), linux/minuteurs
 #                  (timerfd ; setitimer et alarm ; timer_create), linux/proc,
 #                  linux/clone (clone, clone3), linux/fils et
@@ -167,7 +168,13 @@ QEMU_RESEAU = -netdev user,id=n0,guestfwd=tcp:10.0.2.100:80-cmd:$(CURDIR)/outils
 # -cpu qemu64, elle passe par la gigue, le chemin de la machine sans
 # générateur.
 QEMU_ALEA = -device virtio-rng-pci
-QEMU_OPTIONS = -cpu Nehalem -m 2G $(QEMU_RESEAU) $(QEMU_ALEA)
+#
+# Les processeurs (6j) : quatre, comme la machine de la CI (4 vCPU). Le
+# noyau démarre les secondaires par INIT-SIPI-SIPI (noyau/src/smp.rs) ;
+# chaque machine de l'étape en a quatre, celles de tests-qemu comprises,
+# sauf le scénario « -smp 1 » qui vérifie le chemin d'un seul processeur.
+QEMU_SMP = -smp 4
+QEMU_OPTIONS = -cpu Nehalem -m 2G $(QEMU_SMP) $(QEMU_RESEAU) $(QEMU_ALEA)
 QEMU = qemu-system-x86_64 -drive format=raw,file=boot.bin,if=$(QEMU_DISQUE) $(QEMU_OPTIONS)
 MON  = /tmp/qemu-mon-os.sock
 # cargo pour le noyau, avec les sources de la bibliothèque standard toujours
@@ -295,6 +302,9 @@ boot.bin: programmes.cpio FORCE
 #     SIGPIPE (code 141) ;
 #   - systeme : gcc -static, les petits appels de claude (uname,
 #     sched_getaffinity, futex, prctl) ; sur l'hôte aussi ;
+#   - processeurs : gcc -static, ce qu'un programme voit des processeurs
+#     (6j) : cpu/online et get_nprocs, sched_getaffinity, sched_setaffinity
+#     et ses refus, getcpu ; sur l'hôte aussi ;
 #   - evenements : gcc -static, eventfd et epoll ; sur l'hôte aussi ;
 #   - minuteurs : gcc -static, timerfd ; setitimer et alarm ; timer_create ;
 #     sur l'hôte aussi ;
@@ -499,6 +509,10 @@ $(LINUX)/tubes: linux/tubes.c $(LINUX)/.chaine
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/systeme: linux/systeme.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/processeurs: linux/processeurs.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
@@ -1019,7 +1033,7 @@ $(CLAUDE):
 # programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
 # remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
 # de bonjour-c le rendrait trop grand pour être lu).
-programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/effacer $(LINUX)/copies $(LINUX)/surveillance $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/client-tcp $(LINUX)/telecharger $(LINUX)/passerelle \
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/processeurs $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/effacer $(LINUX)/copies $(LINUX)/surveillance $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/client-tcp $(LINUX)/telecharger $(LINUX)/passerelle \
               racine/etc/hosts racine/etc/nsswitch.conf FORCE
 	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
 	cd bonjour && cargo build --release
@@ -1279,7 +1293,7 @@ SHELL = /bin/bash
 .DELETE_ON_ERROR:
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
-            $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
+            $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/processeurs $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
             $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/effacer $(LINUX)/copies $(LINUX)/surveillance $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -1322,6 +1336,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	timeout 60 ./$(LINUX)/tubes | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 10 ./$(LINUX)/tubes sigpipe; test $$? = 141
 	./$(LINUX)/systeme | tee /dev/stderr | (! grep -q ECHEC)
+	./$(LINUX)/processeurs | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	./$(LINUX)/evenements | tee /dev/stderr | (! grep -q ECHEC)
 	timeout 60 ./$(LINUX)/minuteurs | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	./$(LINUX)/proc | tee /dev/stderr | (! grep -q ECHEC)
@@ -1427,16 +1442,20 @@ $(WAST2JSON):
 #     toute son archive : ni EPYC ni max ne disent leur TSC constant sous
 #     QEMU) : l'heure vient du HPET, mesuré contre le PIT, et ce que le tic
 #     de l'horloge ne donnait pas passe (« temps » : une horloge qui se dit
-#     à la nanoseconde l'est), aucun ECHEC ; à la fin du démarrage, le HPET
+#     à la nanoseconde l'est ; la durée d'un timerfd, le débit de pacing de
+#     TCP, OPT_STATS : « proc », « tcp », « options-socket »), aucun ECHEC ;
+#     sans TSC fiable, le timer de l'APIC, l'horloge, est mesuré contre le
+#     PIT ; à la fin du démarrage, le HPET
 #     a compté ce qu'a compté son témoin, le PM timer, à un millième près
 #     (compteur.rs) ;
 #   - sans HPET (test-pm, -machine pc,hpet=off, -cpu Nehalem, le noyau
 #     ordinaire et toute son archive) : le PM timer prend sa place, mesuré
 #     contre le PIT aussi, et à la fin du démarrage il ne lui manque ni un
 #     cycle ni, d'après le TSC, un tour. Son compteur de 24 bits en fait un
-#     toutes les 4,7 s, mais le démarrage n'en dure que 4 ou 5 sous QEMU
-#     sans KVM (mesuré en 6e) : un tour n'y est pas sûr (l'arithmétique du
-#     tour, elle, se vérifie à chaque démarrage, `tester_compteur`) ;
+#     toutes les 4,7 s, et le démarrage en dure plus de cent sous QEMU sans
+#     KVM (108 s mesurées en 6j) : des tours que le tic a dû
+#     compter (l'arithmétique du tour, elle, se vérifie à chaque démarrage,
+#     `tester_compteur`) ;
 #   - un pont PCI (pci-bridge) et une seconde carte virtio-net derrière
 #     lui, avec le noyau ordinaire sur l'archive vide : le parcours du bus
 #     doit descendre par le pont, et trouver la carte sur le bus 1 que le
@@ -1485,10 +1504,30 @@ $(WAST2JSON):
 #     (-m 2G) : l'archive entière y est déballée, et ce que vérifie le
 #     scénario n'en dépend pas (les 128 Mio de QEMU, une marge que chaque
 #     programme de test ronge) ;
+#   - un seul processeur (-smp 1), le noyau ordinaire sur l'archive vide :
+#     la MADT ne liste aucun secondaire, et le noyau le dit (6j) ;
+#   - le processeur secondaire 1 qui tarde six secondes (test-retard, sous
+#     -cpu Nehalem pour mesurer son retard au TSC) : abandonné au bout de
+#     cinq, il trouve ABANDONNE et s'arrête sans un mot ; trois
+#     processeurs en service, et le démarrage continue (6j) jusqu'au bout
+#     de ses tests (« Piles d'interruption », sa dernière ligne), qui
+#     doivent tous passer avec un trou dans les numéros des processeurs :
+#     arrêté plus tôt, ce que le noyau écrit avant que QEMU ne s'arrête
+#     serait vu ou non selon l'instant ;
+#   - le TSC du premier secondaire tenu pour non accordé (test-tsc, le
+#     noyau construit avec cette fonctionnalité, sous -cpu Nehalem : il
+#     faut un TSC fiable pour le déclasser) : le TSC est déclassé en
+#     marche, l'heure passe au HPET sans sauter (le compteur reprend celle
+#     du TSC, compteur.rs), le temps de calcul de l'ordonnanceur au tic, le
+#     démarrage continue (6j : sous QEMU, les TSC sont toujours accordés, ce
+#     chemin ne se verrait jamais autrement) ;
+#   - le secteur 0 d'une image aux octets du BPB abîmés (test-bpb) : le
+#     démarrage va au bout pareil ;
 #   test-garde, test-gros, le démarrage sans ACPI et celui du pont ne
 #   s'éteignent pas : QEMU est arrêté dès que la ligne cherchée est venue
 #   (`attendre`), au lieu d'attendre DUREE.
-QEMU_TEST = qemu-system-x86_64 -display none -no-reboot
+QEMU_TEST_1 = qemu-system-x86_64 -display none -no-reboot
+QEMU_TEST = $(QEMU_TEST_1) $(QEMU_SMP)
 # Le moniteur de QEMU pendant les programmes de test (une touche envoyée
 # pendant que `dort` dort) : une socket dans le dossier de l'étape, pour
 # que deux vérifications en même temps (le dossier de travail et un
@@ -1500,11 +1539,24 @@ MON_TESTS = mon-tests.sock
 # machine chargée (une autre vérification, une compilation) fait manquer
 # sa fin au scénario : QEMU arrêté au milieu d'un programme, et l'on
 # cherche un défaut qui n'existe pas.
-QEMU_PROGRAMMES = timeout 60 qemu-system-x86_64 -display none -no-reboot $(QEMU_RESEAU) \
+QEMU_PROGRAMMES = timeout 60 qemu-system-x86_64 -display none -no-reboot $(QEMU_SMP) $(QEMU_RESEAU) \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -drive format=raw,file=test-programmes.bin
 
-tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin sans-reseau.bin carte.bin claude-p
+# Le secteur 0 d'une image, ses octets 3 à 0x59 abîmés exprès : ce qu'y
+# écrit un BIOS qui démarre sur une clé USB en croyant y trouver un BPB
+# (boot.asm, « La place d'un BPB ») ; le démarrage doit aller au bout pareil.
+test-bpb.bin: vide.bin
+	cp vide.bin $@
+	printf '%87s' '' | tr ' ' '\245' | dd of=$@ bs=1 seek=3 conv=notrunc status=none
+
+tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin sans-reseau.bin carte.bin claude-p
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
+	$(call attendre,$(QEMU_TEST_1) -smp 1 $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=vide.bin -serial file:test-smp1.log,test-smp1.log,"[noyau] 1 processeur en service : la MADT n'en liste pas d'autre.",:)
+	$(call attendre,$(QEMU_TEST_1) -smp 1 $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-bpb.bin -serial file:test-bpb.log,test-bpb.log,"[noyau] 1 processeur en service : la MADT n'en liste pas d'autre.",:)
+	$(call attendre,$(QEMU_TEST) -cpu Nehalem $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-tsc.bin -serial file:test-tsc.log,test-tsc.log,"[noyau] Heure (UTC)",:)
+	grep -F "[noyau] TSC : le processeur 1 n'est pas accorde avec le premier (recul de 1000000 cycles, pas de TSC_ADJUST) : l'heure passe au HPET, le temps de calcul au tic, decalage de " test-tsc.log
+	grep -F "[noyau] 4 processeurs en service." test-tsc.log
+	grep -F "[noyau] 100 ms plus tard : " test-tsc.log
 	$(call attendre,$(QEMU_TEST) -cpu EPYC -m 2G $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-sans-tsc.log,test-sans-tsc.log,"[noyau] Compteur d'horloge : HPET et PM timer$(,) ",sleep 1)
 	grep -F "[noyau] TSC non fiable (le processeur ne le dit pas constant) : pas d'heure par lui." test-sans-tsc.log
 	grep -F "[noyau] Compteur d'horloge : HPET a " test-sans-tsc.log
@@ -1515,6 +1567,11 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin s
 	grep -F "[noyau] Compteur d'horloge : PM timer a 3.579 MHz" test-pm.log
 	grep -F "[noyau] Compteur d'horloge : PM timer et TSC, " test-pm.log | grep -F " : ok."
 	! grep -E "ECHEC|PANIQUE" test-pm.log
+	$(call attendre,$(QEMU_TEST) -cpu Nehalem $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-retard.bin -serial file:test-retard.log,test-retard.log,"[noyau] Piles d'interruption",:)
+	grep -F "[noyau] Processeur 1 (APIC 1) ne repond pas : abandonne." test-retard.log
+	grep -F "[noyau] 3 processeurs en service." test-retard.log
+	! grep -F "Processeur 1 (APIC 1) en service" test-retard.log
+	! grep -E "ECHEC|PANIQUE" test-retard.log
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -machine pc$(,)acpi=off -drive format=raw$(,)file=vide.bin -serial file:test-sans-acpi.log,test-sans-acpi.log,"generateur laisse eteint.",:)
 	grep -F "PIC 8259 (pas de tables ACPI) remappe sur les vecteurs 32-47" test-sans-acpi.log
 	grep -F "MSI-X de 00:03.0 : pas d'APIC local : pas de MSI-X." test-sans-acpi.log

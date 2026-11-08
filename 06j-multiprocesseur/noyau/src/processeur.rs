@@ -4,8 +4,8 @@
 //! variables globales décrivaient en fait LE processeur, pas le système :
 //! la tâche qui s'exécute, la TSS (la pile que prend le processeur à la
 //! prochaine interruption venue de l'anneau 3), le nombre de verrous
-//! tenus, « dans une interruption », les softirqs en cours, la tâche morte
-//! à rendre après la bascule. Avec plusieurs processeurs, chacun a les siennes. Il faut les
+//! tenus, « dans une interruption », la tâche morte à rendre après la
+//! bascule. Avec plusieurs processeurs, chacun a les siennes. Il faut les
 //! trouver vite, et sans registre : la première instruction de l'entrée de
 //! `syscall` lit la pile noyau dans la TSS alors que RSP vaut encore ce que
 //! le programme y a mis, et que tous les registres sont au programme.
@@ -48,13 +48,12 @@
 //! vérifie rien). Deux exceptions, écrites : la tâche courante (quel que
 //! soit le processeur, c'est toujours « soi-même » : `tache::courante`), et
 //! les compteurs du contexte courant lus interruptions actives (les
-//! verrous tenus, « dans une interruption », les softirqs en cours, la
-//! préemption : s'ils ne sont pas nuls, c'est NOUS qui les tenons, et nous
-//! ne pouvons pas être déplacés ; s'ils sont nuls, ils le restent tant que
-//! nous ne prenons rien). Ces lectures-là se font en UNE SEULE instruction
-//! gs-relative (`mov rax, gs:[décalage]`, le `this_cpu_read` de Linux :
-//! `courante_brute`, `tenus_bruts`, `interruptions_en_cours`,
-//! `softirqs_en_cours`) : en deux temps (lire gs:[0],
+//! verrous tenus, « dans une interruption », la préemption : s'ils ne sont
+//! pas nuls, c'est NOUS qui les tenons, et nous ne pouvons pas être
+//! déplacés ; s'ils sont nuls, ils le restent tant que nous ne prenons
+//! rien). Ces lectures-là se font en UNE SEULE instruction gs-relative
+//! (`mov rax, gs:[décalage]`, le `this_cpu_read` de Linux : `courante_brute`,
+//! `tenus_bruts`, `interruptions_en_cours`) : en deux temps (lire gs:[0],
 //! puis le champ de la zone de ce numéro), une préemption entre les deux
 //! suivie d'un déplacement sur un autre processeur ferait lire le champ de
 //! l'ANCIEN processeur, et « la tâche courante » serait celle qui s'exécute
@@ -89,7 +88,7 @@ use crate::tache::Tache;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Le nombre maximal de processeurs : la taille du masque de
 /// `sched_getaffinity` (un `unsigned long`, 64 bits). Linux va bien
@@ -103,17 +102,23 @@ pub struct Processeur {
     /// Son numéro (0 pour le processeur de démarrage) : l'index de sa zone
     /// dans ZONES_PROCESSEURS. À l'octet 0 : c'est lui que lit `gs:[0]`.
     pub numero: u32,
-    /// Le numéro de son APIC local (apic.rs), 0 tant qu'il n'est pas lu.
+    /// Le numéro de son APIC local (apic.rs) : lu dans ses registres pour
+    /// le premier, celui que dit la MADT pour un secondaire (smp.rs).
     pub apic: AtomicU8,
+    /// Où en est son démarrage (smp.rs, les valeurs du module `etape`) :
+    /// le mot de la poignée de main entre le premier processeur et lui,
+    /// écrit par l'un, lu par l'autre (Release, Acquire).
+    pub demarrage: AtomicU8,
     /// Le nombre de verrous tenus sur ce processeur (verrou.rs, la part
     /// « verrous » du `preempt_count` de Linux).
     pub tenus: AtomicU32,
     /// Le nombre d'interruptions matérielles en cours de traitement
     /// (interruptions.rs, la part HARDIRQ du `preempt_count`).
     pub dans_une_interruption: AtomicU32,
-    /// Le nombre de softirqs en cours (interruptions.rs, `comme_un_softirq` ;
-    /// la part SOFTIRQ du `preempt_count`).
-    pub softirqs: AtomicU32,
+    /// Le sommet de sa pile d'interruption (interruptions.rs, le
+    /// `hardirq_stack_ptr` de Linux) ; 0 tant qu'il n'en a pas (le premier,
+    /// au tout début du démarrage).
+    pub pile_irq: AtomicU64,
     /// Le compte de préemption (voir l'en-tête) : écrit par `add gs:[...]`
     /// et `sub gs:[...]` seulement (`couper_preemption`,
     /// `retablir_preemption`), lu par `gs:[...]`.
@@ -148,9 +153,10 @@ impl Processeur {
         Processeur {
             numero,
             apic: AtomicU8::new(0),
+            demarrage: AtomicU8::new(0),
             tenus: AtomicU32::new(0),
             dans_une_interruption: AtomicU32::new(0),
-            softirqs: AtomicU32::new(0),
+            pile_irq: AtomicU64::new(0),
             preemption: UnsafeCell::new(0),
             courante: AtomicPtr::new(core::ptr::null_mut()),
             inactive: AtomicPtr::new(core::ptr::null_mut()),
@@ -194,13 +200,39 @@ fn numero_brut() -> u32 {
     n
 }
 
-/// Le nombre de processeurs en service : 1 jusqu'à ce que les secondaires
-/// démarrent (6j), puis autant qu'il y en a qui ont répondu.
-static EN_SERVICE: AtomicU32 = AtomicU32::new(1);
+/// Les processeurs en service, un bit par numéro (le `cpu_online_mask` de
+/// Linux) : le 0 dès le démarrage, les secondaires à mesure que le premier
+/// les voit répondre (smp.rs). Release à l'écriture, Acquire à la lecture :
+/// ce qu'un secondaire a préparé avant d'être compté est visible de qui le
+/// compte.
+static EN_SERVICE: AtomicU64 = AtomicU64::new(1);
+/// Les processeurs que la machine a (la MADT), en service ou non (le
+/// `cpu_possible_mask`) : /sys/devices/system/cpu/possible et present.
+static POSSIBLES: AtomicU64 = AtomicU64::new(1);
 
 /// Le nombre de processeurs en service.
 pub fn nombre() -> usize {
-    EN_SERVICE.load(Ordering::Acquire) as usize
+    EN_SERVICE.load(Ordering::Acquire).count_ones() as usize
+}
+
+/// Le masque des processeurs en service (un bit par numéro).
+pub fn masque_en_service() -> u64 {
+    EN_SERVICE.load(Ordering::Acquire)
+}
+
+/// Le masque des processeurs de la machine.
+pub fn masque_possible() -> u64 {
+    POSSIBLES.load(Ordering::Relaxed)
+}
+
+/// Le processeur `n` est en service (smp.rs, quand il a répondu).
+pub fn declarer_en_service(n: usize) {
+    EN_SERVICE.fetch_or(1 << n, Ordering::Release);
+}
+
+/// Le processeur `n` existe (la MADT), qu'il réponde ou non.
+pub fn declarer_possible(n: usize) {
+    POSSIBLES.fetch_or(1 << n, Ordering::Relaxed);
 }
 
 /// La zone de ce processeur. Interruptions coupées, ou préemption coupée
@@ -306,14 +338,6 @@ pub fn interruptions_en_cours() -> u32 {
     unsafe { lire_gs_u32(offset_of!(Processeur, dans_une_interruption)) }
 }
 
-/// Le nombre de softirqs en cours sur ce processeur, en une instruction
-/// (voir l'en-tête).
-pub fn softirqs_en_cours() -> u32 {
-    // SAFETY: `softirqs` est un AtomicU32, écrit interruptions coupées par
-    // ce processeur (interruptions.rs, `comme_un_softirq`).
-    unsafe { lire_gs_u32(offset_of!(Processeur, softirqs)) }
-}
-
 /// Le numéro de ce processeur : une valeur qui peut être périmée dès
 /// qu'on la lit (interruptions actives, la tâche peut être déplacée), ce
 /// que `getcpu` et `sched_getcpu` acceptent (Linux le dit aussi).
@@ -345,10 +369,11 @@ pub fn lire_base_gs_programme() -> u64 {
 }
 
 /// Fixe la base de GS du programme en cours (le MSR KERNEL_GS_BASE) : à la
-/// bascule (tache.rs). L'appelant donne une adresse des programmes (une
-/// base au-dessus ferait prendre au chemin paranoïaque d'interruptions.rs
-/// la base du programme pour celle du noyau) ; elle est donc canonique, et
-/// wrmsr ne faute pas.
+/// bascule (tache.rs), et à zéro au démarrage d'un processeur secondaire
+/// (smp.rs), l'état de la mise sous tension, que le premier a hérité.
+/// L'appelant donne une adresse des programmes (une base au-dessus ferait
+/// prendre au chemin paranoïaque d'interruptions.rs la base du programme
+/// pour celle du noyau) ; elle est donc canonique, et wrmsr ne faute pas.
 pub fn ecrire_base_gs_programme(base: u64) {
     // SAFETY: KERNEL_GS_BASE existe sur tout processeur 64 bits ; `base` est
     // canonique (ci-dessus). Le noyau ne lit pas cette base-là : la sienne

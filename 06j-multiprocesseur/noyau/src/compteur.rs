@@ -6,9 +6,8 @@
 //! ni EPYC ni `max` ne le disent (`qemu64` non plus), et certains vrais
 //! processeurs ne le disent pas. Sans lui, l'heure de ns_monotone n'avancerait
 //! qu'au tic, d'une milliseconde : de quoi faire échouer ce qui mesure une
-//! durée plus courte (deux lectures de l'heure qui se suivent, que compare
-//! linux/temps.c ; une attente de moins d'une milliseconde). Linux, lui,
-//! prend alors un autre compteur
+//! durée plus courte (le RTT d'un segment de TCP, le temps restant d'un
+//! minuteur, le débit d'un envoi). Linux, lui, prend alors un autre compteur
 //! (une `clocksource`), par ordre de préférence : TSC (cote 300), HPET (250),
 //! PM timer de l'ACPI (200), et le tic en dernier recours. C'est le même
 //! ordre ici.
@@ -34,8 +33,8 @@
 //!     HPET qu'a toute machine de QEMU).
 //!
 //! LE PRINCIPE (la `clocksource` et le `timekeeper` de Linux). Un compteur
-//! matériel n'a que 24 ou 32 bits : on l'ÉTEND à 64. À chaque tic (`tic`,
-//! horloge.rs), on lit le compteur et on ajoute au total
+//! matériel n'a que 24 ou 32 bits : on l'ÉTEND à 64. À chaque tic du
+//! processeur 0 (`tic`, horloge.rs), on lit le compteur et on ajoute au total
 //! `cycles` ce dont il a avancé depuis la dernière fois, modulo sa taille
 //! (`ecart`) ; on garde aussi la valeur lue (`dernier`). L'heure est alors,
 //! à tout instant, `origine + (cycles + ecart(lecture, dernier)) × mult >> 32` :
@@ -55,20 +54,25 @@
 //!
 //! LES LECTEURS ET L'ÉCRIVAIN. Les trois mots qui changent (`cycles`,
 //! `dernier`, `origine`) sont publiés par un SEQLOCK (le `tk_core.seq` de
-//! Linux) : l'écrivain, le tic (interruptions coupées : un seul à la fois),
-//! rend le compteur impair, écrit, le rend pair ; un lecteur, que le tic peut
-//! interrompre, lit le compteur du seqlock, les trois mots, le
-//! compteur MATÉRIEL, puis le compteur du seqlock encore, et recommence
-//! s'il a changé. Le compteur matériel est lu DANS la fenêtre : sinon un lecteur retardé (une
+//! Linux), comme les paramètres du TSC : l'écrivain, le tic du processeur 0
+//! (interruptions coupées : un seul à la fois), rend le compteur impair,
+//! écrit, le rend pair ; un lecteur, d'un processeur quelconque, lit le
+//! compteur du seqlock, les trois mots, le compteur MATÉRIEL, puis le
+//! compteur du seqlock encore, et recommence s'il a changé. Le compteur
+//! matériel est lu DANS la fenêtre : sinon un lecteur retardé (une
 //! interruption entre sa lecture et son calcul) mêlerait une lecture d'avant
 //! le tic à des mots d'après, et verrait le compteur reculer de presque un
 //! tour. Écarté : couper les interruptions le temps d'une lecture, qui
-//! suffirait avec un seul processeur, pas avec plusieurs (6j) ; et un verrou
-//! pour les lecteurs, pour une lecture qui sert partout.
+//! suffisait avec un seul processeur, pas avec plusieurs ; et un verrou pour
+//! les lecteurs, pour une lecture qui sert partout (TCP, minuteurs...) sur
+//! tous les processeurs.
 //!
 //! LA CONTINUITÉ. À l'initialisation, l'origine est l'heure du moment
 //! (celle du TSC, ou des tics si le TSC ne sert pas : 0 au démarrage) : l'heure
-//! ne saute pas quand on passe d'une horloge à l'autre.
+//! ne saute pas quand on passe d'une horloge à l'autre. Si le TSC est
+//! déclassé en marche (tsc.rs, un secondaire dont le TSC n'est pas accordé),
+//! `raccorder_a` replace l'origine pour que cette horloge reprenne l'heure du
+//! TSC à cet instant : elle suit le TSC qui s'arrête, sans saut.
 //!
 //! LA VÉRIFICATION. Un compteur menteur (un HPET dont la période est fausse,
 //! un PM timer qui ne bat pas à sa fréquence : des chipsets l'ont fait) fausse
@@ -164,7 +168,7 @@ static TOURS_MANQUES: AtomicU64 = AtomicU64::new(0);
 /// Le témoin (voir l'en-tête) : le port du PM timer (0 : pas de témoin) ;
 /// sous son propre seqlock (le même schéma que celui du compteur), les cycles
 /// qu'il a comptés depuis l'initialisation et sa dernière valeur lue. Un seul
-/// écrivain : le tic (`tic`), tous les `TEMOIN_TICS`.
+/// écrivain : le tic du processeur 0 (`tic`), tous les `TEMOIN_TICS`.
 static TEMOIN: AtomicU16 = AtomicU16::new(0);
 static TEMOIN_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static TEMOIN_CYCLES: AtomicU64 = AtomicU64::new(0);
@@ -272,15 +276,13 @@ pub fn en_nanosecondes(cycles: u64, mult: u64) -> u64 {
 }
 
 /// Publie de nouvelles valeurs (voir le seqlock, dans l'en-tête). Un seul
-/// écrivain à la fois : le tic (interruptions coupées), ou l'initialisation
-/// (avant les interruptions).
+/// écrivain à la fois : le tic du processeur 0, ou `raccorder_a` (même
+/// processeur, interruptions coupées), ou l'initialisation (avant les
+/// interruptions).
 fn publier(cycles: u64, dernier: u64, origine: i64) {
     let s = SEQUENCE.load(Ordering::Relaxed);
     SEQUENCE.store(s.wrapping_add(1), Ordering::Relaxed);
-    // Une barrière complète de part et d'autre des trois écritures : un
-    // lecteur qui a vu le compteur impair ne lit rien d'à moitié écrit, et
-    // celui qui le voit pair après coup voit les trois mots (le tampon
-    // d'écriture de x86 garde l'ordre des écritures ; le compilateur, non).
+    // Une barrière complète de part et d'autre : voir tsc.rs, `publier`.
     fence(Ordering::SeqCst);
     CYCLES.store(cycles, Ordering::Relaxed);
     DERNIER.store(dernier, Ordering::Relaxed);
@@ -403,7 +405,7 @@ pub fn tours_manques(passe: u64, compte: u64, tour: u64) -> u64 {
     (passe.saturating_sub(compte) + tour / 2) / tour
 }
 
-/// Appelée à chaque tic, interruptions coupées (horloge.rs) :
+/// Appelée à chaque tic du processeur 0, interruptions coupées (horloge.rs) :
 /// ajoute au total ce dont le compteur a avancé depuis le tic d'avant ; et,
 /// tous les `TEMOIN_TICS`, ce dont le témoin a avancé, s'il y en a un. Le TSC,
 /// s'il sert, surveille chaque avance du compteur (`surveiller`).
@@ -424,6 +426,26 @@ pub fn tic() {
         let lu = lire_pm(port) as u64;
         publier_temoin(TEMOIN_CYCLES.load(Ordering::Relaxed) + ecart(lu, TEMOIN_DERNIER.load(Ordering::Relaxed), PM_MASQUE as u64), lu);
     }
+}
+
+/// Replace l'origine pour que l'heure du compteur soit celle que rend `heure`
+/// à cet instant : quand le TSC est déclassé (tsc.rs), le compteur reprend
+/// son heure, sans saut. `heure` est toujours appelée, compteur ou non, et
+/// rend l'heure à retenir ; le compteur est lu AVANT elle : si elle prend du
+/// temps (la lecture du TSC, plus loin dans le code), l'heure du compteur
+/// saute en avant de ce temps, jamais en arrière. Sur le processeur 0,
+/// interruptions coupées (l'écrivain unique du seqlock).
+pub fn raccorder_a(heure: impl FnOnce() -> u64) -> u64 {
+    let genre = GENRE.load(Ordering::Relaxed);
+    if genre == AUCUN {
+        return heure();
+    }
+    let lu = lire_brut(genre, ADRESSE.load(Ordering::Relaxed));
+    let ns = heure();
+    let cycles = CYCLES.load(Ordering::Relaxed) + ecart(lu, DERNIER.load(Ordering::Relaxed), MASQUE.load(Ordering::Relaxed));
+    let ecoule = en_nanosecondes(cycles, MULT.load(Ordering::Relaxed)) as i64;
+    publier(cycles, lu, (ns as i64).saturating_sub(ecoule));
+    ns
 }
 
 /// Ce que l'initialisation a trouvé, pour l'afficher.

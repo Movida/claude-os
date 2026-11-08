@@ -9,7 +9,9 @@ ppm ; l'heure a la nanoseconde meme sans TSC.
 pas de TSC pour comparer : ok.
 [noyau] Compteur d'horloge : HPET et PM timer,
 ppm : ok.
-[noyau] Horloge : PIT, 1000 Hz, vecteur 0x30.
+[noyau] Horloge : timer de l'APIC (
+mesure contre le PIT), 1000 Hz, vecteur 0xec ; PIT arrete.
+[noyau] 4 processeurs en service.
 [linux] mmx-ecrit : mm0, mm7 et xmm0 remplis, arrondi x87 change.
 [linux] mmx-lit : registres x87, MMX et SSE a l'etat initial : ok.
 [noyau] mmx-lit : termine, code de sortie 0 ; memoire rendue : ok.

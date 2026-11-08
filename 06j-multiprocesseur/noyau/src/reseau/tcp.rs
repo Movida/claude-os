@@ -2736,7 +2736,7 @@ enum Creee {
 /// Choix de conception : en trois temps, chacun une fonction à part (`preparer_fille`, `tcb_de_fille`,
 /// `inscrire_fille`), pour que le cadre de celle-ci ne garde que ce qu'ils se passent (`Pour`). Un seul
 /// bloc gardait tout ce que demandent les trois sous la `Tcb` de la fille (`tcb_de_fille` : plus d'un Kio
-/// et demi, deux fois) : sur la pile des softirqs, où se vide `lo`, la création d'une fille est, avec
+/// et demi, deux fois) : sur la pile d'interruption, où se vide `lo`, la création d'une fille est, avec
 /// l'émission d'un segment, le chemin le plus long de TCP (mesuré : 10 664 octets de 12 288 permis).
 #[inline(never)]
 fn creer_fille(filles: &mut VecDeque<Fille>, options: &OptionsTcp, numero_ecoute: u64, miroir: &socket::Options,

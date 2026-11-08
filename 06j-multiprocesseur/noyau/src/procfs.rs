@@ -1188,7 +1188,7 @@ fn produire(source: u32, argument: u64, curseur: u64) -> Result<Enregistrement, 
         if curseur > 0 {
             return Ok(None);
         }
-        return Ok(Some((faillible::copie(valeur)?, 1)));
+        return Ok(Some((valeur?, 1)));
     }
     // La tâche `argument`. Sans mémoire (un zombie : sa tâche est morte, il
     // attend d'être recueilli ; un fil principal parti avant les autres) :
@@ -1216,15 +1216,15 @@ fn produire(source: u32, argument: u64, curseur: u64) -> Result<Enregistrement, 
         }
         CPUINFO => {
             // Un bloc par processeur en service (`c_start`, `c_next`) : le
-            // curseur est le numéro du prochain à montrer (un seul en 6d).
+            // curseur est le numéro du prochain à montrer.
             let mut t = Ecrit(Vec::new());
-            match crate::identification::ecrire_cpuinfo(&mut t, curseur as usize) {
-                Some(r) => {
+            for n in curseur.min(crate::processeur::MAX as u64) as usize..crate::processeur::MAX {
+                if let Some(r) = crate::identification::ecrire_cpuinfo(&mut t, n) {
                     r.map_err(|_| Erreur::ENOMEM)?;
-                    Ok(Some((t.0, curseur + 1)))
+                    return Ok(Some((t.0, n as u64 + 1)));
                 }
-                None => Ok(None),
             }
+            Ok(None)
         }
         NET_PNP | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP | NET_TCP | NET_UNIX | NET_IGMP | NET_MCFILTER | NET_DEV_MCAST => {
             let f = match source {
@@ -1487,15 +1487,15 @@ fn status(n: u32) -> Result<Vec<u8>, Erreur> {
         writeln!(e, "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}", 0, effectives, effectives,
                  TOUTES, 0)?;
         writeln!(e, "NoNewPrivs:\t0\nSpeculation_Store_Bypass:\tunknown\nSpeculationIndirectBranch:\tunsupported")?;
-        // UNIPROCESSEUR : un seul processeur, le 0, que toute tâche peut
-        // prendre (le masque de sched_getaffinity) : au format `%*pb` de
-        // Linux sur `nr_cpu_ids` bits, « 1 », et sa liste, « 0 » ; avec
-        // plusieurs, le masque de la tâche, comme sched_getaffinity.
-        writeln!(e, "Cpus_allowed:\t1\nCpus_allowed_list:\t0")?;
-        let (volontaires, forcees) = t.usage().lire().bascules();
-        writeln!(e, "voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}", volontaires, forcees)
+        e.write_str("Cpus_allowed:\t")?;
+        let possibles = crate::processeur::masque_possible();
+        ecrire_masque(&mut e, t.affinite() & possibles, 64 - possibles.leading_zeros())
     })();
     r.map_err(|_| Erreur::ENOMEM)?;
+    e.write_str("\nCpus_allowed_list:\t").map_err(|_| Erreur::ENOMEM)?;
+    e.0.ajouter_tranche(&sysfs::liste(t.affinite() & crate::processeur::masque_possible())?)?;
+    let (volontaires, forcees) = t.usage().lire().bascules();
+    writeln!(e, "voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}", volontaires, forcees).map_err(|_| Erreur::ENOMEM)?;
     Ok(e.0)
 }
 
@@ -1554,6 +1554,33 @@ pub fn peripherique_de(vue: &fichiers::montages::Vue<'_, vfs::Montage<'_>>, o: O
 /// fdinfo écrit en hexadécimal (`sdev:` d'epoll et d'inotify).
 pub fn dev_noyau((majeur, mineur): (u32, u32)) -> u32 {
     majeur << 20 | mineur
+}
+
+/// Un masque de processeurs au format `%*pb` de Linux (`bitmap_string`) sur
+/// `bits` bits (le `nr_cpu_ids`, le plus grand numéro possible plus un) :
+/// en hexadécimal, par groupes de 32 bits du plus haut au plus bas, séparés
+/// par des virgules, chacun sur 8 chiffres sauf le premier, sur autant de
+/// chiffres que ses bits en demandent (4 processeurs : « f »).
+fn ecrire_masque(e: &mut Ecrit, masque: u64, bits: u32) -> fmt::Result {
+    let bits = bits.max(1);
+    let mut premier = bits % 32;
+    if premier == 0 {
+        premier = 32;
+    }
+    let mut i = bits.next_multiple_of(32) - 32;
+    let mut largeur = premier.div_ceil(4) as usize;
+    let mut morceau = premier;
+    loop {
+        let valeur = (masque >> i) & ((1u64 << morceau) - 1);
+        write!(e, "{:0largeur$x}", valeur, largeur = largeur)?;
+        if i == 0 {
+            return Ok(());
+        }
+        e.write_str(",")?;
+        i -= 32;
+        largeur = 8;
+        morceau = 32;
+    }
 }
 
 /// /proc/version : le `linux_proc_banner` de Linux (fs/proc/version.c), le

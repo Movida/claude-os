@@ -109,9 +109,11 @@ pub fn ns_monotone() -> u64 {
     crate::tsc::nanosecondes().or_else(crate::compteur::nanosecondes).unwrap_or_else(ns_au_tic)
 }
 
-/// Le temps des tics.
+/// Le temps des tics, plus, si le TSC a été déclassé en marche (tsc.rs, un
+/// secondaire dont le TSC n'est pas accordé), le décalage qui fait que
+/// l'heure ne saute pas (nul sinon).
 fn ns_au_tic() -> u64 {
-    horloge::nanosecondes(horloge::tics())
+    horloge::nanosecondes(horloge::tics()).saturating_add_signed(crate::tsc::decalage())
 }
 
 /// L'heure avec laquelle l'ordonnanceur compte le temps de calcul des

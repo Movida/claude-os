@@ -67,6 +67,8 @@ wait
 /bin/tubes sigpipe
 # Les petits appels de claude (6d) : uname, sched_getaffinity, futex, prctl.
 /bin/systeme
+# Les processeurs (6j) : cpu/online, l'affinite (gardee), getcpu.
+/bin/processeurs
 # eventfd et epoll (6d) : la boucle d'événements de Bun, créée mais pas encore attendue.
 /bin/evenements
 # timerfd (6f) : un minuteur derrière un descripteur, attendu par read, poll et epoll ; setitimer et alarm ; timer_create.

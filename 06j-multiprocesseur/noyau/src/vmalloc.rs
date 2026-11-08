@@ -82,25 +82,63 @@ static PILES: AtomicUsize = AtomicUsize::new(0);
 /// Le nombre maximal de fils, la règle de Linux (`set_max_threads`,
 /// kernel/fork.c) : que les piles noyau de tous les fils ne prennent pas
 /// plus d'un huitième de la mémoire, soit mémoire / (8 × 16 Kio) ; au
-/// moins 20 (MIN_THREADS). 1024 pour 128 Mio, 16 384 pour 2 Gio. Moins la
-/// pile des softirqs (`garder_pour_les_softirqs`), prise dans la même zone.
+/// moins 20 (MIN_THREADS). 1024 pour 128 Mio, 16 384 pour 2 Gio ; moins
+/// les piles que les processeurs ont prises pour toujours, qu'aucun fil
+/// n'aura : celles de l'IST des secondaires (`garder_pour_ist`, quatre
+/// chacun), et la pile d'interruption de chacun (`garder_pour_interruptions`).
 pub fn max_threads() -> usize {
-    PILES.load(Ordering::Relaxed) - usize::from(SOFTIRQS.load(Ordering::Relaxed) != 0)
+    let gardees = IST.iter().chain(&INTERRUPTIONS).filter(|c| c.load(Ordering::Relaxed) != 0).count();
+    PILES.load(Ordering::Relaxed) - gardees
 }
 
-/// La case prise pour toujours par la pile des softirqs (interruptions.rs),
-/// plus un (0 : aucune). Pour nommer un débordement (`garde_touchee` : « la
-/// pile des softirqs », pas « la pile noyau d'une tache »), et pour la
-/// retrancher de `max_threads`.
-static SOFTIRQS: AtomicU64 = AtomicU64::new(0);
+/// Les piles de tâche prises pour toujours par les piles de l'IST des
+/// processeurs secondaires (smp.rs) : par processeur et par rôle, le numéro
+/// de la case plus un (0 : aucune). Pour nommer un débordement
+/// (`garde_touchee` : « la pile IST (NMI) du processeur 2 », pas « la pile
+/// noyau d'une tache »), et pour les retrancher de `max_threads`.
+static IST: [AtomicU64; 4 * crate::processeur::MAX] = [const { AtomicU64::new(0) }; 4 * crate::processeur::MAX];
+/// Les quatre rôles, dans l'ordre des piles de l'IST (gdt.rs).
+const ROLES_IST: [&str; 4] = ["double faute", "NMI", "debogage", "verification machine"];
+/// De même, la pile d'interruption de chaque processeur (interruptions.rs) :
+/// le numéro de sa case plus un.
+static INTERRUPTIONS: [AtomicU64; crate::processeur::MAX] = [const { AtomicU64::new(0) }; crate::processeur::MAX];
 
-/// Donne la pile `p` pour toujours aux softirqs ; rend son sommet. Jamais
-/// rendue : le noyau s'en sert jusqu'à l'arrêt.
-pub fn garder_pour_les_softirqs(p: Pile) -> u64 {
-    SOFTIRQS.store(p.case as u64 + 1, Ordering::Relaxed);
+/// Donne la pile `p` pour toujours au processeur `processeur`, pour ses
+/// interruptions ; rend son sommet.
+pub fn garder_pour_interruptions(p: Pile, processeur: usize) -> u64 {
+    INTERRUPTIONS[processeur].store(p.case as u64 + 1, Ordering::Relaxed);
     let haut = p.haut();
     core::mem::forget(p);
     haut
+}
+
+/// Donne la pile `p` pour toujours à la pile de l'IST de rôle `role` (0 à
+/// 3) du processeur `processeur` ; rend son sommet. Jamais rendue : un
+/// processeur en service ne s'arrête pas.
+pub fn garder_pour_ist(p: Pile, processeur: usize, role: usize) -> u64 {
+    IST[processeur * 4 + role].store(p.case as u64 + 1, Ordering::Relaxed);
+    let haut = p.haut();
+    core::mem::forget(p);
+    haut
+}
+
+/// Ce que garde une page de garde de la zone des piles : la pile d'une
+/// tâche, une pile de l'IST d'un processeur secondaire, ou la pile
+/// d'interruption d'un processeur.
+pub enum GardePile {
+    Tache,
+    Ist { processeur: usize, role: &'static str },
+    Interruptions { processeur: usize },
+}
+
+impl core::fmt::Display for GardePile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            GardePile::Tache => write!(f, "la pile noyau d'une tache"),
+            GardePile::Ist { processeur, role } => write!(f, "la pile IST ({}) du processeur {}", role, processeur),
+            GardePile::Interruptions { processeur } => write!(f, "la pile d'interruption du processeur {}", processeur),
+        }
+    }
 }
 
 /// La zone des projections commence après celle des piles, à 1 Gio
@@ -265,19 +303,21 @@ impl Drop for Pile {
     }
 }
 
-/// Si `adresse` est dans la garde d'une case de la zone des piles : ce
-/// qu'elle garde, la pile d'une tâche ou celle des softirqs, pour le
-/// message d'un débordement (voir pagination::garde_touchee).
-pub fn garde_touchee(adresse: u64) -> Option<&'static str> {
+/// Si `adresse` est dans la garde d'une pile de la zone : laquelle (pour le
+/// message d'un débordement, voir pagination::garde_touchee).
+pub fn garde_touchee(adresse: u64) -> Option<GardePile> {
     let piles = PILES.load(Ordering::Relaxed) as u64;
     if !(adresse >= DEBUT && adresse < DEBUT + piles * CASE && (adresse - DEBUT) % CASE < PAGE) {
         return None;
     }
-    if (adresse - DEBUT) / CASE + 1 == SOFTIRQS.load(Ordering::Relaxed) {
-        Some("la pile des softirqs")
-    } else {
-        Some("la pile noyau d'une tache")
-    }
+    let case = (adresse - DEBUT) / CASE + 1;
+    let ist = IST.iter().position(|c| c.load(Ordering::Relaxed) == case);
+    let interruptions = INTERRUPTIONS.iter().position(|c| c.load(Ordering::Relaxed) == case);
+    Some(match (ist, interruptions) {
+        (Some(i), _) => GardePile::Ist { processeur: i / 4, role: ROLES_IST[i % 4] },
+        (None, Some(processeur)) => GardePile::Interruptions { processeur },
+        (None, None) => GardePile::Tache,
+    })
 }
 
 /// Comment projeter une plage de la zone des projections.
