@@ -81,7 +81,15 @@ use core::arch::asm;
 use crate::verrou::Verrou;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-/// La fréquence mesurée, en kHz ; 0 : pas de TSC fiable.
+/// La fréquence mesurée, en kHz ; 0 : pas de TSC fiable. Écrite en
+/// dernier par l'étalonnage, après MULT et ORIGINE, puis une fois par
+/// l'affinage (voir ORIGINE) : des paramètres du démarrage, que tous les
+/// processeurs lisent (Relaxed ; les secondaires les reçoivent par la
+/// poignée de main de leur départ, 6j). S'ils devaient changer pendant que
+/// d'autres processeurs lisent l'heure (l'affinage après le départ des
+/// secondaires, un TSC déclassé en marche parce qu'un secondaire n'a pas
+/// le même), il faudrait un « seqlock » (le `tk_core.seq` de Linux), ou un
+/// seul mot publié qui désigne une structure immuable.
 static KHZ: AtomicU64 = AtomicU64::new(0);
 /// Le facteur de conversion en nanosecondes (voir l'en-tête).
 static MULT: AtomicU64 = AtomicU64::new(0);

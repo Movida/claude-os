@@ -4112,7 +4112,7 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, 
         }
         // (`sk_stream_wait_memory` : SOCKWQ_ASYNC_NOSPACE.) La place est
         // revue derrière le drapeau, sous le verrou court de la socket.
-        flux(s).asynchrone.marquer_sans_place(|| g.avec_court(|_, c| c.place == 0));
+        flux(s).asynchrone.marquer_sans_place(|| g.avec_court(|_, c| !c.ecrivable));
         if non_bloquant {
             return if fait > 0 { Ok(fait) } else { Err(-EAGAIN) };
         }

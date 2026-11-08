@@ -736,9 +736,9 @@ fn liberer(mut m: Message) {
 
 /// `unix_writable` : au plus un quart de SO_SNDBUF en route, moins un octet : `sk_wmem_alloc` naît à
 /// 1 (`sk_alloc`), et c'est lui, tel quel, que Linux compare (au quart tout juste : plus de
-/// POLLOUT, mesuré).
+/// POLLOUT, mesuré). SeqCst : la paire de `ListeAsync::marquer_sans_place`.
 fn inscriptible(s: &Socket) -> bool {
-    (unix(s).envoyes.load(Ordering::Relaxed) + 1) * 4 <= s.sndbuf.load(Ordering::Relaxed) as usize
+    (unix(s).envoyes.load(Ordering::SeqCst) + 1) * 4 <= s.sndbuf.load(Ordering::Relaxed) as usize
 }
 
 /// La place que prenait `m` chez son émetteur, et le réveil de qui l'y attend : aussi pour un

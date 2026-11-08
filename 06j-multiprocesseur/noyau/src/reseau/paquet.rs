@@ -159,7 +159,7 @@ impl Retenue {
     /// Un envoi a de la place : moins que SO_SNDBUF en route
     /// (`sock_alloc_send_pskb` ; un seul paquet peut donc le dépasser).
     pub fn place(&self) -> bool {
-        self.octets.load(Ordering::Relaxed) < self.limite.load(Ordering::Relaxed)
+        self.octets.load(Ordering::SeqCst) < self.limite.load(Ordering::Relaxed)
     }
 
     /// `poll` dit POLLOUT : moins que la moitié de SO_SNDBUF en route
@@ -167,7 +167,7 @@ impl Retenue {
     /// (`sk_alloc`), et c'est lui, tel quel, que Linux compare ici, quand
     /// `place` en retire cet octet (`sk_wmem_alloc_get`).
     pub fn ecriture_possible(&self) -> bool {
-        self.octets.load(Ordering::Relaxed) + 1 < self.limite.load(Ordering::Relaxed) / 2
+        self.octets.load(Ordering::SeqCst) + 1 < self.limite.load(Ordering::Relaxed) / 2
     }
 
     /// Un `sk_buff` de plus dans le même datagramme, qui en a déjà pris `pris`
@@ -179,12 +179,13 @@ impl Retenue {
 
     /// La place a manqué (SOCKWQ_ASYNC_NOSPACE) : la place rendue rappellera la
     /// socket même si personne n'attend dans sa file (pour SIGIO). `encore_sans_place`
-    /// le revérifie après le drapeau, comme `etrangler` : la place rendue entre les
-    /// deux (`Proprietaire::rendre`) ne voyait pas encore le drapeau, on se rappelle
-    /// soi-même.
+    /// le revérifie après le drapeau, comme `etrangler` : le motif de Dekker avec
+    /// `Proprietaire::rendre`, SeqCst des deux côtés (`place` et `ecriture_possible`
+    /// lisent `octets` en SeqCst pour cela) ; la place rendue entre les deux ne
+    /// voyait pas encore le drapeau, on se rappelle soi-même.
     pub fn marquer_sans_place(&self, encore_sans_place: impl FnOnce() -> bool) {
-        self.sans_place.store(true, Ordering::Relaxed);
-        if !encore_sans_place() && self.sans_place.swap(false, Ordering::Relaxed) {
+        self.sans_place.store(true, Ordering::SeqCst);
+        if !encore_sans_place() && self.sans_place.swap(false, Ordering::SeqCst) {
             super::tache::armer_precis(self.socket, 0);
         }
     }
@@ -206,9 +207,18 @@ impl Retenue {
 
     /// TSQ_THROTTLED : rappeler la socket à la prochaine fin d'émission. Tout a pu
     /// être rendu avant ce drapeau : personne ne le verrait, on se rappelle soi-même.
+    /// Le motif de Dekker (processeur.rs) avec `Proprietaire::rendre` : ici « je pose
+    /// `etranglee`, puis je lis `octets` », là « je rends mes `octets`, puis je lis
+    /// `etranglee` » ; sans SeqCst des deux côtés (un `xchg` pour l'écriture), x86
+    /// laisse la lecture d'`octets` passer devant l'écriture encore dans le tampon :
+    /// la socket voit encore des octets en vol, la fin d'émission ne voit pas le
+    /// drapeau, personne ne rappelle la socket, et TCP attend un minuteur. C'est le
+    /// `smp_mb__after_atomic()` de `tcp_small_queue_check` (« It is possible TX
+    /// completion already happened before we set TSQ_THROTTLED »). Sur un seul
+    /// processeur, invisible.
     pub fn etrangler(&self) {
-        self.etranglee.store(true, Ordering::Relaxed);
-        if self.octets() == 0 && self.etranglee.swap(false, Ordering::Relaxed) {
+        self.etranglee.store(true, Ordering::SeqCst);
+        if self.octets.load(Ordering::SeqCst) == 0 && self.etranglee.swap(false, Ordering::SeqCst) {
             self.rappeler();
         }
     }
@@ -260,9 +270,10 @@ impl Proprietaire {
     pub fn rendre(self) {
         // Son avis, après (le destructeur du `sk_buff`, puis ses pages : `Drop`).
         let r = &self.retenue;
-        let reste = r.octets.fetch_sub(self.taille, Ordering::Relaxed) - self.taille;
+        // SeqCst : la paire d'`etrangler` (voir là), et de `marquer_sans_place`.
+        let reste = r.octets.fetch_sub(self.taille, Ordering::SeqCst) - self.taille;
         r.rendu.fetch_max(self.numero, Ordering::Relaxed);
-        if r.etranglee.swap(false, Ordering::Relaxed) {
+        if r.etranglee.swap(false, Ordering::SeqCst) {
             r.rappeler();
         }
         // Une socket de datagrammes (`sock_wfree`, puis `sock_def_write_space`), quand elle a
@@ -275,7 +286,7 @@ impl Proprietaire {
             if a.active() {
                 a.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
             }
-            if r.sans_place.load(Ordering::Relaxed) {
+            if r.sans_place.load(Ordering::SeqCst) {
                 super::tache::armer_precis(r.socket, 0);
             }
         }

@@ -467,8 +467,7 @@ pub fn initialiser() {
 /// s'ils sont nuls, ils le restent pour nous (l'exception écrite dans
 /// processeur.rs).
 pub fn dans_une_interruption() -> bool {
-    let zone = crate::processeur::courant_sans_verification("les comptes des interruptions du contexte courant");
-    zone.dans_une_interruption.load(Ordering::Relaxed) != 0 || zone.softirqs.load(Ordering::Relaxed) != 0
+    crate::processeur::interruptions_en_cours() != 0 || crate::processeur::softirqs_en_cours() != 0
 }
 
 /// Appelée par le code commun pour chaque interruption.
@@ -603,7 +602,7 @@ static PILE_DES_SOFTIRQS: AtomicU64 = AtomicU64::new(0);
 /// pas, il dit seulement où l'on est. Lu interruptions actives aussi, comme
 /// `dans_une_interruption`.
 pub fn dans_un_softirq() -> bool {
-    crate::processeur::courant_sans_verification("le compte des softirqs du contexte courant").softirqs.load(Ordering::Relaxed) != 0
+    crate::processeur::softirqs_en_cours() != 0
 }
 
 /// Exécute `corps` sur la pile de sommet `sommet`, puis revient sur la
