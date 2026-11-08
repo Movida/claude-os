@@ -187,7 +187,9 @@ fn attendre_la_porteuse(i: &Interface) {
             message = maintenant + PORTEUSE_MESSAGE;
         }
         let interruptions = cpu::couper_interruptions();
+        tache::courante().preparer_sommeil(Sommeil::Ininterruptible);
         attente::dormir(Some(maintenant + 1_000_000), Sommeil::Ininterruptible);
+        tache::courante().reveille();
         if interruptions {
             cpu::activer_interruptions();
         }
@@ -223,6 +225,8 @@ pub fn configurer() {
         // (une réponse arrivée entre-temps réveille), interruptions
         // coupées entre les deux : rien ne se perd.
         let interruptions = cpu::couper_interruptions();
+        // « Je vais dormir » avant de regarder la fin (attente.rs).
+        tache::courante().preparer_sommeil(Sommeil::Ininterruptible);
         let echeance = match EN_COURS.verrouiller().as_ref() {
             Some(c) if !c.fini => {
                 c.attente.inscrire();
@@ -231,12 +235,18 @@ pub fn configurer() {
             _ => None,
         };
         let Some(echeance) = echeance else {
+            tache::courante().reveille();
             if interruptions {
                 cpu::activer_interruptions();
             }
             break;
         };
         attente::dormir(Some(echeance), Sommeil::Ininterruptible);
+        // « En cours » aussitôt : la suite affiche des messages (le verrou
+        // qui dort de la console), interdit avec un sommeil encore posé
+        // (attente.rs ; trouvé par la relecture de 6j, sur la machine sans
+        // serveur DHCP, qui dit chaque essai).
+        tache::courante().reveille();
         if let Some(c) = EN_COURS.verrouiller().as_ref() {
             c.attente.retirer(tache::courante());
         }

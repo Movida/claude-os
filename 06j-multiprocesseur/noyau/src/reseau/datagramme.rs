@@ -17,7 +17,7 @@ use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
 use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
-use crate::{cpu, tache, temps};
+use crate::tache::Reveil;
 use crate::partage::Arc;
 use core::sync::atomic::Ordering;
 use formats::reseau::ipv4 as format_ipv4;
@@ -737,11 +737,6 @@ fn faire_le_paquet(s: &Arc<Socket>, d: &Depart, bouche: bool, charge: usize, non
 /// envoi sans bouchon) : un autre fil peut s'en servir pendant l'attente.
 /// L'attente n'est pas exclusive (`sock_wait_for_wmem`) : la place rendue
 /// réveille tous ceux qui l'attendent, et chacun revoit s'il en reste.
-/// Chaque tour se fait interruptions coupées, de ce qu'on voit jusqu'au
-/// sommeil, comme `Socket::attendre_lecture`.
-/// UNIPROCESSEUR : la place ne peut pas être rendue entre les deux sans
-/// réveiller ; avec plusieurs, l'état du sommeil posé avant de revoir la
-/// place (le `prepare_to_wait` de Linux), que le réveil défait.
 /// Chaque erreur jette le paquet (OutDiscards).
 pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
     attendre_la_place(s, non_bloquant, delai).map_err(jete)
@@ -751,19 +746,18 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
     const EINTR: i64 = 4;
     const EPIPE: i64 = 32;
     let Some(r) = &s.envois else { return Ok(()) };
-    let echeance = delai.map(|d| temps::ns_monotone().saturating_add(d));
-    let interruptions = cpu::couper_interruptions();
-    let t = tache::courante();
-    let r = loop {
+    let echeance = delai.map(|d| crate::temps::ns_monotone().saturating_add(d));
+    let arretee = || s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0;
+    loop {
         let erreur = s.prendre_erreur();
         if erreur != 0 {
-            break Err(-(erreur as i64));
+            return Err(-(erreur as i64));
         }
-        if s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0 {
-            break Err(-EPIPE);
+        if arretee() {
+            return Err(-EPIPE);
         }
         if r.place() {
-            break Ok(());
+            return Ok(());
         }
         // SOCKWQ_ASYNC_NOSPACE et SOCK_NOSPACE : la place rendue le dira par
         // SIGIO (asynchrone.rs) et rappellera la socket (paquet.rs), revue
@@ -772,26 +766,20 @@ fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Resu
         s.asynchrone.marquer_sans_place(|| !r.place());
         r.marquer_sans_place(|| !r.place());
         s.place_manquee.store(true, Ordering::Relaxed);
-        if non_bloquant {
-            break Err(-EAGAIN);
-        }
-        if tache::signal_en_attente() {
-            break Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS });
-        }
-        if echeance.is_some_and(|e| e <= temps::ns_monotone()) {
-            break Err(-EAGAIN);
+        // (SO_SNDTIMEO négatif : un délai nul, donc aucune attente.)
+        if non_bloquant || delai == Some(0) {
+            return Err(-EAGAIN);
         }
         // Qui attend dans l'appel n'a pas de SIGIO à la place rendue :
         // SOCKWQ_ASYNC_NOSPACE effacé avant d'attendre (`sock_wait_for_wmem`).
         s.asynchrone.oublier_sans_place();
-        s.attente.inscrire();
-        attente::dormir(echeance, Sommeil::Interruptible);
-        s.attente.retirer(t);
-    };
-    if interruptions {
-        cpu::activer_interruptions();
+        let pret = || r.place() || arretee() || s.reception.verrouiller().erreur != 0;
+        match attente::attendre_que(&s.attente, attente::Inscription::Ordinaire, Sommeil::Interruptible, echeance, pret) {
+            Reveil::Reveillee => {}
+            Reveil::Echeance => return Err(-EAGAIN),
+            Reveil::Signal => return Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS }),
+        }
     }
-    r
 }
 
 /// Le paquet `p` d'une socket de datagrammes compte dans son SO_SNDBUF

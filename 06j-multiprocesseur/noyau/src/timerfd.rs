@@ -31,13 +31,13 @@
 //!     l'heure.
 
 use crate::appels_fichiers::{FichierTenu, installer_fichier, tenir};
-use crate::attente::{self, FileAttente, Sommeil};
+use crate::attente::{self, FileAttente, Inscription, Sommeil};
 use crate::copie_utilisateur::{copier_depuis_utilisateur, copier_vers_utilisateur_partiel};
 use crate::descripteurs::{FichierOuvert, Prive, Sorte, Tenu};
 use crate::minuteurs::{Minuteur, Quoi};
 use crate::sondage::{POLLIN, Table};
 use crate::tache::Reveil;
-use crate::{cpu, tache, temps};
+use crate::temps;
 use crate::partage::Arc;
 use fichiers::montages::Objet;
 
@@ -255,14 +255,7 @@ pub fn lire_morceaux(o: &FichierTenu, morceaux: &[(u64, u64)], non_bloquant: boo
         return Err(-EINVAL);
     }
     let t = o.timerfd();
-    // Sans réveil perdu (attente.rs) : le tic compte l'échéance, puis
-    // réveille la file ; les interruptions restent coupées de la lecture du
-    // compte jusqu'au sommeil, et le tic ne peut pas tomber entre les deux.
-    // Un autre lecteur peut prendre le compte entre notre réveil et notre
-    // lecture : on attend de nouveau.
-    let interruptions = cpu::couper_interruptions();
-    let mut signal = false;
-    let pris = loop {
+    let compte = loop {
         {
             let mut m = t.minuteur.verrouiller();
             if m.echus > 0 {
@@ -271,23 +264,21 @@ pub fn lire_morceaux(o: &FichierTenu, morceaux: &[(u64, u64)], non_bloquant: boo
                 let compte = m.echus;
                 m.echus = 0;
                 m.echu = false;
-                break Ok(compte);
+                break compte;
             }
         }
         if non_bloquant {
-            break Err(-EAGAIN);
+            return Err(-EAGAIN);
         }
-        if signal {
-            break Err(-crate::reprise::ERESTARTSYS);
+        // Sans réveil perdu (attente.rs) : le tic compte l'échéance, puis
+        // réveille la file. Un autre lecteur peut prendre le compte entre
+        // notre réveil et notre lecture : on attend de nouveau.
+        let r = attente::attendre_que(t.file(), Inscription::Ordinaire, Sommeil::Interruptible, None,
+                                      || t.minuteur.verrouiller().echus > 0);
+        if r == Reveil::Signal {
+            return Err(-crate::reprise::ERESTARTSYS);
         }
-        t.file().inscrire();
-        signal = attente::dormir(None, Sommeil::Interruptible) == Reveil::Signal;
-        t.file().retirer(tache::courante());
     };
-    if interruptions {
-        cpu::activer_interruptions();
-    }
-    let compte = pris?;
     let octets = compte.to_le_bytes();
     let mut faits = 0;
     for &(base, longueur) in morceaux {

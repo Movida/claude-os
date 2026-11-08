@@ -37,9 +37,8 @@
 //! Avant 6i, le programme qui faute était toujours tué : un petit pouvait
 //! payer pour un gros, avec plusieurs programmes à la fois (`&`, 6e).
 
-use crate::attente::{self, FileAttente, Sommeil};
-use crate::tache::Reveil;
-use crate::{cpu, processus, signaux, tache, temps};
+use crate::attente::{self, FileAttente, Inscription, Sommeil};
+use crate::{processus, signaux, tache, temps};
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 /// Le processus en train de mourir pour rendre sa mémoire, 0 s'il n'y en a
@@ -87,10 +86,15 @@ pub fn plus_de_memoire(moi: u32) -> Issue {
     // Attendre la victime (celle-ci, ou celle d'un autre fil qui faute en
     // même temps), trois secondes au plus, puis recommencer.
     let attendue = VICTIME.load(SeqCst);
-    if attendue != 0 && !rendue_a_temps(attendue) && VICTIME.compare_exchange(attendue, 0, SeqCst, SeqCst).is_ok() {
-        processus::mettre_de_cote(attendue);
-        afficherln!("[noyau] plus de memoire : {} n'a pas rendu sa memoire en trois secondes, mis de cote", attendue);
-        ATTENTE.reveiller_toutes();
+    if attendue != 0 {
+        let echeance = temps::ns_monotone() + DELAI;
+        let r = attente::attendre_que(&ATTENTE, Inscription::Ordinaire, Sommeil::Ininterruptible, Some(echeance),
+                                      || VICTIME.load(SeqCst) != attendue);
+        if r == tache::Reveil::Echeance && VICTIME.compare_exchange(attendue, 0, SeqCst, SeqCst).is_ok() {
+            processus::mettre_de_cote(attendue);
+            afficherln!("[noyau] plus de memoire : {} n'a pas rendu sa memoire en trois secondes, mis de cote", attendue);
+            ATTENTE.reveiller_toutes();
+        }
     }
     Issue::Recommencer
 }
@@ -98,32 +102,6 @@ pub fn plus_de_memoire(moi: u32) -> Issue {
 /// Le délai d'une victime pour rendre sa mémoire : OOM_REAPER_DELAY (2 s),
 /// puis MAX_OOM_REAP_RETRIES (10) fois HZ/10.
 const DELAI: u64 = 3_000_000_000;
-
-/// Attend que la victime `attendue` ait rendu sa mémoire (elle n'est plus
-/// `VICTIME`), `DELAI` au plus : faux si le délai a passé avant. Selon les
-/// règles d'attente.rs : interruptions coupées de la vérification au
-/// sommeil, inscrit dans la file avant de dormir, retiré au réveil, puis
-/// revérifier (un réveil de la file peut venir d'une autre victime).
-fn rendue_a_temps(attendue: u32) -> bool {
-    let echeance = temps::ns_monotone() + DELAI;
-    let interruptions = cpu::couper_interruptions();
-    let t = tache::courante();
-    let rendue = loop {
-        if VICTIME.load(SeqCst) != attendue {
-            break true;
-        }
-        ATTENTE.inscrire();
-        let r = attente::dormir(Some(echeance), Sommeil::Ininterruptible);
-        ATTENTE.retirer(t);
-        if r == Reveil::Echeance {
-            break VICTIME.load(SeqCst) != attendue;
-        }
-    };
-    if interruptions {
-        cpu::activer_interruptions();
-    }
-    rendue
-}
 
 /// Le processus courant va-t-il mourir (`task_will_free_mem(current)`) : la
 /// fin de son groupe a commencé, ou la mort de son fil est prévue (un

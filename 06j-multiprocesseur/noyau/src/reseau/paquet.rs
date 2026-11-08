@@ -257,11 +257,6 @@ impl Proprietaire {
     /// (`skb_orphan`), ou il est jeté : sa place rendue, sa socket TCP rappelée
     /// si elle était étranglée ; qui attend la place d'une socket de
     /// datagrammes réveillé, et la socket rappelée si on l'a vue manquer.
-    /// UNIPROCESSEUR : sans perte, qui attend la place la revoyant
-    /// interruptions coupées avant de s'inscrire et de dormir
-    /// (datagramme::attendre_place), et la file d'attente étant lue ici après
-    /// la place rendue ; avec plusieurs, il faudra l'ordre du sommeil posé
-    /// avant la condition (datagramme::attendre_place).
     pub fn rendre(self) {
         // Son avis, après (le destructeur du `sk_buff`, puis ses pages : `Drop`).
         let r = &self.retenue;

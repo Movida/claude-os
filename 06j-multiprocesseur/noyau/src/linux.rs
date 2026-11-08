@@ -1581,14 +1581,19 @@ fn sommeil(calcul: Option<(temps::DeCalcul, processus::Cible)>, cible: u64, rest
         let r = crate::attente::dormir_calcul(qui, c.mesure, cible);
         (r, cible.saturating_sub(qui.temps(c.mesure)))
     } else {
+        let t = tache::courante();
         let r = loop {
             // Rien d'autre que l'échéance ou un signal ne la réveille : un
-            // réveil sans raison se rendort.
+            // réveil sans raison se rendort. « Je vais dormir » à chaque
+            // tour (attente.rs) : sans file, seuls le tic et les signaux
+            // la réveillent, mais `dormir` l'exige.
+            t.preparer_sommeil(crate::attente::Sommeil::Interruptible);
             match crate::attente::dormir(Some(cible), crate::attente::Sommeil::Interruptible) {
                 tache::Reveil::Reveillee => continue,
                 r => break r,
             }
         };
+        t.reveille();
         (r, cible.saturating_sub(temps::ns_monotone()))
     };
     if interruptions {

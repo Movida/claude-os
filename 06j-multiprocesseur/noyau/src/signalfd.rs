@@ -41,13 +41,13 @@
 //! `fdinfo`), comme Linux.
 
 use crate::appels_fichiers::{FichierTenu, installer_fichier, tenir};
-use crate::attente::{self, Sommeil};
+use crate::attente::{self, Inscription, Sommeil};
 use crate::copie_utilisateur::{copier_depuis_utilisateur, copier_vers_utilisateur};
 use crate::descripteurs::{FichierOuvert, Prive, Sorte, Tenu};
 use crate::sondage::{POLLIN, Table};
 use crate::signaux::{self, IMBLOQUABLES, Info};
 use crate::tache::{self, Reveil};
-use crate::{cpu, processus};
+use crate::processus;
 use crate::partage::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use fichiers::montages::Objet;
@@ -155,35 +155,26 @@ impl SignalFd {
 /// masque qui n'est pas bloqué est lu, pas livré).
 fn prendre(s: &SignalFd, non_bloquant: bool) -> Result<Info, i64> {
     let tid = tache::courante().tid();
-    let file = processus::avec(|p| p.signaux.file_signalfd.clone());
-    // Sans réveil perdu : un signal mis en attente réveille la file (sous le
-    // verrou du processus) ; les interruptions restent coupées de la prise
-    // manquée jusqu'au sommeil.
-    // UNIPROCESSEUR : rien ne s'intercale sur notre seul processeur, ni un
-    // autre fil, ni le tic d'un minuteur ; avec plusieurs, l'état du
-    // sommeil posé avant de revoir les signaux. Un autre lecteur
-    // peut prendre le signal entre notre réveil et notre prise : on attend
-    // de nouveau.
-    let interruptions = cpu::couper_interruptions();
-    let mut signal = false;
-    let pris = loop {
-        if let Some(info) = processus::avec(|p| signaux::prendre_pour_signalfd(p, tid, s.masque())) {
-            break Ok(info);
-        }
-        if non_bloquant {
-            break Err(-EAGAIN);
-        }
-        if signal {
-            break Err(-crate::reprise::ERESTARTSYS);
-        }
-        file.inscrire();
-        signal = attente::dormir(None, Sommeil::Interruptible) == Reveil::Signal;
-        file.retirer(tache::courante());
-    };
-    if interruptions {
-        cpu::activer_interruptions();
+    if let Some(info) = processus::avec(|p| signaux::prendre_pour_signalfd(p, tid, s.masque())) {
+        return Ok(info);
     }
-    pris
+    if non_bloquant {
+        return Err(-EAGAIN);
+    }
+    let file = processus::avec(|p| p.signaux.file_signalfd.clone());
+    let mut pris = None;
+    let r = attente::attendre_que(&file, Inscription::Ordinaire, Sommeil::Interruptible, None, || {
+        pris = processus::avec(|p| signaux::prendre_pour_signalfd(p, tid, s.masque()));
+        pris.is_some()
+    });
+    match pris {
+        Some(info) => Ok(info),
+        // Sans échéance, l'attente ne finit autrement que par un signal.
+        None => {
+            debug_assert!(r == Reveil::Signal);
+            Err(-crate::reprise::ERESTARTSYS)
+        }
+    }
 }
 
 /// read d'un signalfd (`signalfd_read_iter`) : au moins 128 octets en

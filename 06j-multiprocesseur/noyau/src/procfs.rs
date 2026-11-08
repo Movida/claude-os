@@ -97,7 +97,6 @@ use core::fmt::{self, Write};
 use crate::descripteurs::{Donnees, Fichier, FichierOuvert, Lecture, Ouverts, Prive, Sorte};
 use crate::espace_utilisateur::ADRESSE_MIN;
 use crate::faillible::{self, VecFaillible};
-use crate::attente::Sommeil;
 use crate::memoire::Resume;
 use crate::partage::Arc;
 use crate::tache::Tache;
@@ -1332,10 +1331,11 @@ fn de_la_tache(n: u32) -> Option<DeLaTache> {
     Some(DeLaTache { t, pid, vue, permis, memoire, descripteurs })
 }
 
-/// La tâche est-elle « en marche » pour Linux (TASK_RUNNING : sur le
-/// processeur, ou prête) ?
-fn en_marche(t: &Tache) -> bool {
-    !t.est_morte() && t.sommeil().is_none()
+/// La tâche est-elle « en marche » pour Linux (TASK_RUNNING : sur un
+/// processeur, ou prête, réveillée) ?
+fn en_marche(etat: u8) -> bool {
+    use crate::tache::etat::*;
+    matches!(etat, EN_COURS | REVEILLEE | ECHEANCE | SIGNAL)
 }
 
 /// La lettre et le mot de son état (`task_state_array` de Linux) : R en
@@ -1343,12 +1343,13 @@ fn en_marche(t: &Tache) -> bool {
 /// pour un fil principal (un zombie jusqu'au recueil, même si d'autres fils
 /// vivent : Linux le garde ainsi), X pour un autre fil (rendu aussitôt).
 fn etat_de(t: &Tache, principal: bool) -> (char, &'static str) {
-    match (t.est_morte(), t.sommeil()) {
-        (true, _) if principal => ('Z', "zombie"),
-        (true, _) => ('X', "dead"),
-        (false, Some(Sommeil::Ininterruptible)) => ('D', "disk sleep"),
-        (false, Some(Sommeil::Interruptible)) => ('S', "sleeping"),
-        (false, None) => ('R', "running"),
+    use crate::tache::etat::*;
+    match t.etat() {
+        DORT => ('D', "disk sleep"),
+        DORT_INTERRUPTIBLE => ('S', "sleeping"),
+        MORTE if principal => ('Z', "zombie"),
+        MORTE => ('X', "dead"),
+        _ => ('R', "running"),
     }
 }
 
@@ -1389,7 +1390,7 @@ fn stat(n: u32, processus_entier: bool) -> Result<Vec<u8>, Erreur> {
     // « wchan » n'est plus qu'un drapeau (une adresse du noyau était une
     // fuite) : la tâche dort, ou est morte ; pour le processus entier,
     // seulement s'il n'a qu'un fil.
-    let wchan = permis && (!processus_entier || v.fils < 2) && !en_marche(t);
+    let wchan = permis && (!processus_entier || v.fils < 2) && !en_marche(t.etat());
     let exit_code = match (permis, processus_entier, v.fin_de_groupe) {
         (false, _, _) => 0,
         (true, true, Some(code)) => code,

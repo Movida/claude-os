@@ -42,14 +42,13 @@
 //! verrous obligatoires (mandatory locking), retirés de Linux en 5.15.
 
 use crate::attente::{self, FileAttente, Sommeil};
-use crate::cpu;
 use crate::descripteurs::Fichier;
 use crate::faillible::VecFaillible;
-use crate::tache::{self, Reveil};
+use crate::tache::Reveil;
 use crate::verrou::Verrou;
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fichiers::montages::Objet;
 
 const EAGAIN: i64 = 11;
@@ -117,18 +116,16 @@ struct Table {
     /// verrou qu'il attend (le `blocked_hash` et son `fl_blocker`), pour
     /// EDEADLK.
     attentes: Vec<(Proprietaire, Proprietaire)>,
-    /// Compte chaque verrou rendu ou réduit : qui attend revoit sa demande
-    /// quand il a changé.
-    generation: u64,
-    /// Les tâches qui attendent un verrou, réveillées toutes ensemble.
-    file: FileAttente,
 }
 
-static TABLE: Verrou<Table> =
-    Verrou::new(Table { plages: Vec::new(), flocks: Vec::new(), attentes: Vec::new(), generation: 0, file: FileAttente::new() });
+static TABLE: Verrou<Table> = Verrou::new(Table { plages: Vec::new(), flocks: Vec::new(), attentes: Vec::new() });
 /// Y a-t-il un verrou (une plage ou un flock) ? Lu sans le verrou par les
 /// fermetures : sans verrou, rien à faire (le `i_flctx` nul de Linux).
 static OCCUPEE: AtomicBool = AtomicBool::new(false);
+/// Compte chaque verrou rendu ou réduit : qui attend revoit sa demande
+/// quand il a changé.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static ATTENTE: FileAttente = FileAttente::new();
 
 impl Table {
     fn conflit(&self, d: &Plage) -> Option<Plage> {
@@ -147,13 +144,6 @@ impl Table {
             bloquant = suivant;
         }
         false
-    }
-
-    /// Un verrou a été rendu ou réduit : réveille qui attend (sous le
-    /// verrou de la table : celui qui s'inscrit a vu la même génération).
-    fn reveiller(&mut self) {
-        self.generation += 1;
-        self.file.reveiller_toutes();
     }
 
     /// Applique la demande `d` (de son propriétaire, sans conflit avec
@@ -253,38 +243,22 @@ impl Table {
     }
 }
 
-/// Attend que la table change (un verrou rendu ou réduit) depuis la
-/// génération `vue`, lue sous le verrou de la table avec la demande qui
-/// gêne : comme un futex, s'inscrire sous le verrou, interruptions
-/// coupées, puis dormir, interruptible (un signal : ERESTARTSYS). Une tâche
-/// réveillée par la file n'y est plus : elle revoit sa demande ; sinon
-/// (un réveil sans raison), elle se rendort.
+/// Réveille qui attend, après qu'un verrou a été rendu ou réduit (hors du
+/// verrou de la table).
+fn reveiller() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    ATTENTE.reveiller(0, 0);
+}
+
+/// Attend que la table change (un verrou rendu ou réduit) depuis `vue` ;
+/// un signal : ERESTARTSYS (F_SETLKW et flock sont repris avec SA_RESTART,
+/// signal(7)).
 fn attendre(vue: u64) -> Result<(), i64> {
-    let interruptions = cpu::couper_interruptions();
-    let r = loop {
-        let t = TABLE.verrouiller();
-        if t.generation != vue {
-            break Ok(());
-        }
-        t.file.inscrire();
-        drop(t);
-        let reveil = attente::dormir(None, Sommeil::Interruptible);
-        let moi = tache::courante();
-        let t = TABLE.verrouiller();
-        let encore = t.file.contient(moi);
-        t.file.retirer(moi);
-        drop(t);
-        if !encore {
-            break Ok(());
-        }
-        if reveil == Reveil::Signal {
-            break Err(-crate::reprise::ERESTARTSYS);
-        }
-    };
-    if interruptions {
-        cpu::activer_interruptions();
+    match attente::attendre_que(&ATTENTE, attente::Inscription::Ordinaire, Sommeil::Interruptible, None,
+                                || GENERATION.load(Ordering::SeqCst) != vue) {
+        Reveil::Signal => Err(-crate::reprise::ERESTARTSYS),
+        _ => Ok(()),
     }
-    r
 }
 
 /// F_GETLK, F_OFD_GETLK : le premier verrou qui empêcherait la demande
@@ -319,7 +293,7 @@ pub fn poser(d: &Plage, genre: Option<bool>, attendre_le_verrou: bool) -> Result
             if posix {
                 t.attentes.ajouter((d.proprietaire, c.proprietaire)).map_err(|_| -ENOLCK)?;
             }
-            let vue = t.generation;
+            let vue = GENERATION.load(Ordering::SeqCst);
             drop(t);
             let r = attendre(vue);
             if posix {
@@ -334,10 +308,11 @@ pub fn poser(d: &Plage, genre: Option<bool>, attendre_le_verrou: bool) -> Result
         }
         let reduit = t.appliquer(&demande, genre)?;
         t.mettre_a_jour();
+        drop(t);
         // Un verrou rendu, réduit ou coupé peut en libérer d'autres ; un
         // verrou en écriture neuf ne libère rien.
         if reduit || genre != Some(true) {
-            t.reveiller();
+            reveiller();
         }
         return Ok(());
     }
@@ -370,8 +345,12 @@ pub fn flock(objet: Objet, fichier: Fichier, pid: u32, genre: Option<bool>, atte
             t.flocks.ajouter(Flock { objet, fichier, exclusif, pid }).map_err(|_| -ENOLCK)?;
         }
         t.mettre_a_jour();
+        // Lue sous la prise qui a vu le conflit : un verrou rendu ensuite la
+        // change.
+        let vue = GENERATION.load(Ordering::SeqCst);
+        drop(t);
         if ancien.is_some() {
-            t.reveiller();
+            reveiller();
         }
         if !conflit {
             return Ok(());
@@ -379,8 +358,6 @@ pub fn flock(objet: Objet, fichier: Fichier, pid: u32, genre: Option<bool>, atte
         if !attendre_le_verrou {
             return Err(-EAGAIN);
         }
-        let vue = t.generation;
-        drop(t);
         attendre(vue)?;
     }
 }
@@ -451,7 +428,8 @@ fn retirer(plage: impl Fn(&Plage) -> bool, flock: impl Fn(&Flock) -> bool) {
     t.flocks.retain(|f| !flock(f));
     let retires = avant != t.plages.len() + t.flocks.len();
     t.mettre_a_jour();
+    drop(t);
     if retires {
-        t.reveiller();
+        reveiller();
     }
 }

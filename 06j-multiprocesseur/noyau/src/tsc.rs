@@ -373,7 +373,9 @@ pub fn commencer_affinage(port: u16) {
 fn dormir(ns: u64) {
     use crate::attente::{self, Sommeil};
     let interruptions = crate::cpu::couper_interruptions();
+    crate::tache::courante().preparer_sommeil(Sommeil::Ininterruptible);
     attente::dormir(Some(crate::temps::ns_monotone() + ns), Sommeil::Ininterruptible);
+    crate::tache::courante().reveille();
     if interruptions {
         crate::cpu::activer_interruptions();
     }
