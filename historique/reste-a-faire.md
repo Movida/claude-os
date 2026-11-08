@@ -4,15 +4,10 @@ Deux listes, depuis la relecture globale (`historique/relecture-globale.md`) : l
 
 ## Les dettes
 
-**6i** (`claude -p`)
-
-- **Le verrou du processus coupe les interruptions** : un munmap ou la fin d'un programme qui a touché des centaines de Mio rend ses cadres d'un trait, et des tics d'horloge se perdent ; il sérialise aussi les fautes de page de tous les fils. Un verrou qui dort, en lecture et écriture (le `mmap_lock` de Linux).
-- **Ce que `claude -p` demande encore** : `copy_file_range`, `sendfile`, `fadvise64`, `inotify_init1`, qui rendent ENOSYS et dont il se passe (copies par read et write, pas de surveillance des fichiers). Sa vérification « memoire rendue » (`make claude-p`) échoue, à raison : les fichiers qu'il laisse dans HOME restent dans le tmpfs ; mieux : faire lister par `arbre` ce qu'il y laisse, et vérifier que l'écart de mémoire correspond exactement.
-- **Le dossier courant du lanceur** est `/`, que l'utilisateur 1000 ne peut pas écrire (à revoir pour `claude`).
-
 **6j** (le multiprocesseur)
 
 - **Tout ce que disent les lignes `UNIPROCESSEUR`** du code, dont les listes par processeur du tas, et un ordre total des verrous des fichiers et des processus (deux ordres coexistent depuis /proc à la demande, 6f, sans danger sur un seul processeur : vfs.rs).
+- **Le verrou qui dort** (6i) : un écrivain reçoit le verrou directement, sans le vol ni l'attente active de Linux (le drapeau HANDOFF, `rwsem_optimistic_spin`) ; munmap, MADV_DONTNEED et la fin d'un processus prennent sa mémoire en écriture, getrusage et statm en lecture (Linux rétrograde avant de rendre les pages, ne prend que le verrou de la zone, lit des compteurs) ; les verrous par zone de Linux 6.4+ (`lock_vma_under_rcu`, avec RCU). Sur un seul processeur, rien n'y gagnerait : une faute qui attend un munmap n'attend que le processeur.
 - **Préempter en rendant un verrou** (Linux le fait) : chez nous, un réveil fait dans le noyau ne prend effet qu'au retour vers l'anneau 3 ou au tic suivant. Avec le compte de préemption que demandera le multiprocesseur.
 - **Le test « lignes »** ne peut pas prouver le verrou des écritures de la console sous QEMU sans accélération (TCG ne livre l'horloge qu'entre deux blocs traduits) : avec plusieurs processeurs, ou sur un vrai processeur.
 - **`unsafe` dans epoll.rs et sondage.rs**, pour inscrire leurs entrées de rappel dans les files d'attente : une interface sûre dans `attente.rs`, une entrée qui garde sa file et se retire d'elle-même quand on la lâche (celles d'epoll ne gardent pas leur fichier, comme chez Linux : il les retire en fermant), avec la reprise d'`attente.rs`.
@@ -26,15 +21,17 @@ Deux listes, depuis la relecture globale (`historique/relecture-globale.md`) : l
 **6l** (`fork`, `execve`, un shell)
 
 - **Le lanceur `/etc/demarrage`** cède la place à un vrai `/init` et à un shell avec `fork` et `execve`. Une limite de temps : le programme la pose (setrlimit), et le shell aura `ulimit -t`.
+- **Le jeton reste sur le descripteur 3 de `claude`** (6i), sans FD_CLOEXEC, comme le pose sh : `claude` efface sa variable, pas le descripteur, et tout ce que lancera son outil Bash en héritera (`cat <&3`). Le fermer après sa lecture (un lanceur), ou un fichier en O_CLOEXEC, avec un test.
 - **Les fils** : un processus neuf (fork, vfork), set_tid, CLONE_INTO_CGROUP, CLONE_CLEAR_SIGHAND rendent ENOSYS, un espace de noms EPERM (CLONE_NEWUSER compris, que Linux permet) ; CLOSE_RANGE_UNSHARE est refusé avec plusieurs fils (la table est au processus).
 - **MAP_SHARED d'un fichier** reste refusé : il faudra écrire les pages dans le fichier, et les retrouver dans chaque processus qui le projette (la carte inverse `i_mmap`). Pour la même raison, raccourcir un fichier ne retire ses pages que des projections du processus en cours : un autre programme qui le projette (`&`) y lit l'ancien contenu au lieu d'un SIGBUS.
-- **Le tueur OOM** tue le programme qui faute, pas le plus gros : avec plusieurs programmes à la fois, un petit peut payer pour un gros.
 - **Les limites de ressources** : RLIMIT_NPROC avec `fork`, RLIMIT_CORE avec les fichiers core ; les autres sont appliquées (AS, DATA, STACK, FSIZE, CPU, NOFILE, SIGPENDING).
 - **Les signaux**, le reste : pas de fichier core ; le pid 1 n'a pas le statut à part de Linux.
 
 **6m** (le disque)
 
-- **Une couche VFS**, avec des opérations par système de fichiers (le trait `Arbre`/`Monte` couvre la résolution, pas les données), que demandera ext2 ; et un dentry au tmpfs : le texte d'un lien de /proc/<pid>/fd et de maps garde le chemin de l'ouverture, et « (deleted) » se décide par le nombre de liens de l'inode, quand Linux suit le nom ouvert (un renommage s'y voit, et « (deleted) » pour un nom effacé dont un autre lien physique garde l'inode).
+- **Le verrou des fichiers coupe aussi les interruptions** (mesuré en 6i : 1,1 ms pour une résolution de chemin sous QEMU sans accélération ; un gros fichier effacé rend ses pages d'un trait) : des verrous par inode qui dorment (le `i_rwsem` de Linux), avec la couche VFS, la transformation que 6i a faite pour la mémoire.
+- **Le sommeil « tuable »** (`TASK_KILLABLE`, `mmap_read_lock_killable`), quand celui qui tient la mémoire pourra attendre le disque ; avec ses pièges, relevés par la relecture du plan de 6i : `exit()` d'un fil n'est pas mortel, `kill -9` doit réveiller un tuable, et toutes les prises ne doivent pas l'être.
+- **Une couche VFS**, avec des opérations par système de fichiers (le trait `Arbre`/`Monte` couvre la résolution, pas les données), que demandera ext2 ; et un dentry au tmpfs : le texte d'un lien de /proc/<pid>/fd et de maps garde le chemin de l'ouverture, quand Linux suit le nom ouvert (un renommage s'y voit).
 - **`unsafe` dans vfs.rs**, qui lit et écrit les pages des fichiers par leur numéro de cadre (celui que donne le tmpfs) : un type qui les possède, avec cette couche.
 
 **6n** (le durcissement)

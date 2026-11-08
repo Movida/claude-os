@@ -276,3 +276,22 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - TCP prend sa mémoire par pages d'avance, aux mêmes moments que Linux ; écarté : déduire l'avance de ce qui est chargé
 - Un SYN cookie passe par le code d'une demande ordinaire ; écartés : un SYN-ACK fabriqué à la main, une fille née établie
 - MSG_ZEROCOPY compte les pages qu'épinglerait Linux, sans les épingler
+
+## Étape 06i ([le récit](historique/06i.md))
+
+- Les échecs de la CI dans des annotations, lisibles sans jeton ; écartés : un fichier joint, un jeton dans le conteneur
+- Les verrous mesurés comme le lock_stat de Linux ; écarté : un seuil d'échec, qui dépendrait de la machine hôte
+- Le verrou qui dort, en lecture et en écriture, remis dans l'ordre d'arrivée ; écartés : le vol de Linux, la priorité aux écrivains
+- Tout ce qui change la mémoire d'un processus la prend en écriture (revu en 6j) ; écartés : les verrous par zone, un seul verrou pour tout le processus
+- Le tueur OOM choisit le plus gros et attend sa fin, trois secondes au plus ; écarté : un moissonneur
+- Les redirections de /etc/demarrage ouvertes par le lanceur ; écarté : le jeton dans une variable d'environnement
+- PWD garde le chemin donné à cd, comme dash et bash ; écartés : les chemins relatifs, un dossier par programme
+- Le groupe { } de sh pour mesurer la mémoire rendue ; écartée : une directive à nous
+- Les cases d'un tube peuvent désigner la page d'un fichier ; écarté : en copier les octets
+- Sendfile vers autre chose qu'un tube passe par un tampon du noyau
+- L'heure d'accès de sendfile est poussée après le tube interne ; écarté : chez ses appelants
+- La CI vérifie claude -p contre une fausse API, sans jeton ni Internet
+- Le jeton lisible par le seul utilisateur de claude, qui l'ouvre lui-même ; écartés : à root, par un tube
+- Un fichier ouvert garde le nom et le dossier qui l'ont ouvert ; écartés : des dentries dans le tmpfs, calculer le parent à l'événement
+- La fin d'un inode s'annonce avant que son numéro ne resserve
+- Fdinfo d'inotify dans l'ordre de Linux, avec la poignée de chaque inode ; écarté : pas de poignée
