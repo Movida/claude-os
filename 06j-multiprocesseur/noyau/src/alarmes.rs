@@ -33,12 +33,12 @@
 //!
 //! L'ÉCHÉANCE D'ITIMER_REAL EST SERVIE SOUS LE VERROU DU PROCESSUS
 //! (`sonner`) : le tic prend le verrou du processus, puis celui du minuteur
-//! (l'ordre de minuteurs.rs), marque l'échéance servie, et envoie SIGALRM.
-//! setitimer et getitimer, qui prennent aussi ces deux verrous dans cet
-//! ordre, voient l'échéance servie et son signal envoyé, ou ni l'un ni
-//! l'autre : un setitimer qui désarme ne laisse jamais arriver un SIGALRM
-//! de l'armement d'avant (Linux attend la fin d'un `it_real_fn` en cours :
-//! `hrtimer_cancel_wait_running`).
+//! (l'ordre de minuteurs.rs), vérifie que l'armement est toujours celui qu'il
+//! sert, et envoie SIGALRM. setitimer et getitimer, qui prennent aussi ces
+//! deux verrous dans cet ordre, voient l'échéance servie et son signal
+//! envoyé, ou ni l'un ni l'autre : un setitimer qui désarme ne laisse
+//! jamais arriver un SIGALRM de l'armement d'avant (Linux attend la fin d'un
+//! `it_real_fn` en cours : `hrtimer_cancel_wait_running`).
 //!
 //! LES ALARMES DE TEMPS DE CALCUL se comptent en tics, comme chez Linux (la
 //! `thread_group_cputimer` : le tic ajoute une période d'horloge au temps du
@@ -130,15 +130,18 @@ impl Alarmes {
 }
 
 /// L'échéance d'ITIMER_REAL du processus `pid`, dans le tic (minuteurs.rs),
-/// hors de tout verrou. `servir` prend le verrou du minuteur et marque
-/// l'échéance servie : sous le verrou du processus (l'en-tête). Puis
-/// SIGALRM au processus, de la part du noyau (le `it_real_fn` de Linux :
-/// SEND_SIG_PRIV, au groupe), sans réarmer (l'en-tête). Un processus qui
-/// finit n'est plus dans la table, ou n'a plus de `Processus` : rien, son
-/// minuteur est désarmé avec lui.
-pub fn sonner(pid: u32, servir: impl FnOnce()) {
+/// hors de tout verrou. `servir` prend le verrou du minuteur, et dit si
+/// l'armement sorti de la table est toujours le sien (puis le marque
+/// servi) : sous le verrou du processus (l'en-tête). Puis SIGALRM au
+/// processus, de la part du noyau (le `it_real_fn` de Linux : SEND_SIG_PRIV,
+/// au groupe), sans réarmer (l'en-tête). Un processus qui finit n'est plus
+/// dans la table, ou n'a plus de `Processus` : rien, son minuteur est
+/// désarmé avec lui.
+pub fn sonner(pid: u32, servir: impl FnOnce() -> bool) {
     let a_reveiller = processus::avec_pid(pid, |p| {
-        servir();
+        if !servir() {
+            return None;
+        }
         signaux::envoyer(p, SIGALRM, Destinataire::Processus, Info::du_noyau(SIGALRM), true).ok().flatten()
     });
     signaux::reveiller(a_reveiller.flatten());

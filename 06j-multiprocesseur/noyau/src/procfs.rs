@@ -1410,9 +1410,8 @@ fn stat(n: u32, processus_entier: bool) -> Result<Vec<u8>, Erreur> {
                mm.map_or(0, |m| m.anonymes + m.fichiers), v.limite_rss)?;
         write!(e, "{} {} {} {} {} ", mm.map_or(0, |m| reserve(m.code.0)), mm.map_or(0, |m| reserve(m.code.1)),
                mm.filter(|_| permis).map_or(0, |m| m.pile_de_depart), esp, eip)?;
-        // Le processeur où elle a tourné en dernier : le seul, le 0.
-        write!(e, "{} {} {} {} {} 0 0 {} 0 0 0 0 0 0", masque(v.attente), masque(v.masque), masque(v.ignores), masque(v.attrapes),
-               wchan as u8, if principal { 17 } else { -1 })?;
+        write!(e, "{} {} {} {} {} 0 0 {} {} 0 0 0 0 0", masque(v.attente), masque(v.masque), masque(v.ignores), masque(v.attrapes),
+               wchan as u8, if principal { 17 } else { -1 }, t.processeur())?;
         match mm.filter(|_| permis) {
             Some(m) => write!(e, " {} {} {} {} {} {} {}", m.donnees.0, m.donnees.1, m.debut_tas, m.arguments.0, m.arguments.1,
                               m.environnement.0, m.environnement.1)?,

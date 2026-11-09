@@ -766,11 +766,9 @@ static void fils(void)
 
 /* /proc/cpuinfo : Bun le lit pour os.cpus() (« model name », « cpu MHz »).
  * Chaque bloc est confronté à CPUID, que le programme exécute lui-même sur
- * le processeur du bloc (sched_setaffinity ; chez nous, tant que le fil n'est
- * pas déplacé, 6j avant la file des prêtes par processeur, CPUID est celui
- * du premier : tout sauf l'APIC) ; sous les processeurs que QEMU imite pour
- * nos machines, aux lignes mesurées sous Linux 6.18.33 (le Linux de
- * référence en -cpu Nehalem, EPYC et max, quatre processeurs) ; chez nous
+ * le processeur du bloc (sched_setaffinity) ; sous les processeurs que QEMU
+ * imite pour nos machines, aux lignes mesurées sous Linux 6.18.33 (le Linux
+ * de référence en -cpu Nehalem, EPYC et max, quatre processeurs) ; chez nous
  * sans ce qui dit ce que fait Linux et pas notre noyau : pti (la séparation
  * des tables du noyau, 6n), ospke (PKE n'est pas dans CR4), mpx (pas dans
  * XCR0). « ht » et « cmp_legacy » suivent CPUID (QEMU ne les met qu'avec
@@ -942,11 +940,6 @@ static void cpuinfo(void)
             cpuid_ok = 0;
             continue;
         }
-        /* Chez nous, sched_setaffinity garde le masque sans déplacer le fil
-         * tant que chaque processeur n'a pas sa file des prêtes : CPUID est
-         * alors celui du processeur 0, dont seul l'APIC diffère (les
-         * processeurs d'une machine de QEMU sont identiques). */
-        int ailleurs = chez_nous && sched_getcpu() != i;
         unsigned r[4], r1[4], e[4];
         cpuid_de(0, 0, r);
         char fabricant[13];
@@ -995,7 +988,7 @@ static void cpuinfo(void)
             || (unsigned)atoi(v[NIVEAU]) != niveau || !adresses || vu_virt != virtuels || vu_phys > physiques
             || (r1[3] & 1 << 19 && clflush && (unsigned)atoi(v[CLFLUSH]) != clflush)
             || (atoi(v[ALIGNEMENT]) != atoi(v[CLFLUSH]) && atoi(v[ALIGNEMENT]) != 2 * atoi(v[CLFLUSH]))
-            || (!ailleurs && vu_apic != ap[0] && vu_apic != ap[1] && vu_apic != ap[2]) || atoi(v[APIC]) != (int)vu_apic) {
+            || (vu_apic != ap[0] && vu_apic != ap[1] && vu_apic != ap[2]) || atoi(v[APIC]) != (int)vu_apic) {
             cpuid_ok = 0;
             printf("[linux] proc : /proc/cpuinfo, bloc %d : %s %u %u %u \"%s\" niveau %u, adresses %u/%u, apic %u\n", i,
                    fabricant, famille, modele, r1[0] & 0xF, nom, niveau, physiques, virtuels, ap[0]);
@@ -2365,12 +2358,10 @@ static void comptes_du_noyau(void)
         verifier(a.cpu[1] == 0 && a.cpu[4] == 0 && a.cpu[5] == 0 && a.cpu[7] == 0 && a.cpu[8] == 0 && a.cpu[9] == 0
                  && a.blocked == 0,
                  "chez nous, nice, iowait, irq, steal, guest, guest_nice et procs_blocked : 0");
-        /* Le vidage de la boucle locale tient seul la place d'un softirq
-         * (NET_RX) ; zéro fois si rien n'est encore passé par lo. */
         int autres = 0;
         for (int i = 0; i < 10; i++)
-            autres += i != 3 && a.softirq[i] != 0;
-        verifier(autres == 0, "chez nous, softirq : NET_RX seul (la boucle locale)");
+            autres += i != 3 && i != 7 && a.softirq[i] != 0;
+        verifier(autres == 0 && a.softirq[7] > 0, "chez nous, softirq : NET_RX et SCHED (l'equilibrage) seuls");
     } else {
         verifier(a.colonnes_intr >= 16, "intr : au moins les 16 IRQ ISA");
     }

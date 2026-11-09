@@ -51,12 +51,13 @@
 //! réécrit pour le suivant, le trampoline lui-même l'arrête, avant qu'il
 //! ne touche à une pile qui n'est plus la sienne (trampoline.rs).
 //!
-//! Un secondaire en service ne fait encore que dormir (`sti ; hlt`) : le
-//! timer de son APIC reste masqué (sans file des prêtes par processeur, un
-//! tic sur un secondaire ferait choisir dans la file commune la tâche qui
-//! s'exécute sur le premier) ; il ne reçoit que les INTERRUPTIONS ENTRE
-//! PROCESSEURS (apic.rs : les trois vecteurs). Son tic et sa file viennent
-//! avec la file des prêtes par processeur.
+//! Un secondaire en service démarre le timer de son APIC (le même décompte
+//! que le premier : les APIC partagent le bus, horloge.rs) et entre dans
+//! la boucle d'inactivité de l'ordonnanceur (ordonnanceur.rs : sa file des
+//! prêtes, celles des autres à tirer, `hlt` sinon) : il prend des tâches
+//! comme le premier. Il reçoit ses tics et les INTERRUPTIONS ENTRE
+//! PROCESSEURS (apic.rs : les trois vecteurs) ; les périphériques, eux, ne
+//! parlent qu'au premier.
 //!
 //! APPELER UNE FONCTION AILLEURS (`appeler`, le `smp_call_function_many`
 //! de Linux, avec attente) : une demande par processeur APPELANT, dans sa
@@ -158,9 +159,9 @@ const ATTENTE_SECONDAIRE_NS: u64 = 5_000_000_000;
 const ATTENTE_MESURE_NS: u64 = 1_000_000_000;
 
 /// Démarre les processeurs secondaires que liste la MADT, un à un. Dans la
-/// tâche init (main.rs), sur le premier processeur, interruptions actives,
-/// l'APIC en service, les registres de contrôle à leur valeur finale,
-/// vmalloc et les tâches en place.
+/// tâche init, épinglée sur le premier processeur (main.rs), interruptions
+/// actives, l'APIC en service, les registres de contrôle à leur valeur
+/// finale, vmalloc et les tâches en place.
 pub fn demarrer_secondaires() {
     if !crate::irq::apic() {
         afficherln!("[noyau] 1 processeur en service : pas d'APIC local, pas de secondaire.");
@@ -231,6 +232,12 @@ fn demarrer_un(numero: usize, apic: u8) {
         *s = crate::vmalloc::garder_pour_ist(p, numero, role);
     }
     PREPARATIONS.verrouiller()[numero] = Some(PilesIst(sommets));
+    // Sa file des prêtes (ordonnanceur.rs), réservée pour autant de tâches
+    // que de piles.
+    if !crate::ordonnanceur::initialiser_file(numero, crate::vmalloc::max_threads()) {
+        afficherln!("[noyau] Processeur {} (APIC {}) : pas de memoire pour sa file des pretes : laisse de cote.", numero, apic);
+        return;
+    }
     // Sa pile d'interruption (interruptions.rs), de même.
     if !crate::interruptions::donner_une_pile(numero) {
         afficherln!("[noyau] Processeur {} (APIC {}) : pas de pile pour ses interruptions : laisse de cote.", numero, apic);
@@ -255,9 +262,10 @@ fn demarrer_un(numero: usize, apic: u8) {
 
     // De l'INIT à la lecture de l'ESR après le dernier SIPI, sans
     // préemption : init (main.rs), qui démarre les secondaires, est une
-    // tâche ; une autre tâche du même processeur qui enverrait une IPI entre
-    // un SIPI et la lecture de l'ESR lui ferait porter ses erreurs, l'ESR
-    // étant celui du processeur. Linux coupe de même la préemption dans
+    // tâche épinglée sur ce processeur ; une autre tâche du même processeur
+    // qui enverrait une IPI entre un SIPI et la lecture de l'ESR (un réveil,
+    // `reprogrammer`) lui ferait porter ses erreurs, l'ESR étant celui du
+    // processeur. Linux coupe de même la préemption dans
     // `wakeup_secondary_cpu_via_init`. Les messages ensuite, hors de la
     // section : la console peut attendre.
     enum Envoi {
@@ -527,13 +535,19 @@ extern "C" fn depart_secondaire(numero: u32) -> ! {
             _ => cpu::arreter(),
         }
     }
-    // En service. La boucle d'inactivité d'un secondaire (voir l'en-tête) :
-    // dormir jusqu'à la prochaine interruption, qui ne peut être qu'une IPI
-    // (ou un NMI), dont le gestionnaire a fait le travail ; rien à
-    // regarder entre deux (la file des prêtes par processeur viendra ici).
-    loop {
-        cpu::attendre_interruption();
-    }
+    // En service : son tic, puis la boucle d'inactivité de l'ordonnanceur
+    // (voir l'en-tête), qui prend le processeur quand sa file est vide.
+    horloge::demarrer_tic_secondaire();
+    crate::ordonnanceur::boucle_inactive()
+}
+
+/// Demande au processeur `numero` de regarder si sa tâche courante doit
+/// céder (l'IPI de reprogrammation : son gestionnaire ne fait rien, la
+/// sortie de l'interruption regarde `besoin_de_ceder` ; et s'il dort dans
+/// `hlt`, il en sort). Le `smp_send_reschedule` de Linux (ordonnanceur.rs,
+/// et le `kick_process` d'un signal, tache.rs).
+pub fn reprogrammer(numero: usize) {
+    apic::ipi(processeur::zone(numero).apic.load(Ordering::Relaxed), apic::VECTEUR_REPROGRAMMATION);
 }
 
 /// Exécute `fonction(argument)` sur chacun des processeurs en service de
@@ -736,15 +750,48 @@ pub fn arreter_les_autres() {
     attendre_bornee(|| restants() == 0, 10_000);
 }
 
-/// Attend que `fini` soit vrai, au plus `us` microsecondes : par le TSC
-/// s'il est fiable ; sinon un nombre de tours (cent par microseconde : une
-/// borne, pas une durée). Interruptions coupées ou non, sans l'horloge
-/// (la panique tourne interruptions coupées, les tics n'avancent plus).
+/// Attend que `fini` soit vrai, au plus `us` microsecondes, interruptions
+/// coupées ou non, sans l'horloge (la panique tourne interruptions coupées,
+/// les tics n'avancent plus) : par le TSC s'il est fiable ; sinon par le
+/// timer de l'APIC de ce processeur, qui décompte un tic et recharge, tic
+/// après tic, que ses interruptions soient servies ou non : ses décomptes
+/// s'additionnent, rechargements compris (l'`udelay` de Linux passe de même
+/// par le TSC, puis par une boucle étalonnée contre le tic). Sans l'un ni
+/// l'autre (pas de timer d'APIC : un seul processeur, rien à attendre),
+/// un nombre de tours.
+///
+/// Pas des tours pour tout ce qui n'est pas le TSC : cent par microseconde,
+/// une borne, pas une durée. Sous -cpu qemu64 (un TSC que le processeur ne
+/// dit pas constant), sans accélération, la seconde d'`arreter_les_autres`
+/// en durerait des minutes ; le scénario du NMI de `make tests-qemu`
+/// manquerait alors sa fin quand le NMI prend le premier processeur pendant
+/// qu'il tient le verrou d'un processus, sur lequel ses deux fils tournent,
+/// interruptions coupées, sans entendre l'IPI d'arrêt. Écartés : le PM timer de
+/// l'ACPI (trois lectures de port par mesure, quand le timer de l'APIC,
+/// là dès qu'un second processeur l'est, se lit d'un accès) ; des tours
+/// étalonnés au démarrage, que le coût de `fini` fausserait.
 fn attendre_bornee(fini: impl Fn() -> bool, us: u64) -> bool {
     if let Some(khz) = tsc::khz() {
         let debut = tsc::lire();
         while !fini() {
             if tsc::lire().wrapping_sub(debut) > khz * us / 1000 {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        return true;
+    }
+    let decompte = horloge::decompte_apic() as u64;
+    if decompte != 0 {
+        // `decompte` par tic, HZ tics par seconde. Une ronde de `fini` dure
+        // bien moins qu'un tic : aucun rechargement ne passe inaperçu.
+        let limite = us.saturating_mul(decompte).saturating_mul(horloge::HZ as u64) / 1_000_000;
+        let (mut avant, mut ecoules) = (apic::timer_courant() as u64, 0u64);
+        while !fini() {
+            let maintenant = apic::timer_courant() as u64;
+            ecoules += if maintenant <= avant { avant - maintenant } else { avant + decompte - maintenant };
+            avant = maintenant;
+            if ecoules > limite {
                 return false;
             }
             core::hint::spin_loop();

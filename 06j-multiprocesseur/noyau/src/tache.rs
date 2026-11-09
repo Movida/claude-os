@@ -347,6 +347,11 @@ pub struct Tache {
     /// leurs inscrits O_ASYNC (surveillance::Groupe::deposer), au même
     /// moment.
     pub instances_a_signaler: Verrou<Option<Arc<crate::surveillance::Groupe>>>,
+    /// Les trames qu'elle a émises par `lo` et pas encore reçues (6j,
+    /// reseau/boucle.rs : une file par tâche émettrice, le `backlog` par
+    /// processeur de Linux), et les copies des diffusions qu'elle a
+    /// envoyées par une carte ; faite à sa première émission.
+    pub file_lo: Verrou<Option<alloc::collections::VecDeque<crate::reseau::boucle::Trame>>>,
 }
 
 /// Ce qu'un programme a de plus qu'une tâche du noyau.
@@ -485,6 +490,7 @@ impl Tache {
             fermetures: Verrou::new(None),
             tubes_fermes: Verrou::new(None),
             instances_a_signaler: Verrou::new(None),
+            file_lo: Verrou::new(None),
         }
     }
 
@@ -614,6 +620,12 @@ impl Tache {
         if oui {
             self.processeur.store(p, Ordering::Relaxed);
         }
+    }
+
+    /// Le processeur dont la file la tient, ou la tenait en dernier (voir
+    /// `processeur`) : là où elle s'exécute, si elle s'exécute.
+    pub fn processeur(&self) -> u32 {
+        self.processeur.load(Ordering::Relaxed)
     }
 
 
@@ -954,16 +966,24 @@ pub fn affinite_du_fil(tid: u32) -> Option<u64> {
 }
 
 /// Pose l'affinité du fil `tid` (sched_setaffinity) : faux s'il ne vit
-/// pas.
+/// pas. S'il s'exécute sur un processeur que le masque ne permet plus, ce
+/// processeur le fait céder (ordonnanceur.rs : le premier processeur permis
+/// qui n'a rien à faire le tirera).
 pub fn poser_affinite_du_fil(tid: u32, masque: u64) -> bool {
-    let mut trouve = false;
+    let mut trouve = None;
     pour_chaque(|t| {
         if t.tid == tid {
             t.poser_affinite(masque);
-            trouve = true;
+            trouve = Some(t.clone());
         }
     });
-    trouve
+    match trouve {
+        Some(t) => {
+            ordonnanceur::affinite_changee(&t);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Exécute `f` sans qu'une faute de page dans une copie de la tâche
@@ -1083,9 +1103,27 @@ fn reveillable(e: u8, pourquoi: Reveil) -> bool {
 /// Un signal vient d'être mis en attente pour le fil `t`, qui ne le bloque
 /// pas : s'il dort interruptible, il est réveillé (le `signal_wake_up` de
 /// Linux). Le compare_exchange décide seul : plus de lecture à part d'un
-/// drapeau « interruptible », qui pouvait être lu avant d'être posé.
+/// drapeau « interruptible », qui pouvait être lu avant d'être posé. S'il
+/// s'exécute sur un autre processeur, celui-ci reçoit l'IPI de
+/// reprogrammation (le `kick_process` de Linux) : le fil entre dans le
+/// noyau et voit le signal à son retour (`verifier_au_retour`), au lieu
+/// d'attendre son prochain tic ou appel système.
 pub fn reveiller_par_signal(t: Arc<Tache>) {
-    reveiller(t, Reveil::Signal);
+    if !reveiller(t.clone(), Reveil::Signal) {
+        secouer(&t);
+    }
+}
+
+/// Fait entrer dans le noyau le fil `t` s'il s'exécute sur un autre
+/// processeur (voir `reveiller_par_signal`). Préemption coupée le temps de
+/// comparer : « un autre » ne doit pas changer de sens.
+fn secouer(t: &Tache) {
+    processeur::sans_preemption(|| {
+        let p = t.processeur() as usize;
+        if t.est_sur_processeur() && p != processeur::courant().numero as usize {
+            crate::smp::reprogrammer(p);
+        }
+    });
 }
 
 /// Un signal attend la tâche courante, qui doit finir son attente
@@ -1139,9 +1177,11 @@ pub fn basculer_vers(nouvelle: &Tache) {
     if cpu::bogue_sysret_ss() {
         cpu::ss_du_noyau();
     }
-    // SAFETY: interruptions coupées, sur notre seul processeur : personne
-    // d'autre ne touche à l'état des deux tâches (UNIPROCESSEUR, voir
-    // `unsafe impl Sync for Tache`). Les registres et MSR
+    // SAFETY: interruptions coupées, et une tâche ne s'exécute que sur un
+    // processeur à la fois (`sur_processeur`, voir `unsafe impl Sync for
+    // Tache`) : personne d'autre ne touche à l'état des deux tâches
+    // (l'ancienne est encore la nôtre, la nouvelle a été choisie sous le
+    // verrou de notre file). Les registres et MSR
     // écrits sont ceux du programme de la nouvelle tâche (le noyau n'en
     // dépend pas) ; son espace a la moitié haute du noyau, on continue de
     // s'exécuter après avoir changé CR3 ; sa pile noyau est la sienne.
@@ -1281,9 +1321,10 @@ fn profondeur(p: &Pile) -> usize {
 pub fn profondeur_entre(bas: u64, haut: u64) -> usize {
     let mut v = bas;
     // SAFETY: une pile de vmalloc, projetée tout entière (l'appelant) ; sa
-    // partie basse n'est écrite que par sa tâche, finie ou qui nous
-    // exécute, ou par les interruptions de son processeur, et un mot lu à
-    // part n'a pas à être cohérent.
+    // partie basse n'est écrite que par sa tâche (finie, celle qui nous
+    // exécute, ou vivante sur un autre processeur) ou par les interruptions
+    // de son processeur, et un mot lu pendant qu'il change n'a pas à être
+    // cohérent : il n'est comparé qu'au motif.
     while v < haut && unsafe { (v as *const u64).read_volatile() } == MOTIF_PILE {
         v += 8;
     }
@@ -1292,10 +1333,11 @@ pub fn profondeur_entre(bas: u64, haut: u64) -> usize {
 
 /// La pile la plus profonde, parmi les tâches finies et celles qui vivent encore (la
 /// courante, et les tâches du noyau, qui ne finissent jamais : la tâche du réseau reçoit les
-/// trames de la carte sur sa pile, et finit ce qu'un vidage de `lo` a laissé ; depuis que ce
-/// vidage se fait sur la pile d'interruption, son chemin est plus long que celui d'un appel
-/// système). Une tâche qui vit ne s'exécute pas pendant qu'on la lit : un seul processeur,
-/// et la table des tâches tenue, interruptions coupées.
+/// trames de la carte sur sa pile ; depuis que le vidage de `lo` se fait sur la pile
+/// d'interruption, son chemin est plus long que celui d'un appel système). Une tâche qui vit
+/// peut s'exécuter sur un autre processeur pendant qu'on la lit (la table des tâches tenue ne
+/// l'arrête pas) : ce qu'on lit d'elle est une borne basse, sans la descente en cours, que la
+/// lecture suivante verra.
 pub fn plus_grande_profondeur() -> usize {
     let vivantes = TOUTES.verrouiller().iter().map(|t| t.pile.verrouiller().as_ref().map_or(0, profondeur)).max();
     PILE_LA_PLUS_PROFONDE.load(Ordering::Relaxed).max(vivantes.unwrap_or(0))
@@ -1317,10 +1359,30 @@ pub fn plus_grande_profondeur() -> usize {
 ///      piles par processeur ou par un `vfree` différé.
 #[unsafe(no_mangle)]
 extern "C" fn fin_de_bascule(precedente: *const core::ffi::c_void) {
-    let precedente = precedente as *const Tache;
-    // SAFETY: la précédente vit : une tâche ne quitte son Arc que rendue par
-    // le rendeur, bien après cette fin de bascule.
-    unsafe { &*precedente }.sur_processeur.store(false, Ordering::Release);
+    let adresse = precedente as *const Tache;
+    // SAFETY: la précédente vit : elle tient encore ce processeur, aucun autre
+    // ne peut la reprendre, ni donc la mener à sa fin.
+    let precedente = unsafe { &*adresse };
+    // Préemptée, elle est restée dans sa file : tenue au-delà de l'instant où
+    // on la lâche, pour la regarder encore. Dès `sur_processeur` faux, un autre
+    // processeur peut la reprendre, elle peut y finir et le rendeur rendre sa
+    // mémoire avant nous (l'hôte suspend un processeur virtuel quand il veut).
+    // Endormie, on n'y touche plus : son réveil la placera. Linux ne touche de
+    // même plus à `prev` après `finish_task`, sauf morte, dont il a la
+    // référence. `en_file` ne peut pas changer avant : personne ne tire une
+    // tâche qui tient un processeur.
+    // SAFETY: l'adresse vient d'un Arc, que la file tient.
+    let restee = precedente.est_en_file().then(|| unsafe {
+        Arc::increment_strong_count(adresse);
+        Arc::from_raw(adresse)
+    });
+    precedente.sur_processeur.store(false, Ordering::Release);
+    // Son masque ne permet plus ce processeur (sched_setaffinity pendant
+    // qu'elle s'exécutait) : poussée vers un processeur permis maintenant
+    // qu'elle l'a quitté (ordonnanceur.rs, l'affinité).
+    if let Some(t) = restee {
+        ordonnanceur::pousser_si_interdite(&t);
+    }
     let morte = processeur::courant().a_rendre.swap(core::ptr::null_mut(), Ordering::Relaxed);
     if !morte.is_null() {
         // SAFETY: `morte` vient d'Arc::into_raw dans `terminer`, rendu une
@@ -1610,8 +1672,11 @@ pub fn arreter_avec_le_groupe(t: Arc<Tache>, code: i32) {
     *t.fin.verrouiller() = Some(Fin::Groupe(code));
     // Réveillé s'il dort interruptible : le compare_exchange de son état
     // décide (un fil qui n'a pas encore posé « je vais dormir » verra sa
-    // fin prévue en la vérifiant, après l'avoir posé : attente.rs).
-    reveiller(t, Reveil::Signal);
+    // fin prévue en la vérifiant, après l'avoir posé : attente.rs) ; s'il
+    // s'exécute ailleurs, l'IPI (`secouer`).
+    if !reveiller(t.clone(), Reveil::Signal) {
+        secouer(&t);
+    }
 }
 
 /// Le nombre de tâches (sysinfo : `procs`, le `nr_threads` de Linux), les
@@ -1635,7 +1700,8 @@ pub fn lancer_noyau(nom: NomCourt, f: impl FnOnce() + Send + 'static) -> Option<
 /// soit sa créatrice. Pour init et le rendeur, que lance l'inactive, et
 /// les tâches des pilotes, qu'init lance au démarrage : lancées par
 /// `lancer_noyau`, celles-ci garderaient pour toujours un Arc d'init
-/// (`attendant`), qui ne les attend pas.
+/// (`attendant`), qui ne les attend pas, et hériteraient de son masque du
+/// moment.
 /// Les kthreads de Linux sont de même les enfants de kthreadd, et non de
 /// qui les demande. None : pas de pile, ou plus de mémoire.
 pub fn lancer_detachee(nom: NomCourt, f: impl FnOnce() + Send + 'static) -> Option<Arc<Tache>> {
@@ -1987,11 +2053,14 @@ pub fn tic(programme: bool) {
         p.compter_tic(programme);
     }
     ordonnanceur::tic();
-    crate::attente::tic();
-    // Des grands blocs du tas rendus qui attendent le rendeur : le tas ne
-    // peut pas le réveiller lui-même (vmalloc.rs).
-    if crate::vmalloc::a_rendre() {
-        RENDEUR_ATTENTE.reveiller_toutes();
+    // Les échéances : par le processeur 0 seul, qui compte le temps
+    // (horloge.rs). Et des grands blocs du tas rendus qui attendent le
+    // rendeur : le tas ne peut pas le réveiller lui-même (vmalloc.rs).
+    if processeur::courant().numero == 0 {
+        crate::attente::tic();
+        if crate::vmalloc::a_rendre() {
+            RENDEUR_ATTENTE.reveiller_toutes();
+        }
     }
 }
 
@@ -2044,11 +2113,15 @@ pub fn tuer_au_retour() {
 ///      gestionnaires s'exécutent dans l'ordre SIGWINCH, SIGUSR2, SIGUSR1).
 ///      Un cadre impossible à poser : SIGSEGV forcé (`force_sigsegv`).
 /// La décision est prise interruptions coupées, et la fonction revient
-/// interruptions coupées quand il n'y a rien à faire : rien ne peut plus
-/// arriver entre la dernière vérification et le retour (sysretq ou iretq
-/// rétablissent les interruptions du programme) ; un signal envoyé par une
-/// interruption tombée avant est vu, un autre après attend l'entrée
-/// suivante. Linux boucle ainsi jusqu'à ce qu'il n'y ait plus rien à faire :
+/// interruptions coupées quand il n'y a rien à faire : sur CE processeur,
+/// rien ne peut plus arriver entre la dernière vérification et le retour
+/// (sysretq ou iretq rétablissent les interruptions du programme) ; un
+/// signal envoyé par une interruption tombée avant est vu. Un signal envoyé
+/// par un AUTRE processeur juste après la vérification fait suivre une IPI
+/// de reprogrammation (`reveiller_par_signal`), qui attend derrière les
+/// interruptions coupées et fait rentrer le fil dans le noyau dès son
+/// retour (le `kick_process` de Linux). Linux boucle ainsi jusqu'à ce qu'il
+/// n'y ait plus rien à faire :
 /// céder le processeur si l'ordonnanceur le demande, puis tout revérifier.
 ///
 /// La limite de temps de calcul est RLIMIT_CPU, en secondes, celle de

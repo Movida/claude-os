@@ -4198,10 +4198,9 @@ static void reuseport_udp(void)
              && rp_attacher(s[0], longueur, 3) == 0 && rp_qui(s, 4, LO, port) == 3
              && rp_attacher(s[0], charge, 3) == 0 && rp_qui(s, 4, LO, port) == 2,
              "SO_REUSEPORT udp : le programme voit la charge, les en-tetes, la longueur, SKF_AD_PAY_OFFSET");
-    /* Le processeur qui cherche (SKF_AD_CPU) : celui où le programme s'exécute
-     * (sched_getcpu), épinglé tour à tour à chacun des quatre premiers s'il y en a
-     * plus d'un (chez nous, l'affinité est gardée, et honorée quand la file des
-     * prêtes sera par processeur). */
+    /* Le processeur qui cherche (SKF_AD_CPU) : celui où le programme s'exécute,
+     * épinglé tour à tour à chacun des quatre premiers s'il y en a plus d'un (sur
+     * un seul, celui que dit sched_getcpu). */
     cpu_set_t avant, un_seul;
     int n = sched_getaffinity(0, sizeof avant, &avant) == 0 && CPU_COUNT(&avant) > 1 ? CPU_COUNT(&avant) < 4 ? CPU_COUNT(&avant) : 4 : 1;
     ok = rp_attacher(s[0], cpu, 2) == 0;
@@ -4211,7 +4210,7 @@ static void reuseport_udp(void)
             CPU_SET(c, &un_seul);
             sched_setaffinity(0, sizeof un_seul, &un_seul);
         }
-        ok &= rp_qui(s, 4, LO, port) == sched_getcpu();
+        ok &= rp_qui(s, 4, LO, port) == (n > 1 ? c : sched_getcpu());
     }
     if (n > 1)
         sched_setaffinity(0, sizeof avant, &avant);

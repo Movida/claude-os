@@ -71,10 +71,9 @@ fn groupes() -> Garde<'static, Groupes> {
 }
 
 /// Après une opération sur les groupes : la prochaine échéance d'IGMP dans
-/// la tâche du réseau (sous le verrou des groupes : calculée sous lui puis
-/// inscrite après, une plus ancienne pourrait écraser une plus neuve, une
-/// autre tâche passant entre les deux ; comme celle des voisins, arp.rs) ;
-/// puis, le verrou lâché, le
+/// la tâche du réseau (sous le verrou des groupes : deux opérations sur
+/// deux processeurs ne peuvent pas s'y croiser, la dernière inscrite étant
+/// celle des groupes tels qu'elle les a laissés), puis, le verrou lâché, le
 /// filtre de la carte à refaire si les adresses MAC des groupes ont changé
 /// (`__dev_set_rx_mode`, qui confie la commande à une tâche : la tâche du
 /// réseau, ici, qui relira la liste telle qu'elle sera alors), et les

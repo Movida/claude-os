@@ -33,12 +33,13 @@
 //! processeur de Linux (`sk_memory_allocated_add` : jusqu'à 1 Mio par
 //! processeur, `sysctl_mem_pcpu_rsv`, avant de toucher le compte commun, pour
 //! que des dizaines de processeurs ne se disputent pas la même ligne de
-//! cache). Sur notre seul processeur, une addition atomique par page prise ne
-//! coûte rien, et le compte exact borne la machine au plus juste ; seul
-//! /proc/net/sockstat (que nous n'avons pas) verrait la différence. Et pas de
-//! SO_RESERVE_MEM (`sk_reserved_mem`, que `sk_mem_reclaim` ne rend pas) :
-//! Linux ne l'accorde qu'à une socket d'un groupe de contrôle de la mémoire,
-//! que nous n'avons pas (EOPNOTSUPP, comme Linux sans memcg).
+//! cache). À quatre processeurs, une addition atomique par page prise ne
+//! coûte rien de mesurable, et le compte exact borne la machine au plus
+//! juste ; seul /proc/net/sockstat (que nous n'avons pas) verrait la
+//! différence. Et pas de SO_RESERVE_MEM (`sk_reserved_mem`, que
+//! `sk_mem_reclaim` ne rend pas) : Linux ne l'accorde qu'à une socket d'un
+//! groupe de contrôle de la mémoire, que nous n'avons pas (EOPNOTSUPP, comme
+//! Linux sans memcg).
 
 /// Une page : l'unité du compte de la machine (`PAGE_SIZE`).
 pub const PAGE: usize = 4096;

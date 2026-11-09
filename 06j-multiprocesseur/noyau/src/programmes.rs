@@ -160,7 +160,7 @@ pub fn demarrer() {
         // de son début.
         if l.en_cours == 0 && l.groupe.is_none() {
             attendre_le_repos();
-            l.libres = pages_libres();
+            l.memoire = memoire();
             l.paralleles = false;
         }
         // Le tampon de la ligne et ce que `lancer` prend pour elle sont
@@ -267,11 +267,11 @@ enum Action {
     /// `{` : le début d'un groupe, de sa ligne à celle de son `}`. Mesuré
     /// ici, après le bloc de la ligne, comme sa fin : le tampon de la ligne
     /// est alors rendu. Mesuré dans le bloc, le tampon encore tenu et rendu
-    /// pendant le groupe, il reviendrait à sa fin en « +1 pages libres »
-    /// quand il est seul sur sa page du tas (selon ce que le tas a fait
-    /// avant), et à coup sûr pour un `{` assez long pour que son tampon
-    /// prenne des pages à lui : celui de /etc/demarrage-claude-p, long
-    /// exprès, le vérifie.
+    /// pendant le groupe, il reviendrait à sa fin dans les octets du tas
+    /// (« -N octets du tas »), ou, pour un `{` assez long pour que son
+    /// tampon prenne des pages à lui, dans les pages libres (« +1 pages
+    /// libres ») : celui de /etc/demarrage-claude-p, long exprès, vérifie
+    /// ce second chemin.
     DebutDeGroupe(usize, usize),
     /// `}` : la fin d'un groupe.
     FinDeGroupe,
@@ -407,7 +407,7 @@ fn code_du_shell(statut: i32) -> i32 {
 struct Lanceur {
     fond: Vec<Tache>,
     en_cours: usize,
-    libres: usize,
+    memoire: Memoire,
     /// Un programme a été lancé pendant qu'un autre tournait.
     paralleles: bool,
     /// Son dossier courant (6i) : la racine, puis celui du dernier `cd`,
@@ -439,7 +439,7 @@ impl Lanceur {
             }
             r
         });
-        Lanceur { fond, en_cours: 0, libres: 0, paralleles: false, dossier, pwd: copie(b"/"), oldpwd: Vec::new(), groupe: None }
+        Lanceur { fond, en_cours: 0, memoire: Memoire { pages: 0, octets: 0 }, paralleles: false, dossier, pwd: copie(b"/"), oldpwd: Vec::new(), groupe: None }
     }
 
     /// `{` d'un groupe vérifié, qui finit à la ligne `fin` : la mémoire
@@ -448,7 +448,7 @@ impl Lanceur {
         let mesure = self.en_cours == 0;
         if mesure {
             attendre_le_repos();
-            self.libres = pages_libres();
+            self.memoire = memoire();
             self.paralleles = false;
         }
         self.groupe = Some(Groupe { debut, fin, mesure });
@@ -462,7 +462,7 @@ impl Lanceur {
         if g.mesure && self.en_cours == 0 {
             attendre_le_repos();
             afficherln!("[noyau] Groupe des lignes {} a {} : memoire rendue : {}.", g.debut, g.fin,
-                        Rendue(self.libres, pages_libres(), crate::signaux::en_file(), crate::reseau::paquet::vivants()));
+                        Rendue(self.memoire, memoire(), crate::signaux::en_file(), crate::reseau::paquet::vivants()));
         } else {
             afficherln!("[noyau] Groupe des lignes {} a {} : termine (des programmes tournaient deja : pas de mesure).", g.debut, g.fin);
         }
@@ -546,7 +546,7 @@ impl Lanceur {
         if self.en_cours == 0 {
             attendre_le_repos();
         }
-        let rendue = || Rendue(self.libres, pages_libres(), crate::signaux::en_file(), crate::reseau::paquet::vivants());
+        let rendue = || Rendue(self.memoire, memoire(), crate::signaux::en_file(), crate::reseau::paquet::vivants());
         let groupe = self.groupe.is_some();
         match fin {
             Some((nom, code)) if self.en_cours == 0 && !self.paralleles && !groupe => {
@@ -575,31 +575,67 @@ impl Lanceur {
     }
 }
 
-/// Les pages libres, pour « memoire rendue », avec les tables de la zone
-/// des grands blocs du tas : créées pour un bloc, elles restent, comme
-/// chez Linux (vmalloc.rs, `tables_gardees`) ; une table perdue ailleurs se
-/// voit toujours.
-fn pages_libres() -> usize {
-    pages::libres() + crate::vmalloc::tables_gardees()
+/// La mémoire que compare « memoire rendue » : les pages libres hors du
+/// tas des petits objets, avec les tables de la zone des grands blocs du
+/// tas (créées pour un bloc, elles restent, comme chez Linux : vmalloc.rs,
+/// `tables_gardees` ; une table perdue ailleurs se voit toujours), et les
+/// octets des objets de ce tas (tas.rs, `bilan`).
+///
+/// Pas les pages libres seules, comme jusqu'ici : les pages que tient le
+/// tas dépendent de la place de chaque objet, pas seulement de leur nombre.
+/// Un objet qui naît pendant un programme et lui survit sans être une
+/// fuite (la liste d'un dossier du tmpfs, passée de 4 à 8 places puis
+/// rendue à 4 dans un objet neuf) prend la première place libre de sa
+/// classe : dans une page qu'une autre allocation vient de découper, il la
+/// garde quand cette autre allocation est rendue, et la mémoire libre finit
+/// avec une page de moins sans un octet de plus de pris. Tant qu'un seul
+/// processeur faisait tourner les tâches, l'ordre des allocations, donc
+/// leur placement, était le même d'un démarrage à l'autre ; maintenant que
+/// les secondaires en font tourner, il change avec leurs entrelacements :
+/// le groupe de /etc/demarrage-claude-p finissait une fois sur huit en
+/// « -1 pages libres » (mesuré : la page découpée par la file de
+/// retransmission de TCP, gardée par la liste du dossier). Le nombre et la
+/// taille des objets, eux, ne dépendent pas du placement (les `active_objs`
+/// de /proc/slabinfo, chez Linux) : une fuite s'y voit toujours, même d'un
+/// seul objet, ce que les pages ne montraient que si elle en gardait une.
+///
+/// Écartés : rapprocher les objets (le compactage) demande de corriger tout
+/// ce qui les désigne, ce que ni Rust ni Linux ne savent faire pour le tas ;
+/// servir un objet neuf dans la page la plus pleine (les listes partielles
+/// de SLUB) réduit ce morcellement sans le supprimer ; tolérer un écart
+/// d'une page cacherait aussi une vraie fuite d'une page.
+fn memoire() -> Memoire {
+    let tas = crate::tas::bilan();
+    Memoire { pages: pages::libres() + crate::vmalloc::tables_gardees() + tas.pages, octets: tas.octets }
 }
 
-/// Ce que dit « memoire rendue » : ok, ou ECHEC avec l'écart, en pages
-/// (libres avant le premier programme, puis maintenant), pour chercher ce
-/// qui manque (ou ce qui a été rendu en retard, d'un programme d'avant).
+/// Ce que mesure `memoire`.
+#[derive(Clone, Copy)]
+struct Memoire {
+    pages: usize,
+    octets: usize,
+}
+
+/// Ce que dit « memoire rendue » : ok, ou ECHEC avec l'écart, en pages et
+/// en octets du tas (avant le premier programme, puis maintenant), pour
+/// chercher ce qui manque (ou ce qui a été rendu en retard, d'un programme
+/// d'avant).
 /// Depuis 6f, aussi le compte des siginfo en file de l'utilisateur
 /// (signaux.rs) : sans programme, il doit être revenu à 0, sinon un compte
 /// perdu finirait par refuser des signaux (RLIMIT_SIGPENDING). Depuis 6g,
 /// un ECHEC dit aussi les octets des paquets du réseau encore vivants
 /// (reseau::paquet) : un écart qui vient d'une file du réseau se voit tout
 /// de suite.
-struct Rendue(usize, usize, u64, usize);
+struct Rendue(Memoire, Memoire, u64, usize);
 
 impl fmt::Display for Rendue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match (self.1 as i64 - self.0 as i64, self.2) {
-            (0, 0) => write!(f, "ok"),
-            (0, n) => write!(f, "ECHEC ({} siginfo encore comptes en file)", n),
-            (d, _) => write!(f, "ECHEC ({:+} pages libres, {} octets de paquets vivants)", d, self.3),
+        let pages = self.1.pages as i64 - self.0.pages as i64;
+        let octets = self.1.octets as i64 - self.0.octets as i64;
+        match (pages, octets, self.2) {
+            (0, 0, 0) => write!(f, "ok"),
+            (0, 0, n) => write!(f, "ECHEC ({} siginfo encore comptes en file)", n),
+            (p, o, _) => write!(f, "ECHEC ({:+} pages libres, {:+} octets du tas, {} octets de paquets vivants)", p, o, self.3),
         }
     }
 }

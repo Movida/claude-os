@@ -4328,21 +4328,14 @@ static int rp_repartis(int *s, int n, unsigned a, int port, int fois)
     return nombre == n ? n : nombre == 1 ? seule : -1;
 }
 
-/* Épingle le programme sur le processeur 0, d'où se mesure SO_INCOMING_CPU (lo livre sur le
- * processeur de l'envoi) : 0, ou -1 si c'est refusé. `avant` : son affinité d'avant, que
- * `rp_rendre` lui rend. */
-static int rp_processeur(cpu_set_t *avant)
+/* Épingle le programme sur le processeur `c`, d'où se mesure SO_INCOMING_CPU (lo livre sur le
+ * processeur de l'envoi). */
+static void rp_processeur(int c)
 {
-    cpu_set_t zero;
-    sched_getaffinity(0, sizeof *avant, avant);
-    CPU_ZERO(&zero);
-    CPU_SET(0, &zero);
-    return sched_setaffinity(0, sizeof zero, &zero) == 0 ? 0 : -1;
-}
-
-static void rp_rendre(cpu_set_t *avant)
-{
-    sched_setaffinity(0, sizeof *avant, avant);
+    cpu_set_t e;
+    CPU_ZERO(&e);
+    CPU_SET(c, &e);
+    sched_setaffinity(0, sizeof e, &e);
 }
 
 /* Les options, pour AF_UNIX (ni SO_REUSEPORT, ni groupe) et TCP (celles d'UDP et de ping :
@@ -4385,16 +4378,16 @@ static void reuseport_options(void)
 
 /* Le compte des membres qui disent un processeur (`incoming_cpu`) d'un groupe UDP : s2, liée
  * et connectée, entre dans le groupe que fait s1 en se liant après elle (sans processeur, pas
- * comptée) ; elle reçoit, connectée, ce qui lui donne le processeur 0 hors du compte ; puis
+ * comptée) ; elle reçoit, connectée, ce qui lui donne le processeur 1 hors du compte ; puis
  * AF_UNSPEC l'y laisse (adresse et port de `bind`). Le compte nul, le hachage répartit les
- * envois de 64 ports entre les deux, même cherchés depuis le processeur 0, le sien (mesuré). */
+ * envois de 64 ports entre les deux, même cherchés depuis le processeur 1 (mesuré). */
 static void groupe_processeur_non_compte(void)
 {
-    cpu_set_t avant;
-    if (rp_processeur(&avant) < 0) {
-        verifier(0, "SO_REUSEPORT udp : epingle sur le processeur 0");
-        return;
-    }
+    cpu_set_t avant, un;
+    sched_getaffinity(0, sizeof avant, &avant);
+    CPU_ZERO(&un);
+    CPU_SET(1, &un);
+    sched_setaffinity(0, sizeof un, &un);
     /* Un port nommé (SOCK_BINDPORT_LOCK) : AF_UNSPEC rendrait un port éphémère, et le groupe. */
     int s2 = rp_udp(LOCALE, rp_libre(), 1, 0), c = rp_udp(LOCALE, 0, 0, 0);
     struct sockaddr_in q = {.sin_family = AF_INET, .sin_port = htons(rp_port(c)), .sin_addr.s_addr = htonl(LOCALE)},
@@ -4418,33 +4411,29 @@ static void groupe_processeur_non_compte(void)
         n1++;
     while (recv(s2, o, sizeof o, MSG_DONTWAIT) == 1)
         n2++;
-    verifier(recu == 1 && cpu2 == 0 && cpu1 == -1 && n1 > 0 && n2 > 0 && n1 + n2 == 64,
+    verifier(recu == 1 && cpu2 == 1 && cpu1 == -1 && n1 > 0 && n2 > 0 && n1 + n2 == 64,
              "SO_REUSEPORT udp : un processeur que la reception donne ne compte pas dans le groupe (le hachage)");
     close(s1), close(s2), close(c);
-    rp_rendre(&avant);
+    sched_setaffinity(0, sizeof avant, &avant);
 }
 
-/* SO_INCOMING_CPU dans un groupe d'UDP, cherché depuis le processeur 0 : la membre qui le dit
- * reçoit tout ; une membre qui en dit un autre (comptée par le groupe), et aucune le 0 : le
- * hachage, toutes. */
+/* SO_INCOMING_CPU dans un groupe d'UDP : la membre 2 dit le processeur 1 (comptée par le
+ * groupe) ; cherché depuis le 1, elle reçoit tout ; depuis le 3, qu'aucune ne dit, le hachage,
+ * toutes. */
 static void reuseport_udp(void)
 {
-    cpu_set_t avant;
-    if (rp_processeur(&avant) < 0) {
-        verifier(0, "SO_REUSEPORT udp : epingle sur le processeur 0");
-        return;
-    }
     int s[4], port = rp_libre();
     for (int i = 0; i < 4; i++)
         s[i] = rp_udp(LOCALE, port, 1, 0);
-    poser(s[2], SO_INCOMING_CPU, 0);
-    int d_ici = rp_repartis(s, 4, LOCALE, port, 16);
     poser(s[2], SO_INCOMING_CPU, 1);
-    int d_ailleurs = rp_repartis(s, 4, LOCALE, port, 64);
-    verifier(d_ici == 2 && d_ailleurs == 4, "SO_REUSEPORT udp : SO_INCOMING_CPU, la membre de ce processeur ; aucune, le hachage");
+    rp_processeur(1);
+    int depuis_1 = rp_repartis(s, 4, LOCALE, port, 16);
+    rp_processeur(3);
+    int depuis_3 = rp_repartis(s, 4, LOCALE, port, 64);
+    rp_processeur(0);
+    verifier(depuis_1 == 2 && depuis_3 == 4, "SO_REUSEPORT udp : SO_INCOMING_CPU, la membre de ce processeur");
     for (int i = 0; i < 4; i++)
         close(s[i]);
-    rp_rendre(&avant);
 }
 
 /* Une écoute TCP de 127.0.0.1:port avec SO_REUSEPORT, sans attendre à accept. */

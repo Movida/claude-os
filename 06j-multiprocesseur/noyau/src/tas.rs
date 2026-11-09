@@ -76,6 +76,30 @@ struct Tas {
     /// Pour chaque classe, le premier objet libre (adresse virtuelle), 0
     /// si la liste est vide.
     libres: [usize; CLASSES],
+    /// Pour chaque classe, ses objets donnés (le `active_objs` de
+    /// /proc/slabinfo) ; et les pages découpées en objets, toutes classes
+    /// ensemble : le bilan du tas (`bilan`).
+    occupes: [usize; CLASSES],
+    pages: usize,
+}
+
+/// Le bilan du tas des petits objets : ses pages, et les octets de ses
+/// objets donnés (chacun compté à la taille de sa classe).
+pub struct Bilan {
+    pub pages: usize,
+    pub octets: usize,
+}
+
+/// Le bilan du tas, pour « memoire rendue » (programmes.rs). Les pages
+/// seules ne disent pas si le tas a tout rendu : un objet qui change de
+/// place (une liste rendue à sa taille d'avant, dans un objet neuf) peut
+/// garder une page que le reste a vidée, et en laisser une autre à moitié
+/// vide, sans un octet de plus ; c'est le nombre et la taille des objets
+/// qui le disent, comme les `active_objs` de /proc/slabinfo chez Linux.
+pub fn bilan() -> Bilan {
+    let tas = TAS.verrouiller();
+    let octets = tas.occupes.iter().enumerate().map(|(c, n)| n * (PLUS_PETITE << c)).sum();
+    Bilan { pages: tas.pages, octets }
 }
 
 /// Les liens d'un objet libre dans la liste de sa classe, rangés au début de
@@ -101,7 +125,7 @@ fn page_de(objet: usize) -> u64 {
     espace::physique((objet & !(PAGE - 1)) as u64)
 }
 
-static TAS: Verrou<Tas> = Verrou::new(Tas { libres: [0; CLASSES] });
+static TAS: Verrou<Tas> = Verrou::new(Tas { libres: [0; CLASSES], occupes: [0; CLASSES], pages: 0 });
 
 /// L'allocateur de Rust, branché sur notre tas.
 struct Allocateur;
@@ -134,6 +158,7 @@ impl Tas {
         // SAFETY: `objet` est le premier objet libre de la classe.
         unsafe { self.retirer(c, objet) };
         pages::compter_objets(page_de(objet), true);
+        self.occupes[c] += 1;
         objet as *mut u8
     }
 
@@ -144,6 +169,7 @@ impl Tas {
         let objet = objet as usize;
         // SAFETY: garanti par l'appelant.
         unsafe { self.inserer(c, objet) };
+        self.occupes[c] -= 1;
         let page = page_de(objet);
         if pages::compter_objets(page, false) == 0 {
             // La page est vide : tous ses objets sont dans la liste. On les
@@ -154,6 +180,7 @@ impl Tas {
                 unsafe { self.retirer(c, o) };
             }
             pages::liberer(page, 0);
+            self.pages -= 1;
         }
     }
 
@@ -203,6 +230,7 @@ impl Tas {
             // SAFETY: la page vient d'être allouée, ses objets sont à nous.
             unsafe { self.inserer(c, objet) };
         }
+        self.pages += 1;
         true
     }
 }

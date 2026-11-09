@@ -58,17 +58,15 @@
 //! arrivent sous le verrou des voisins (arp.rs) ou sous celui de la carte,
 //! où l'on ne prend aucun verrou de socket, et une entrée en file réveille
 //! ceux qui attendent, puis SIGIO, qui prend les verrous des processus
-//! (asynchrone.rs). Elle passe donc par la file de `lo` (boucle.rs), vidée
-//! à la sortie du contexte réseau (contexte.rs, le `local_bh_enable`) :
-//! l'interface et les voisins y entrent avant leurs verrous, et en sortent
-//! après. L'entrée est ainsi en file avant que l'envoi ne rende la main,
-//! comme chez Linux, où un `recvmsg(MSG_ERRQUEUE)` juste après un `send` par
-//! lo trouve déjà SCHED et SND ; sauf quand une tâche préemptée tient à cet
-//! instant le vidage de la file : elle l'y livre en reprenant, comme une
-//! trame de `lo`. Écartés : la mettre en file au point même (sous ces
-//! verrous) ; la confier à la tâche du réseau (elle arriverait quand
-//! l'ordonnanceur la choisit : un programme qui lit tout de suite ne la
-//! trouverait pas).
+//! (asynchrone.rs). Elle passe donc par la file de `lo` de la tâche
+//! (boucle.rs), vidée à la sortie du contexte réseau (contexte.rs, le
+//! `local_bh_enable`) : l'interface et les voisins y entrent avant leurs
+//! verrous, et en sortent après. L'entrée est ainsi en file avant que
+//! l'envoi ne rende la main, comme chez Linux, où un `recvmsg(MSG_ERRQUEUE)`
+//! juste après un `send` par lo trouve déjà SCHED et SND. Écartés : la mettre
+//! en file au point même (sous ces verrous) ; la confier à la tâche du réseau
+//! (elle arriverait quand l'ordonnanceur la choisit : un programme qui lit
+//! tout de suite ne la trouverait pas).
 
 use super::ipv4::EnteteRecu;
 use super::paquet::{Paquet, TAILLE_VIDE};
@@ -209,8 +207,8 @@ impl StatsTcp {
 }
 
 /// Une entrée faite, pour la file d'erreurs de sa socket : ce qu'attend la
-/// file de `lo` (boucle.rs, `Trame`), dans une boîte (elle est grande, et la
-/// file a la place de mille trames d'avance).
+/// file de `lo` de la tâche (boucle.rs, `Trame`), dans une boîte (elle est
+/// grande, et la file a la place de mille trames d'avance).
 pub struct Entree {
     socket: Arc<Socket>,
     erreur: ErreurEnFile,
@@ -269,8 +267,8 @@ pub fn demande_aux(socket: &Weak<Socket>, tx: u32, cle: u32, permis: u8) -> Opti
 
 /// Le paquet `p` passe le point `point` (`SCHED` ou `PILOTE`) de l'interface
 /// d'index `interface` : s'il le demandait, son entrée est faite (`entree`) et
-/// déposée dans la file de `lo`. Dans le contexte réseau (voir l'en-tête) :
-/// la file sera vidée en le quittant.
+/// déposée dans la file de `lo` de la tâche. Dans le contexte réseau (voir
+/// l'en-tête) : la file sera vidée en le quittant.
 pub fn passer(p: &Paquet, point: u8, interface: u32) {
     let Some(d) = p.demande() else { return };
     if d.points & point == 0 {
@@ -323,9 +321,10 @@ fn trame_du_morceau(trame: &[u8], suite: &SuiteDuMorceau) -> Option<Paquet> {
     Some(p)
 }
 
-/// Dépose l'entrée `erreur` de la socket `s` dans la file de `lo`, vidée à
-/// la sortie du contexte réseau (voir l'en-tête) ; plus de mémoire : elle
-/// est perdue (le `skb_clone` qui échoue). À part, comme `entree`.
+/// Dépose l'entrée `erreur` de la socket `s` dans la file de `lo` de la
+/// tâche, vidée à la sortie du contexte réseau (voir l'en-tête) ; plus de
+/// mémoire : elle est perdue (le `skb_clone` qui échoue). À part, comme
+/// `entree`.
 #[inline(never)]
 fn deposer(s: Arc<Socket>, erreur: ErreurEnFile) {
     if let Ok(e) = crate::faillible::boite(Entree { socket: s, erreur }) {

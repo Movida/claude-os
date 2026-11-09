@@ -9,8 +9,8 @@
 //! timerfd armé, lui, n'a personne qui dorme : il doit compter son
 //! échéance même si personne ne le lit encore, et réveiller ceux qui le
 //! sondent (poll, epoll). D'où un objet à part, le `Minuteur`, rangé dans
-//! une table des échéances que le tic d'horloge parcourt (attente::tic),
-//! comme les minuteries des tâches.
+//! une table des échéances que le tic du processeur 0 parcourt
+//! (attente::tic), comme les minuteries des tâches.
 //!
 //! LA TABLE : un `Vec` trié par échéance DÉCROISSANTE, la plus proche à la
 //! fin (le tic la prend par `pop`, sans rien déplacer). Insérer coûte un
@@ -41,17 +41,16 @@
 //! DEUX VERROUS, et un ordre : celui du minuteur (son `Etat`), puis celui
 //! de la table. Armer et désarmer se font sous le premier, et prennent le
 //! second pour ranger l'échéance. Le tic, lui, ne tient jamais les deux :
-//! il sort une échéance passée de la table, la rend, puis prend son
+//! il sort les échéances passées de la table, la rend, puis prend chaque
 //! minuteur (le `__run_hrtimer` de Linux, qui rend le verrou de sa base
-//! pendant le rappel).
-//! UNIPROCESSEUR : rien ne s'intercale entre les deux, le tic tourne
-//! interruptions coupées et notre seul processeur ne fait rien d'autre :
-//! l'échéance sortie est bien celle de l'armement en cours ; avec
-//! plusieurs, un autre pourrait la réarmer ou la désarmer entre-temps, et
-//! il faudra de quoi la reconnaître périmée (une génération par armement).
-//! Ce qu'il fait à l'échéance (réveiller une file) se fait hors des deux verrous : le
-//! réveil prend celui de la file, puis ceux des epoll qui y sont inscrits,
-//! qu'on n'imbrique pas sous celui du minuteur.
+//! pendant le rappel). Une échéance sortie par le tic peut alors avoir été
+//! réarmée ou désarmée entre-temps, sur un autre processeur : chaque
+//! armement a sa GÉNÉRATION, et une échéance d'une génération passée est
+//! ignorée. C'est notre `hrtimer_cancel`, sans attendre la fin d'un rappel
+//! en cours : le rappel périmé ne fait rien. Ce qu'il fait à l'échéance
+//! (réveiller une file) se fait hors des deux verrous : le réveil prend
+//! celui de la file, puis ceux des epoll qui y sont inscrits, qu'on
+//! n'imbrique pas sous celui du minuteur.
 //!
 //! L'échéance est servie au tic qui la suit (1 ms, horloge.rs), jamais
 //! avant, comme les sommeils ; le compte des échéances d'un minuteur
@@ -109,9 +108,10 @@ pub struct Etat {
     /// L'écart de la base de son armement au temps monotone (0, ou celui de
     /// la date : `temps::decalage_de_la_date`).
     decalage: i64,
-    /// Armé, l'échéance pas encore servie (`hrtimer_is_queued`) : il est
-    /// alors dans la table, une fois.
+    /// Armé, l'échéance pas encore servie (`hrtimer_is_queued`).
     en_file: bool,
+    /// Le numéro de l'armement en cours (voir l'en-tête).
+    generation: u64,
     /// La période d'un minuteur périodique (ns) ; 0 : une seule fois.
     pub intervalle: u64,
     /// Les échéances servies et pas encore prises.
@@ -131,10 +131,10 @@ struct Coeur {
 pub struct Minuteur(Arc<Coeur>);
 
 /// La table des échéances : les minuteurs armés, par échéance
-/// décroissante (échéance, minuteur), et le nombre de minuteurs qui
-/// existent, à qui la place est réservée.
+/// décroissante (échéance, génération, minuteur), et le nombre de
+/// minuteurs qui existent, à qui la place est réservée.
 struct Table {
-    armes: Vec<(u64, Arc<Coeur>)>,
+    armes: Vec<(u64, u64, Arc<Coeur>)>,
     reserves: usize,
 }
 
@@ -164,7 +164,7 @@ fn ajuster(ecart: isize) -> bool {
         };
         // Le nouveau tableau, hors du verrou. La réserve a pu changer
         // entre-temps : sa taille est revue sous le verrou.
-        let mut neuf: Vec<(u64, Arc<Coeur>)> = Vec::new();
+        let mut neuf: Vec<(u64, u64, Arc<Coeur>)> = Vec::new();
         if voulue != 0 && neuf.try_reserve_exact(voulue).is_err() {
             if ecart > 0 {
                 return false;
@@ -198,7 +198,7 @@ impl Minuteur {
     /// Un minuteur neuf, désarmé, qui fera `quoi` à ses échéances, sa place
     /// réservée dans la table. None : plus de mémoire.
     pub fn nouveau(quoi: Quoi) -> Option<Minuteur> {
-        let etat = Etat { echeance: 0, decalage: 0, en_file: false, intervalle: 0, echus: 0, echu: false };
+        let etat = Etat { echeance: 0, decalage: 0, en_file: false, generation: 0, intervalle: 0, echus: 0, echu: false };
         let coeur = Arc::new(Coeur { etat: Verrou::new(etat), quoi }).ok()?;
         if !ajuster(1) {
             return None;
@@ -219,8 +219,8 @@ impl Minuteur {
 
 impl Drop for Minuteur {
     /// Le propriétaire le lâche (un timerfd fermé) : désarmé, sa place
-    /// rendue ; le cœur s'en va avec la dernière référence, la sienne (la
-    /// table a rendu la sienne en le désarmant).
+    /// rendue. Une échéance déjà sortie par le tic, et pas encore servie,
+    /// garde le cœur en vie jusqu'à son rappel, qui la verra périmée.
     fn drop(&mut self) {
         self.verrouiller().desarmer();
         ajuster(-1);
@@ -321,15 +321,18 @@ fn avancer(echeance: i128, maintenant: i128, intervalle: u64) -> (i128, u64) {
 }
 
 impl GardeMinuteur<'_> {
-    /// Le retire de la table s'il y est (armé).
+    /// Le retire de la table s'il y est (une échéance sortie par le tic n'y
+    /// est plus : sa génération la périmera).
     fn sortir(&mut self) {
         if self.etat.en_file {
             let mut t = TABLE.verrouiller();
-            if let Some(i) = t.armes.iter().position(|(_, c)| Arc::ptr_eq(c, self.coeur)) {
+            let generation = self.etat.generation;
+            if let Some(i) = t.armes.iter().position(|(_, g, c)| *g == generation && Arc::ptr_eq(c, self.coeur)) {
                 t.armes.remove(i);
             }
             self.etat.en_file = false;
         }
+        self.etat.generation = self.etat.generation.wrapping_add(1);
     }
 
     /// L'arme pour `echeance` (temps monotone, ns, signée), à la place d'un
@@ -339,13 +342,14 @@ impl GardeMinuteur<'_> {
         self.sortir();
         self.etat.echeance = echeance;
         self.etat.en_file = true;
+        let generation = self.etat.generation;
         let echeance = echeance.max(0) as u64;
         let mut t = TABLE.verrouiller();
-        let i = t.armes.partition_point(|&(e, _)| e > echeance);
+        let i = t.armes.partition_point(|&(e, _, _)| e > echeance);
         // Après les échéances plus lointaines, avant les égales : les égales
         // sont servies dans l'ordre de leur armement. La place est réservée
         // (`Minuteur::nouveau`).
-        t.armes.inserer_dans_la_place(i, (echeance, self.coeur.clone()));
+        t.armes.inserer_dans_la_place(i, (echeance, generation, self.coeur.clone()));
     }
 
     /// Le réarme pour son échéance, telle que `avancer` l'a mise
@@ -396,39 +400,47 @@ impl GardeMinuteur<'_> {
     }
 }
 
-/// Le tic d'horloge, interruptions coupées : les échéances passées sont
-/// servies, une à une, chacune hors du verrou de la table (voir
+/// Le tic du processeur 0, interruptions coupées : les échéances passées
+/// sont servies, une à une, chacune hors du verrou de la table (voir
 /// l'en-tête). Servir une échéance, c'est la marquer servie, sous le verrou
-/// du minuteur ; puis l'action de `Quoi`, hors de ce verrou. Une alarme
-/// est servie sous le verrou de son processus, pris avant celui du
-/// minuteur (alarmes.rs, `sonner`).
+/// du minuteur, si son armement est toujours le même ; puis l'action de
+/// `Quoi`, hors de ce verrou. Une alarme est servie sous le verrou de son
+/// processus, pris avant celui du minuteur (alarmes.rs, `sonner`).
 pub fn tic(maintenant: u64) {
     loop {
-        let coeur = {
+        let (generation, coeur) = {
             let mut t = TABLE.verrouiller();
             match t.armes.last() {
-                Some(&(e, _)) if e <= maintenant => {}
+                Some(&(e, _, _)) if e <= maintenant => {}
                 _ => return,
             }
-            let Some((_, c)) = t.armes.pop() else { return };
-            c
+            let Some((_, g, c)) = t.armes.pop() else { return };
+            (g, c)
         };
         let servir = || {
             let mut e = coeur.etat.verrouiller();
+            if !e.en_file || e.generation != generation {
+                return false;
+            }
             e.en_file = false;
             e.echu = true;
             e.echus = e.echus.saturating_add(1);
+            true
         };
         match &coeur.quoi {
             // Comme le `wake_up_locked_poll` de `timerfd_triggered` : tous les
             // ordinaires, une exclusive (un epoll en EPOLLEXCLUSIVE).
             Quoi::Fichier(file) => {
-                servir();
-                file.reveiller(POLLIN, 1);
+                if servir() {
+                    file.reveiller(POLLIN, 1);
+                }
             }
             Quoi::Alarme(pid) => crate::alarmes::sonner(*pid, servir),
             Quoi::Posix(pid, id) => crate::minuteurs_posix::sonner(*pid, *id, servir),
         }
+        // Le cœur d'un minuteur que son propriétaire a lâché entre-temps
+        // est rendu ici (le dernier Arc), hors de tout verrou.
+        drop(coeur);
     }
 }
 

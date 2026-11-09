@@ -7,33 +7,32 @@
 //! contexte de qui l'a envoyée, avant que son appel ne rende la main, ce
 //! que Linux fait par le softirq qu'exécute la fin de `__dev_queue_xmit` :
 //! un datagramme envoyé à soi-même est livré quand `sendto` revient, et
-//! l'erreur ICMP qu'il provoque aussi. Dans le CONTEXTE RÉSEAU (contexte.rs,
-//! 6h : une réception, la tâche du réseau, un verrou court de TCP), l'envoi
-//! ne fait que déposer, et la file est vidée quand le contexte finit :
-//! jamais de livraison à une socket sous le verrou d'une autre, ni de la
-//! même. Le vidage s'y fait lui-même : une réception qui émet à son tour
-//! par `lo` (une réponse à l'écho, un ICMP d'erreur) ne fait que déposer,
-//! et le vidage en cours, plus haut sur la même pile, la prend au tour
-//! suivant ; pas de récursion. Il ne se préempte pas (`sans_preemption`,
-//! ordonnanceur.rs), pas plus que le softirq de Linux : une tâche préemptée
-//! en plein vidage garderait la trame qu'elle reçoit, et le vidage d'une
-//! autre livrerait avant elle celles qui la suivent (deux datagrammes
-//! d'une socket dans le désordre, ce que `lo` ne fait jamais). Au plus
-//! `MAX` trames par vidage : ce qu'il laisse (des réponses déposées pendant
-//! qu'il vidait), la tâche du réseau le finit, comme `ksoftirqd` ce qu'un
-//! softirq n'a pas pu finir (`wakeup_softirqd`). Options écartées : livrer
-//! la trame sans file, dans l'appel même (une réception en provoquerait
-//! une autre, sans borne, sur la pile du noyau) ; ne la faire recevoir que
-//! par la tâche du réseau (elle arriverait quand l'ordonnanceur la choisit :
-//! un `recv` sans attendre ne la trouverait pas encore, mesuré) ; garder le
-//! vidage préemptible (l'ordre des trames, ci-dessus) ; un drapeau « un
-//! seul vidage à la fois » (celui de 6g) : le contexte, où se fait le
-//! vidage, empêche déjà d'en commencer un second, comme chez Linux un même
-//! compte dit « softirqs coupés » et « softirq en cours » (`in_interrupt`,
-//! que regarde `do_softirq`). La file a la borne de Linux
-//! (`netdev_max_backlog`, 1000 trames) : au-delà, la trame est jetée, et
-//! l'envoi n'en sait rien (comme un datagramme perdu sur un câble). Sa
-//! place est réservée au démarrage : déposer une trame n'alloue rien.
+//! l'erreur ICMP qu'il provoque aussi. La file est celle de la TÂCHE qui
+//! émet (`Tache::file_lo`, 6j), comme le `backlog` de Linux est celui du
+//! processeur qui émet, vidé par son propre softirq avant le retour :
+//! jusqu'à 6i, une seule file pour la machine, et la promesse ne tenait
+//! que sur un processeur ; avec deux, la tâche du réseau pouvait prendre
+//! la trame dans la file pendant que l'émetteur trouvait la file vide et
+//! rendait la main, le datagramme pas encore livré (vu : `reseau`,
+//! « chacun deja la quand sendto revient »). Dans le CONTEXTE RÉSEAU
+//! (contexte.rs, 6h : une réception, la tâche du réseau, un verrou court de
+//! TCP), l'envoi ne fait que déposer, et la file est vidée quand le
+//! contexte finit : jamais de livraison à une socket sous le verrou d'une
+//! autre, ni de la même ; une réception qui émet à son tour par `lo` (une
+//! réponse à l'écho, un ICMP d'erreur) ne fait que déposer, et le vidage en
+//! cours, plus haut sur la même pile, la prend au tour suivant : pas de
+//! récursion. Options écartées : livrer la trame sans file, dans l'appel
+//! même (une réception en provoquerait une autre, sans borne, sur la pile
+//! du noyau) ; ne la faire recevoir que par la tâche du réseau (elle
+//! arriverait quand l'ordonnanceur la choisit : un `recv` sans attendre ne
+//! la trouverait pas encore, mesuré) ; une file par processeur, comme
+//! Linux : une tâche préemptée entre le dépôt et le vidage changerait de
+//! processeur, et sa trame resterait dans la file de l'ancien. La file a
+//! la borne de Linux (`netdev_max_backlog`, 1000 trames) : au-delà, la
+//! trame est jetée, et l'envoi n'en sait rien (comme un datagramme perdu
+//! sur un câble). Sa place est prise à la première émission de la tâche
+//! (sans mémoire, la trame est jetée) : les tâches qui n'émettent jamais
+//! par `lo` ne paient rien.
 //!
 //! Les trames de `lo` ont un en-tête Ethernet, d'adresses nulles (Linux
 //! aussi : `eth_header`), et jamais de voisin à résoudre (IFF_NOARP). Ses
@@ -59,6 +58,7 @@ use super::interface::{self, Compteurs, Interface, Materiel};
 use super::paquet::{Contexte, Paquet};
 use super::zerocopie::Avis;
 use crate::faillible::FileFaillible;
+use crate::tache;
 use crate::verrou::Verrou;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -80,7 +80,7 @@ pub const ADRESSE: [u8; 4] = [127, 0, 0, 1];
 const PREFIXE: u8 = 8;
 
 /// Ce qu'attend la file.
-enum Trame {
+pub enum Trame {
     /// Une trame émise par `lo`, avec son en-tête Ethernet.
     Emise(Paquet),
     /// La copie d'un paquet IPv4 diffusé par la carte qui l'accompagne.
@@ -91,18 +91,13 @@ enum Trame {
     Avis(Box<Avis>),
 }
 
-/// Les trames émises, pas encore reçues.
-static FILE: Verrou<VecDeque<Trame>> = Verrou::new(VecDeque::new());
-
 /// L'interface, une fois faite.
 static LO: Verrou<Option<&'static Interface>> = Verrou::new(None);
 
 /// Fait l'interface `lo` (la première : son numéro est 1, comme chez
-/// Linux), son adresse 127.0.0.1/8 et sa file. Au démarrage.
+/// Linux) et son adresse 127.0.0.1/8. Au démarrage. Sa file, chaque tâche a
+/// la sienne (`deposer`).
 pub fn ajouter() {
-    if FILE.verrouiller().try_reserve_exact(MAX).is_err() {
-        return afficherln!("[reseau] lo : plus de memoire pour sa file.");
-    }
     let Some(i) = interface::ajouter("lo", [0; 6], MTU, true, Materiel::Boucle) else { return };
     *LO.verrouiller() = Some(i);
     super::ipv4::avec_table(|t| {
@@ -116,9 +111,10 @@ pub fn interface() -> Option<&'static Interface> {
     *LO.verrouiller()
 }
 
-/// Émet la trame `p` par `lo` : dans la file (comptée, voir l'en-tête),
-/// puis la file vidée tout de suite, dans le contexte de qui l'envoie. Sans
-/// aucun verrou tenu : la réception en prendra.
+/// Émet la trame `p` par `lo` : dans la file de la tâche courante
+/// (comptée, voir l'en-tête), puis la file vidée tout de suite, dans le
+/// contexte de qui l'envoie. Sans aucun verrou tenu : la réception en
+/// prendra.
 pub fn emettre(i: &Interface, mut p: Paquet) {
     // Le pilote prend la trame (`loopback_xmit` : `skb_tx_timestamp`
     // d'abord), puis la lâche : rien n'attend ici, la place de sa socket
@@ -160,16 +156,17 @@ pub fn rendre_la_diffusion(i: &'static Interface, mut p: Paquet) {
     }
 }
 
-/// Dépose l'entrée d'horodatage `e` dans la file, où elle attend la fin du
-/// contexte réseau (horodatage.rs) ; la file pleine : perdue, comme quand
-/// Linux ne peut pas copier le paquet (`skb_clone` en GFP_ATOMIC).
+/// Dépose l'entrée d'horodatage `e` dans la file de la tâche courante, où elle
+/// attend la fin du contexte réseau (horodatage.rs) ; la file pleine, ou plus
+/// de mémoire pour la faire : perdue, comme quand Linux ne peut pas copier le
+/// paquet (`skb_clone` en GFP_ATOMIC).
 pub fn deposer_entree(e: Box<Entree>) {
     let _ = deposer(Trame::Horodatage(e));
 }
 
-/// Dépose l'avis de MSG_ZEROCOPY `a` dans la file (zerocopie.rs) ; la file
-/// pleine, ou sans sa place (`deposer`) : il est rendu (un avis ne se perd
-/// pas).
+/// Dépose l'avis de MSG_ZEROCOPY `a` dans la file de la tâche courante
+/// (zerocopie.rs) ; la file pleine, ou plus de mémoire pour la faire : il
+/// est rendu (un avis ne se perd pas).
 pub fn deposer_avis(a: Box<Avis>) -> Result<(), Box<Avis>> {
     if let Err(Trame::Avis(a)) = deposer(Trame::Avis(a)) {
         return Err(a);
@@ -177,14 +174,14 @@ pub fn deposer_avis(a: Box<Avis>) -> Result<(), Box<Avis>> {
     Ok(())
 }
 
-/// Dépose `t` dans la file (sa place est réservée : rien à allouer) ;
-/// rendue si elle n'y entre pas : la file est pleine, ou n'a pas eu sa
-/// place (plus de mémoire au démarrage : `ajouter` ne fait alors pas `lo`,
-/// mais une carte y dépose encore ses copies de diffusion et ses entrées
-/// d'horodatage).
+/// Dépose `t` dans la file de la tâche courante ; rendue si elle n'y entre
+/// pas (plus de mémoire pour la faire, ou pleine).
 fn deposer(t: Trame) -> Result<(), Trame> {
-    let mut f = FILE.verrouiller();
-    if f.len() >= MAX.min(f.capacity()) {
+    let mut file = tache::courante().file_lo.verrouiller();
+    // La file de la tâche, faite à sa première trame, avec la place de
+    // MAX trames : déposer n'alloue plus rien ensuite.
+    let f = file.get_or_insert_with(VecDeque::new);
+    if (f.capacity() == 0 && f.try_reserve_exact(MAX).is_err()) || f.len() >= MAX {
         return Err(t);
     }
     f.ajouter_derriere_dans_la_place(t);
@@ -200,98 +197,94 @@ fn livrer_bientot() {
     }
 }
 
+/// Fait d'avance la file de `lo` de la tâche courante : pour la tâche du
+/// réseau (reseau/tache.rs), qui émet par `lo` au nom des programmes (un
+/// ACK de TCP à son minuteur) et vit pour toujours : faite à sa première
+/// trame, pendant un programme, elle compterait comme de la mémoire que ce
+/// programme n'a pas rendue (le contrôle « memoire rendue » du lanceur).
+pub fn preparer_la_file() {
+    let mut file = tache::courante().file_lo.verrouiller();
+    let f = file.get_or_insert_with(VecDeque::new);
+    if f.try_reserve_exact(MAX).is_err() {
+        afficherln!("[reseau] lo : plus de memoire pour la file de la tache du reseau.");
+    }
+}
+
+/// La prochaine trame de la file de la tâche courante, s'il y en a une.
+fn prochaine() -> Option<Trame> {
+    tache::courante().file_lo.verrouiller().as_mut().and_then(VecDeque::pop_front)
+}
+
 /// Pour l'auto-test (autotest.rs) : la prochaine trame que `lo` allait
-/// livrer, retirée de la file sans être reçue : ce que la machine s'envoie
-/// à elle-même, lu au lieu d'être livré. Dans le contexte réseau, où
-/// l'émission ne fait que déposer (`livrer_bientot`) : sinon la file est
-/// déjà vidée quand l'appel qui émet rend la main. Les copies de diffusion,
-/// les entrées d'horodatage et les avis qui la précèdent sont jetés avec
-/// elle.
+/// livrer, retirée de la file de la tâche courante sans être reçue : ce que
+/// la machine s'envoie à elle-même, lu au lieu d'être livré. Dans le
+/// contexte réseau, où l'émission ne fait que déposer (`livrer_bientot`) :
+/// sinon la file est déjà vidée quand l'appel qui émet rend la main. Les
+/// copies de diffusion, les entrées d'horodatage et les avis qui la
+/// précèdent sont jetés avec elle.
 pub fn retirer_la_prochaine_trame() -> Option<Paquet> {
     loop {
-        // Prise sous le verrou, jetée sans lui (comme `vider_sans_preemption`).
-        let t = FILE.verrouiller().pop_front()?;
-        if let Trame::Emise(p) = t {
+        // Prise sous le verrou (`prochaine`), jetée sans lui.
+        if let Trame::Emise(p) = prochaine()? {
             return Some(p);
         }
     }
 }
 
-/// Livre ce qui attend dans la file de `lo`, s'il y a quelque chose (à la
-/// fin du contexte réseau, ou d'un envoi hors de lui), `MAX` trames au
-/// plus ; s'il en reste, la tâche du réseau finira (voir l'en-tête).
+/// Livre ce qui attend dans la file de `lo` de la tâche courante, s'il y a
+/// quelque chose (à la fin du contexte réseau, ou d'un envoi hors de lui).
+/// Dans le contexte réseau le temps du vidage : une réception qui émet à
+/// son tour par `lo` (une réponse) ne fait que déposer, et ce vidage la
+/// prend au tour suivant.
 pub fn vider_en_attente() {
     // Rien à livrer : pas de passage sur la pile d'interruption.
-    if FILE.verrouiller().is_empty() {
+    if tache::courante().file_lo.verrouiller().as_ref().is_none_or(VecDeque::is_empty) {
         return;
     }
     // Sur la pile d'interruption du processeur, comme le softirq de Linux
     // (`do_softirq_own_stack`), jamais sur celle de la tâche qui a émis : la
     // réception d'une trame, et ce que la socket qui la reçoit émet à son
     // tour (un ACK, des données), s'y empilaient sur l'envoi lui-même. Sans
-    // préemption pendant le vidage (au plus `MAX` trames, la borne de la
-    // file) : Linux non plus ne préempte pas un softirq.
+    // préemption pendant le vidage : Linux non plus ne préempte pas un
+    // softirq.
     crate::interruptions::comme_un_softirq(crate::statistiques::Softirq::NetRx, &mut vider_ici);
 }
 
 /// Le vidage lui-même (`vider_en_attente`), sur la pile d'interruption.
 fn vider_ici() {
-    match interface() {
-        Some(lo) => {
-            if vider(Some(lo), MAX) {
-                super::tache::signaler_interface(lo.index);
-            }
-        }
-        // Sans `lo` (voir `vider`), pas de tâche du réseau pour le reste : tout
-        // ici, par lots de `MAX`, la préemption rendue entre deux.
-        None => while vider(None, MAX) {},
-    }
-}
-
-/// Reçoit les trames de la file, `budget` au plus, sans préemption et dans
-/// le contexte réseau (voir l'en-tête) : rend vrai s'il en reste. `lo` :
-/// l'interface ; aucune si elle n'a pas pu être faite au démarrage
-/// (`ajouter`) alors que la file l'a été : une carte y dépose encore ses
-/// copies de diffusion et ses entrées d'horodatage, et le contexte réseau
-/// ses avis de MSG_ZEROCOPY, livrés de même.
-fn vider(lo: Option<&'static Interface>, budget: usize) -> bool {
-    crate::ordonnanceur::sans_preemption(|| super::contexte::pendant(|| vider_sans_preemption(lo, budget)))
-}
-
-/// Le vidage lui-même (`vider`), préemption coupée, dans le contexte
-/// réseau : une réception qui émet à son tour par `lo` (une réponse) ne
-/// fait que déposer, et cette boucle la prend.
-fn vider_sans_preemption(lo: Option<&'static Interface>, budget: usize) -> bool {
-    for _ in 0..budget {
+    let lo = interface();
+    super::contexte::pendant(|| {
         // Prise sous le verrou, reçue sans lui.
-        let Some(t) = FILE.verrouiller().pop_front() else { return false };
-        match t {
-            Trame::Emise(p) => {
-                if let Some(lo) = lo {
-                    super::recevoir(lo, p);
+        while let Some(t) = prochaine() {
+            match t {
+                Trame::Emise(p) => {
+                    if let Some(lo) = lo {
+                        super::recevoir(lo, p);
+                    }
                 }
+                Trame::Copie(mut p, i) => {
+                    // La copie d'une diffusion arrive à son tour (`netif_rx`).
+                    p.horodater(super::socket::heure_d_arrivee());
+                    super::ipv4::recevoir_la_diffusion(i, p)
+                }
+                Trame::Horodatage(e) => horodatage::livrer(e),
+                Trame::Avis(a) => super::zerocopie::livrer(a),
             }
-            Trame::Copie(mut p, carte) => {
-                // La copie d'une diffusion arrive à son tour (`netif_rx`).
-                p.horodater(super::socket::heure_d_arrivee());
-                super::ipv4::recevoir_la_diffusion(carte, p)
-            }
-            Trame::Horodatage(e) => horodatage::livrer(e),
-            Trame::Avis(a) => super::zerocopie::livrer(a),
         }
-    }
-    !FILE.verrouiller().is_empty()
+    });
 }
 
-/// Le travail de `lo`, dans la tâche du réseau : ce qu'un vidage a laissé
-/// au-delà de sa borne (voir l'en-tête), `budget` trames au plus. Rend
-/// vrai s'il en reste.
-pub fn travailler(i: &'static Interface, budget: usize) -> bool {
-    vider(Some(i), budget)
+/// Le travail de `lo`, dans la tâche du réseau : rien. Chaque tâche vide
+/// sa propre file avant de rendre la main (voir l'en-tête).
+pub fn travailler(_i: &'static Interface, _budget: usize) -> bool {
+    false
 }
 
-/// La file est-elle vide ? Un vidage en cours ne se voit pas d'une autre
-/// tâche : il ne se préempte pas (voir l'en-tête).
+/// Toutes les files de `lo` sont-elles vides ? Une tâche vide la sienne
+/// avant de rendre la main ; préemptée au milieu, elle garde des trames un
+/// instant.
 pub fn au_repos() -> bool {
-    FILE.verrouiller().is_empty()
+    let mut vides = true;
+    tache::pour_chaque(|t| vides &= t.file_lo.verrouiller().as_ref().is_none_or(VecDeque::is_empty));
+    vides
 }

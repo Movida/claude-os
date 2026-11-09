@@ -402,18 +402,6 @@ fn vider_lo() {
     while boucle::retirer_la_prochaine_trame().is_some() {}
 }
 
-/// `f` (donner à TCP les segments d'un client, lire ce que `lo` allait livrer) dans le contexte réseau, où
-/// l'émission ne fait que déposer, et sans préemption, comme un vidage de `lo` (boucle.rs) : la file de `lo`
-/// est celle de toute la machine, et la tâche du réseau, si elle passait entre un segment et la lecture de sa
-/// réponse, la viderait (le SYN-ACK livré à un client forgé, que rien n'écoute : son RST ferait disparaître
-/// la demande).
-fn en_contexte<R>(f: impl FnOnce() -> R) -> R {
-    crate::ordonnanceur::sans_preemption(|| {
-        let _contexte = contexte::entrer();
-        f()
-    })
-}
-
 /// Les options d'un SYN complet, d'un client ordinaire (Linux sur `lo`) : son MSS, SACK, ses
 /// horodatages, une échelle.
 fn options_completes() -> ftcp::Options {
@@ -430,35 +418,30 @@ fn ecoute_a_file_pleine(carte: &Interface, port: u16) -> Result<Arc<Socket>, &'s
     let l = creer(Protocole::Tcp, SOCK_STREAM, 6).ok_or(ETAPE)?;
     tcp::lier(&l, &adresse(SERVEUR, port)).map_err(|_| ETAPE)?;
     tcp::ecouter(&l, 0).map_err(|_| ETAPE)?;
-    en_contexte(|| {
-        segment(carte, (CLIENT, 50_000), (SERVEUR, port), 999, 0, ftcp::SYN, options_completes(), 0)?;
-        vider_lo();
-        Some(())
-    })
-    .ok_or(ETAPE)?;
+    let _contexte = contexte::entrer();
+    segment(carte, (CLIENT, 50_000), (SERVEUR, port), 999, 0, ftcp::SYN, options_completes(), 0).ok_or(ETAPE)?;
+    vider_lo();
     Ok(l)
 }
 
 /// Un SYN du port `port_client` vers l'écoute (une file pleine : un cookie) : son SYN-ACK. Le segment
 /// qu'il a fait envoyer, ou rien (jeté).
 fn syn_de(carte: &Interface, port_client: u16, port: u16, seq: u32, options: ftcp::Options) -> Option<ftcp::Tcp> {
-    en_contexte(|| {
-        segment(carte, (CLIENT, port_client), (SERVEUR, port), seq, 0, ftcp::SYN, options, 0)?;
-        let r = sortie_de_lo();
-        vider_lo();
-        r
-    })
+    let _contexte = contexte::entrer();
+    segment(carte, (CLIENT, port_client), (SERVEUR, port), seq, 0, ftcp::SYN, options, 0)?;
+    let r = sortie_de_lo();
+    vider_lo();
+    r
 }
 
 /// L'ACK du port `port_client` qui rend `ack`, avec `charge` octets : le segment que la machine répond, s'il
 /// y en a un.
 fn ack_avec(carte: &Interface, port_client: u16, port: u16, seq: u32, ack: u32, charge: usize) -> Option<ftcp::Tcp> {
-    en_contexte(|| {
-        segment(carte, (CLIENT, port_client), (SERVEUR, port), seq, ack, ftcp::ACK, ftcp::Options::default(), charge)?;
-        let r = sortie_de_lo();
-        vider_lo();
-        r
-    })
+    let _contexte = contexte::entrer();
+    segment(carte, (CLIENT, port_client), (SERVEUR, port), seq, ack, ftcp::ACK, ftcp::Options::default(), charge)?;
+    let r = sortie_de_lo();
+    vider_lo();
+    r
 }
 
 fn ack_de(carte: &Interface, port_client: u16, port: u16, seq: u32, ack: u32) -> Option<ftcp::Tcp> {

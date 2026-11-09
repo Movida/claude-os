@@ -70,16 +70,20 @@ const NS_PAR_USER_HZ: u64 = 10_000_000;
 
 /// Les sortes de softirqs, dans l'ordre de Linux (include/linux/interrupt.h,
 /// `NR_SOFTIRQS`) : celui des colonnes de la ligne « softirq ». Chez nous,
-/// un seul travail tient la place d'un softirq : NET_RX, ce qu'une émission
-/// vers la boucle locale reçoit aussitôt, sur la pile d'interruption
-/// (reseau/boucle.rs, `comme_un_softirq` : ce que Linux fait par le NET_RX
-/// qu'exécute le `local_bh_enable` de `__dev_queue_xmit`) ; la réception
-/// de la carte se fait dans la tâche du réseau, comme le NAPI « threaded »
-/// de Linux, qui ne passe pas non plus par un softirq. Les autres restent
-/// à 0, sans travail qui leur corresponde : nos minuteurs (les échéances,
-/// la roue de TCP) tournent dans le tic ou dans la tâche du réseau, pas
-/// dans un TIMER ; le clavier dans son interruption ; ni tasklets, ni RCU,
-/// ni disque.
+/// deux travaux seulement tiennent la place d'un softirq :
+///   - NET_RX : ce qu'une émission vers la boucle locale reçoit aussitôt,
+///     sur la pile d'interruption (reseau/boucle.rs, `comme_un_softirq` :
+///     ce que Linux fait par le NET_RX qu'exécute le `local_bh_enable` de
+///     `__dev_queue_xmit`) ; la réception de la carte se fait dans la tâche
+///     du réseau, comme le NAPI « threaded » de Linux, qui ne passe pas non
+///     plus par un softirq ;
+///   - SCHED : l'équilibrage des files des processeurs, au tic
+///     (ordonnanceur.rs, le `run_rebalance_domains` que Linux exécute dans
+///     ce softirq).
+/// Les autres restent à 0, sans travail qui leur corresponde : nos
+/// minuteurs (les échéances, la roue de TCP) tournent dans le tic ou dans
+/// la tâche du réseau, pas dans un TIMER ; le clavier dans son
+/// interruption ; ni tasklets, ni RCU, ni disque.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub enum Softirq {
@@ -239,8 +243,8 @@ pub fn tic(programme: bool, inactive: bool) {
     p.tics[part].fetch_add(1, Ordering::Relaxed);
 }
 
-/// La tâche inactive de ce processeur va l'arrêter par `hlt` (main.rs),
-/// interruptions coupées : le repos commence.
+/// La tâche inactive de ce processeur va l'arrêter par `hlt`
+/// (ordonnanceur.rs), interruptions coupées : le repos commence.
 pub fn entrer_au_repos() {
     let r = &ici().repos;
     // 0 dit « hors du repos » : un début à 0 (impossible après le
@@ -251,7 +255,8 @@ pub fn entrer_au_repos() {
 
 /// Le repos de ce processeur finit, s'il y était : à l'entrée de
 /// l'interruption qui le sort de `hlt` (interruptions.rs ; le
-/// `tick_nohz_irq_enter` de Linux). Interruptions coupées.
+/// `tick_nohz_irq_enter` de Linux), ou au retour de `hlt` (un NMI l'en
+/// sort sans passer par là). Interruptions coupées.
 pub fn sortir_du_repos() {
     let r = &ici().repos;
     let debut = r.debut.load(Ordering::Relaxed);
@@ -416,7 +421,7 @@ pub fn ecrire_stat(t: &mut impl Write) -> fmt::Result {
     // moins le temps depuis le démarrage, qui ne change qu'avec elle).
     let demarrage = crate::temps::decalage_de_la_date().div_euclid(1_000_000_000);
     write!(t, "\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
-           crate::ordonnanceur::bascules(), demarrage, CREATIONS.load(Ordering::Relaxed), crate::ordonnanceur::en_cours())?;
+           crate::ordonnanceur::bascules(), demarrage, CREATIONS.load(Ordering::Relaxed), crate::ordonnanceur::en_cours(en_service))?;
     write!(t, "softirq {}", softirqs.iter().sum::<u64>())?;
     for s in softirqs {
         write!(t, " {}", s)?;

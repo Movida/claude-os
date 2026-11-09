@@ -149,8 +149,7 @@ pub fn carte(i: &Interface) -> Carte {
 /// son genre, sa marque et son hachage (paquet.rs, `Contexte`) ; la file 1 d'une
 /// carte (`skb_record_rx_queue` de virtio_net : le numéro de la file, plus un),
 /// 0 par lo et pour la copie d'une diffusion que nous avons envoyée (`netif_rx`
-/// ne la note pas) ; le processeur qui le fait passer, 0 (le seul que nous
-/// faisons tourner).
+/// ne la note pas) ; le processeur qui le fait passer.
 pub fn passer_ip(f: &Filtre, p: &Paquet, recul: usize, cap: usize, carte: Carte, charge: u32) -> Verdict {
     // Un paquet arrivé par IPv4 a toujours ses en-têtes notés, et son en-tête de
     // transport juste avant ses données (ipv4.rs) : sans eux, ce serait une
@@ -170,7 +169,7 @@ fn vue_ip(p: &Paquet, recul: usize, carte: Carte, charge: impl FnOnce(&[u8]) -> 
     Some(Vue {
         octets, donnees, reseau, liaison, protocole: ETH_P_IP, genre: c.genre, carte: Some(carte), marque: c.marque,
         file: (carte.genre == ARPHRD_ETHER && c.genre != paquet::BOUCLE) as u16, hachage: c.hachage,
-        processeur: 0, charge: charge(&octets[donnees..]),
+        processeur: crate::processeur::numero(), charge: charge(&octets[donnees..]),
     })
 }
 
@@ -211,12 +210,11 @@ pub fn index_ip(f: &Filtre, p: &Paquet, entete: usize, tcp: bool, carte: Carte) 
 /// réseau (SKF_NET_OFF lit le message : Linux ne le pose jamais, et il vaut le
 /// début des données, mesuré), ni carte (les extensions qui en lisent une
 /// rendent A tel quel), ni protocole, ni marque, ni hachage ; sa charge commence
-/// au début (SKF_AD_PAY_OFFSET : 0, mesuré) ; le processeur, 0 (le seul que nous
-/// faisons tourner). `cap` : 1.
+/// au début (SKF_AD_PAY_OFFSET : 0, mesuré). `cap` : 1.
 pub fn passer_unix(f: &Filtre, octets: &[u8]) -> Verdict {
     let v = Vue {
         octets, donnees: 0, reseau: 0, liaison: None, protocole: 0, genre: paquet::HOTE, carte: None, marque: 0, file: 0,
-        hachage: 0, processeur: 0, charge: 0,
+        hachage: 0, processeur: crate::processeur::numero(), charge: 0,
     };
     passer(f, &v, 1)
 }

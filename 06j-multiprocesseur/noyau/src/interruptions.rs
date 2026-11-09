@@ -608,7 +608,12 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
 fn gerer_un_vecteur(vecteur: usize, depuis_programme: bool, rip: u64) {
     irq::gerer(vecteur as u8, |source| match source {
         irq::Source::TimerApic | irq::Source::Isa(horloge::IRQ) => {
-            horloge::tic();
+            // Le temps n'est compté que par le processeur 0 (le
+            // `tick_do_timer_cpu` de Linux) ; chaque processeur fait tourner
+            // sa file des prêtes (tache::tic).
+            if crate::processeur::courant().numero == 0 {
+                horloge::tic();
+            }
             // LOC : le timer de l'APIC (celui du PIT, sans APIC, compte comme
             // l'IRQ 0, irq.rs).
             if source == irq::Source::TimerApic {
@@ -693,12 +698,11 @@ fn sur_la_pile_d_interruption(sommet: u64, corps: &mut dyn FnMut()) {
 /// section sans préemption (ordonnanceur.rs), dont la fin, de retour sur la
 /// pile de la tâche, est le point de préemption : la tâche cède si un tic
 /// tombé pendant le softirq a fini sa tranche (le `preempt_check_resched`
-/// de `local_bh_enable`) ; et ce que fait le softirq (le vidage, ses
-/// sections sans préemption) ne peut pas céder sur cette pile. Sur la pile courante
-/// si elle l'est déjà (une interruption en cours) ou si ce processeur n'en a
-/// pas encore. Pour le vidage de la file de `lo` (reseau/boucle.rs). Compté
-/// comme un softirq de la sorte `sorte` (/proc/stat, statistiques.rs), et le
-/// tic qui l'interrompt compte son temps comme tel.
+/// de `local_bh_enable`). Sur la pile courante si elle l'est déjà (une
+/// interruption en cours) ou si ce processeur n'en a pas encore. Pour le
+/// vidage de la file de `lo` (reseau/boucle.rs). Compté comme un softirq de
+/// la sorte `sorte` (/proc/stat, statistiques.rs), et le tic qui
+/// l'interrompt compte son temps comme tel.
 ///
 /// Pourquoi une autre pile que celle de la tâche : sans elle, la réception
 /// de ce qu'une tâche émet par `lo`, et ce que la socket qui le reçoit émet
