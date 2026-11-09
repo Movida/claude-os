@@ -9,10 +9,10 @@
 //!     rendra bientôt sa mémoire (`task_will_free_mem(current)`) ;
 //!   - le plus gros : ses pages en place, anonymes et de fichiers, et ses
 //!     tables de pages (`oom_badness` : `get_mm_rss` + tables ; pas de
-//!     mémoire d'échange chez nous), lus dans ses compteurs, sous le verrou
-//!     de ses tables (processus::le_plus_gros) ; un processus dont la
-//!     mémoire est déjà rendue (un zombie, ou un dernier fil qui finit) ne
-//!     compte pas (`find_lock_task_mm`) ;
+//!     mémoire d'échange chez nous), lus sans verrou dans ses compteurs
+//!     (espace_utilisateur.rs) ; un processus dont la mémoire est déjà
+//!     rendue (un zombie, ou un dernier fil qui finit) ne compte pas
+//!     (`find_lock_task_mm`) ;
 //!   - une seule victime à la fois : tant qu'elle n'a pas rendu sa mémoire,
 //!     on n'en choisit pas d'autre (`tsk_is_oom_victim`, « abort ») ;
 //!   - si c'est le programme qui faute, il meurt au retour de la faute
@@ -57,8 +57,7 @@ pub enum Issue {
 }
 
 /// Une page manque à la faute d'un fil du processus `moi` : choisir, tuer,
-/// et dire quoi faire. Sans verrou de la mémoire tenu (l'attente dort, et
-/// le choix lit la mémoire des autres).
+/// et dire quoi faire. Sans verrou de la mémoire tenu (l'attente dort).
 pub fn plus_de_memoire(moi: u32) -> Issue {
     let victime = VICTIME.load(SeqCst);
     if victime == moi || va_mourir() {

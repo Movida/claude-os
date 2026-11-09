@@ -47,7 +47,8 @@
 [noyau] Vecteurs a la demande : 0x40 donne, IPI a soi-meme recue par son gestionnaire : ok, sur la pile d'interruption : ok ; rendu : ok.
 [noyau] IPI : chaque autre processeur a recu la sienne : ok, sur sa pile d'interruption : ok ; un appel de fonction aux 3 autres, tous repondent : ok.
 [noyau] MSI-X de 00:03.0 : 4 entrees, entree 1 programmee et relue : ok.
-[noyau] TLB : une page retiree d'un espace que 4 processeurs ont charge : vidage demande aux 3 autres, recu par chacun : ok.
+[noyau] TLB : une page retiree d'un espace que 4 processeurs ont charge : vidage demande aux 3 autres, recu par chacun : ok ; un second retrait pendant qu'un premier n'a pas vide : vidage demande quand meme : ok.
+[noyau] Copie a l'ecriture : une marque retiree par madvise puis reposee par un autre fil n'est pas prise pour la sienne : ok.
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [virtio] 00:04.0 : alea.
@@ -139,7 +140,7 @@
 [linux] dynamique : toutes les verifications : ok
 [noyau] dynamique : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] memoire : 8 Gio reserves (MAP_NORESERVE), trois pages ecrites loin l'une de l'autre, rendus : ok
-[linux] memoire : 64 Gio reserves puis rendus d'un seul munmap : ok
+[linux] memoire : 64 Tio reserves puis rendus d'un seul munmap, sous une garde de calcul de 10 s : ok
 [linux] memoire : toutes les verifications : ok
 [noyau] memoire : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] Memoire de claude --version rejouee : ok.
@@ -213,8 +214,8 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
-~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
+~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
@@ -228,6 +229,7 @@
 [noyau] courses : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] fautes : quatre fils fautent pendant madvise, mmap, mprotect et munmap, la pile grandit : ok
 [linux] fautes : TLB perimee : 1000 fois une page retiree et reprojetee par un fil, relue par l'autre sur son processeur, jamais l'ancien cadre : ok
+[linux] fautes : munmap en lecture : pendant qu'un fil retirait 8192 pages, un autre a faute … fois : ok
 [noyau] fautes : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] fautes : exit_group au milieu des fautes, des madvise et des munmap des autres fils
 [noyau] fautes-fin-1 : termine, code de sortie 0 ; memoire rendue : ok.
@@ -329,5 +331,5 @@
 2.1.310 (Claude Code)
 [noyau] claude : termine, code de sortie 0 ; memoire rendue : ok.
 [noyau] Compteur d'horloge : HPET et PM timer, … s apres le demarrage, different de … ppm, aucun tour manque : ok.
-[noyau] Piles du noyau : … octets au plus, sur …, il reste de la marge : ok.
+il reste de la marge : ok.
 [noyau] Piles d'interruption : … octets au plus (processeur …), sur 16384, il reste de la marge : ok.

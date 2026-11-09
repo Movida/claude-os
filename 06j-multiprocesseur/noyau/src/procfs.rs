@@ -1279,8 +1279,7 @@ struct DeLaTache {
 }
 
 /// La mémoire d'une tâche, telle que la montrent stat et status (ses
-/// compteurs, lus sous le verrou des tables, et sa carte, mémoire tenue en
-/// lecture).
+/// compteurs, lus sans verrou, et sa carte, mémoire tenue en lecture).
 struct DeLaMemoire {
     resume: Resume,
     /// Pages anonymes, de fichiers, le plus grand RSS, les tables.
@@ -1323,10 +1322,10 @@ fn de_la_tache(n: u32) -> Option<DeLaTache> {
     let permis = observable(processus::essayer_avec(|p| (p.pid, p.identite)), pid, vue.identite);
     let a_sa_memoire = t.a_sa_memoire();
     let memoire = a_sa_memoire.then(|| processus::memoire_du_pid(pid, |m| {
-        let e = m.espace.verrouiller();
+        let c = m.compteurs();
         DeLaMemoire {
-            resume: m.resume(), anonymes: e.pages() as u64, fichiers: e.pages_fichier() as u64, pic_resident: e.pic() as u64,
-            tables: e.tables() as u64, code: m.code, donnees: m.donnees, debut_tas: m.debut_tas, pile_de_depart: m.pile_de_depart,
+            resume: m.resume(), anonymes: c.pages() as u64, fichiers: c.pages_fichier() as u64, pic_resident: c.pic() as u64,
+            tables: c.tables() as u64, code: m.code, donnees: m.donnees, debut_tas: m.debut_tas, pile_de_depart: m.pile_de_depart,
             arguments: m.arguments, environnement: m.environnement,
         }
     })).flatten();
@@ -1634,23 +1633,21 @@ pub fn ecrire(source: u32, argument: u64, octets: &[u8], longueur: u64) -> Resul
 /// bibliothèques, toujours 0 depuis Linux 2.6) ; les données (les zones
 /// privées inscriptibles, hors pile, plus la pile : `data_vm + stack_vm`,
 /// où la pile est toute zone qui grandit vers le bas, inscriptible ou non,
-/// VM_STACK : ceux de `Memoire::resume`) ; 0. Les compteurs du résident sont
-/// ceux que tient déjà l'espace d'adressage (les `rss_stat` de Linux) ; le
-/// reste, sommé sur les zones. UNIPROCESSEUR : Linux les lit sans le
-/// mmap_lock (`task_statm`, des compteurs) ; nous, mémoire tenue en
-/// lecture : sur un seul processeur, elle ne fait attendre personne de
-/// plus. En 6j.
+/// VM_STACK : ceux de `Memoire::resume`) ; 0. Le résident vient des
+/// compteurs de l'espace, lus sans verrou (les `rss_stat` de Linux, 6j) ;
+/// le reste est sommé sur les zones, mémoire tenue en lecture. Linux a
+/// aussi ceux-là en compteurs (`total_vm`, `data_vm`, `stack_vm`),
+/// entretenus à chaque changement de zone, et lit tout sans le mmap_lock ;
+/// sommer les zones sous la lecture, qui ne fait attendre qu'un mmap ou un
+/// munmap, jamais une faute, est plus simple à tenir juste.
 fn statm(n: u32) -> Result<Vec<u8>, Erreur> {
     let pid = processus_de(n).filter(|_| crate::tache::a_sa_memoire(n));
     let (taille, resident, partage, code, donnees) = pid.and_then(|pid| processus::memoire_du_pid(pid, |m| {
         let (debut, fin) = m.code;
         let code = if fin > debut { (fin.next_multiple_of(4096) - (debut & !4095)) / 4096 } else { 0 };
         let r = m.resume();
-        let (pages, fichier) = {
-            let e = m.espace.verrouiller();
-            (e.pages() as u64, e.pages_fichier() as u64)
-        };
-        (r.taille / 4096, pages + fichier, fichier, code, (r.donnees + r.pile) / 4096)
+        let c = m.compteurs();
+        (r.taille / 4096, c.resident() as u64, c.pages_fichier() as u64, code, (r.donnees + r.pile) / 4096)
     })).unwrap_or((0, 0, 0, 0, 0));
     let mut t = Ecrit(Vec::new());
     writeln!(t, "{} {} {} {} 0 {} 0", taille, resident, partage, code, donnees).map_err(|_| Erreur::ENOMEM)?;
