@@ -39,7 +39,8 @@
 //!   - par processeur, les interruptions propres à x86 (`irq_stats`,
 //!     arch/x86/kernel/irq.c, que /proc/interrupts détaille) : le timer de
 //!     l'APIC (LOC), les NMI, les fantômes de l'APIC (SPU), les IPI de
-//!     reprogrammation (RES) ; et pour la machine, les erreurs (ERR : celles
+//!     reprogrammation (RES) et d'appel de fonction (CAL, dans la zone du
+//!     processeur depuis 6j) ; et pour la machine, les erreurs (ERR : celles
 //!     de l'APIC, les fantômes du 8259) ;
 //!   - par processeur, ses softirqs, par sorte (les dix de Linux) ; pour la
 //!     machine, les tâches créées (`total_forks`) ; les bascules d'une tâche
@@ -367,8 +368,9 @@ pub fn ecrire_stat(t: &mut impl Write) -> fmt::Result {
         for (s, c) in softirqs.iter_mut().zip(&p.softirqs) {
             *s += c.load(Ordering::Relaxed);
         }
-        // `arch_irq_stat_cpu` : LOC, NMI, SPU, RES.
+        // `arch_irq_stat_cpu` : LOC, NMI, SPU, RES, CAL.
         interruptions += p.evenements.iter().map(|e| e.load(Ordering::Relaxed)).sum::<u64>();
+        interruptions += processeur::zone(n).appels_recus.load(Ordering::Relaxed) as u64;
     }
     t.write_str("cpu ")?;
     for v in total {

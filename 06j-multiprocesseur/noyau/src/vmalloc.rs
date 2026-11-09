@@ -56,7 +56,7 @@
 
 use crate::pagination::{self, ECRITURE, SANS_CACHE};
 use crate::faillible::VecFaillible;
-use crate::{cpu, pages};
+use crate::{cpu, espace, pages};
 use crate::verrou::Verrou;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
@@ -288,16 +288,26 @@ impl Pile {
 impl Drop for Pile {
     fn drop(&mut self) {
         let pml4 = pagination::pml4_noyau();
+        // Oublier les traductions AVANT de rendre les cadres : sinon une
+        // écriture par une traduction restée en cache irait dans un cadre
+        // déjà donné à quelqu'un d'autre. Sur TOUS les processeurs
+        // (smp::vider_tlb_noyau) : un autre a pu exécuter cette tâche, et
+        // garder une traduction de sa pile (les adresses du noyau sont les
+        // mêmes dans tous les espaces). Le rendeur (tache.rs) rend les piles
+        // interruptions actives, sans verrou : il peut attendre les autres.
+        const PAGES: usize = (TAILLE_PILE / PAGE) as usize;
+        let (mut adresses, mut cadres) = ([0u64; PAGES], [0u64; PAGES]);
+        let mut n = 0;
         for v in (self.bas()..self.haut()).step_by(PAGE as usize) {
             if let Some(cadre) = pagination::retirer(pml4, v) {
-                // Oublier la traduction AVANT de rendre le cadre : sinon une
-                // écriture par une traduction restée en cache irait dans un
-                // cadre déjà donné à quelqu'un d'autre. Les autres espaces
-                // n'ont pas de traduction de cette page en cache : chaque
-                // changement de CR3 vide le cache (pas de pages globales).
-                pagination::invalider(v);
-                pages::liberer(cadre, 0);
+                adresses[n] = v;
+                cadres[n] = cadre;
+                n += 1;
             }
+        }
+        crate::smp::vider_tlb_noyau(&adresses[..n]);
+        for &c in &cadres[..n] {
+            pages::liberer(c, 0);
         }
         REGION.verrouiller().piles_libres.ajouter_dans_la_place(self.case);
     }
@@ -410,7 +420,18 @@ impl Drop for Projection {
         for i in 0..self.projetees {
             // Les pages projetées ne sont pas à nous : rien à rendre au buddy.
             let _ = pagination::retirer(pml4, self.debut + i * PAGE);
-            pagination::invalider(self.debut + i * PAGE);
+        }
+        // Les traductions oubliées par tous les processeurs (voir
+        // Pile::drop) : page par page jusqu'à 33, tout le TLB au-delà.
+        let mut adresses = [0u64; 33];
+        let n = (self.projetees as usize).min(adresses.len());
+        for (i, a) in adresses[..n].iter_mut().enumerate() {
+            *a = self.debut + i as u64 * PAGE;
+        }
+        if self.projetees as usize > n {
+            crate::smp::vider_tlb(None, None, &[], true);
+        } else {
+            crate::smp::vider_tlb_noyau(&adresses[..n]);
         }
         // La plage et sa garde reviennent à la liste.
         rendre_plage(self.debut, self.debut + (self.reservees + 1) * PAGE);
@@ -433,14 +454,15 @@ fn prendre_plage(pages: u64) -> Option<u64> {
     Some(debut)
 }
 
-/// Rend la plage [debut, fin[ à la liste, recollée à ses voisines. La liste
-/// peut devoir grandir (une plage libre de plus qu'elle n'a de place) :
-/// HORS de son verrou, puis elle est échangée, comme Linux prépare d'avance
-/// le nœud d'une plage (`preload_this_cpu_lock`, mm/vmalloc.c). Pas sous le
-/// verrou : la nouvelle liste pourrait elle-même être un grand bloc
-/// (`prendre_plage`, qui prend REGION). Sans mémoire pour elle, la plage est
-/// perdue : des adresses seulement (la zone en a des centaines de Gio), pas
-/// de la mémoire ; et on le dit.
+/// Rend la plage [debut, fin[ à la liste, recollée à ses voisines, hors de
+/// tout verrou court : par le rendeur (un grand bloc), ou une projection
+/// rendue. La liste peut devoir grandir (une plage libre de plus qu'elle
+/// n'a de place) : HORS de son verrou, puis elle est échangée, comme Linux
+/// prépare d'avance le nœud d'une plage (`preload_this_cpu_lock`,
+/// mm/vmalloc.c). Pas sous le verrou : la nouvelle liste pourrait
+/// elle-même être un grand bloc (`prendre_plage`, qui prend REGION). Sans
+/// mémoire pour elle, la plage est perdue : des adresses seulement (la
+/// zone en a des centaines de Gio), pas de la mémoire ; et on le dit.
 fn rendre_plage(debut: u64, fin: u64) {
     loop {
         let capacite = {
@@ -499,21 +521,36 @@ fn rendre_plage(debut: u64, fin: u64) {
 // suivi d'une page de garde (un débordement y fait faute, au lieu d'écrire
 // chez le voisin).
 //
-// Rendre un bloc : chaque page est retirée de la région, sa traduction
-// oubliée, PUIS son cadre rendu, comme pour une pile (`Pile::drop`) : sans
-// cela, une écriture par une traduction restée dans le TLB irait dans un
-// cadre donné à quelqu'un d'autre. Linux rend de même les pages aussitôt
-// (`vfree`) et ne diffère que le réemploi des ADRESSES, derrière un vidage
-// groupé des TLB de tous les processeurs (`__purge_vmap_area_lazy`).
-// UNIPROCESSEUR : oublier la traduction (`invalider`) est un geste local,
-// qui se fait sur place, où qu'on rende le bloc (le tas rend les siens de
-// partout, sous un verrou court ou non), et le nôtre rend ses adresses
-// aussitôt ; avec plusieurs, tous doivent l'oublier, ce qui ne se fait
-// pas d'où le tas rend ses blocs : les rendre plus tard, par un vidage
-// groupé.
-// Un bloc d'un grand nombre de pages ne vide pas plus : chaque page
-// a son `invlpg`, quelques milliers au plus (Linux, lui, vide tout le TLB
-// au-delà de 33 pages) ; un programme n'en rend que quelques-uns.
+// Prendre un bloc ne demande rien aux autres processeurs : des adresses
+// qui n'étaient pas projetées n'ont de traduction dans aucun TLB. Le
+// rendre, si : chacun peut garder la traduction d'une de ses pages. Linux
+// rend les pages AUSSITÔT, sans vider les TLB (`vfree` : seul le réemploi
+// des ADRESSES attend un vidage groupé) : il compte sur ce que plus aucun
+// code n'y accède, et une traduction restée mène alors à un cadre donné à
+// un autre. Nous gardons les cadres jusqu'au vidage, comme nos piles : une
+// traduction restée ne mène jamais qu'au bloc d'avant, un écart plus
+// strict, au prix de la mémoire du bloc gardée jusqu'au passage du rendeur
+// (une milliseconde). Or le tas rend ses blocs de partout, sous un verrou
+// court, interruptions coupées, où l'on ne peut pas attendre les autres
+// processeurs (smp.rs). Un bloc rendu est donc DIFFÉRÉ, comme par le
+// `vfree_atomic` de Linux (qui, lui, diffère tout) : une note,
+// écrite dans son premier cadre (le bloc ne sert plus à personne), va dans
+// une liste sans verrou, que le rendeur (tache.rs) vide, interruptions
+// actives : les pages de tous les blocs de la liste rendues absentes, un
+// seul vidage des TLB de tous les processeurs pour tous (Linux rassemble
+// de même les siens, `__purge_vmap_area_lazy`), puis leurs cadres et leurs
+// adresses rendus. Le tas ne réveille pas le rendeur lui-même : un réveil
+// prend les verrous de l'ordonnanceur, qu'un `dealloc` peut tenir ; le tic
+// suivant du processeur 0 s'en charge (une milliseconde au plus). Option
+// écartée : vider les TLB depuis le tas ; deux processeurs qui rendraient
+// chacun un bloc, interruptions coupées, attendraient chacun la réponse de
+// l'autre, pour toujours.
+//
+// Les cadres d'un bloc ne sont notés nulle part ailleurs que dans ses
+// entrées de table : chaque entrée est d'abord rendue absente en gardant
+// l'adresse de son cadre (pagination::suspendre), relue après le vidage.
+// Linux tient un tableau des cadres de chaque bloc (`vm_struct->pages`),
+// qu'il faudrait ici allouer... dans le tas qu'on est en train de servir.
 //
 // Les tables créées pour la zone restent, comme chez Linux : un bloc pris
 // plus tard aux mêmes adresses les retrouve. Elles sont comptées
@@ -551,12 +588,76 @@ fn projeter_en_comptant(pml4: u64, virtuelle: u64, physique: u64, droits: u64) -
     r
 }
 
+/// La note d'un bloc différé, écrite dans son premier cadre (vu par la
+/// projection directe) : la liste des blocs à rendre passe par elles.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Note {
+    /// La note suivante (son adresse dans la projection directe), 0 à la
+    /// fin.
+    suivante: u64,
+    debut: u64,
+    /// Les pages d'adresses réservées (sans la garde), et celles projetées :
+    /// un bloc dont la projection a échoué en chemin n'en a projeté qu'une
+    /// partie.
+    reservees: u64,
+    projetees: u64,
+    /// Le cadre de la note : rendu à part s'il n'a pas été projeté.
+    cadre: u64,
+}
+
+/// Les notes des blocs à rendre (l'adresse de la première, 0 : aucune) :
+/// une pile sans verrou, où l'on ne fait qu'empiler, et que le rendeur
+/// prend tout entière (`swap`). Sans retrait d'un seul élément, pas de
+/// problème ABA.
+static A_RENDRE: AtomicU64 = AtomicU64::new(0);
+/// Les blocs différés pas encore tout à fait rendus (dans la liste, ou en
+/// train de l'être) : « memoire rendue » attend qu'il soit nul.
+static EN_ATTENTE: AtomicUsize = AtomicUsize::new(0);
+
+/// Vrai si des blocs attendent le rendeur (le tic du processeur 0 le
+/// réveille alors, tache.rs).
+pub fn a_rendre() -> bool {
+    A_RENDRE.load(Ordering::Relaxed) != 0
+}
+
+/// Les blocs différés pas encore rendus.
+pub fn en_attente() -> usize {
+    EN_ATTENTE.load(Ordering::Acquire)
+}
+
+/// Empile la note `note` (dans son cadre, `note.cadre`).
+fn differer(note: Note) {
+    EN_ATTENTE.fetch_add(1, Ordering::Relaxed);
+    let adresse = espace::virtuelle(note.cadre);
+    let mut tete = A_RENDRE.load(Ordering::Relaxed);
+    loop {
+        // SAFETY: le cadre de la note est à nous : le premier d'un bloc que
+        // personne n'utilise plus (ou jamais projeté), vu par la projection
+        // directe, aligné sur sa page.
+        unsafe { (adresse as *mut Note).write(Note { suivante: tete, ..note }) };
+        // Release : la note écrite avant que le rendeur la voie.
+        match A_RENDRE.compare_exchange_weak(tete, adresse, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(t) => tete = t,
+        }
+    }
+}
+
+/// La note d'adresse `adresse` (une copie).
+fn lire_note(adresse: u64) -> Note {
+    // SAFETY: une note écrite par `differer`, dans un cadre que seul le
+    // rendeur rendra, après l'avoir lue.
+    unsafe { (adresse as *const Note).read() }
+}
+
 /// Un grand bloc du tas : `taille` octets en pages éparses, projetées d'un
 /// seul tenant, suivies d'une page de garde (le `vmalloc` de Linux). Aligné
 /// sur une page : un alignement plus grand est refusé (personne ne le
 /// demande ; un bloc du buddy, aligné sur sa taille, le donne jusqu'à
-/// 4 Mio). Null : plus de mémoire, ou plus d'adresses ; rien ne reste alors.
-/// Appelable de partout, comme le tas : rien n'y attend.
+/// 4 Mio). Null : plus de mémoire, ou plus d'adresses ; rien ne reste alors
+/// (les pages déjà projetées passent par le rendeur, comme un bloc
+/// rendu). Appelable de partout, comme le tas : rien n'y attend.
 pub fn allouer(taille: usize, alignement: usize) -> *mut u8 {
     if alignement > PAGE as usize || taille == 0 {
         return null_mut();
@@ -565,30 +666,45 @@ pub fn allouer(taille: usize, alignement: usize) -> *mut u8 {
     // Plus que la mémoire : refusé d'emblée, comme Linux (`totalram_pages`,
     // `__vmalloc_node_range`) ; et plus que ce qui est libre aussi : le
     // prendre cadre par cadre jusqu'à l'échec viderait toute la mémoire,
-    // réserve du noyau comprise, avant de tout rendre.
+    // réserve du noyau comprise, jusqu'au passage du rendeur (Linux rend
+    // aussitôt ce qu'il avait pris ; nous, au vidage).
     if pages > pages::total() as u64 || pages > pages::libres() as u64 {
         return null_mut();
     }
-    let Some(debut) = prendre_plage(pages + 1) else { return null_mut() };
+    // Le premier cadre avant les adresses : s'il manque, rien n'est pris.
+    // Il porte la note du bloc si la projection échoue en chemin.
+    let Some(premier) = pages::allouer(0) else { return null_mut() };
+    let Some(debut) = prendre_plage(pages + 1) else {
+        pages::liberer(premier, 0);
+        return null_mut();
+    };
     let pml4 = pagination::pml4_noyau();
     let droits = ECRITURE | pagination::non_executable();
     let mut projetees = 0;
     while projetees < pages {
-        let Some(cadre) = pages::allouer(0) else { break };
+        let cadre = match projetees {
+            0 => premier,
+            _ => match pages::allouer(0) {
+                Some(c) => c,
+                None => break,
+            },
+        };
         // Le verrou des tables page par page (voir TABLES_NOYAU).
         let tables = TABLES_NOYAU.verrouiller();
         let projetee = projeter_en_comptant(pml4, debut + projetees * PAGE, cadre, droits).is_some();
         drop(tables);
         if !projetee {
-            // Une table qui manque : ce cadre n'a jamais été projeté.
-            pages::liberer(cadre, 0);
+            // Une table qui manque : ce cadre n'a jamais été projeté, rendu
+            // tout de suite (sauf le premier, qui porte la note).
+            if projetees > 0 {
+                pages::liberer(cadre, 0);
+            }
             break;
         }
         projetees += 1;
     }
     if projetees < pages {
-        // Plus de mémoire en chemin : ce qui est pris est rendu.
-        rendre_les_pages(debut, pages, projetees);
+        differer(Note { suivante: 0, debut, reservees: pages, projetees, cadre: premier });
         return null_mut();
     }
     debut as *mut u8
@@ -600,32 +716,62 @@ pub fn contient(adresse: u64) -> bool {
     (DEBUT..DEBUT + TAILLE).contains(&adresse)
 }
 
-/// Rend le grand bloc `debut`, de `taille` octets. Appelable de partout,
-/// comme le tas.
+/// Rend le grand bloc `debut`, de `taille` octets : différé (voir plus
+/// haut). Appelable de partout, comme le tas.
 ///
 /// # Safety
 /// Le bloc vient d'`allouer`, avec cette taille, et ne sert plus.
 pub unsafe fn rendre(debut: u64, taille: usize) {
     let pages = (taille as u64).div_ceil(PAGE);
-    rendre_les_pages(debut, pages, pages);
+    let tables = TABLES_NOYAU.verrouiller();
+    let premier = pagination::traduire(pagination::pml4_noyau(), debut);
+    drop(tables);
+    let premier = premier.expect("grand bloc du tas sans sa premiere page");
+    differer(Note { suivante: 0, debut, reservees: pages, projetees: pages, cadre: premier });
 }
 
-/// Retire de la région les `projetees` premières pages du bloc `debut` (de
-/// `reservees` pages d'adresses, sans sa garde), oublie leurs traductions
-/// PUIS rend leurs cadres, et rend les adresses.
-fn rendre_les_pages(debut: u64, reservees: u64, projetees: u64) {
-    let pml4 = pagination::pml4_noyau();
-    for i in 0..projetees {
-        let v = debut + i * PAGE;
-        let tables = TABLES_NOYAU.verrouiller();
-        let cadre = pagination::retirer(pml4, v);
-        drop(tables);
-        if let Some(cadre) = cadre {
-            // Oublier la traduction AVANT de rendre le cadre (voir plus
-            // haut).
-            pagination::invalider(v);
-            pages::liberer(cadre, 0);
-        }
+/// Rend les grands blocs différés : leurs pages absentes, un seul vidage
+/// des TLB de tous les processeurs, puis leurs cadres et leurs adresses.
+/// Par le rendeur (tache.rs) ; au démarrage, par son test. Interruptions
+/// actives et aucun verrou court tenu, si d'autres processeurs sont en
+/// service (le vidage les attend). Vrai si un bloc a été rendu.
+pub fn purger() -> bool {
+    // Acquire : les notes écrites avant d'être empilées.
+    let premiere = A_RENDRE.swap(0, Ordering::Acquire);
+    if premiere == 0 {
+        return false;
     }
-    rendre_plage(debut, debut + (reservees + 1) * PAGE);
+    let pml4 = pagination::pml4_noyau();
+    // 1. Chaque page absente, l'adresse de son cadre gardée dans son entrée.
+    let mut n = premiere;
+    while n != 0 {
+        let note = lire_note(n);
+        for i in 0..note.projetees {
+            let tables = TABLES_NOYAU.verrouiller();
+            pagination::suspendre(pml4, note.debut + i * PAGE);
+            drop(tables);
+        }
+        n = note.suivante;
+    }
+    // 2. Un seul vidage, de tout le TLB (Linux aussi, au-delà de 33 pages).
+    crate::smp::vider_tlb(None, None, &[], true);
+    // 3. Les cadres, relus dans les entrées, puis les adresses.
+    let mut n = premiere;
+    while n != 0 {
+        // Une copie : son cadre est rendu avec les autres.
+        let note = lire_note(n);
+        for i in 0..note.projetees {
+            let tables = TABLES_NOYAU.verrouiller();
+            let cadre = pagination::oublier_suspendue(pml4, note.debut + i * PAGE);
+            drop(tables);
+            pages::liberer(cadre.expect("page d'un grand bloc rendu sans cadre"), 0);
+        }
+        if note.projetees == 0 {
+            pages::liberer(note.cadre, 0);
+        }
+        rendre_plage(note.debut, note.debut + (note.reservees + 1) * PAGE);
+        EN_ATTENTE.fetch_sub(1, Ordering::Release);
+        n = note.suivante;
+    }
+    true
 }

@@ -264,6 +264,32 @@ pub fn traduire(pml4: u64, virtuelle: u64) -> Option<u64> {
     (e & PRESENTE != 0).then_some(e & ADRESSE)
 }
 
+/// Rend la page `virtuelle` ABSENTE en gardant l'adresse de son cadre dans
+/// son entrée : le processeur ignore tous les autres bits d'une entrée
+/// dont le bit « présente » est nul (manuel d'Intel, vol. 3A, 4.5), elle
+/// peut donc servir de note. vmalloc.rs rend ainsi un grand bloc en deux
+/// temps : ses pages absentes, un seul vidage des TLB de tous les
+/// processeurs, puis ses cadres relus dans les entrées (`oublier_suspendue`)
+/// et rendus ; sans tenir à part la liste de ses cadres (le
+/// `vm_struct->pages` de Linux). Faux : la page n'était pas projetée. Les
+/// tables restent.
+pub fn suspendre(pml4: u64, virtuelle: u64) -> bool {
+    let Some(e) = entree_existante(pml4, virtuelle) else { return false };
+    if *e & PRESENTE == 0 {
+        return false;
+    }
+    *e &= !PRESENTE;
+    true
+}
+
+/// Remet à zéro l'entrée de la page `virtuelle` suspendue par `suspendre`,
+/// et rend le cadre qu'elle notait (None : elle n'était pas suspendue).
+pub fn oublier_suspendue(pml4: u64, virtuelle: u64) -> Option<u64> {
+    let e = entree_existante(pml4, virtuelle)?;
+    let ancienne = core::mem::replace(e, 0);
+    (ancienne & PRESENTE == 0 && ancienne & ADRESSE != 0).then_some(ancienne & ADRESSE)
+}
+
 /// Le nombre de tables qui manquent pour projeter la page `virtuelle` : 0
 /// à 3 (la PDPT, le PD, la PT). vmalloc.rs compte ainsi les tables qu'il
 /// crée.
@@ -330,11 +356,12 @@ pub unsafe fn table_modifiable(physique: u64) -> &'static mut Table {
 }
 
 /// Retire du cache des traductions (TLB) celle de la page `adresse`, dans
-/// l'espace courant : après qu'on a retiré la page ou réduit ses droits.
-/// UNIPROCESSEUR : seul ce processeur a pu garder la traduction ; avec
-/// plusieurs, ceux qui exécutent le même espace (les fils d'un processus)
-/// doivent l'oublier aussi : une interruption entre processeurs (IPI), le
-/// « TLB shootdown » de Linux. De même pour `vider_tlb`.
+/// l'espace courant, SUR CE PROCESSEUR : après qu'on a retiré la page ou
+/// réduit ses droits. Les autres processeurs qui ont le même espace (les
+/// fils d'un processus), ou toute adresse du noyau, l'oublient par une
+/// interruption entre processeurs (smp::vider_tlb, le « TLB shootdown » de
+/// Linux) : c'est le lot d'espace_utilisateur.rs qui l'appelle, jamais ceci
+/// seul, sauf pour des droits ajoutés. De même pour `vider_tlb`.
 pub fn invalider(adresse: u64) {
     // SAFETY: invlpg ne fait qu'oublier une traduction ; le processeur la
     // relira dans les tables.

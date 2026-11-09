@@ -23,7 +23,7 @@
 [noyau] Tas : Vec de 1000 carres (somme 332833500), Box, String, 1 Mio d'un bloc (1048576 octets a 1) : ok ; pages vides rendues : ok.
 [noyau] Adresses du noyau a la demande (vmalloc) : … piles de … Kio sous leur page de garde, tables faites d'avance (… Kio).
 [noyau] vmalloc : pile ecrite par son adresse, relue par la projection directe : ok ; garde sans projection : ok ; rendue : ok ; memoire video projetee sans cache : ok ; BIOS projete en lecture seule : ok, memoire vive refusee : ok ; au-dela des 40 bits d'adresse physique, refusee : ok.
-[noyau] vmalloc : un Vec de 6 Mio en pages eparses, ecrit et relu : ok ; sa garde : ok ; rendu, toute sa memoire revenue : ok ; 3 pages : ok ; alignement de 8 Kio refuse : ok.
+[noyau] vmalloc : un Vec de 6 Mio en pages eparses, ecrit et relu : ok ; sa garde : ok ; rendu apres le vidage des TLB, pas avant : ok, ok ; 3 pages : ok ; alignement de 8 Kio refuse : ok.
 [noyau] Espace d'un programme : page 0x400000 ecrite par son adresse (copie protegee), relue par le cadre … ; memoire rendue : ok.
 [noyau] ACPI : RSDP v0 (BOCHS), RSDT : FACP APIC HPET WAET.
 [noyau] ACPI : 4 processeurs, APIC local a 0xfee00000, IO-APIC 0 a 0xfec00000 (GSI a partir de 0), 8259 present.
@@ -47,6 +47,7 @@
 [noyau] Vecteurs a la demande : 0x40 donne, IPI a soi-meme recue par son gestionnaire : ok, sur la pile d'interruption : ok ; rendu : ok.
 [noyau] IPI : chaque autre processeur a recu la sienne : ok, sur sa pile d'interruption : ok ; un appel de fonction aux 3 autres, tous repondent : ok.
 [noyau] MSI-X de 00:03.0 : 4 entrees, entree 1 programmee et relue : ok.
+[noyau] TLB : une page retiree d'un espace que 4 processeurs ont charge : vidage demande aux 3 autres, recu par chacun : ok.
 [noyau] Heure (UTC) : 20…, de l'horloge CMOS.
 [noyau] Clavier PS/2 pret : tapez du texte.
 [virtio] 00:04.0 : alea.
@@ -208,8 +209,8 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
+[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
