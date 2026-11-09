@@ -175,8 +175,8 @@ impl EntreeAttente {
     /// # Safety
     /// `qui` doit rester valable tant que l'entrée est inscrite (en
     /// pratique : `qui` contient l'entrée, et n'est rendu qu'après l'avoir
-    /// retirée).
-    pub unsafe fn preparer_rappel(&self, qui: *const dyn Rappel, exclusive: bool) {
+    /// retirée). Privée : seule `EntreeRappel` s'en sert, qui le garantit.
+    unsafe fn preparer_rappel(&self, qui: *const dyn Rappel, exclusive: bool) {
         assert!(!self.inscrite.get(), "entree d'attente preparee pendant qu'elle est inscrite");
         self.genre.set(Genre::Rappel(qui));
         self.exclusive.set(exclusive);
@@ -203,6 +203,17 @@ struct Liste {
 // SAFETY: la liste n'est touchée que sous son verrou, et ses entrées
 // restent à leur place tant qu'elles y sont (dans leur tâche, ou épinglées).
 unsafe impl Send for Liste {}
+
+impl Drop for FileAttente {
+    /// Une file détruite avec des entrées arrêterait le noyau plus tard,
+    /// sans dire pourquoi (une entrée de rappel qui s'en retire,
+    /// `EntreeRappel::retirer`, écrirait dans une mémoire rendue) : on
+    /// l'arrête tout de suite, en le disant. C'est ce qui rend
+    /// `EntreeRappel::inscrire` sûr (voir là).
+    fn drop(&mut self) {
+        assert!(self.liste.get_mut().tete.is_null(), "file d'attente detruite avec des entrees");
+    }
+}
 
 impl Liste {
     /// Inscrit `e` : en tête si elle est ordinaire, en queue si elle est
@@ -273,86 +284,6 @@ fn tache_de(e: &EntreeAttente) -> Option<*const Tache> {
     match e.genre.get() {
         Genre::Tache(t) => Some(t),
         Genre::Rappel(_) => None,
-    }
-}
-
-/// La file où inscrire l'entrée d'un rappel (sondage.rs, epoll.rs :
-/// `Inscrire::inscrire`).
-///   - `Empruntee` : celle d'un objet que le possesseur de l'entrée garde en
-///     vie tant qu'elle y est (le fichier sondé, que tient l'entrée d'un
-///     `poll` ; celui d'un élément d'epoll, qui retire ses entrées avant
-///     qu'il ne se ferme) ; le cas de presque toutes les files.
-///   - `Partagee` : une file qui n'appartient pas au fichier sondé, et meurt
-///     sans lui : celle des signaux d'un processus, où attend un signalfd
-///     (le `signalfd_wqh` de Linux, signalfd.rs). L'entrée tient alors une
-///     référence de son Arc, jusqu'à son retrait : la file vit tant qu'une
-///     entrée y est, sans dépendre de l'ordre des fins (un processus ferme
-///     aujourd'hui ses descripteurs avant de rendre ses signaux,
-///     `Processus::drop` ; un descripteur passé à un autre processus, par
-///     SCM_RIGHTS ou fork, pourra lui survivre).
-///     Option écartée, celle de Linux : la file meurt avec le processus,
-///     après un dernier réveil POLLFREE qui fait sortir chaque entrée
-///     d'elle-même (`wake_up_pollfree`, et `ep_poll_callback`) ; mais un
-///     retrait qui se croise avec ce réveil peut encore lire la file, que
-///     Linux ne rend donc qu'après une période de grâce RCU (le
-///     SLAB_TYPESAFE_BY_RCU des `sighand_struct`), et nous n'avons pas de
-///     RCU. Le dernier réveil, lui, est gardé (`Signaux::drop`) : ce que
-///     voit le programme ne change pas.
-#[derive(Clone, Copy)]
-pub enum FileVisee<'a> {
-    Empruntee(&'a FileAttente),
-    Partagee(&'a Arc<FileAttente>),
-}
-
-/// Le bit de ce qu'une entrée garde de sa file (`FileVisee::garder`) qui
-/// dit qu'elle la tient : libre dans l'adresse d'une file, alignée sur 8
-/// (son verrou et ses pointeurs).
-const TENUE: usize = 1;
-const _: () = assert!(core::mem::align_of::<FileAttente>() > TENUE);
-
-impl FileVisee<'_> {
-    /// La file elle-même.
-    pub fn file(&self) -> &FileAttente {
-        match self {
-            FileVisee::Empruntee(f) => f,
-            FileVisee::Partagee(a) => a,
-        }
-    }
-
-    /// Ce que l'entrée garde de la file jusqu'à son retrait (`retirer_de`) :
-    /// son adresse ; pour une file partagée, une référence de son Arc
-    /// (`Arc::into_raw`), marquée par le bit `TENUE`. Dans la même valeur que
-    /// l'adresse, pas dans un second champ : une seule chose à prendre au
-    /// retrait, et à rendre.
-    pub fn garder(self) -> *mut FileAttente {
-        match self {
-            FileVisee::Empruntee(f) => core::ptr::from_ref(f).cast_mut(),
-            FileVisee::Partagee(a) => Arc::into_raw(a.clone()).cast_mut().map_addr(|x| x | TENUE),
-        }
-    }
-}
-
-/// Retire l'entrée de rappel `e` de la file que désigne `garde` (rendue par
-/// `FileVisee::garder` ; nulle : aucune), puis rend la référence de la file
-/// si l'entrée la tenait (la dernière peut la détruire : vide, puisque
-/// chacune de ses entrées tenues en a une).
-///
-/// # Safety
-/// `garde` vient de `FileVisee::garder`, pour la file où `e` est inscrite,
-/// et n'est passée ici qu'une fois ; la file d'une `FileVisee::Empruntee`
-/// vit encore (voir le type).
-pub unsafe fn retirer_de(garde: *mut FileAttente, e: &EntreeAttente) {
-    let tenue = garde.addr() & TENUE != 0;
-    let file = garde.map_addr(|x| x & !TENUE);
-    // SAFETY: la file vit encore : l'appelant le garantit pour une file
-    // empruntée, et l'entrée tient une file partagée.
-    if let Some(f) = unsafe { file.as_ref() } {
-        f.enlever(e);
-    }
-    if tenue {
-        // SAFETY: l'adresse vient d'`Arc::into_raw` (`garder`), et la
-        // référence n'est rendue qu'une fois (l'appelant).
-        drop(unsafe { Arc::from_raw(file.cast_const()) });
     }
 }
 
@@ -875,65 +806,62 @@ pub trait PorteFile {
 /// dans `poll` que la file pleine de son pair se vide est réveillée quand le
 /// pair lit, sans que le pair la connaisse.
 ///
-/// Épinglé dans sa boîte (`nouveau` le rend ainsi) : la file le désigne par
-/// son adresse. Inscrit dans une seule file à la fois ; l'objet de cette
-/// file est tenu (son Arc) tant qu'il y est : il ne peut pas disparaître
-/// sous lui. La cible aussi est tenue, par un Arc (la file de l'objet qui
-/// contient le relais vit dans un Arc, reseau/socket.rs) : elle ne peut pas
-/// être rendue sous le rappel, et `inscrire` est sûr au sens de Rust. Un
-/// pointeur brut vers elle aurait demandé à chaque appelant de promettre
-/// qu'elle vit autant que le relais, ce que le compilateur ne vérifie pas.
-/// Retiré à sa destruction. La file écoutée ne doit contenir QUE des
-/// relais (la `peer_wait` de Linux, à part de la file de l'objet) : un
-/// relais qui réveillerait une file où d'autres relais sont inscrits
-/// pourrait boucler.
-///
-/// Les verrous, toujours dans cet ordre : `chez`, celui de la file écoutée,
-/// puis `cible` (le rappel la lit sous le verrou de la file qui le
-/// réveille ; `inscrire` et `retirer` la changent sous `chez`).
+/// Une `EntreeRappel`, qui garantit en un seul endroit, pour lui comme pour
+/// epoll et poll, ce qu'une inscription par un pointeur brut vers lui-même
+/// (et une cible dans un `UnsafeCell`) lui ferait promettre. Inscrit dans
+/// une seule file à la fois ; l'objet de cette file est tenu (son Arc) tant
+/// qu'il y est, ce qu'une `EntreeRappel` demande : il ne peut pas
+/// disparaître sous lui. La cible aussi est tenue, par un Arc (la file de
+/// l'objet qui contient le relais vit dans un Arc, reseau/socket.rs) : elle
+/// ne peut pas être rendue sous le rappel. Retiré à sa destruction. La
+/// file écoutée ne doit contenir QUE des relais (la `peer_wait` de Linux,
+/// à part de la file de l'objet) : un relais qui réveillerait une file où
+/// d'autres relais sont inscrits pourrait boucler.
 pub struct Relais<T: PorteFile + 'static> {
-    entree: EntreeAttente,
-    /// La cible, posée à l'inscription (elle n'existe pas encore quand le
-    /// relais naît, dans l'objet même dont elle est la file). Sous un verrou
-    /// court, à elle : `chez` ne la garde pas du rappel, qui ne le prend
-    /// pas ; le verrou de la file écoutée ne la garde pas d'`inscrire`, qui
-    /// la pose avant d'y entrer. Ainsi ni `Sync` ni `Send` ne s'écrivent à la
-    /// main (un `UnsafeCell` les aurait demandés, justifiés par l'ordre des
-    /// verrous, ce que le compilateur ne vérifie pas non plus).
-    cible: Verrou<Option<Arc<FileAttente>>>,
+    /// Déclarée avant `chez` : sortie de sa file (son `Drop`) pendant que
+    /// `chez` la tient encore.
+    entree: Pin<alloc::boxed::Box<EntreeRappel<VersCible>>>,
     chez: Verrou<Option<Arc<T>>>,
 }
 
+/// Le rappel d'un relais : réveille sa cible, posée à l'inscription (elle
+/// n'existe pas encore quand le relais naît, dans l'objet même dont elle
+/// est la file). Sous un verrou court : le rappel la lit sous le verrou de
+/// la file écoutée, une autre tâche peut l'inscrire ou la retirer.
+struct VersCible(Verrou<Option<Arc<FileAttente>>>);
+
+impl Rappel for VersCible {
+    /// La file écoutée est réveillée : la cible l'est à son tour, avec la
+    /// même clé.
+    fn rappel(&self, cle: u32) -> bool {
+        if let Some(c) = self.0.verrouiller().as_ref() {
+            c.reveiller(cle, 0);
+        }
+        false
+    }
+}
+
 impl<T: PorteFile + 'static> Relais<T> {
-    /// Un relais neuf, pas inscrit, dans sa boîte ; None : plus de mémoire.
-    pub fn nouveau() -> Option<Pin<alloc::boxed::Box<Relais<T>>>> {
-        let r = Relais { entree: EntreeAttente::new(), cible: Verrou::new(None), chez: Verrou::new(None) };
-        crate::faillible::boite(r).ok().map(alloc::boxed::Box::into_pin)
+    /// Un relais neuf, pas inscrit ; None : plus de mémoire.
+    pub fn nouveau() -> Option<Relais<T>> {
+        Some(Relais { entree: EntreeRappel::nouveau(VersCible(Verrou::new(None)))?, chez: Verrou::new(None) })
     }
 
     /// Inscrit le relais dans la file de `chez`, pour réveiller `cible`
     /// (une file de l'objet qui contient le relais, tenue tant qu'il y est
     /// inscrit). Déjà inscrit chez lui : rien ; ailleurs : retiré d'abord.
-    pub fn inscrire(self: Pin<&Self>, chez: &Arc<T>, cible: &Arc<FileAttente>) {
+    pub fn inscrire(&self, chez: &Arc<T>, cible: &Arc<FileAttente>) {
         let (ancien, ancienne_cible) = {
             let mut c = self.chez.verrouiller();
             if c.as_ref().is_some_and(|a| Arc::ptr_eq(a, chez)) {
                 return;
             }
-            let ancien = c.take();
-            if let Some(a) = &ancien {
-                a.file_ecoutee().enlever(&self.entree);
-            }
             // Posée avant d'entrer dans la file : le premier rappel la voit.
-            let ancienne_cible = self.cible.verrouiller().replace(cible.clone());
-            let qui: *const dyn Rappel = &*self;
-            // SAFETY: le relais est épinglé (il ne bougera pas), et il se
-            // retire de la file avant d'être détruit (`Drop`).
-            unsafe { self.entree.preparer_rappel(qui, false) };
-            // SAFETY: le relais est épinglé (`self: Pin<&Self>`).
-            chez.file_ecoutee().ajouter(unsafe { Pin::new_unchecked(&self.entree) });
-            *c = Some(chez.clone());
-            (ancien, ancienne_cible)
+            let ancienne_cible = self.entree.rappel().0.verrouiller().replace(cible.clone());
+            // Retiré de l'ancienne file d'abord (`EntreeRappel::inscrire`),
+            // que `c` tient encore.
+            self.entree.as_ref().inscrire(FileVisee::Empruntee(chez.file_ecoutee()), false);
+            (c.replace(chez.clone()), ancienne_cible)
         };
         // Rendus hors des verrous (le dernier Arc de l'un ou de l'autre
         // pourrait le détruire).
@@ -944,32 +872,153 @@ impl<T: PorteFile + 'static> Relais<T> {
     pub fn retirer(&self) {
         let (ancien, cible) = {
             let mut c = self.chez.verrouiller();
-            let ancien = c.take();
-            if let Some(a) = &ancien {
-                a.file_ecoutee().enlever(&self.entree);
-            }
-            // La cible prise sous `chez` aussi, comme `inscrire` la pose :
-            // hors de lui, un `inscrire` venu entre-temps verrait sa cible
-            // effacée, et le relais resterait inscrit sans elle, son réveil
-            // perdu pour toujours.
-            (ancien, self.cible.verrouiller().take())
+            // Sorti de sa file pendant que `c` la tient ; la cible prise
+            // sous `chez` aussi : hors de lui, un `inscrire` venu entre-temps
+            // (un autre fil qui sonde) verrait sa cible effacée, et le relais
+            // resterait inscrit sans elle, son réveil perdu pour toujours.
+            self.entree.retirer();
+            (c.take(), self.entree.rappel().0.verrouiller().take())
         };
+        // Rendus hors des verrous (le dernier Arc de l'un ou de l'autre
+        // pourrait le détruire).
         drop((ancien, cible));
     }
 }
 
-impl<T: PorteFile + 'static> Rappel for Relais<T> {
-    /// La file écoutée est réveillée : la cible l'est à son tour, avec la
-    /// même clé.
-    fn rappel(&self, cle: u32) -> bool {
-        if let Some(c) = self.cible.verrouiller().as_ref() {
-            c.reveiller(cle, 0);
-        }
-        false
+impl<T: PorteFile + 'static> Drop for Relais<T> {
+    fn drop(&mut self) {
+        self.retirer();
     }
 }
 
-impl<T: PorteFile + 'static> Drop for Relais<T> {
+/// Une entrée de rappel SÛRE (6j) : elle porte son rappel `R` et sait dans
+/// quelle file elle est ; `inscrire` l'y met, `retirer` ou sa disparition
+/// (`Drop`) l'en sort. Dans sa boîte, épinglée (`nouveau`) : la file la
+/// désigne par son adresse. Sûre au sens de Rust : aucun usage, même
+/// maladroit, ne peut en faire un comportement indéfini.
+///   - `R: 'static` : ce que `R` désigne vit au moins autant qu'elle, même
+///     oubliée (`mem::forget` d'une boîte épinglée ne rend jamais sa
+///     mémoire : l'entrée reste dans la file, valable, une fuite et rien
+///     de plus) ; `R` ne porte que des Arc ou des Weak (epoll.rs ;
+///     sondage.rs met son `Attente` dans un Arc). Un emprunt plus court
+///     aurait pu pendre après un `forget` (la relecture de 6j).
+///   - la file vit tant que l'entrée y est : le possesseur tient son
+///     fichier (sondage.rs, dans `R`) ou retire ses entrées avant qu'il ne
+///     se ferme (epoll.rs), ou bien l'entrée tient la file elle-même
+///     (`FileVisee::Partagee`, voir là) ; et une file détruite avec des
+///     entrées arrête le noyau (`FileAttente::drop`) au lieu de laisser une
+///     entrée désigner une mémoire rendue.
+/// Ainsi epoll.rs et sondage.rs n'ont plus d'`unsafe` (jusqu'à 6j, ils
+/// inscrivaient leurs entrées par des pointeurs bruts), ni le `Relais`
+/// d'AF_UNIX : ce qu'il faut vérifier est ici, en un seul endroit. Option
+/// écartée : des entrées rangées par blocs de seize dans leur possesseur
+/// (le `poll_table_page` de Linux, ce que faisait sondage.rs) : il faudrait
+/// projeter l'épinglage du bloc sur chacune de ses entrées (ce que fait la
+/// crate `pin-project`), et une boîte par entrée est plus simple à relire ;
+/// par blocs si une mesure le demande (`claude` sonde par epoll, dont les
+/// éléments durent).
+pub struct EntreeRappel<R: Rappel + 'static> {
+    entree: EntreeAttente,
+    /// La file où elle est inscrite (nulle : aucune). Un atomique : epoll
+    /// retire les entrées d'un élément depuis la fermeture de son fichier,
+    /// une autre tâche que celle qui les inscrit. Son bit de poids faible
+    /// (`TENUE`) dit que l'entrée tient la file : une référence de son Arc
+    /// (`Arc::into_raw`), rendue au retrait. Dans le même atomique que
+    /// l'adresse, pas dans un second : deux retraits qui se croisent (la
+    /// fermeture d'un fichier et `EPOLL_CTL_DEL`) prendraient l'un
+    /// l'adresse, l'autre le drapeau, et le second rendrait la référence
+    /// pendant que le premier retire encore l'entrée de la file.
+    file: AtomicPtr<FileAttente>,
+    rappel: R,
+}
+
+/// Le bit de `EntreeRappel::file` qui dit que l'entrée tient sa file :
+/// libre dans l'adresse d'une file, alignée sur 8 (son verrou et ses
+/// pointeurs).
+const TENUE: usize = 1;
+const _: () = assert!(core::mem::align_of::<FileAttente>() > TENUE);
+
+/// La file où inscrire une entrée de rappel (`EntreeRappel::inscrire`).
+///   - `Empruntee` : celle d'un objet que le possesseur de l'entrée garde en
+///     vie tant qu'elle y est (le fichier sondé, sa socket...) ; le cas de
+///     presque toutes les files.
+///   - `Partagee` : une file qui n'appartient pas au fichier sondé, et peut
+///     disparaître avant lui : celle des signaux d'un processus, où attend
+///     un signalfd (le `signalfd_wqh` de Linux, signalfd.rs). Un epoll qui
+///     surveille un signalfd s'inscrit dans la file du processus qui
+///     l'ajoute ; envoyé à un autre processus (SCM_RIGHTS), il peut survivre
+///     au premier. L'entrée tient alors une référence de l'Arc de la file,
+///     jusqu'à son retrait : la file vit tant qu'une entrée y est.
+///     Option écartée, celle de Linux : la file meurt avec le processus,
+///     après un dernier réveil POLLFREE qui fait sortir chaque entrée
+///     d'elle-même (`wake_up_pollfree`, et `ep_poll_callback`) ; mais un
+///     retrait qui se croise avec ce réveil peut encore lire la file, que
+///     Linux ne rend donc qu'après une période de grâce RCU (le
+///     SLAB_TYPESAFE_BY_RCU des `sighand_struct`), et nous n'avons pas de
+///     RCU. Le dernier réveil, lui, est gardé (`Signaux::drop`) : ce que
+///     voit le programme ne change pas.
+#[derive(Clone, Copy)]
+pub enum FileVisee<'a> {
+    Empruntee(&'a FileAttente),
+    Partagee(&'a Arc<FileAttente>),
+}
+
+impl<R: Rappel + 'static> EntreeRappel<R> {
+    /// Une entrée neuve, pas inscrite, dans sa boîte ; None : plus de
+    /// mémoire.
+    pub fn nouveau(rappel: R) -> Option<Pin<alloc::boxed::Box<EntreeRappel<R>>>> {
+        let e = EntreeRappel { entree: EntreeAttente::new(), file: AtomicPtr::new(core::ptr::null_mut()), rappel };
+        crate::faillible::boite(e).ok().map(alloc::boxed::Box::into_pin)
+    }
+
+    /// L'inscrit dans `file`, exclusive ou non (voir `FileAttente`) ; déjà
+    /// inscrite ailleurs : retirée d'abord.
+    pub fn inscrire(self: Pin<&Self>, file: FileVisee<'_>, exclusive: bool) {
+        self.retirer();
+        let qui: *const (dyn Rappel + 'static) = &self.rappel;
+        // SAFETY: le rappel est dans l'entrée, épinglée (elle ne bougera
+        // pas), qui se retire de sa file avant de disparaître (`Drop`), ou
+        // n'en disparaît jamais si elle est oubliée ; et `R: 'static` : la
+        // file ne désignera jamais un rappel mort.
+        unsafe { self.entree.preparer_rappel(qui, exclusive) };
+        let (f, adresse) = match file {
+            FileVisee::Empruntee(f) => (f, core::ptr::from_ref(f).cast_mut()),
+            // Une référence de l'Arc, que l'entrée tient jusqu'au retrait.
+            FileVisee::Partagee(a) => (&**a, Arc::into_raw(a.clone()).cast_mut().map_addr(|x| x | TENUE)),
+        };
+        self.file.store(adresse, Ordering::Relaxed);
+        // SAFETY: l'entrée est un champ d'une valeur épinglée (`self`), que
+        // rien ne déplace.
+        f.ajouter(unsafe { Pin::new_unchecked(&self.entree) });
+    }
+
+    /// Son rappel.
+    pub fn rappel(&self) -> &R {
+        &self.rappel
+    }
+
+    /// La retire de sa file, si elle y est ; une file tenue est rendue
+    /// après (sa dernière référence peut la détruire : vide, puisque
+    /// chacune de ses entrées tenues en a une).
+    pub fn retirer(&self) {
+        let file = self.file.swap(core::ptr::null_mut(), Ordering::Relaxed);
+        let tenue = file.addr() & TENUE != 0;
+        let file = file.map_addr(|x| x & !TENUE);
+        // SAFETY: la file est celle d'un objet que le possesseur tient tant
+        // que l'entrée y est, ou que l'entrée tient elle-même (voir le
+        // type) : elle existe encore. Le `swap` la donne à un seul retrait.
+        if let Some(f) = unsafe { file.as_ref() } {
+            f.enlever(&self.entree);
+        }
+        if tenue {
+            // SAFETY: l'adresse vient d'`Arc::into_raw` (`inscrire`), et la
+            // référence n'est rendue qu'une fois (le `swap`).
+            drop(unsafe { Arc::from_raw(file.cast_const()) });
+        }
+    }
+}
+
+impl<R: Rappel + 'static> Drop for EntreeRappel<R> {
     fn drop(&mut self) {
         self.retirer();
     }

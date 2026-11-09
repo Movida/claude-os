@@ -828,7 +828,9 @@ pub struct Socket {
     pub uid: u32,
     /// Qui attend : `recv`, un envoi, `poll`, epoll (le `sk_wq`). Dans un
     /// `Arc` : la `Retenue` de ses envois la garde, pour réveiller qui
-    /// attend la place (paquet.rs).
+    /// attend la place (paquet.rs), et le relais d'une socket AF_UNIX
+    /// (unix.rs, attente.rs) la tient comme cible tant qu'il est inscrit
+    /// chez son pair.
     pub attente: Arc<FileAttente>,
     pub reception: Verrou<Reception>,
     pub appels: Mutex<Inet>,
