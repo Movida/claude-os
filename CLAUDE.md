@@ -36,7 +36,7 @@ Le dépôt (github.com/Movida/claude-os) doit se lire étape par étape.
 
 - Rien de la machine n'entre dans l'image : ni outil (`outils/chaine-c.sh`), ni chemin.
 - Linux 6.18.33 est notre référence : ses sources se lisent dans cette version (`stable/linux.git`, `?h=v6.18.33`), pas v6.18 : la série stable change des comportements.
-- Un test qui peut s'emballer se lance avec `ulimit -v` et `timeout`.
+- Un test qui peut s'emballer se lance avec `ulimit -v` et `timeout`. Deux QEMU à la fois au plus, et rien ne se construit pendant qu'une vérification tourne.
 - Le binaire `claude` : jamais commité ni publié. Jamais de trace `strace` de `claude` gardée ou montrée (elle pourrait contenir un jeton).
 - Le jeton de l'abonnement : Claude ne le lit jamais, ne l'affiche pas, ne le passe ni dans une commande ni dans une variable. Lancer `make claude-bonjour` demande l'accord de David.
 
@@ -53,9 +53,8 @@ Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.
 
 ## Feuille de route
 
-Fait : 1 à 6i (`HISTORIQUE.md`). La suite :
+Fait : 1 à 6j (`HISTORIQUE.md`). La suite :
 
-- 6j. Le multiprocesseur : les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur ; la liste de ce qui suppose un seul processeur : `grep -rn UNIPROCESSEUR`
 - 6k. Le port série devient un vrai terminal (termios, `/dev/tty`)
 - 6l. `fork`, `execve`, un shell : l'outil Bash de Claude Code
 - 6m. virtio-blk et un système de fichiers persistant (avec une couche VFS : des opérations par système de fichiers, que demandera ext2)

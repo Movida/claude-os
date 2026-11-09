@@ -19,7 +19,7 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
    - 6g. PCI, virtio-net, Ethernet, IPv4, UDP, DNS (fait) → [le récit](historique/06g.md), [`06g-reseau/`](06g-reseau/LISEZMOI.md), [le plan](plans/06g-reseau/)
    - 6h. TCP, sockets, générateur aléatoire (ChaCha20) (fait) → [le récit](historique/06h.md), [`06h-tcp/`](06h-tcp/LISEZMOI.md), [le plan](plans/06h-tcp/)
    - 6i. `claude -p "bonjour"` : la première réponse de Claude ; le verrou du processus devient un verrou qui dort (le `mmap_lock` de Linux) (fait) → [le récit](historique/06i.md), [`06i-claude-p/`](06i-claude-p/LISEZMOI.md), [le plan](plans/06i-claude-p/)
-   - 6j. Le multiprocesseur : les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur ; la liste de ce qui suppose un seul processeur : `grep -rn UNIPROCESSEUR` → [le plan](plans/06j-multiprocesseur/)
+   - 6j. Le multiprocesseur : les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur, les verrous qui dorment qui tournent d'abord sur leur détenteur, `munmap` en lecture, la contention mesurée pendant `claude -p` (fait) → [le récit](historique/06j.md), [`06j-multiprocesseur/`](06j-multiprocesseur/LISEZMOI.md), [le plan](plans/06j-multiprocesseur/)
    - 6k. Le port série devient un vrai terminal (termios, `/dev/tty`)
    - 6l. `fork`, `execve`, un shell : l'outil Bash de Claude Code
    - 6m. virtio-blk et un système de fichiers persistant (avec une couche VFS : des opérations par système de fichiers, que demandera ext2)
@@ -50,4 +50,4 @@ Plus tard :
 
 ## Prochaine étape
 
-Sous-étape 6j : le multiprocesseur. Les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur, et tout ce que disent les lignes `UNIPROCESSEUR` (« Reste à faire », dont le verrou qui dort de 6i). Son plan sera écrit et relu au début de son fil, avec ce que 6i a appris (`plans/06a-memoire/plan.md` pour le découpage).
+Sous-étape 6k : le port série devient un vrai terminal (termios, `/dev/tty`) : un pilote à interruptions et une file d'attente pour la console (la dette de 6k), les signaux du terminal (SIGINT, SIGTSTP et SIGCONT, le contrôle des tâches), ce que Claude Code demande à son terminal (`ioctl` TCGETS et TCSETS, TIOCGWINSZ, le mode brut). Son plan sera écrit et relu au début de son fil, avec ce que 6j a appris (`plans/06a-memoire/plan.md` pour le découpage).

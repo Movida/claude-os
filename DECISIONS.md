@@ -295,3 +295,24 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Un fichier ouvert garde le nom et le dossier qui l'ont ouvert ; écartés : des dentries dans le tmpfs, calculer le parent à l'événement
 - La fin d'un inode s'annonce avant que son numéro ne resserve
 - Fdinfo d'inotify dans l'ordre de Linux, avec la poignée de chaque inode ; écarté : pas de poignée
+
+## Étape 06j ([le récit](historique/06j.md))
+
+- La zone de chaque processeur par le segment GS, comme Linux ; écartés : le numéro d'APIC, rdtscp, FSGSBASE
+- Un ticket lock ; écarté : le qspinlock, qui ne gagne qu'avec des dizaines de processeurs
+- Le protocole de sommeil de Linux : l'état posé avant de vérifier la condition
+- L'ordre mémoire de chaque atomique, classé un à un en trois classes
+- Une tâche publie quand elle a quitté son processeur, et sa pile se rend plus tard, comme Linux
+- Jamais le verrou d'un processus sous celui des fichiers ; la table des descripteurs a le sien
+- Les processeurs secondaires un par un, par la séquence de Linux ; un qui ne répond pas en 5 s est abandonné
+- La tâche inactive ne dort jamais, le démarrage passe dans la tâche init, comme Linux ; écarté : un réveil qui la traite à part
+- Une pile d'interruption par processeur, comme Linux ; écartée : la place du pire gestionnaire dans chaque pile de tâche
+- Les trois interruptions entre processeurs de Linux, l'ICR écrit sans verrou
+- Le vidage des TLB de Linux, avec le masque des processeurs de chaque espace
+- Une file des prêtes par processeur, un placement sans topologie
+- « mémoire rendue » compte les octets du tas ; écartés : compacter le tas, tolérer une page d'écart
+- La préemption dès qu'un verrou est rendu, comme Linux
+- Un verrou qui dort tourne d'abord sur son détenteur, 25 µs au plus, sans vol
+- Munmap rend les pages en lecture, comme Linux
+- Le tas et le générateur gardent un seul verrou : la contention mesurée ne demande rien de plus
+- Une entrée de rappel sûre, qui se retire d'elle-même de sa file ; écartés : des pointeurs bruts chez chaque appelant
