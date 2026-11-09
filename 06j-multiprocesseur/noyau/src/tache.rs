@@ -1309,8 +1309,11 @@ fn quitter_espace() {
 /// appel système, qui ne voit rien de ce qui descend et remonte entre deux.
 const MOTIF_PILE: u64 = 0x5A5A_5A5A_5A5A_5A5A;
 
-/// La pile qui est descendue le plus bas, parmi celles des tâches finies.
+/// La pile qui est descendue le plus bas, parmi celles des tâches finies,
+/// et le nom de sa tâche (pour savoir quel chemin creuser quand la marge
+/// manque, 6j).
 static PILE_LA_PLUS_PROFONDE: AtomicUsize = AtomicUsize::new(0);
+static NOM_LA_PLUS_PROFONDE: Verrou<Option<NomCourt>> = Verrou::new(None);
 
 /// Pose le motif sur toute la pile `p` (aussi la pile d'interruption de
 /// chaque processeur, interruptions.rs).
@@ -1339,16 +1342,22 @@ pub fn profondeur_entre(bas: u64, haut: u64) -> usize {
     (haut - v) as usize
 }
 
-/// La pile la plus profonde, parmi les tâches finies et celles qui vivent encore (la
-/// courante, et les tâches du noyau, qui ne finissent jamais : la tâche du réseau reçoit les
-/// trames de la carte sur sa pile ; depuis que le vidage de `lo` se fait sur la pile
-/// d'interruption, son chemin est plus long que celui d'un appel système). Une tâche qui vit
-/// peut s'exécuter sur un autre processeur pendant qu'on la lit (la table des tâches tenue ne
-/// l'arrête pas) : ce qu'on lit d'elle est une borne basse, sans la descente en cours, que la
-/// lecture suivante verra.
-pub fn plus_grande_profondeur() -> usize {
-    let vivantes = TOUTES.verrouiller().iter().map(|t| t.pile.verrouiller().as_ref().map_or(0, profondeur)).max();
-    PILE_LA_PLUS_PROFONDE.load(Ordering::Relaxed).max(vivantes.unwrap_or(0))
+/// La pile la plus profonde, et le nom de sa tâche, parmi les tâches finies et celles qui
+/// vivent encore (la courante, et les tâches du noyau, qui ne finissent jamais : la tâche du
+/// réseau reçoit les trames de la carte sur sa pile ; depuis que le vidage de `lo` se fait sur
+/// la pile d'interruption, son chemin est plus long que celui d'un appel système). Une tâche
+/// qui vit peut s'exécuter sur un autre processeur pendant qu'on la lit (la table des tâches
+/// tenue ne l'arrête pas) : ce qu'on lit d'elle est une borne basse, sans la descente en
+/// cours, que la lecture suivante verra.
+pub fn plus_grande_profondeur() -> (usize, Option<NomCourt>) {
+    let (mut plus, mut nom) = (PILE_LA_PLUS_PROFONDE.load(Ordering::Relaxed), *NOM_LA_PLUS_PROFONDE.verrouiller());
+    for t in TOUTES.verrouiller().iter() {
+        let p = t.pile.verrouiller().as_ref().map_or(0, profondeur);
+        if p > plus {
+            (plus, nom) = (p, Some(t.nom()));
+        }
+    }
+    (plus, nom)
 }
 
 /// La fin d'une bascule, dans la tâche qui reprend (ou démarre), avec la
@@ -1442,7 +1451,11 @@ fn rendeur() {
             // tout le corps).
             let pile = t.pile.verrouiller().take();
             if let Some(p) = pile {
-                PILE_LA_PLUS_PROFONDE.fetch_max(profondeur(&p), Ordering::Relaxed);
+                let profondeur = profondeur(&p);
+                if PILE_LA_PLUS_PROFONDE.fetch_max(profondeur, Ordering::Relaxed) < profondeur {
+                    let nom = t.nom();
+                    *NOM_LA_PLUS_PROFONDE.verrouiller() = Some(nom);
+                }
                 crate::vmalloc::ranger_pile(p);
             }
             // Un fil de programme : sa tâche rendue (si rien d'autre ne la

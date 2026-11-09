@@ -689,7 +689,7 @@ pub enum Destinataire {
 impl Signaux {
     /// Ceux d'un programme neuf : toutes les actions par défaut, rien en
     /// attente, personne dans la file des signalfd. None : plus de mémoire
-    /// (pour cette file).
+    /// (pour la boîte des actions ou pour cette file).
     pub fn new() -> Option<Signaux> {
         // Copiée d'une constante (en lecture seule dans l'image), jamais
         // construite sur la pile.

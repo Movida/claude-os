@@ -236,9 +236,10 @@ pub fn demarrer() {
     crate::compteur::verifier_en_fin();
     // La pile de 16 Kio a-t-elle encore de la marge ? Ce qu'elle a vu de pire, une fois tout
     // fait. Un quart de réserve, pour les chemins que ces programmes n'ont pas pris.
-    let (profondeur, taille) = (tache::plus_grande_profondeur(), crate::vmalloc::TAILLE_PILE as usize);
+    let ((profondeur, tache), taille) = (tache::plus_grande_profondeur(), crate::vmalloc::TAILLE_PILE as usize);
     let marge = if profondeur <= taille / 4 * 3 { "ok" } else { "ECHEC" };
-    afficherln!("[noyau] Piles du noyau : {} octets au plus, sur {}, il reste de la marge : {}.", profondeur, taille, marge);
+    afficherln!("[noyau] Piles du noyau : {} octets au plus ({}), sur {}, il reste de la marge : {}.", profondeur,
+                tache.unwrap_or(NomCourt::de(b"?")), taille, marge);
     // Celles des interruptions (une par processeur, interruptions.rs), de
     // même.
     let (profondeur, processeur) = crate::interruptions::profondeur_des_piles();
