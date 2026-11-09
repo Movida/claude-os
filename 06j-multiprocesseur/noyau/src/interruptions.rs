@@ -695,7 +695,7 @@ fn sur_la_pile_d_interruption(sommet: u64, corps: &mut dyn FnMut()) {
 /// interruptions en cours est monté : une interruption qui arrive reste sur
 /// cette pile, la préemption attend le retour sur celle de la tâche, et un
 /// verrou qui dort refuse de s'y endormir (attente.rs). Le tout dans une
-/// section sans préemption (ordonnanceur.rs), dont la fin, de retour sur la
+/// section sans préemption (processeur.rs), dont la fin, de retour sur la
 /// pile de la tâche, est le point de préemption : la tâche cède si un tic
 /// tombé pendant le softirq a fini sa tranche (le `preempt_check_resched`
 /// de `local_bh_enable`). Sur la pile courante si elle l'est déjà (une
@@ -713,7 +713,7 @@ fn sur_la_pile_d_interruption(sommet: u64, corps: &mut dyn FnMut()) {
 /// `do_softirq_own_stack` passe sur la pile d'interruption
 /// (`hardirq_stack_ptr`), une seule pile par processeur pour les deux.
 pub fn comme_un_softirq(sorte: crate::statistiques::Softirq, corps: &mut dyn FnMut()) {
-    ordonnanceur::sans_preemption(|| {
+    crate::processeur::sans_preemption(|| {
         let interruptions = crate::cpu::couper_interruptions();
         // Interruptions coupées, sans préemption : la zone est celle de ce
         // processeur jusqu'à la fin.

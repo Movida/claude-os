@@ -46,17 +46,19 @@
 //! interruptions (verrou.rs) : « les interruptions étaient actives »
 //! garantit qu'aucun n'était tenu. La règle, vérifiée : ne jamais céder le
 //! processeur verrou tenu ni préemption coupée (`ordonnancer` panique,
-//! comme le « scheduling while atomic » de Linux).
-//! Une SECTION SANS PRÉEMPTION (`sans_preemption`, le `preempt_disable` de
-//! Linux, par ce compte) garde le processeur à la tâche courante,
-//! interruptions actives : un tic qui y tombe ne fait que lever « besoin de
-//! céder », et la tâche cède en sortant de la section (le `preempt_enable`
-//! de Linux). Elle entoure le softirq de la boucle locale (interruptions.rs,
-//! `comme_un_softirq`), qui ne se préempte pas plus que celui de Linux.
-//! Écart avec Linux : il préempte aussi en rendant un verrou ; chez nous,
-//! un réveil fait dans le noyau ne prend effet qu'au retour vers l'anneau
-//! 3, au tic suivant, ou à la fin d'une section sans préemption (6j le
-//! reprend).
+//! comme le « scheduling while atomic » de Linux). Et, comme Linux (le
+//! `preempt_enable` de `spin_unlock`), en RENDANT le dernier `Verrou` tenu
+//! ou en rétablissant la préemption (verrou.rs, processeur.rs) : une tâche
+//! réveillée sous un verrou, qui devrait passer avant la courante, prend le
+//! processeur dès qu'il est rendu, au lieu d'attendre le tic suivant ou le
+//! retour vers l'anneau 3 (ce qu'elle faisait jusqu'à 6j).
+//! Une SECTION SANS PRÉEMPTION (`processeur::sans_preemption`, le
+//! `preempt_disable` de Linux, par ce compte) garde le processeur à la
+//! tâche courante, interruptions actives : un tic qui y tombe ne fait que
+//! lever « besoin de céder », et la tâche cède quand la préemption est
+//! rétablie, comme en rendant un verrou. Elle entoure le softirq de la
+//! boucle locale (interruptions.rs, `comme_un_softirq`), qui ne se préempte
+//! pas plus que celui de Linux.
 //!
 //! DORMIR OU ÊTRE PRÉEMPTÉE (6j) : `ordonnancer` dit pourquoi on l'appelle
 //! (`Bascule`). Pour un SOMMEIL, la tâche courante quitte la file des
@@ -787,25 +789,6 @@ pub fn preempter() {
     if besoin_de_ceder() && !processeur::preemption_coupee() {
         ordonnancer(Bascule::Preemption);
     }
-}
-
-/// Exécute `f` sans préemption (le `preempt_disable` … `preempt_enable` de
-/// Linux) : interruptions actives ou non, la tâche courante garde le
-/// processeur jusqu'à la fin de `f`, qui ne doit ni dormir ni céder (le
-/// compte de préemption de ce processeur, `processeur::sans_preemption`).
-/// Puis, si elle doit céder (un tic tombé pendant `f` a fini sa tranche, un
-/// réveil a mis une tâche devant elle) et que les interruptions sont
-/// actives (donc aucun verrou tenu, et pas dans un gestionnaire
-/// d'interruption), elle cède tout de suite : le point de préemption de
-/// `preempt_enable` (`preempt_schedule`), sans lequel elle garderait le
-/// processeur jusqu'au tic suivant ; `processeur::retablir_preemption` ne
-/// l'a pas encore.
-pub fn sans_preemption<R>(f: impl FnOnce() -> R) -> R {
-    let r = crate::processeur::sans_preemption(f);
-    if crate::cpu::interruptions_actives() {
-        preempter();
-    }
-    r
 }
 
 /// sched_yield : la tâche courante cède le processeur ; comme Linux

@@ -502,9 +502,10 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     // Linux ne fait pas).
     //
     // Le rendeur des piles des tâches mortes (tache.rs) d'abord, avant
-    // toute tâche qui puisse mourir. L'inactive leur cède le processeur au
-    // premier point de préemption (le tic suivant, ou sa boucle, qui cède à
-    // toute tâche prête), et ne tient rien entre-temps.
+    // toute tâche qui puisse mourir. Lancer une tâche cède aussitôt le
+    // processeur (l'inactive cède à toute tâche prête) : noyau_main
+    // n'atteint sa boucle qu'au premier sommeil d'init, et ne tient rien
+    // entre-temps.
     tache::lancer_rendeur();
     if tache::lancer_detachee(programmes::NomCourt::de(b"init"), init).is_none() {
         panic!("pas de pile pour la tache init");
@@ -716,33 +717,30 @@ fn tester_ordonnanceur() {
     // préemption coupée ne doit pas être remplacée (le compteur d'une
     // autre, prête, ne bouge pas : sur un seul processeur, l'autre n'a pas
     // d'autre moyen de s'exécuter ; avec plusieurs, les deux sont
-    // épinglées sur le même, 6j), puis l'est dès qu'elle la rétablit : au
-    // tic suivant (`preempter`, à la fin de son interruption). Le tic, lui,
-    // passe encore (il compte le temps de calcul qui sert ici).
+    // épinglées sur le même, 6j), puis l'est dès qu'elle la rétablit :
+    // sur-le-champ, avant son pas suivant (le point de préemption de
+    // `retablir_preemption`, 6j). Le tic, lui, passe encore (il compte le
+    // temps de calcul qui sert ici).
     //
     // Sans dépendre de l'instant (voir plus haut) :
-    // - les deux lectures du témoin, préemption coupée : un tic tombé entre
-    //   la première et la coupure, ou entre le rétablissement et la
-    //   seconde, laisserait D le bouger, et C se croirait remplacée pendant
-    //   son calcul ;
+    // - les deux lectures du témoin, préemption coupée. Lu juste avant de
+    //   la couper, un tic tombé entre sa lecture et la coupure laisserait D
+    //   le bouger : C se croirait remplacée pendant son calcul ;
     // - D lancée la première : prête pendant tout le calcul de C. Lancée
     //   après, elle n'entrerait dans la file qu'une fois init revenue la
     //   lancer, peut-être après les 10 ms de C ;
     // - C dort 1 ms avant chacun de ses calculs. D a pu prendre de l'avance
     //   (un tic en retard qui lui compte 20 ms d'un coup), que l'EEVDF fait
-    //   d'abord rattraper à C, à juste titre : C garderait le processeur
-    //   après avoir rétabli la préemption. En dormant, C quitte la file avec
-    //   un retard borné à deux tranches (`retirer_entite`,
-    //   l'`update_entity_lag` de Linux), qu'elle retrouve grossi au réveil
-    //   (`ajouter`) : au plus 2,8 ms derrière D, que ses 10 ms dépassent ;
-    // - la préemption rétablie, C calcule jusqu'à voir D bouger le témoin,
-    //   dix tics au plus (des tics, comme plus haut, et non du temps de
-    //   calcul) ;
+    //   d'abord rattraper à C, à juste titre : C garderait le processeur en
+    //   rétablissant la préemption. En dormant, C quitte la file avec un
+    //   retard borné à deux tranches (`retirer_entite`, l'`update_entity_lag`
+    //   de Linux), qu'elle retrouve grossi au réveil (`ajouter`) : au plus
+    //   2,8 ms derrière D, que ses 10 ms dépassent ;
     // - et C recommence, trois fois au plus, si l'ordonnanceur l'a gardée :
     //   il y faut un tic en retard tombé sur D entre le réveil de C et son
     //   calcul, quelques instructions. Une préemption qui ne se ferait pas
-    //   dans les dix tics qui suivent le rétablissement échouerait à chaque
-    //   fois.
+    //   en rétablissant échouerait à chaque fois, sauf si un tic tombait
+    //   entre le rétablissement et la lecture du témoin qui suit.
     const ESSAIS: usize = 3;
     static TEMOIN: AtomicU64 = AtomicU64::new(0);
     static FINI: AtomicBool = AtomicBool::new(false);
@@ -763,15 +761,13 @@ fn tester_ordonnanceur() {
                 while tache::temps_de_calcul() - debut < 10_000_000 {
                     core::hint::spin_loop();
                 }
+                // Lu AVANT de rétablir la préemption : la rétablir cède le
+                // processeur sur-le-champ, et D aurait déjà bougé le témoin.
                 (avant, TEMOIN.load(Ordering::Relaxed))
             });
             jamais_remplacee &= pendant == avant;
-            // Dès qu'elle la rétablit : D, si son tour est venu, passe au
-            // tic suivant, avant que C n'en ait compté dix.
-            let tic_du_debut = horloge::tics();
-            while TEMOIN.load(Ordering::Relaxed) == pendant && horloge::tics() - tic_du_debut < 10 {
-                core::hint::spin_loop();
-            }
+            // Dès qu'elle la rétablit : D, si son tour est venu, s'est
+            // exécutée avant que C ne fasse ce pas-ci.
             if TEMOIN.load(Ordering::Relaxed) != pendant {
                 remplacee = true;
                 break;
@@ -791,6 +787,43 @@ fn tester_ordonnanceur() {
     let ok = c.is_some() && d.is_some() && RESULTAT.iter().all(|r| r.load(Ordering::Relaxed));
     afficherln!("[noyau] Preemption coupee : une tache qui calcule 10 ms n'est pas remplacee, puis l'est des qu'elle la retablit : {}.",
                 if ok { "ok" } else { "ECHEC" });
+
+    // Préempter en rendant un verrou (6j, verrou.rs) : une tâche dont le
+    // « besoin de céder » a été levé pendant qu'elle tenait un Verrou cède
+    // dès qu'elle le rend, pas au tic suivant (le `preempt_enable` du
+    // `spin_unlock` de Linux). Le lever sous un Verrou sans dépendre d'un
+    // choix de l'EEVDF (un réveil ne passe devant la courante que si elle
+    // n'est plus protégée, ce qui dépend de l'instant) : la tâche
+    // s'interdit son propre processeur, ce que fait un fil qui se déplace
+    // par sched_setaffinity (ordonnanceur.rs, l'affinité) ; le verrou
+    // rendu, elle doit déjà s'exécuter ailleurs : sur `cible`, le premier
+    // processeur en service après le 0, où init l'a épinglée (inactif, il
+    // la tire à son prochain tic). Deux processeurs en service au moins.
+    // Pas « le processeur 1 » : le scénario test-retard l'abandonne, et la
+    // tâche, interdite de tout processeur en service, y serait permise
+    // partout (le masque vide revient à tous, `choisir_processeur`) : elle
+    // resterait sur le 0, ECHEC à chaque fois.
+    let autres = processeur::masque_en_service() & !1;
+    if autres != 0 {
+        let cible = autres.trailing_zeros();
+        static VERROU: verrou::Verrou<()> = verrou::Verrou::new(());
+        static APRES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+        let e = tache::lancer_noyau(programmes::NomCourt::de(b"migre-verrou"), move || {
+            let t = tache::courante();
+            let garde = VERROU.verrouiller();
+            t.poser_affinite(1 << cible);
+            ordonnanceur::affinite_changee(t);
+            drop(garde);
+            APRES.store(processeur::sans_preemption(|| processeur::courant().numero), Ordering::Relaxed);
+        });
+        if let Some(e) = &e {
+            tache::attendre(e);
+        }
+        afficherln!("[noyau] Preemption en rendant un verrou : une tache qui doit ceder cede des qu'elle rend son verrou, pas au tic suivant : {}.",
+                    if e.is_some() && APRES.load(Ordering::Relaxed) == cible { "ok" } else { "ECHEC" });
+    } else {
+        afficherln!("[noyau] Preemption en rendant un verrou : un seul processeur, rien a deplacer.");
+    }
 }
 
 /// Vérifie que les processeurs travaillent ensemble (6j) : quatre tâches du
@@ -1021,8 +1054,16 @@ fn tester_verrou_le() {
     ok &= lancer(b"verrou-g", || {
         let g = V.ecrire();
         noter(b'G');
-        let g = g.retrograder();
-        noter(b'D');
+        // Rétrograder réveille N, et rendre le verrou de l'état cède le
+        // processeur sur-le-champ si N passe devant G (6j, verrou.rs) : N
+        // noterait sa lettre avant celle-ci. Préemption coupée le temps de
+        // noter : le journal garde un ordre fixe (N passe à la fin du bloc,
+        // ou au premier sommeil de G).
+        let g = processeur::sans_preemption(|| {
+            let g = g.retrograder();
+            noter(b'D');
+            g
+        });
         attendre_que(|| ENTRE.load(Ordering::Acquire));
         noter(b'd');
         RENDU.store(true, Ordering::Release);
