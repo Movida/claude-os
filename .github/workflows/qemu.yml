@@ -44,5 +44,39 @@ jobs:
         with:
           path: ~/.cache/claude-os/chaine-c-*
           key: chaine-c-${{ hashFiles('outils/chaine-c-*.sha256') }}
+      # Le noyau de référence et ses modules (180 Mo de paquets pour 15 Mo
+      # gardés), d'un envoi à l'autre, en trois temps (restore, le
+      # téléchargement, save), pas actions/cache seul : celui-ci ne garde rien
+      # d'une action rouge, et un test qui échoue ferait tout retélécharger à
+      # l'envoi suivant. La clé est tirée des lignes du script dont dépend ce
+      # qui est gardé (la version, les empreintes, les modules retenus), pas du
+      # fichier entier : un commentaire changé ne retélécharge rien. Le script
+      # revérifie les empreintes à chaque lancement : un cache abîmé arrête
+      # tout.
+      - name: Cle du Linux de reference
+        id: cles
+        run: echo "linux=$(grep -E '^(VERSION|PAQUET|CONSTRUCTION|SHA256_[A-Z0-9_]+|MODULES)=' outils/linux-de-reference.sh | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: linux
+        with:
+          path: ~/.cache/claude-os/linux-*
+          key: linux-de-reference-${{ steps.cles.outputs.linux }}
+      # Le script télécharge à son premier lancement : `true` dans la
+      # machine, qui prouve aussi qu'elle démarre, avant les tests.
+      - name: Telecharger le Linux de reference
+        if: steps.linux.outputs.cache-hit != 'true'
+        run: outils/linux-de-reference.sh true
+      - uses: actions/cache/save@v6
+        if: steps.linux.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/claude-os/linux-*
+          key: linux-de-reference-${{ steps.cles.outputs.linux }}
+      # Les démarrages et les scénarios de QEMU sur la machine de GitHub ; ses
+      # tests sur l'hôte, eux, sous le Linux de référence (6.18), pas celui de
+      # la machine (7.0 en novembre 2026, et il changera encore) : ils
+      # comparent notre noyau à celui dont nous lisons les sources. verifier.sh
+      # les y lance, étape par étape (outils/linux-de-reference.sh ;
+      # KVM, que QEMU ouvre sous root). Cette machine-là a les quatre
+      # processeurs de celle de GitHub et 10 de ses 16 Gio.
       - name: Tester chaque etape
-        run: ./verifier.sh
+        run: MEMOIRE=10G PROCESSEURS=4 ./verifier.sh
