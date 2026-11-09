@@ -348,9 +348,13 @@ impl File {
         let vruntime = (self.moyenne() as i64).saturating_sub(lag).max(0) as u64;
         let tranche = if neuve { tranche_virtuelle(poids) / 2 } else { tranche_virtuelle(poids) };
         // Les deux invariants que le réveil sous verrou garantit (voir
-        // `reveiller`) : jamais deux fois en file, jamais une morte.
+        // `reveiller`) : jamais deux fois en file, jamais une morte. Et un
+        // troisième, que garantit le refus de « je vais dormir » (tache.rs,
+        // `preparer_sommeil`) : jamais une inactive, qui prend le processeur
+        // quand la file est vide.
         assert!(!t.est_en_file(), "tache deja dans une file des pretes");
         assert!(!t.est_morte(), "tache morte remise dans une file des pretes");
+        assert!(!t.est_inactive(), "tache inactive mise dans une file des pretes");
         // La place est réservée au démarrage (`initialiser`) : la file ne
         // grandit pas pendant un programme, et l'ordonnanceur n'appelle
         // jamais le tas (il tourne aussi dans les interruptions).
@@ -464,6 +468,7 @@ fn choisir_processeur(t: &Tache, neuve: bool) -> usize {
 /// attendrait plus bas, sous le verrou du Mutex qui la lui remet, qu'elle
 /// quitte son processeur, pour toujours.
 pub fn reveiller(t: Arc<Tache>, pourquoi: Reveil) -> bool {
+    assert!(!t.est_inactive(), "reveil d'une tache inactive, qui ne dort jamais");
     processeur::sans_preemption(|| {
         let moi = processeur::courant().numero as usize;
         loop {

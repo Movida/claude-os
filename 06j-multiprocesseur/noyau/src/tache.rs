@@ -172,9 +172,12 @@ pub struct Tache {
     /// La tâche inactive d'un processeur (celle qui prend le processeur
     /// quand aucune autre n'est prête) : elle n'entre jamais dans une file
     /// des prêtes ni dans la table des tâches, et n'attend personne. Elle ne
-    /// dort donc jamais : son sommeil ne la sortirait d'aucune file, elle
-    /// « dormirait » en tournant, interruptions coupées, et qui la réveille
-    /// attendrait qu'elle quitte son processeur, ce qu'elle ne fait jamais (le
+    /// dort donc jamais (ni « je vais dormir », ni un verrou qui dort, ni un
+    /// réveil : `preparer_sommeil`, attente.rs `on_va_peut_etre_dormir`,
+    /// ordonnanceur.rs `reveiller` et `File::ajouter` le refusent) : son
+    /// sommeil ne la sortirait d'aucune file, elle « dormirait » en
+    /// tournant, interruptions coupées, et qui la réveille attendrait
+    /// qu'elle quitte son processeur, ce qu'elle ne fait jamais (le
     /// « scheduling from the idle thread » de Linux, `dequeue_task_idle`).
     /// Ce qui attend, au démarrage, se fait dans init (main.rs).
     inactive: bool,
@@ -710,8 +713,13 @@ impl Tache {
     /// faite avant que l'état soit visible de qui réveille. C'est le motif
     /// de Dekker (processeur.rs) : celui qui réveille pose la condition,
     /// puis lit notre état ; nous posons notre état, puis lisons la
-    /// condition ; l'un des deux voit l'autre.
+    /// condition ; l'un des deux voit l'autre. Jamais l'inactive, qui ne
+    /// dort pas (voir `inactive`) : la panique nomme l'appelant, au-delà des
+    /// fonctions d'attente qui la posent pour lui (`attendre_que`,
+    /// `dormir_tant_que`... : `#[track_caller]` elles aussi).
+    #[track_caller]
     pub fn preparer_sommeil(&self, sommeil: crate::attente::Sommeil) {
+        assert!(!self.inactive, "la tache inactive ne dort jamais");
         let e = if sommeil == crate::attente::Sommeil::Interruptible { etat::DORT_INTERRUPTIBLE } else { etat::DORT };
         self.etat.swap(e, Ordering::SeqCst);
     }
@@ -1469,6 +1477,7 @@ pub fn attendre_le_rendeur() {
 /// `terminer` la réveille. Sans réveil perdu : « je vais dormir » est posé
 /// avant de regarder si elle est morte, et `terminer` pose « morte » avant
 /// de réveiller (voir `dormir_tant_que`).
+#[track_caller]
 pub fn attendre(t: &Tache) -> i32 {
     dormir_tant_que(|| !t.est_morte());
     t.code_sortie.load(Ordering::Relaxed)
@@ -1482,6 +1491,7 @@ pub fn attendre(t: &Tache) -> i32 {
 /// complète) AVANT de vérifier `encore` ; `terminer` écrit « morte » puis
 /// tente le réveil ; ou bien nous voyons « morte », ou bien le réveil nous
 /// trouve « dort » et nous ne quittons pas la file des prêtes.
+#[track_caller]
 pub fn dormir_tant_que(encore: impl Fn() -> bool) {
     let interruptions = cpu::couper_interruptions();
     let t = courante();

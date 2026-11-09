@@ -62,6 +62,7 @@
 [noyau] Sommeil : une tache preemptee entre "je vais dormir" et sa condition n'est pas perdue, un reveil venu avant son sommeil n'est pas perdu : ok.
 [noyau] Verrou qui dort en lecture et ecriture : les lecteurs passent ensemble, un ecrivain qui attend n'est pas double, retrogradation : ok (EeLLllFfMmGDNdn).
 [noyau] Parallele : quatre taches de 50 ms sur 4 processeurs finies en … ms : ok.
+[noyau] Verrous qui dorment : pris en tournant quand le detenteur calcule ailleurs, en dormant quand il dort : ok (Mutex … prises en tournant sur … parties, puis …/… ; VerrouLE … sur …, puis …/…).
 [noyau] Torture : 4 taches sur 4 processeurs, 100000 prises d'un Verrou chacune (ok) ; un Mutex repasse 20000 fois (ok) ; 8000 reveils croises, aucun perdu (ok).
 [noyau] TSC affine contre le PM timer de l'ACPI : …
 [reseau] eth0 : 10.0.2.15/24, passerelle 10.0.2.2, DNS 10.0.2.3 (DHCP de 10.0.2.2, … ms).
@@ -212,10 +213,10 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
-[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
-~ [linux] ajout b : 300 lignes ecrites : ok
+[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
+~ [linux] ajout b : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
 [linux] clone : toutes les verifications : ok
 [noyau] clone : termine, code de sortie 0 ; memoire rendue : ok.
