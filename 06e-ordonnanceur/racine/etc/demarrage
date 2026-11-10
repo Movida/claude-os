@@ -28,7 +28,12 @@ LANG=C.UTF-8 HOME=/tmp /bin/pile un 'deux mots'
 /bin/claude-version
 /bin/temps
 /bin/fichiers
-/bin/verrous
+# Les verrous de fichiers : OFD, POSIX et flock dans un processus ; puis deux,
+# ensemble (F_GETLK, EDEADLK, la fin de l'un).
+/bin/verrous /tmp
+/bin/verrous /tmp a &
+/bin/verrous /tmp b
+wait
 /bin/arbre
 /bin/segments
 # Les signaux (6d) : enregistrés et rendus comme Linux, pas encore livrés.

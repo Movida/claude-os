@@ -159,7 +159,9 @@ boot.bin: programmes.cpio FORCE
 #   - fichiers : gcc -static, les appels des fichiers contre ce qu'en fait
 #     Linux, comme memoire ; sur l'hôte aussi ;
 #   - verrous : gcc -static, les verrous de fichiers : OFD, POSIX et flock
-#     dans un processus ; sur l'hôte aussi, dans /dev/shm ;
+#     dans un processus, puis deux processus (a et b, lancés ensemble) pour
+#     F_GETLK, EDEADLK et la fin d'un processus ; sur l'hôte aussi, dans
+#     /dev/shm ;
 #   - arbre : gcc -static, liste /etc, /home et /dev ;
 #   - segments : gcc -static, ses propres segments projetés depuis son
 #     fichier (MADV_DONTNEED relit le fichier) ; sur l'hôte aussi ;
@@ -755,7 +757,10 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	./$(LINUX)/temps | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/fichiers | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/segments | tee /dev/stderr | (! grep -q ECHEC)
-	rm -f /dev/shm/verrous; timeout 60 ./$(LINUX)/verrous /dev/shm | tee /dev/stderr | grep -q "verrous : toutes les verifications : ok"
+	rm -f /dev/shm/verrous*; timeout 60 ./$(LINUX)/verrous /dev/shm | tee /dev/stderr | grep -q "verrous : toutes les verifications : ok"
+	rm -f /dev/shm/verrous*; timeout 60 ./$(LINUX)/verrous /dev/shm a & a=$$!; \
+	  timeout 60 ./$(LINUX)/verrous /dev/shm b | tee /dev/stderr | grep -q "verrous b : toutes les verifications : ok"; r=$$?; \
+	  wait $$a || r=1; exit $$r
 	LD_LIBRARY_PATH=$(LINUX) ./$(LINUX)/dynamique | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/signaux | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/systeme | tee /dev/stderr | (! grep -q ECHEC)

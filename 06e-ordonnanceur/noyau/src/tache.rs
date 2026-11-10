@@ -843,27 +843,6 @@ pub fn tuer_au_retour() {
     courante().a_tuer.store(true, Ordering::Relaxed);
 }
 
-/// La tâche courante dort pour toujours dans le noyau : une attente que
-/// personne ne finira (un verrou de fichier qu'elle tient elle-même,
-/// verrous_de_fichiers.rs). Linux l'endort sans fin aussi, et seul un
-/// signal venu d'ailleurs la réveillerait ; ici, rien ne la réveille :
-/// elle dort sans être interruptible, et un signal d'un autre programme
-/// (deux tournent à la fois, lancés par `&`) ne l'atteint pas. Elle ne
-/// calcule pas : endormie, elle a quitté la file des prêtes
-/// (`attente::dormir`) et ne reçoit plus de tic (Linux le donne à la tâche
-/// idle), et RLIMIT_CPU ne la réveille donc pas. Aucune file ni minuterie
-/// ne la tient. Écarté : finir l'attente à la limite de temps de calcul,
-/// ce qui compterait comme du calcul le temps d'une attente, et ferait
-/// mourir de SIGXCPU un programme qui, sous Linux, attendrait.
-pub fn dormir_sans_fin() -> ! {
-    // Interruptions coupées pour dormir (voir `attente::dormir`) et jamais
-    // rétablies : on n'en revient pas.
-    cpu::couper_interruptions();
-    loop {
-        crate::attente::dormir(None, crate::attente::Sommeil::Ininterruptible);
-    }
-}
-
 /// La sortie vers l'anneau 3 : à la fin d'un appel système, et d'une
 /// interruption ou d'une exception venue du programme. C'est là, et
 /// seulement là, que le programme meurt, comme sous Linux

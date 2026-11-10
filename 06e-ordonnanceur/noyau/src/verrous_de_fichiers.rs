@@ -14,32 +14,43 @@
 //!     du verrou (le défaut célèbre de POSIX, que les OFD corrigent :
 //!     `locks_remove_posix`, depuis `filp_flush`), sauf un descripteur
 //!     O_PATH, et à sa fin ; les OFD, à la dernière fermeture de leur
-//!     description (`locks_remove_file`) ;
+//!     description (`locks_remove_file`). F_SETLKW attend ; un processus
+//!     qui attendrait, de proche en proche, un verrou qu'il tient :
+//!     EDEADLK (`posix_locks_deadlock`, dix maillons au plus ; pas pour les
+//!     OFD, qui n'ont pas de processus) ;
 //!   - les verrous de flock(2), sur tout le fichier, partagés ou exclusifs,
 //!     à la description de fichier ouverte ; une conversion (partagé vers
 //!     exclusif, ou l'inverse) rend d'abord l'ancien, puis demande le
 //!     nouveau, sans rien garantir entre les deux (`flock_lock_inode`).
 //!
 //! Une demande qui en gêne une autre : EAGAIN, ou l'attente pour F_SETLKW,
-//! F_OFD_SETLKW et flock sans LOCK_NB (voir `attendre_sans_fin` : un seul
-//! programme tourne à la fois, et celui qui gêne, c'est lui : l'attente ne
-//! finit pas).
+//! F_OFD_SETLKW et flock sans LOCK_NB : la tâche dort (`attendre`) jusqu'à
+//! ce qu'un verrou soit rendu ou réduit, revoit alors sa demande, et se
+//! rendort si elle gêne encore. Un signal l'interrompt : EINTR.
 //!
 //! Une seule table pour toute la machine, sous un verrou court, plutôt
 //! qu'une liste par inode (le `file_lock_context` de Linux) : il y a peu de
 //! verrous à la fois (aucun, le plus souvent : la fermeture d'un
 //! descripteur le voit sans prendre le verrou, `OCCUPEE`), et un inode du
-//! tmpfs n'a pas à porter ce que seul fcntl demande. Option écartée : les
+//! tmpfs n'a pas à porter ce que seul fcntl demande. Une seule file
+//! d'attente aussi, réveillée à chaque verrou rendu ou réduit, chacun
+//! revoyant sa demande, plutôt que la liste des demandes bloquées par chaque
+//! verrou (`fl_blocked_requests`) : les attentes sont rares, et chacune
+//! revoit sa demande sous le verrou de la table. Option écartée : les
 //! verrous obligatoires (mandatory locking), retirés de Linux en 5.15.
 
+use crate::attente::{self, FileAttente, Sommeil};
+use crate::cpu;
 use crate::descripteurs::Fichier;
+use crate::tache::{self, Reveil};
 use crate::verrou::Verrou;
-use crate::tache;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use fichiers::montages::Objet;
 
+const EINTR: i64 = 4;
 const EAGAIN: i64 = 11;
+const EDEADLK: i64 = 35;
 const ENOLCK: i64 = 37;
 
 /// La plus grande position d'un verrou (l'OFFSET_MAX de Linux) : une
@@ -92,9 +103,19 @@ struct Table {
     /// (l'ordre de la liste `flc_posix` de Linux, que suit F_GETLK).
     plages: Vec<Plage>,
     flocks: Vec<Flock>,
+    /// Les demandes POSIX qui attendent : qui attend, et qui tient le
+    /// verrou qu'il attend (le `blocked_hash` et son `fl_blocker`), pour
+    /// EDEADLK.
+    attentes: Vec<(Proprietaire, Proprietaire)>,
+    /// Compte chaque verrou rendu ou réduit : qui attend revoit sa demande
+    /// quand il a changé.
+    generation: u64,
+    /// Les tâches qui attendent un verrou, réveillées toutes ensemble.
+    file: FileAttente,
 }
 
-static TABLE: Verrou<Table> = Verrou::new(Table { plages: Vec::new(), flocks: Vec::new() });
+static TABLE: Verrou<Table> =
+    Verrou::new(Table { plages: Vec::new(), flocks: Vec::new(), attentes: Vec::new(), generation: 0, file: FileAttente::new() });
 /// Y a-t-il un verrou (une plage ou un flock) ? Lu sans le verrou par les
 /// fermetures : sans verrou, rien à faire (le `i_flctx` nul de Linux).
 static OCCUPEE: AtomicBool = AtomicBool::new(false);
@@ -104,13 +125,34 @@ impl Table {
         self.plages.iter().find(|p| d.en_conflit(p)).copied()
     }
 
+    /// EDEADLK : le propriétaire de `bloquant` attend-il, de proche en
+    /// proche, `demandeur` ? Dix maillons au plus, comme Linux
+    /// (MAX_DEADLK_ITERATIONS) : au-delà, on attend.
+    fn interblocage(&self, demandeur: Proprietaire, mut bloquant: Proprietaire) -> bool {
+        for _ in 0..=10 {
+            let Some(&(_, suivant)) = self.attentes.iter().find(|(qui, _)| *qui == bloquant) else { return false };
+            if suivant == demandeur {
+                return true;
+            }
+            bloquant = suivant;
+        }
+        false
+    }
+
+    /// Un verrou a été rendu ou réduit : réveille qui attend (sous le
+    /// verrou de la table : celui qui s'inscrit a vu la même génération).
+    fn reveiller(&mut self) {
+        self.generation += 1;
+        self.file.reveiller_toutes();
+    }
+
     /// Applique la demande `d` (de son propriétaire, sans conflit avec
     /// personne : vérifié avant) : ses verrous du même genre qui touchent
     /// la plage s'y fondent, ceux d'un autre genre qui la recouvrent sont
     /// coupés ; puis la plage, si ce n'est pas F_UNLCK (`genre` : None).
     /// La place d'abord : un verrou coupé en deux, et le nouveau (ENOLCK
-    /// sinon, rien n'a changé).
-    fn appliquer(&mut self, d: &Plage, genre: Option<bool>) -> Result<(), i64> {
+    /// sinon, rien n'a changé). Vrai si un verrou a été rendu ou réduit.
+    fn appliquer(&mut self, d: &Plage, genre: Option<bool>) -> Result<bool, i64> {
         self.plages.try_reserve(2).map_err(|_| -ENOLCK)?;
         // La place du groupe dans la table, gardée même s'il se vide le
         // temps de fondre ou de couper : Linux change ses verrous EN PLACE
@@ -118,6 +160,7 @@ impl Table {
         // Les retraits sont tous à cet indice ou après : il reste juste.
         let ancre = self.plages.iter().position(|q| q.objet == d.objet && q.proprietaire == d.proprietaire);
         let (mut debut, mut fin) = (d.debut, d.fin);
+        let mut reduit = false;
         let mut i = 0;
         while i < self.plages.len() {
             let p = self.plages[i];
@@ -134,6 +177,7 @@ impl Table {
             }
             if p.debut <= d.fin && d.debut <= p.fin {
                 self.plages.remove(i);
+                reduit = true;
                 if p.debut < d.debut {
                     self.inserer(Plage { fin: d.debut - 1, ..p }, ancre);
                 }
@@ -151,7 +195,7 @@ impl Table {
         if let Some(ecriture) = genre {
             self.inserer(Plage { ecriture, debut, fin, ..*d }, ancre);
         }
-        Ok(())
+        Ok(reduit)
     }
 
     /// Insère `p` dans son groupe (objet, propriétaire), trié par début ; un
@@ -178,26 +222,45 @@ impl Table {
         if self.flocks.is_empty() {
             self.flocks = Vec::new();
         }
+        if self.attentes.is_empty() {
+            self.attentes = Vec::new();
+        }
         OCCUPEE.store(!self.plages.is_empty() || !self.flocks.is_empty(), Ordering::Relaxed);
     }
 }
 
-/// L'attente d'un verrou qui gêne (F_SETLKW, F_OFD_SETLKW, flock sans
-/// LOCK_NB). Un seul programme tourne à la fois, sans fils : le verrou qui
-/// gêne est à l'appelant lui-même, par une autre de ses descriptions
-/// ouvertes (un OFD, un flock ; ses verrous POSIX ne le gênent jamais, ils
-/// ont tous le même propriétaire). Personne ne le rendra. Linux attend
-/// alors sans fin : il ne cherche l'interblocage qu'entre processus qui
-/// attendent des verrous POSIX (`posix_locks_deadlock`), et un OFD ou un
-/// flock n'attend personne. Nous aussi : le programme dort pour toujours
-/// (tache.rs), sans que ce temps compte comme du calcul ; sous Linux, un
-/// signal fatal venu d'ailleurs l'interromprait. Écartés : EDEADLK, que
-/// Linux ne rend pas ici, et qui laisserait le programme continuer comme si
-/// le verrou pouvait se refuser ; finir l'attente à sa limite de temps de
-/// calcul (RLIMIT_CPU), qui ferait mourir de SIGXCPU un programme qui, sous
-/// Linux, attendrait.
-fn attendre_sans_fin() -> ! {
-    tache::dormir_sans_fin()
+/// Attend que la table change (un verrou rendu ou réduit) depuis la
+/// génération `vue`, lue sous le verrou de la table avec la demande qui
+/// gêne : comme un futex, s'inscrire sous le verrou, interruptions
+/// coupées, puis dormir, interruptible (un signal : EINTR). Une tâche
+/// réveillée par la file n'y est plus : elle revoit sa demande ; sinon
+/// (un réveil sans raison), elle se rendort.
+fn attendre(vue: u64) -> Result<(), i64> {
+    let interruptions = cpu::couper_interruptions();
+    let r = loop {
+        let mut t = TABLE.verrouiller();
+        if t.generation != vue {
+            break Ok(());
+        }
+        t.file.inscrire();
+        drop(t);
+        let reveil = attente::dormir(None, Sommeil::Interruptible);
+        let moi = tache::courante();
+        let mut t = TABLE.verrouiller();
+        let encore = t.file.contient(moi);
+        t.file.retirer(moi);
+        drop(t);
+        if !encore {
+            break Ok(());
+        }
+        if reveil == Reveil::Signal {
+            break Err(-EINTR);
+        }
+    };
+    if interruptions {
+        cpu::activer_interruptions();
+    }
+    r
 }
 
 /// F_GETLK, F_OFD_GETLK : le premier verrou qui empêcherait la demande
@@ -213,55 +276,90 @@ pub fn tester(d: &Plage, deverrouiller: bool) -> Option<Plage> {
 }
 
 /// F_SETLK, F_SETLKW et leurs OFD : pose (`genre` : Some(ecriture)) ou
-/// rend (None) la plage `d`. Un conflit : EAGAIN sans `attendre_le_verrou`,
-/// sinon l'attente.
+/// rend (None) la plage `d`. Un conflit : EAGAIN sans `attendre_le_verrou` ;
+/// sinon EDEADLK pour un processus qui s'attendrait lui-même, ou l'attente.
 pub fn poser(d: &Plage, genre: Option<bool>, attendre_le_verrou: bool) -> Result<(), i64> {
     let demande = Plage { ecriture: genre.unwrap_or(false), ..*d };
-    let mut t = TABLE.verrouiller();
-    if genre.is_some() && t.conflit(&demande).is_some() {
-        drop(t);
-        if attendre_le_verrou {
-            attendre_sans_fin();
+    loop {
+        let mut t = TABLE.verrouiller();
+        if genre.is_some()
+            && let Some(c) = t.conflit(&demande)
+        {
+            if !attendre_le_verrou {
+                return Err(-EAGAIN);
+            }
+            let posix = matches!(d.proprietaire, Proprietaire::Processus(_));
+            if posix && t.interblocage(d.proprietaire, c.proprietaire) {
+                return Err(-EDEADLK);
+            }
+            if posix {
+                t.attentes.try_reserve(1).map_err(|_| -ENOLCK)?;
+                t.attentes.push((d.proprietaire, c.proprietaire));
+            }
+            let vue = t.generation;
+            drop(t);
+            let r = attendre(vue);
+            if posix {
+                let mut t = TABLE.verrouiller();
+                if let Some(i) = t.attentes.iter().position(|&a| a == (d.proprietaire, c.proprietaire)) {
+                    t.attentes.swap_remove(i);
+                }
+                t.mettre_a_jour();
+            }
+            r?;
+            continue;
         }
-        return Err(-EAGAIN);
+        let reduit = t.appliquer(&demande, genre)?;
+        t.mettre_a_jour();
+        // Un verrou rendu, réduit ou coupé peut en libérer d'autres ; un
+        // verrou en écriture neuf ne libère rien.
+        if reduit || genre != Some(true) {
+            t.reveiller();
+        }
+        return Ok(());
     }
-    t.appliquer(&demande, genre)?;
-    t.mettre_a_jour();
-    Ok(())
 }
 
 /// flock(2) sur l'objet `objet` par la description `fichier` : LOCK_SH
 /// (`exclusif` faux), LOCK_EX, ou LOCK_UN (`genre` : None). Une conversion
-/// rend d'abord l'ancien verrou, puis demande le nouveau. Un conflit :
-/// EWOULDBLOCK (EAGAIN) avec LOCK_NB, sinon l'attente.
+/// rend d'abord l'ancien verrou (les autres sont réveillés), puis demande
+/// le nouveau. Un conflit : EWOULDBLOCK (EAGAIN) avec LOCK_NB, sinon
+/// l'attente. Chercher l'ancien, le rendre et poser le nouveau se font sous
+/// une seule prise de la table, à chaque tour, comme Linux
+/// (`flock_lock_inode`) : entre deux prises, un autre fil de la même
+/// description poserait le sien, et LOCK_UN n'en rendrait qu'un ; et une
+/// conversion en partage, que rien ne gêne, se verrait refusée par celui
+/// qu'elle vient de réveiller.
 pub fn flock(objet: Objet, fichier: Fichier, genre: Option<bool>, attendre_le_verrou: bool) -> Result<(), i64> {
-    let mut t = TABLE.verrouiller();
-    if let Some(i) = t.flocks.iter().position(|f| f.objet == objet && f.fichier == fichier) {
-        if genre == Some(t.flocks[i].exclusif) {
+    loop {
+        let mut t = TABLE.verrouiller();
+        let ancien = t.flocks.iter().position(|f| f.objet == objet && f.fichier == fichier);
+        if let Some(i) = ancien {
+            if genre == Some(t.flocks[i].exclusif) {
+                return Ok(());
+            }
+            t.flocks.swap_remove(i);
+        }
+        let conflit = genre.is_some_and(|exclusif| t.flocks.iter().any(|f| f.objet == objet && (f.exclusif || exclusif)));
+        if let Some(exclusif) = genre.filter(|_| !conflit) {
+            // L'ancien, s'il y en avait un, a laissé sa place : un refus ne
+            // le perd pas.
+            t.flocks.try_reserve(1).map_err(|_| -ENOLCK)?;
+            t.flocks.push(Flock { objet, fichier, exclusif });
+        }
+        t.mettre_a_jour();
+        if ancien.is_some() {
+            t.reveiller();
+        }
+        if !conflit {
             return Ok(());
         }
-        t.flocks.swap_remove(i);
-    }
-    let resultat = match genre {
-        None => Ok(()),
-        Some(exclusif) if t.flocks.iter().any(|f| f.objet == objet && f.fichier != fichier && (f.exclusif || exclusif)) => {
-            Err(None)
+        if !attendre_le_verrou {
+            return Err(-EAGAIN);
         }
-        Some(exclusif) => match t.flocks.try_reserve(1) {
-            Ok(()) => {
-                t.flocks.push(Flock { objet, fichier, exclusif });
-                Ok(())
-            }
-            Err(_) => Err(Some(-ENOLCK)),
-        },
-    };
-    t.mettre_a_jour();
-    drop(t);
-    match resultat {
-        Ok(()) => Ok(()),
-        Err(Some(e)) => Err(e),
-        Err(None) if attendre_le_verrou => attendre_sans_fin(),
-        Err(None) => Err(-EAGAIN),
+        let vue = t.generation;
+        drop(t);
+        attendre(vue)?;
     }
 }
 
@@ -290,7 +388,12 @@ fn retirer(plage: impl Fn(&Plage) -> bool, flock: impl Fn(&Flock) -> bool) {
         return;
     }
     let mut t = TABLE.verrouiller();
+    let avant = t.plages.len() + t.flocks.len();
     t.plages.retain(|p| !plage(p));
     t.flocks.retain(|f| !flock(f));
+    let retires = avant != t.plages.len() + t.flocks.len();
     t.mettre_a_jour();
+    if retires {
+        t.reveiller();
+    }
 }

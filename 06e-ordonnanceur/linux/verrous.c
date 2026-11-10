@@ -1,8 +1,7 @@
-/* Les verrous de fichiers, dans un seul processus. Sur l'hôte comme chez
- * nous, dans le dossier DOSSIER (un tmpfs : /dev/shm sur l'hôte, /tmp chez
- * nous).
+/* Les verrous de fichiers. Sur l'hôte comme chez nous, dans le dossier
+ * DOSSIER (un tmpfs : /dev/shm sur l'hôte, /tmp chez nous).
  *
- *   verrous DOSSIER : ce qui s'y voit :
+ *   verrous DOSSIER : dans un seul processus, ce qui s'y voit :
  *     - les verrous OFD (F_OFD_*), à la description ouverte : deux open du
  *       même fichier se gênent ; F_OFD_GETLK dit le verrou qui gêne (pid
  *       -1) ; un verrou rendu au milieu se coupe en deux, deux verrous du
@@ -16,6 +15,13 @@
  *       qui rend d'abord l'ancien verrou, l'indépendance d'avec fcntl, la
  *       description partagée par dup (le verrou reste jusqu'à la dernière
  *       fermeture).
+ *   verrous DOSSIER a &  puis  verrous DOSSIER b : deux processus, qui se
+ *     parlent par des fichiers témoins : a verrouille l'octet 0, b l'octet 1 ;
+ *     b voit l'octet 0 pris (EAGAIN, F_GETLK donne le pid de a) ; a attend
+ *     l'octet 1 (F_SETLKW) ; b demande l'octet 0 en attendant : EDEADLK (a
+ *     attend b) ; b rend l'octet 1, a l'obtient ; a finit sans rien rendre,
+ *     et b obtient les deux octets en attendant : la fin d'un processus rend
+ *     ses verrous POSIX.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -25,16 +31,31 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int echecs;
+static const char *role = "";
 static char chemin[256];
 
 static void verifier(int ok, const char *quoi)
 {
-    printf("[linux] verrous : %s : %s\n", quoi, ok ? "ok" : "ECHEC");
+    printf("[linux] verrous%s%s : %s : %s\n", *role ? " " : "", role, quoi, ok ? "ok" : "ECHEC");
     fflush(stdout);
     echecs += !ok;
+}
+
+static double maintenant(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void dormir_ms(int ms)
+{
+    struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&t, NULL);
 }
 
 /* Une demande de plage : le résultat de fcntl, et errno. */
@@ -168,11 +189,93 @@ static void un_processus(void)
     unlink(chemin);
 }
 
+/* Les fichiers témoins de a et b. */
+static void temoin(const char *dossier, const char *nom, int valeur)
+{
+    char t[310], n[300];
+    snprintf(n, sizeof n, "%s/verrous-%s", dossier, nom);
+    snprintf(t, sizeof t, "%s.t", n);
+    FILE *f = fopen(t, "w");
+    fprintf(f, "%d\n", valeur);
+    fclose(f);
+    rename(t, n);
+}
+
+static int attendre_temoin(const char *dossier, const char *nom)
+{
+    char n[300];
+    snprintf(n, sizeof n, "%s/verrous-%s", dossier, nom);
+    for (int k = 0; k < 2000; k++) {
+        FILE *f = fopen(n, "r");
+        int v;
+        if (f && fscanf(f, "%d", &v) == 1) {
+            fclose(f);
+            return v;
+        }
+        if (f)
+            fclose(f);
+        dormir_ms(5);
+    }
+    return -1;
+}
+
+static void processus_a(const char *dossier)
+{
+    int fd = ouvrir();
+    verifier(plage(fd, F_SETLK, F_WRLCK, 0, 1) == 0, "l'octet 0 en ecriture");
+    temoin(dossier, "a0", getpid());
+    attendre_temoin(dossier, "b1");
+    temoin(dossier, "a-attend", 1);
+    double t = maintenant();
+    int r = plage(fd, F_SETLKW, F_WRLCK, 1, 1);
+    verifier(r == 0 && maintenant() - t >= 0.2, "F_SETLKW sur l'octet 1 : attend que b le rende, puis l'obtient");
+    temoin(dossier, "a-fini", 1);
+    /* Rien n'est rendu : la fin du processus s'en charge. */
+    dormir_ms(200);
+}
+
+static void processus_b(const char *dossier)
+{
+    int pid_a = attendre_temoin(dossier, "a0");
+    int fd = ouvrir();
+    struct flock l = tester(fd, F_GETLK, F_WRLCK, 0, 1);
+    verifier(plage(fd, F_SETLK, F_WRLCK, 0, 1) == EAGAIN && l.l_type == F_WRLCK && l.l_pid == pid_a && l.l_start == 0 && l.l_len == 1,
+             "l'octet 0 pris par a : EAGAIN, et F_GETLK donne le pid de a");
+    verifier(plage(fd, F_SETLK, F_WRLCK, 1, 1) == 0, "l'octet 1 en ecriture");
+    temoin(dossier, "b1", getpid());
+    attendre_temoin(dossier, "a-attend");
+    /* Le temps que a dorme dans F_SETLKW. */
+    dormir_ms(300);
+    verifier(plage(fd, F_SETLKW, F_WRLCK, 0, 1) == EDEADLK, "F_SETLKW sur l'octet 0 alors que a attend l'octet 1 : EDEADLK");
+    plage(fd, F_SETLK, F_UNLCK, 1, 1);
+    attendre_temoin(dossier, "a-fini");
+    double t = maintenant();
+    int r = plage(fd, F_SETLKW, F_WRLCK, 0, 2);
+    verifier(r == 0 && maintenant() - t >= 0.05, "a fini sans rien rendre : b obtient les deux octets, en attendant sa fin");
+    close(fd);
+    unlink(chemin);
+    const char *noms[] = { "a0", "b1", "a-attend", "a-fini" };
+    for (int k = 0; k < 4; k++) {
+        char n[300];
+        snprintf(n, sizeof n, "%s/verrous-%s", dossier, noms[k]);
+        unlink(n);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *dossier = argc > 1 ? argv[1] : "/tmp";
-    snprintf(chemin, sizeof chemin, "%s/verrous", dossier);
-    un_processus();
-    printf("[linux] verrous : %s\n", echecs ? "ECHEC" : "toutes les verifications : ok");
+    if (argc > 2) {
+        role = argv[2];
+        snprintf(chemin, sizeof chemin, "%s/verrous-ab", dossier);
+        if (!strcmp(role, "a"))
+            processus_a(dossier);
+        else
+            processus_b(dossier);
+    } else {
+        snprintf(chemin, sizeof chemin, "%s/verrous", dossier);
+        un_processus();
+    }
+    printf("[linux] verrous%s%s : %s\n", *role ? " " : "", role, echecs ? "ECHEC" : "toutes les verifications : ok");
     return echecs != 0;
 }
