@@ -70,7 +70,7 @@ pub fn gerer(cadre: &mut Cadre) {
 fn faute_du_programme(cadre: &Cadre, cr2: u64, acces: Acces) {
     // Une adresse de la moitié haute (le noyau), ou la dernière page de la
     // moitié basse : jamais une zone.
-    let resultat = if cr2 < ADRESSE_MAX { processus::avec(|p| p.memoire.servir(cr2, acces)) } else { Err(Echec::SansZone) };
+    let resultat = if cr2 < ADRESSE_MAX { processus::avec(|p| p.servir_faute(cr2, acces)) } else { Err(Echec::SansZone) };
     match resultat {
         Ok(()) => {}
         Err(Echec::PlusDeMemoire) => tache::arreter_plus_de_memoire(),
@@ -109,7 +109,7 @@ fn faute_du_noyau(cadre: &mut Cadre, cr2: u64, acces: Acces) {
     let servie = !smap_viole
         && cr2 < ADRESSE_MAX
         && acces != Acces::Execution
-        && match processus::essayer_avec(|p| p.memoire.servir(cr2, acces)) {
+        && match processus::essayer_avec(|p| p.servir_faute(cr2, acces)) {
             Some(Ok(())) => true,
             Some(Err(Echec::PlusDeMemoire)) => {
                 tache::tuer_au_retour();

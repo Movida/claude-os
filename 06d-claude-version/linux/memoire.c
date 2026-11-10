@@ -22,6 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
@@ -329,6 +330,82 @@ static void zone_promise(void)
         munmap(a, 2 * t);
 }
 
+/* Les limites de ressources de la mémoire, appliquées comme Linux : RLIMIT_AS à mmap
+ * (`may_expand_vm`), RLIMIT_DATA à mmap, mprotect et brk (les zones privées inscriptibles
+ * hors de la pile, et le tas avec le segment des données). Chaque limite remise ensuite.
+ * Des limites absolues, pas relatives à la taille du programme : /proc/self/statm, qui la
+ * dirait, n'existe pas encore ; un programme de ce test tient en moins de 12 Mio, chez nous
+ * comme sur l'hôte. RLIMIT_STACK a son propre programme (tests-qemu : limite-pile). */
+static void limites(void)
+{
+    struct rlimit avant, l;
+    getrlimit(RLIMIT_AS, &avant);
+    l = (struct rlimit){ 64 << 20, avant.rlim_max };
+    setrlimit(RLIMIT_AS, &l);
+    char *a = mmap(NULL, 128 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    char *b = mmap(NULL, 16 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    verifier(a == MAP_FAILED && errno == ENOMEM && b != MAP_FAILED, "RLIMIT_AS : 128 Mio de plus, ENOMEM ; 16 Mio, accepte");
+    /* MAP_FIXED par-dessus ce qui est déjà là : seule la différence compte (la limite
+     * rabaissée à 28 Mio : le programme et les 16 Mio de b y tiennent, 16 Mio de plus non :
+     * sans le retrait de ce qui est remplacé, ils seraient refusés). */
+    l = (struct rlimit){ 28 << 20, avant.rlim_max };
+    setrlimit(RLIMIT_AS, &l);
+    char *c = mmap(b, 16 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    verifier(c == b, "RLIMIT_AS : MAP_FIXED sur 16 Mio deja projetes, sans marge pour 16 de plus, accepte");
+    munmap(b, 16 << 20);
+    setrlimit(RLIMIT_AS, &avant);
+
+    getrlimit(RLIMIT_DATA, &avant);
+    l = (struct rlimit){ 32 << 20, avant.rlim_max };
+    setrlimit(RLIMIT_DATA, &l);
+    a = mmap(NULL, 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int e = errno;
+    b = mmap(NULL, 64 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    verifier(a == MAP_FAILED && e == ENOMEM && b != MAP_FAILED, "RLIMIT_DATA : 64 Mio inscriptibles, ENOMEM ; en lecture seule, acceptes");
+    verifier(b != MAP_FAILED && erreur_de(mprotect(b, 64 << 20, PROT_READ | PROT_WRITE)) == ENOMEM,
+             "RLIMIT_DATA : mprotect qui en fait des donnees, ENOMEM");
+    if (b != MAP_FAILED)
+        munmap(b, 64 << 20);
+    long brk0 = syscall(SYS_brk, 0);
+    long brk1 = syscall(SYS_brk, brk0 + (64 << 20));
+    verifier(brk1 == brk0, "RLIMIT_DATA : brk de 64 Mio de plus, refuse (la fin ne bouge pas)");
+    /* brk compte aussi toutes les données (`may_expand_vm` de do_brk_flags), pas seulement le
+     * tas et le segment des données (`check_data_rlimit`) : 24 Mio de mmap inscriptible, puis
+     * un brk de 16 Mio, refusé. */
+    a = mmap(NULL, 24 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    brk1 = syscall(SYS_brk, brk0 + (16 << 20));
+    verifier(a != MAP_FAILED && brk1 == brk0, "RLIMIT_DATA : brk de 16 Mio a cote de 24 Mio de mmap inscriptible, refuse");
+    if (a != MAP_FAILED)
+        munmap(a, 24 << 20);
+    /* MAP_FIXED inscriptible par-dessus 48 Mio en lecture seule : tout ce qui est remplacé
+     * compte en moins, données ou non (`pglen - nr_pages`) : accepté. */
+    b = mmap(NULL, 48 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    c = b == MAP_FAILED ? MAP_FAILED : mmap(b, 48 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    verifier(b != MAP_FAILED && c == b, "RLIMIT_DATA : MAP_FIXED inscriptible sur 48 Mio en lecture seule, accepte");
+    if (b != MAP_FAILED)
+        munmap(b, 48 << 20);
+    /* RLIMIT_AS déjà dépassée (1 Mio : moins que le programme) : `may_expand_vm` refuse les
+     * nouveaux droits ET les anciens, et mprotect passe, même au-delà de RLIMIT_DATA. */
+    b = mmap(NULL, 64 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct rlimit espace;
+    getrlimit(RLIMIT_AS, &espace);
+    l = (struct rlimit){ 1 << 20, espace.rlim_max };
+    setrlimit(RLIMIT_AS, &l);
+    int p = b == MAP_FAILED ? -1 : mprotect(b, 64 << 20, PROT_READ | PROT_WRITE);
+    setrlimit(RLIMIT_AS, &espace);
+    verifier(b != MAP_FAILED && p == 0, "RLIMIT_AS depassee : mprotect qui fait 64 Mio de donnees, accepte");
+    if (b != MAP_FAILED)
+        munmap(b, 64 << 20);
+    /* RLIMIT_DATA à 0 : permis jusqu'à la limite maximale (« Workaround for Valgrind »). */
+    l = (struct rlimit){ 0, avant.rlim_max };
+    setrlimit(RLIMIT_DATA, &l);
+    a = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    verifier(a != MAP_FAILED, "RLIMIT_DATA a 0 : 1 Mio inscriptible, accepte jusqu'a la limite maximale");
+    if (a != MAP_FAILED)
+        munmap(a, 1 << 20);
+    setrlimit(RLIMIT_DATA, &avant);
+}
+
 /* Les refus de mprotect et madvise, et les conseils sans effet. */
 static void erreurs_protections(void)
 {
@@ -392,6 +469,7 @@ int main(void)
     populate_write();
     erreurs_protections();
     zone_promise();
+    limites();
     informations();
     printf("[linux] memoire : %s\n", echecs == 0 ? "toutes les verifications : ok" : "ECHEC");
     return echecs != 0;

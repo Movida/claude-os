@@ -263,7 +263,9 @@ $(LINUX)/dynamique: linux/dynamique.c $(LINUX)/.chaine
 # grande-pile font au contraire des fautes que le noyau doit SERVIR (la
 # page de zéros et la copie à l'écriture, la pile qui grandit jusqu'à
 # 8 Mio), pile-executable (lié avec ld -z execstack) exécute du code posé
-# sur sa pile ; oom touche plus de mémoire que la machine n'en a, et doit être
+# sur sa pile ; limite-pile baisse RLIMIT_STACK à 1 Mio puis descend sa pile :
+# la limite courante, et non les 8 Mio par défaut, doit l'arrêter (SIGSEGV) ;
+# oom touche plus de mémoire que la machine n'en a, et doit être
 # tué par le noyau, qui doit ensuite tout récupérer ; boucle et brk-boucle
 # se donnent une seconde de calcul (RLIMIT_CPU), et doivent être arrêtés
 # par SIGXCPU, limite-egale par SIGKILL (sa limite courante est égale à la
@@ -285,7 +287,7 @@ $(LINUX)/dynamique: linux/dynamique.c $(LINUX)/.chaine
 # en tête du fichier (voir tests-demarrage.txt). Enfin bonjour-asm, pour
 # montrer que le noyau exécute encore des programmes après tout cela.
 TESTS_LINUX = mmx-ecrit mmx-lit pointeurs tas mprotect ecrire-code executer-pile lire-noyau lire-zero hlt int80 icebp pas-a-pas mov-ss sgdt \
-              zero grande-pile pile-executable recursion oom boucle brk-boucle calcul-long limite-egale \
+              zero grande-pile limite-pile pile-executable recursion oom boucle brk-boucle calcul-long limite-egale \
               wx derniere-page et-dyn tronque bus-fichier faute-libc
 
 $(LINUX)/tests/%.o: linux/tests/%.asm linux/tests/commun.inc $(LINUX)/.chaine

@@ -44,13 +44,15 @@ use crate::descripteurs::Fichier;
 use crate::espace_utilisateur::{self, Erreur, EspaceUtilisateur};
 use crate::vfs;
 use crate::programmes::NomCourt;
-use zones::{Droits, Nature, Sens, Zone, Zones};
+use zones::{Drapeaux, Droits, Nature, Sens, Zone, Zones};
 
 const PAGE: u64 = 4096;
 
 /// La taille maximale de la pile : le RLIMIT_STACK de Linux par défaut,
 /// 8 Mio. Mesuré sur l'hôte : une récursion de 7 Mio passe, une de 9 Mio
-/// est arrêtée par SIGSEGV.
+/// est arrêtée par SIGSEGV. Ne sert plus qu'à placer les projections sous
+/// la pile, au lancement : la pile grandit jusqu'à la limite COURANTE du
+/// programme, qu'il peut baisser (`etendre_pile`).
 pub const PILE_MAX: u64 = 8 << 20;
 /// L'écart de garde sous la pile : aucune zone accessible ne peut
 /// s'installer à moins de 1 Mio sous elle, pour qu'une pile qui déborde
@@ -92,6 +94,46 @@ pub const fn disposition() -> Disposition {
     let ecart = PILE_MAX + ECART_GARDE;
     let ecart = if ecart < 128 << 20 { 128 << 20 } else { ecart };
     Disposition { sommet_pile, base_mmap: sommet_pile - ecart, base_pie: sommet_pile / 3 * 2 }
+}
+
+/// Une zone de ces droits et drapeaux compte-t-elle dans RLIMIT_DATA ?
+/// Inscriptible, privée (toutes le sont chez nous), et pas la pile
+/// (`is_data_mapping` : VM_WRITE sans VM_SHARED ni VM_STACK).
+pub fn est_des_donnees(droits: Droits, drapeaux: Drapeaux) -> bool {
+    droits.ecriture && !drapeaux.vers_le_bas
+}
+
+/// Les limites de la mémoire d'un programme : RLIMIT_AS (la courante), et
+/// RLIMIT_DATA (la courante et la maximale).
+#[derive(Clone, Copy)]
+pub struct Limites {
+    pub espace: u64,
+    pub donnees: (u64, u64),
+}
+
+impl Limites {
+    /// Celles du processus courant.
+    pub fn du_processus() -> Limites {
+        crate::processus::avec(|p| Limites {
+            espace: p.courante(crate::processus::RLIMIT_AS),
+            donnees: p.limites[crate::processus::RLIMIT_DATA],
+        })
+    }
+}
+
+/// La place que permettent RLIMIT_AS et RLIMIT_DATA (`may_expand_vm`) :
+/// `octets` de plus (de données si `donnees`) tiennent-ils à côté de la
+/// mémoire du programme ? Une RLIMIT_DATA à 0 laisse passer jusqu'à la
+/// limite maximale (le « Workaround for Valgrind » de Linux : Valgrind la
+/// met à 0 pour lui-même). Le même nombre pour les deux comptes : pour
+/// MAP_FIXED, ce qui s'ajoute moins TOUT ce qui est remplacé
+/// (`pglen - nr_pages`), données ou non.
+pub fn place_permise(m: &Memoire, octets: u64, donnees: bool, l: Limites) -> bool {
+    if m.taille_virtuelle().saturating_add(octets) > l.espace {
+        return false;
+    }
+    let apres = m.taille_donnees().saturating_add(octets);
+    !donnees || apres <= l.donnees.0 || (l.donnees.0 == 0 && apres <= l.donnees.1)
 }
 
 /// Une zone privée inscriptible de `octets` octets peut-elle être promise ?
@@ -216,6 +258,11 @@ pub struct Memoire {
     pub fin_tas: u64,
     /// Le nom du programme, pour les messages.
     pub nom: NomCourt,
+    /// Le début et la fin de ses données, comme Linux (load_elf_binary) :
+    /// `start_data` le plus grand p_vaddr de ses segments, `end_data` le
+    /// plus grand p_vaddr + p_filesz ; RLIMIT_DATA y compte, avec le tas
+    /// (`check_data_rlimit`, brk). (0, 0) avant le chargement.
+    pub donnees: (u64, u64),
 }
 
 impl Memoire {
@@ -232,23 +279,40 @@ impl Memoire {
         // qu'avec le dernier d'entre eux, et la vérification « memoire
         // rendue » de chaque programme se tromperait.
         let zones = Zones::avec_capacite(PAGE as usize / size_of::<Zone>())?;
-        Ok(Memoire { espace: EspaceUtilisateur::creer()?, zones, debut_tas: 0, fin_tas: 0, nom })
+        Ok(Memoire { espace: EspaceUtilisateur::creer()?, zones, debut_tas: 0, fin_tas: 0, nom, donnees: (0, 0) })
+    }
+
+    /// Étend la pile jusqu'à la page de `adresse` (le `expand_stack` de
+    /// Linux) : vrai si la page est maintenant dans une zone. Sous la pile ;
+    /// la pile pas plus grande que `pile_max` (RLIMIT_STACK courante,
+    /// `acct_stack_growth`), le programme pas plus grand que `espace`
+    /// (RLIMIT_AS) ; et pas à moins de l'écart de garde d'une autre zone.
+    /// Les limites sont des arguments : une mémoire ne connaît pas le
+    /// processus qui la contient (Linux les lit dans `current`).
+    pub fn etendre_pile(&mut self, adresse: u64, pile_max: u64, espace: u64) -> bool {
+        let page = adresse & !(PAGE - 1);
+        if self.zones.trouver(page).is_some() {
+            return true;
+        }
+        let Some(pile) = self.zones.suivante(page).copied() else { return false };
+        if pile.debut > page && self.taille_virtuelle().saturating_add(pile.debut - page) > espace {
+            return false;
+        }
+        self.zones.etendre_pile(page, pile_max, ECART_GARDE)
     }
 
     /// Sert une faute de page à `adresse`, pour l'accès `acces` : la page
     /// est mise en place si une zone la permet (voir
-    /// EspaceUtilisateur::servir), et l'instruction peut reprendre. Sous la
-    /// pile, à moins de PILE_MAX de son sommet, la pile s'étend d'abord
-    /// jusqu'à la page (le expand_stack de Linux).
+    /// EspaceUtilisateur::servir), et l'instruction peut reprendre. Hors de
+    /// toute zone : `SansZone`, sans étendre la pile, qui change la carte
+    /// (`etendre_pile`, d'abord, pour une faute du programme ou d'une copie
+    /// du noyau : `Processus::servir_faute`).
     ///
     /// Le contrôle des droits : une écriture demande le droit d'écrire, une
     /// exécution celui d'exécuter, une lecture un droit quelconque (x86 ne
     /// sait pas interdire la lecture d'une page présente).
     pub fn servir(&mut self, adresse: u64, acces: Acces) -> Result<(), Echec> {
         let page = adresse & !(PAGE - 1);
-        if self.zones.trouver(page).is_none() && !self.zones.etendre_pile(page, PILE_MAX, ECART_GARDE) {
-            return Err(Echec::SansZone);
-        }
         let zone = *self.zones.trouver(page).ok_or(Echec::SansZone)?;
         let permis = match acces {
             Acces::Lecture => zone.droits.accessible(),
@@ -377,12 +441,23 @@ impl Memoire {
     /// et dont la partie changée ne peut pas l'être comme par mmap
     /// (PlusDeMemoire : plus grande à elle seule que toute la mémoire). Une
     /// zone promise le reste (VM_ACCOUNT, `mprotect_fixup`) : elle n'est plus
-    /// recomptée.
-    pub fn proteger(&mut self, debut: u64, fin: u64, droits: Droits) -> Result<(), Erreur> {
+    /// recomptée. Une zone rendue inscriptible : PlusDeMemoire si `limites`
+    /// refusent ses nouveaux droits et pas les anciens (`mprotect_fixup`,
+    /// deux `may_expand_vm`) : une zone qui devient des données au-delà de
+    /// RLIMIT_DATA, sauf si RLIMIT_AS est déjà dépassée (les deux refusent).
+    pub fn proteger(&mut self, debut: u64, fin: u64, droits: Droits, limites: Limites) -> Result<(), Erreur> {
         let mut ici = debut;
         while ici < fin {
             let z = *self.zones.trouver(ici).ok_or(Erreur::NonProjetee)?;
             let bout = z.fin.min(fin);
+            // Rendue inscriptible : les limites, comme `mprotect_fixup`.
+            let n = bout - ici;
+            if droits.ecriture
+                && !place_permise(self, n, est_des_donnees(droits, z.drapeaux), limites)
+                && place_permise(self, n, est_des_donnees(z.droits, z.drapeaux), limites)
+            {
+                return Err(Erreur::PlusDeMemoire);
+            }
             // À promettre : rendue inscriptible, jamais promise, sans
             // MAP_NORESERVE ; la partie changée seulement (`nrpages`). Une
             // zone promise le reste, même jamais écrite. Linux retire
@@ -428,5 +503,18 @@ impl Memoire {
     /// le total-vm de Linux).
     pub fn taille_virtuelle(&self) -> u64 {
         self.zones.zones().iter().map(Zone::taille).sum()
+    }
+
+    /// Ses données au sens de RLIMIT_DATA : les zones privées
+    /// inscriptibles qui ne sont pas la pile (`is_data_mapping` de Linux ;
+    /// le `data_vm`, recompté ici d'après la carte).
+    pub fn taille_donnees(&self) -> u64 {
+        self.zones.zones().iter().filter(|z| est_des_donnees(z.droits, z.drapeaux)).map(Zone::taille).sum()
+    }
+
+    /// Les octets de [debut, fin[ déjà dans des zones : ce que MAP_FIXED
+    /// remplacera (le `nr_pages` de `vms_gather_munmap_vmas`).
+    pub fn deja_projete(&self, debut: u64, fin: u64) -> u64 {
+        self.zones.morceaux(debut, fin).map(|z| z.taille()).sum()
     }
 }

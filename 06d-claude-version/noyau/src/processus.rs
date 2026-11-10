@@ -12,7 +12,7 @@
 //! lit ou change l'état, on rend le verrou, puis on copie.
 
 use crate::descripteurs::{Descripteurs, LIMITE_DESCRIPTEURS};
-use crate::memoire::Memoire;
+use crate::memoire::{Acces, Echec, Memoire};
 use crate::verrou::Verrou;
 use crate::vfs;
 use fichiers::Identite;
@@ -40,7 +40,9 @@ pub struct Processus {
 /// Le nombre de limites de ressources de Linux (RLIM_NLIMITS).
 pub const LIMITES: usize = 16;
 pub const RLIMIT_CPU: usize = 0;
+pub const RLIMIT_DATA: usize = 2;
 pub const RLIMIT_STACK: usize = 3;
+pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NOFILE: usize = 7;
 /// RLIM_INFINITY.
 pub const INFINI: u64 = u64::MAX;
@@ -74,6 +76,25 @@ impl Processus {
     /// La limite `ressource` (sous LIMITES).
     pub fn limite(&self, ressource: usize) -> (u64, u64) {
         if ressource == RLIMIT_NOFILE { self.descripteurs.limite } else { self.limites[ressource] }
+    }
+
+    /// La limite courante (« soft ») `ressource` : celle qu'appliquent les
+    /// appels (RLIM_INFINITY : u64::MAX).
+    pub fn courante(&self, ressource: usize) -> u64 {
+        self.limite(ressource).0
+    }
+
+    /// Sert une faute de page à `adresse`, pour l'accès `acces`, dans la
+    /// mémoire de ce processus : la pile s'étend d'abord si la page est sous
+    /// elle, dans les limites de CE processus (RLIMIT_STACK et RLIMIT_AS
+    /// courantes : une pile qu'il a baissée à 1 Mio ne grandit pas plus),
+    /// puis la page est mise en place.
+    pub fn servir_faute(&mut self, adresse: u64, acces: Acces) -> Result<(), Echec> {
+        let (pile_max, espace) = (self.courante(RLIMIT_STACK), self.courante(RLIMIT_AS));
+        if !self.memoire.etendre_pile(adresse, pile_max, espace) {
+            return Err(Echec::SansZone);
+        }
+        self.memoire.servir(adresse, acces)
     }
 
     pub fn changer_limite(&mut self, ressource: usize, limite: (u64, u64)) {
