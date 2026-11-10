@@ -28,7 +28,7 @@ use crate::copie_utilisateur::{
 };
 use crate::descripteurs::{Descripteur, Fichier, FichierOuvert, Sorte};
 use crate::vfs::{self, CadresDuNoyau, Systeme};
-use crate::{aleatoire, console, pages, processus, temps};
+use crate::{aleatoire, console, pages, processus, signaux, temps};
 use fichiers::chemins::{Depart, Fin, PATH_MAX, Suivre, resoudre};
 use fichiers::tmpfs::{Attributs, Numero, Ouverture, limite_ecriture, suivre_pour};
 use fichiers::{Erreur, Identite, PAGE, S_IFCHR, S_IFDIR, S_IFMT, S_IFREG};
@@ -39,6 +39,9 @@ const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
+const EFBIG: i64 = 27;
+/// Une écriture au-delà de RLIMIT_FSIZE (`generic_write_check_limits`).
+const SIGXFSZ: u64 = 25;
 const ENOTTY: i64 = 25;
 const ENOSPC: i64 = 28;
 const ESPIPE: i64 = 29;
@@ -572,7 +575,7 @@ pub fn marquer_lu(f: Fichier) {
 /// comptés (le fichier les a : les taire mentirait), EFAULT si aucun ; les
 /// pages créées pour rien sont rendues (Tmpfs::rogner).
 fn ecrire_pages(n: Numero, position: u64, tampon: u64, longueur: u64) -> Result<u64, i64> {
-    let longueur = limite_ecriture(position, longueur as usize).map_err(errno)? as u64;
+    let longueur = limites_d_ecriture(position, longueur as usize)? as u64;
     let mut ecrits = 0;
     let mut faute = false;
     while ecrits < longueur {
@@ -718,7 +721,7 @@ fn ecrire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64, 
             let ici = if en_ajout(o, rwf) { fin } else { position.unwrap_or(o.position) };
             // La limite (EFBIG), puis les bits setuid et setgid, avant
             // d'écrire (`generic_write_checks`, puis `file_remove_privs`).
-            limite_ecriture(ici, longueur as usize).map_err(errno)?;
+            limites_d_ecriture(ici, longueur as usize)?;
             if longueur > 0 {
                 retirer_les_privileges(o.numero);
             }
@@ -938,10 +941,28 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     if let Err(e) = verifier_rwf(&o, operation(&o, ecrire), rwf) {
         return e;
     }
+    // Un fichier ordinaire s'écrit en un seul `write_iter` chez Linux
+    // (`do_iter_readv_writev`) : ses limites (`generic_write_checks`) se
+    // vérifient une fois, sur le total, à la position de départ (la fin pour
+    // O_APPEND). SIGXFSZ seulement si elle est déjà à RLIMIT_FSIZE ; sinon,
+    // les morceaux sont coupés au total permis, et aucun ne part de la
+    // limite (morceau par morceau, le suivant enverrait SIGXFSZ, qui tue).
+    let mut permis = u64::MAX;
+    if ecrire && o.sorte == Sorte::Fichier {
+        let depart = if en_ajout(&o, rwf) { vfs::avec(|fs, _| fs.attributs(o.numero).taille) } else { position.unwrap_or(o.position) };
+        permis = match limites_d_ecriture(depart, total.min(isize::MAX as u64) as usize) {
+            Ok(n) => n as u64,
+            Err(e) => return e,
+        };
+    }
     let mut ici = position;
     let mut fait = 0u64;
     for (base, longueur) in morceaux {
+        let longueur = longueur.min(permis - fait);
         if longueur == 0 {
+            if fait == permis {
+                break;
+            }
             continue;
         }
         // La position du fichier a pu bouger avec le morceau précédent.
@@ -2039,6 +2060,13 @@ pub fn fchdir(fd: u64) -> i64 {
 /// Linux) : avec un seul processus à la fois, c'est le processus en cours
 /// (à généraliser avec l'ordonnanceur, 6e).
 fn tronquer(n: Numero, taille: u64) -> i64 {
+    // Agrandir au-delà de RLIMIT_FSIZE : SIGXFSZ et EFBIG (`inode_newsize_ok`) ;
+    // raccourcir est toujours permis.
+    let limite = processus::essayer_avec(|p| p.courante(processus::RLIMIT_FSIZE)).unwrap_or(u64::MAX);
+    if taille > limite && taille > vfs::avec(|fs, _| fs.attributs(n).taille) {
+        signaux::au_fil_courant(SIGXFSZ);
+        return -EFBIG;
+    }
     retirer_projections(n, taille.div_ceil(PAGE));
     let qui = processus::essayer_avec(|p| p.identite).unwrap_or(Identite::ROOT);
     let r = vfs::avec(|fs, cadres| {
@@ -2142,6 +2170,37 @@ pub fn syncfs(fd: u64) -> i64 {
         Ok(_) => -EBADF,
         Err(e) => e,
     }
+}
+
+/// Combien des `longueur` octets à écrire à `position` d'un fichier peuvent
+/// l'être (`generic_write_check_limits`) : rien à écrire, rien à vérifier ;
+/// puis RLIMIT_FSIZE du programme, à partir de laquelle SIGXFSZ (au fil
+/// courant) et EFBIG, et en deçà de laquelle l'écriture est coupée à elle ;
+/// puis la plus grande taille de fichier (`limite_ecriture`). Pour tous les
+/// chemins qui écrivent dans un fichier : write et ses voisins. Sans
+/// processus (une tâche du noyau) : pas de RLIMIT_FSIZE.
+fn limites_d_ecriture(position: u64, longueur: usize) -> Result<usize, i64> {
+    if longueur == 0 {
+        return Ok(0);
+    }
+    let longueur = limite_du_programme(position, longueur as u64)? as usize;
+    limite_ecriture(position, longueur).map_err(errno)
+}
+
+/// RLIMIT_FSIZE du programme (la première moitié de
+/// `generic_write_check_limits`) : à partir d'elle, SIGXFSZ (au fil
+/// courant) et EFBIG ; en deçà, `longueur` coupée à elle. Sans processus
+/// (une tâche du noyau) : pas de limite.
+fn limite_du_programme(position: u64, longueur: u64) -> Result<u64, i64> {
+    let limite = processus::essayer_avec(|p| p.courante(processus::RLIMIT_FSIZE)).unwrap_or(u64::MAX);
+    if limite == u64::MAX {
+        return Ok(longueur);
+    }
+    if position >= limite {
+        signaux::au_fil_courant(SIGXFSZ);
+        return Err(-EFBIG);
+    }
+    Ok(longueur.min(limite - position))
 }
 
 /// umask(masque) : le nouveau masque (ses 9 bits de droits), rend

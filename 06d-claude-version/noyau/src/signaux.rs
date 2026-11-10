@@ -270,6 +270,14 @@ pub fn envoyer(p: &mut Processus, sig: u64, a: Destinataire) {
     }
 }
 
+/// `sig` au fil courant, de lui-même (le `send_sig(sig, current, 0)` de
+/// Linux) : SIGXFSZ pour qui dépasse RLIMIT_FSIZE. Ignoré, il est perdu ;
+/// bloqué, il attend ; sinon il est livré au retour vers l'anneau 3. Sans
+/// processus (une tâche du noyau), rien.
+pub fn au_fil_courant(sig: u64) {
+    processus::essayer_avec(|p| envoyer(p, sig, Destinataire::Fil));
+}
+
 /// Le prochain signal à livrer, s'il y en a un qui arrête le programme :
 /// appelée au retour vers l'anneau 3, comme le `get_signal` de Linux. Les
 /// signaux en attente et non bloqués sont pris un par un, comme le fait
