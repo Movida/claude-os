@@ -18,6 +18,7 @@ file  /bin/temps           linux/construits/temps 755 0 0
 # son propre binaire pendant qu'il tourne (ETXTBSY), ce que les droits
 # d'un fichier de root refuseraient avant (EACCES).
 file  /bin/fichiers        linux/construits/fichiers 755 1000 1000
+file  /bin/verrous         linux/construits/verrous 755 0 0
 
 # Quelques fichiers à lire : un texte, un second nom (un lien physique),
 # et un lien symbolique.

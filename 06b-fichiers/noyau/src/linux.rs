@@ -109,7 +109,7 @@ const PAGE: u64 = 4096;
 
 /// Le numéro de processus et de fil du programme : 1, le premier (et le
 /// seul) processus. (set_tid_address rend le numéro du fil appelant.)
-const PID: i64 = 1;
+pub const PID: i64 = 1;
 
 /// Exécute l'appel système `numero` : un résultat, ou -errno.
 pub fn appel(numero: u64, a: [u64; 6]) -> i64 {

@@ -273,6 +273,13 @@ pub fn tuer_au_retour() {
     A_TUER.store(true, Ordering::Relaxed);
 }
 
+/// Le temps du programme en cours est-il épuisé ? Pour une attente du
+/// noyau qui ne finirait pas d'elle-même (verrous_de_fichiers.rs) : elle
+/// rend la main, et le programme est arrêté à la fin de l'appel.
+pub fn budget_epuise() -> bool {
+    EN_COURS.load(Ordering::Relaxed) && horloge::tics() - DEPART.load(Ordering::Relaxed) > BUDGET_TICS
+}
+
 /// Arrête le programme en cours s'il doit être tué faute de mémoire, ou
 /// s'il a dépassé son temps. Appelée au retour vers l'anneau 3 (après une
 /// interruption, à la fin d'un appel système) : le noyau n'a alors plus
@@ -284,7 +291,7 @@ pub fn verifier_budget() {
     if A_TUER.load(Ordering::Relaxed) {
         arreter_plus_de_memoire();
     }
-    if horloge::tics() - DEPART.load(Ordering::Relaxed) > BUDGET_TICS {
+    if budget_epuise() {
         arreter(linux::SIGXCPU, format_args!("temps de calcul depasse ({} ms)", BUDGET_TICS));
     }
 }

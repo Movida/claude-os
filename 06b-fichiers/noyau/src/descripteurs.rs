@@ -122,6 +122,9 @@ impl Ouverts {
         if fichier.references > 0 {
             return None;
         }
+        // Ses verrous OFD et son flock (`locks_remove_file`), avant que sa
+        // case ne puisse resservir.
+        crate::verrous_de_fichiers::derniere_fermeture(f);
         let ferme = self.cases[f.0 as usize].take();
         while self.cases.last().is_some_and(Option::is_none) {
             self.cases.pop();

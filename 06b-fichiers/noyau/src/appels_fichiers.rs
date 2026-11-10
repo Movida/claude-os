@@ -336,8 +336,24 @@ pub fn creat(adresse: u64, mode: u64) -> i64 {
 /// de moins.
 fn fermer_descripteur(fd: u64) -> Result<(), i64> {
     let d = processus::avec(|p| p.descripteurs.retirer(fd)).ok_or(-EBADF)?;
-    vfs::avec_systeme(|s, cadres| s.lacher(d.fichier, cadres));
+    lacher_par_le_processus(d.fichier);
     Ok(())
+}
+
+/// Le processus lâche le fichier ouvert `f`, qu'un de ses descripteurs
+/// désignait (close, dup2 par-dessus, close_range : le `filp_flush` de
+/// Linux) : ses verrous POSIX sur son inode tombent d'abord
+/// (`locks_remove_posix`, verrous_de_fichiers.rs), sauf pour un descripteur
+/// O_PATH, qui ne peut pas en poser (Linux saute aussi FMODE_PATH) ; puis
+/// le fichier est tenu une fois de moins.
+fn lacher_par_le_processus(f: Fichier) {
+    vfs::avec_systeme(|s, cadres| {
+        let o = s.ouverts.fichier(f);
+        if o.sorte != Sorte::Chemin {
+            crate::verrous_de_fichiers::fermeture(crate::linux::PID as u32, o.ouvert.numero);
+        }
+        s.lacher(f, cadres)
+    });
 }
 
 /// close(fd).
@@ -1030,7 +1046,7 @@ fn installer_copie(d: Descripteur, fd: u64, fermer_a_l_exec: bool) -> i64 {
     match processus::avec(|p| p.descripteurs.remplacer(fd, copie)) {
         Ok(ancien) => {
             if let Some(ancien) = ancien {
-                vfs::avec_systeme(|s, cadres| s.lacher(ancien.fichier, cadres));
+                lacher_par_le_processus(ancien.fichier);
             }
             fd as i64
         }
@@ -1097,9 +1113,7 @@ pub fn dup2(ancien: u64, nouveau: u64) -> i64 {
 ///     O_ASYNC, O_DIRECT, sans effet ici) changent, le reste est ignoré,
 ///     comme Linux ;
 ///   - F_GETLK, F_SETLK, F_SETLKW et leurs versions « OFD » : les verrous
-///     de fichiers (`verrou_posix`). Avec un seul processus, personne ne
-///     peut gêner : poser réussit toujours, et F_GETLK répond « rien ne
-///     bloque » (l_type = F_UNLCK), une fois la demande vérifiée ;
+///     de fichiers (`verrou_posix`, verrous_de_fichiers.rs) ;
 ///   - le reste : EINVAL.
 /// Sur un descripteur O_PATH, seules F_DUPFD*, F_GETFD, F_SETFD et F_GETFL
 /// sont permises (EBADF sinon).
@@ -1167,10 +1181,10 @@ pub fn fcntl(fd: u64, commande: u64, argument: u64) -> i64 {
                 0
             })
         }
-        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
-            verrou_posix(fd, argument, false, matches!(commande, F_OFD_SETLK | F_OFD_SETLKW))
-        }
-        F_GETLK | F_OFD_GETLK => verrou_posix(fd, argument, true, commande == F_OFD_GETLK),
+        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => verrou_posix(
+            fd, argument, false, matches!(commande, F_OFD_SETLK | F_OFD_SETLKW), matches!(commande, F_SETLKW | F_OFD_SETLKW),
+        ),
+        F_GETLK | F_OFD_GETLK => verrou_posix(fd, argument, true, commande == F_OFD_GETLK, false),
         _ => -EINVAL,
     }
 }
@@ -1190,9 +1204,14 @@ pub fn fcntl(fd: u64, commande: u64, argument: u64) -> i64 {
 ///   - poser un verrou de lecture sur un descripteur qui ne lit pas, ou
 ///     d'écriture sur un qui n'écrit pas : EBADF ;
 ///   - pour la version OFD, l_pid doit valoir 0 (EINVAL).
-/// Puis, sans autre processus pour gêner : poser réussit, F_GETLK répond
-/// F_UNLCK (le reste de la structure inchangé, comme Linux).
-fn verrou_posix(fd: u64, adresse: u64, demander: bool, ofd: bool) -> i64 {
+/// Puis la table des verrous (verrous_de_fichiers.rs) : F_GETLK répond le
+/// premier verrou qui empêcherait la demande (son genre, SEEK_SET, son
+/// début, sa longueur, 0 s'il va jusqu'au bout, et le pid de son
+/// processus, -1 pour un OFD : `posix_lock_to_flock`), ou F_UNLCK (le
+/// reste de la structure inchangé, comme Linux) ; F_SETLK pose ou rend la
+/// plage (EAGAIN en conflit), F_SETLKW attend (`attendre`).
+fn verrou_posix(fd: u64, adresse: u64, demander: bool, ofd: bool, attendre: bool) -> i64 {
+    use crate::verrous_de_fichiers::{self as verrous, POSITION_MAX, Plage, Proprietaire};
     const F_RDLCK: i16 = 0;
     const F_WRLCK: i16 = 1;
     const F_UNLCK: i16 = 2;
@@ -1209,7 +1228,9 @@ fn verrou_posix(fd: u64, adresse: u64, demander: bool, ofd: bool) -> i64 {
     let long = |i: usize| i64::from_le_bytes(flock[i..i + 8].try_into().unwrap_or([0; 8]));
     let (genre, depuis, debut, longueur) = (mot(0), mot(2), long(8), long(16));
     let pid = i32::from_le_bytes(flock[24..28].try_into().unwrap_or([0; 4]));
-    let genre_permis = matches!(genre, F_RDLCK | F_WRLCK) || (genre == F_UNLCK && !demander);
+    // F_UNLCK pour poser, et pour F_OFD_GETLK depuis Linux 6.10 (le verrou
+    // de la même description : `fcntl_getlk`).
+    let genre_permis = matches!(genre, F_RDLCK | F_WRLCK) || (genre == F_UNLCK && (!demander || ofd));
     if demander && !genre_permis {
         return -EINVAL;
     }
@@ -1241,19 +1262,52 @@ fn verrou_posix(fd: u64, adresse: u64, demander: bool, ofd: bool) -> i64 {
     if ofd && pid != 0 {
         return -EINVAL;
     }
-    if demander && copier_vers_utilisateur(adresse, &F_UNLCK.to_le_bytes()).is_err() {
+    // La plage, fin comprise (`flock_to_posix_lock`).
+    let (debut, fin) = match longueur {
+        0 => (debut as u64, POSITION_MAX),
+        l if l > 0 => (debut as u64, (debut + (l - 1)) as u64),
+        l => ((debut + l) as u64, debut as u64 - 1),
+    };
+    let proprietaire = if ofd { Proprietaire::Fichier(o.fichier) } else { Proprietaire::Processus(crate::linux::PID as u32) };
+    let plage = Plage { objet: o.numero, proprietaire, ecriture: genre == F_WRLCK, debut, fin };
+    if !demander {
+        let pose = (genre != F_UNLCK).then_some(genre == F_WRLCK);
+        return match verrous::poser(&plage, pose, attendre) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
+    let reponse = match verrous::tester(&plage, genre == F_UNLCK) {
+        None => copier_vers_utilisateur(adresse, &F_UNLCK.to_le_bytes()),
+        Some(c) => {
+            let mut s = flock;
+            s[0..2].copy_from_slice(&(if c.ecriture { F_WRLCK } else { F_RDLCK }).to_le_bytes());
+            s[2..4].copy_from_slice(&0i16.to_le_bytes());
+            s[8..16].copy_from_slice(&(c.debut as i64).to_le_bytes());
+            let longueur = if c.fin == POSITION_MAX { 0 } else { (c.fin - c.debut + 1) as i64 };
+            s[16..24].copy_from_slice(&longueur.to_le_bytes());
+            let pid = match c.proprietaire {
+                Proprietaire::Processus(p) => p as i32,
+                Proprietaire::Fichier(_) => -1,
+            };
+            s[24..28].copy_from_slice(&pid.to_le_bytes());
+            copier_vers_utilisateur(adresse, &s)
+        }
+    };
+    if reponse.is_err() {
         return -EFAULT;
     }
     0
 }
 
-/// flock(fd, opération) : un verrou sur tout le fichier. Avec un seul
-/// processus, il est toujours accordé. L'opération se lit avant le
+/// flock(fd, opération) : un verrou sur tout le fichier, à la description
+/// ouverte (verrous_de_fichiers.rs). L'opération se lit avant le
 /// descripteur, comme chez Linux : LOCK_MAND (les verrous « obligatoires »,
 /// que Linux ne sert plus) réussit sans rien faire ; une opération
 /// inconnue : EINVAL. Puis un descripteur fermé, ou O_PATH : EBADF ; de
 /// même, sauf pour déverrouiller, un fichier ouvert ni pour lire ni pour
-/// écrire (O_ACCMODE à 3).
+/// écrire (O_ACCMODE à 3) ; LOCK_NB en conflit : EWOULDBLOCK ; sinon
+/// l'attente.
 pub fn flock(fd: u64, operation: u64) -> i64 {
     const LOCK_SH: u32 = 1;
     const LOCK_EX: u32 = 2;
@@ -1264,13 +1318,21 @@ pub fn flock(fd: u64, operation: u64) -> i64 {
     if operation & LOCK_MAND != 0 {
         return 0;
     }
-    if !matches!(operation & !LOCK_NB, LOCK_SH | LOCK_EX | LOCK_UN) {
-        return -EINVAL;
+    let genre = match operation & !LOCK_NB {
+        LOCK_SH => Some(false),
+        LOCK_EX => Some(true),
+        LOCK_UN => None,
+        _ => return -EINVAL,
+    };
+    let o = match ouvert(fd) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    if o.sorte == Sorte::Chemin || genre.is_some() && !(o.lecture || o.ecriture) {
+        return -EBADF;
     }
-    match ouvert(fd) {
-        Ok(o) if o.sorte == Sorte::Chemin => -EBADF,
-        Ok(o) if operation & !LOCK_NB != LOCK_UN && !(o.lecture || o.ecriture) => -EBADF,
-        Ok(_) => 0,
+    match crate::verrous_de_fichiers::flock(o.numero, o.fichier, genre, operation & LOCK_NB == 0) {
+        Ok(()) => 0,
         Err(e) => e,
     }
 }

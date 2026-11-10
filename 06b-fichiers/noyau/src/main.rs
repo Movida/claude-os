@@ -52,6 +52,7 @@ mod tache;
 mod tas;
 mod temps;
 mod verrou;
+mod verrous_de_fichiers;
 mod vfs;
 mod vga;
 mod wasi;

@@ -86,6 +86,9 @@ impl Drop for Processus {
     /// La fin d'un processus : ses descripteurs fermés, son dossier courant
     /// et sa racine lâchés. Sa mémoire, elle, se rend d'elle-même (memoire.rs).
     fn drop(&mut self) {
+        // Ses verrous POSIX : ses descripteurs fermés, chacun l'aurait fait
+        // (verrous_de_fichiers.rs).
+        crate::verrous_de_fichiers::fin_du_processus(crate::linux::PID as u32);
         loop {
             let Some(fd) = self.descripteurs.ouverts(0, u64::MAX).next() else { break };
             if let Some(d) = self.descripteurs.retirer(fd) {

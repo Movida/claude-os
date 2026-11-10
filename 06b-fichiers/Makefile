@@ -39,8 +39,9 @@
 #                  lance linux/memoire sur l'hôte : nos codes d'erreur de
 #                  mmap & co. doivent être ceux du vrai Linux ; et
 #                  linux/claude-version, qui doit y réussir aussi, comme
-#                  linux/temps (les horloges) et linux/fichiers (nos codes
-#                  d'erreur des fichiers doivent être ceux de Linux)
+#                  linux/temps (les horloges), linux/fichiers (nos codes
+#                  d'erreur des fichiers doivent être ceux de Linux) et
+#                  linux/verrous (les verrous de fichiers, dans /dev/shm)
 #   make suite  -> seulement télécharger et convertir la suite
 #   make clean  -> supprime les fichiers générés, la suite, wabt et la compilation
 #
@@ -122,7 +123,9 @@ boot.bin: programmes.cpio FORCE
 #   - temps : gcc -static, les horloges (clock_gettime...), sur l'hôte
 #     aussi ;
 #   - fichiers : gcc -static, les appels des fichiers contre ce qu'en fait
-#     Linux, comme memoire ; sur l'hôte aussi.
+#     Linux, comme memoire ; sur l'hôte aussi ;
+#   - verrous : gcc -static, les verrous de fichiers : OFD, POSIX et flock
+#     dans un processus ; sur l'hôte aussi, dans /dev/shm.
 # Pour les tests du lecteur ELF sur l'hôte, une variante qu'il doit
 # accepter, bonjour-c-deux-segments (gcc -static -z noseparate-code : code
 # et données dans deux segments seulement, la disposition d'avant binutils
@@ -192,6 +195,10 @@ $(LINUX)/temps: linux/temps.c $(LINUX)/.chaine
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/fichiers: linux/fichiers.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/verrous: linux/verrous.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
@@ -265,7 +272,7 @@ PROGRAMMES_HOTE = $(addprefix $(LINUX)/,bonjour-asm bonjour-asm.o bonjour-asm-wx
 
 # L'archive de démarrage, décrite par archive.txt : le noyau la déballe,
 # puis exécute les programmes de /bin dans l'ordre (voir archive.sh).
-programmes.cpio: archive.sh archive.txt racine/etc/bonjour.txt $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers FORCE
+programmes.cpio: archive.sh archive.txt racine/etc/bonjour.txt $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous FORCE
 	cd bonjour && cargo build --release
 	sh archive.sh $@ archive.txt
 
@@ -343,7 +350,7 @@ SHELL = /bin/bash
 # sources, servirait sinon telle quelle à la construction suivante.
 .DELETE_ON_ERROR:
 
-tests-hote: $(SUITE)/.convertie $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers
+tests-hote: $(SUITE)/.convertie $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -357,6 +364,7 @@ tests-hote: $(SUITE)/.convertie $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/cla
 	./$(LINUX)/claude-version | tee /dev/stderr | grep -q "rejouee : ok"
 	./$(LINUX)/temps | tee /dev/stderr | (! grep -q ECHEC)
 	./$(LINUX)/fichiers | tee /dev/stderr | (! grep -q ECHEC)
+	rm -f /dev/shm/verrous; timeout 60 ./$(LINUX)/verrous /dev/shm | tee /dev/stderr | grep -q "verrous : toutes les verifications : ok"
 
 suite: $(SUITE)/.convertie
 
