@@ -270,6 +270,10 @@ pub struct Entree {
     /// bascule qui rend la pile du dernier fil : celui qui le recueille voit
     /// toute la mémoire rendue.
     zombie: AtomicBool,
+    /// Tué par le tueur OOM sans avoir rendu sa mémoire à temps : il n'est
+    /// plus choisi (le MMF_OOM_SKIP de Linux, par processus : deux victimes
+    /// bloquées ne se remplacent pas l'une l'autre sans fin).
+    mis_de_cote: AtomicBool,
     /// Qui attend sa fin (init, le lanceur : programmes.rs), réveillé quand
     /// il devient un zombie (le `do_notify_parent` de Linux).
     parent: Verrou<Option<Arc<Tache>>>,
@@ -463,6 +467,7 @@ impl Entree {
         // 6j.
         let memoire = self.memoire.ecrire().take();
         drop(memoire);
+        crate::oom::memoire_rendue(self.pid);
         drop(fini);
     }
 
@@ -617,6 +622,7 @@ pub fn ajouter(processus: Processus, memoire: Memoire, nom: NomCourt) -> Option<
         tics_noyau: AtomicU64::new(0),
         vivants: AtomicU32::new(0),
         zombie: AtomicBool::new(false),
+        mis_de_cote: AtomicBool::new(false),
         parent: Verrou::new(Some(crate::tache::courante_arc())),
         nom: Verrou::new(nom),
         usage: crate::rusage::DuProcessus::new(),
@@ -816,6 +822,23 @@ pub fn memoire_du_pid<R>(pid: u32, f: impl FnOnce(&Memoire) -> R) -> Option<R> {
 /// corrompre la carte (StackRot, CVE-2023-3269, corrigée ainsi dans 6.5).
 /// Sans processus (une tâche du noyau) : None.
 pub fn servir_faute(adresse: u64, acces: Acces) -> Option<Result<(), Echec>> {
+    // Une page manque vraiment : le tueur OOM choisit (oom.rs). Si c'est un
+    // autre processus, il rend sa mémoire et la faute recommence, comme
+    // l'allocateur de Linux recommence après `out_of_memory`.
+    loop {
+        let r = servir_une_fois(adresse, acces)?;
+        if !matches!(r, Err(Echec::PlusDeMemoire)) {
+            return Some(r);
+        }
+        let moi = crate::tache::courante().processus()?.pid;
+        if matches!(crate::oom::plus_de_memoire(moi), crate::oom::Issue::Mourir) {
+            return Some(r);
+        }
+    }
+}
+
+/// Une fois, `servir_faute`.
+fn servir_une_fois(adresse: u64, acces: Acces) -> Option<Result<(), Echec>> {
     let e = crate::tache::courante().processus()?.clone();
     let _tenue = Tenue::prendre();
     let lu = e.memoire.lire();
@@ -856,6 +879,56 @@ pub fn nombre_de_descripteurs(pid: u32) -> u64 {
 pub fn pour_chaque_pid(mut f: impl FnMut(u32)) {
     for e in TABLE.verrouiller().iter() {
         f(e.pid);
+    }
+}
+
+/// Ce que le tueur OOM sait d'un candidat : son numéro, ses pages
+/// anonymes, ses pages de fichiers, ses tables, son nom.
+pub struct Candidat {
+    pub pid: u32,
+    pub pages: usize,
+    pub pages_fichier: usize,
+    pub tables: usize,
+    pub nom: NomCourt,
+}
+
+/// Le processus qui occupe le plus de mémoire (oom.rs, `oom_badness` : son
+/// RSS, pages anonymes et de fichiers (`get_mm_rss`), et ses tables), sauf
+/// ceux dont la mémoire est déjà rendue (les zombies, et celui dont le
+/// dernier fil finit : le `find_lock_task_mm` de Linux) et ceux que le
+/// tueur a mis de côté. Ses compteurs se lisent sous le verrou de ses
+/// tables, sa mémoire tenue en lecture, comme statm (Linux les lit sans
+/// verrou) : un verrou qui dort, jamais sous celui de la table, qu'on
+/// parcourt donc par numéros (`pid_suivant`, comme /proc), sans rien
+/// allouer quand la mémoire manque. Chaque mémoire est prise comme par une
+/// faute, une à la fois, sans autre verrou court (voir l'en-tête).
+pub fn le_plus_gros() -> Option<Candidat> {
+    let mut choisi: Option<Candidat> = None;
+    let poids = |c: &Candidat| c.pages + c.pages_fichier + c.tables;
+    let mut depuis = Some(0);
+    while let Some(pid) = depuis.and_then(pid_suivant) {
+        depuis = pid.checked_add(1);
+        let Some(e) = entree(pid).filter(|e| !e.mis_de_cote.load(Ordering::SeqCst)) else {
+            continue;
+        };
+        let Some((pages, pages_fichier, tables)) = memoire_du_pid(pid, |m| {
+            let t = m.espace.verrouiller();
+            (t.pages(), t.pages_fichier(), t.tables())
+        }) else {
+            continue;
+        };
+        let c = Candidat { pid, pages, pages_fichier, tables, nom: *e.nom.verrouiller() };
+        if choisi.as_ref().is_none_or(|x| poids(&c) > poids(x)) {
+            choisi = Some(c);
+        }
+    }
+    choisi
+}
+
+/// Le tueur OOM met `pid` de côté (MMF_OOM_SKIP) : il ne le choisira plus.
+pub fn mettre_de_cote(pid: u32) {
+    if let Some(e) = entree(pid) {
+        e.mis_de_cote.store(true, Ordering::SeqCst);
     }
 }
 
