@@ -1065,6 +1065,11 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         SO_SNDBUF => {
             let v = (v as u32).min(TAMPON_MAX).min(i32::MAX as u32 / 2);
             s.sndbuf.store((v * 2).max(SNDBUF_MIN), Ordering::Relaxed);
+            // La copie que lit la place rendue (paquet.rs), et qui attendait
+            // la place réveillé s'il y en a maintenant (« Wake up sending
+            // tasks if we upped the value », `sk_setsockopt`).
+            s.envois.poser_limite((v * 2).max(SNDBUF_MIN) as usize);
+            s.envois.reveiller_les_ecrivains();
         }
         SO_RCVBUF => {
             let v = (v as u32).min(TAMPON_MAX).min(i32::MAX as u32 / 2);
@@ -1284,9 +1289,10 @@ pub fn ecrire(o: &FichierTenu, morceaux: &[(u64, u64)], sans_attente: bool, sans
 
 /// ioctl d'une socket, une fois passées celles de tous les fichiers
 /// (`sock_ioctl` puis `udp_ioctl`) : FIONREAD (SIOCINQ) : la longueur du
-/// PREMIER datagramme en file (pas le total) ; SIOCOUTQ : ce qui attend de
-/// partir (rien chez nous : un datagramme part tout de suite) ; une autre
-/// (les requêtes des terminaux comprises) : ENOTTY.
+/// PREMIER datagramme en file (pas le total) ; SIOCOUTQ : ce que la socket
+/// tient encore (`sk_wmem_alloc_get`), ses datagrammes que la carte ou le
+/// voisin n'ont pas fini ; une autre (les requêtes des terminaux
+/// comprises) : ENOTTY.
 pub fn ioctl(o: &FichierTenu, requete: u64, argument: u64) -> i64 {
     const SIOCINQ: u64 = 0x541b;
     const SIOCOUTQ: u64 = 0x5411;
@@ -1296,7 +1302,7 @@ pub fn ioctl(o: &FichierTenu, requete: u64, argument: u64) -> i64 {
     }
     let v: i32 = match requete {
         SIOCINQ => o.socket().premier() as i32,
-        SIOCOUTQ => 0,
+        SIOCOUTQ => o.socket().envois.octets() as i32,
         _ => return -ENOTTY,
     };
     match copier_vers_utilisateur(argument, &v.to_le_bytes()) {

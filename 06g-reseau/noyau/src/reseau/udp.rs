@@ -12,8 +12,7 @@
 //! Ce qui manque, écrit : la fragmentation (un datagramme plus grand que la
 //! MTU du chemin rend EMSGSIZE, comme Linux avec IP_PMTUDISC_DO ; avec
 //! IP_PMTUDISC_WANT, le réglage par défaut, Linux le fragmenterait) ;
-//! SO_SNDBUF ne fait jamais attendre (un datagramme part tout de suite vers
-//! la carte, ou sa petite file) ; MSG_MORE et UDP_CORK ; la multidiffusion.
+//! MSG_MORE et UDP_CORK ; la multidiffusion.
 
 use super::datagramme::{self, Controle};
 use super::ipv4;
@@ -116,12 +115,16 @@ pub fn reutilisation_changee(s: &Socket, inet: &Inet) {
 ///     sort ici, EINVAL) ;
 ///   - ce que fait toute socket de datagrammes (`datagramme::preparer`) :
 ///     la route, l'adresse source, la MTU, l'erreur en attente, l'arrêt ;
-///   - le paquet (ENOBUFS), la copie (EFAULT), et il part.
+///   - la place dans SO_SNDBUF (`datagramme::attendre_place` : EAGAIN, ou
+///     l'attente) ;
+///   - le paquet (ENOBUFS), compté dans SO_SNDBUF, la copie (EFAULT), et
+///     il part.
 ///
 /// Rend la longueur envoyée.
 pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u64, controle: Result<Controle, i64>,
                mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const MSG_OOB: u64 = 1;
+    const MSG_DONTWAIT: u64 = 0x40;
     const MSG_MORE: u64 = 0x8000;
     let mut inet = s.appels.verrouiller();
     datagramme::lier_au_besoin(s, &mut inet)?;
@@ -147,8 +150,11 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
     };
     let c = controle?;
     let d = datagramme::preparer(s, &mut inet, adresse, udp::ENTETE + longueur, drapeaux, &c)?;
+    let delai = inet.options.sndtimeo;
     drop(inet);
+    datagramme::attendre_place(s, drapeaux & MSG_DONTWAIT != 0, delai)?;
     let Some(mut p) = Paquet::vide(udp::ENTETE + longueur) else { return Err(-ENOBUFS) };
+    p.attacher(&s.envois);
     let Some(segment) = p.ajouter_fin(udp::ENTETE + longueur) else { return Err(-ENOBUFS) };
     remplir(0, &mut segment[udp::ENTETE..])?;
     // L'en-tête IPv4 d'alors (`Depart::envoi`), et le port de la socket.

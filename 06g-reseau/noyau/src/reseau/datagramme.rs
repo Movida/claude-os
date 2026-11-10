@@ -7,6 +7,8 @@
 
 use super::ipv4;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
+use crate::attente::{self, Sommeil};
+use crate::{cpu, tache, temps};
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use formats::reseau::ipv4 as format_ipv4;
@@ -338,4 +340,55 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
     Ok(Depart {
         chemin, source, destination, ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos), confirmer: drapeaux & MSG_CONFIRM != 0,
     })
+}
+
+/// Attend qu'un envoi de la socket `s` ait de la place dans SO_SNDBUF
+/// (paquet.rs, `Retenue`), dans l'ordre de `sock_alloc_send_pskb`, revu à
+/// chaque réveil : une erreur en attente (lue et effacée) ; l'écriture
+/// arrêtée : EPIPE ; moins que SO_SNDBUF en route : la place ; MSG_DONTWAIT
+/// (ou O_NONBLOCK, `non_bloquant`) : EAGAIN ; sinon attendre, au plus
+/// `delai` (SO_SNDTIMEO, en nanosecondes : puis EAGAIN) ; un signal :
+/// ERESTARTSYS sans délai, EINTR avec (`sock_intr_errno`).
+///
+/// Sans le `Mutex` de la socket (Linux ne prend pas son verrou pour un
+/// envoi sans bouchon) : un autre fil peut s'en servir pendant l'attente.
+/// L'attente n'est pas exclusive (`sock_wait_for_wmem`) : la place rendue
+/// réveille tous ceux qui l'attendent, et chacun revoit s'il en reste.
+/// Chaque tour se fait interruptions coupées, de ce qu'on voit jusqu'au
+/// sommeil, comme `Socket::attendre_lecture` : la place ne peut pas être
+/// rendue entre les deux sans réveiller (un seul processeur).
+pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
+    const EINTR: i64 = 4;
+    const EPIPE: i64 = 32;
+    let echeance = delai.map(|d| temps::ns_monotone().saturating_add(d));
+    let interruptions = cpu::couper_interruptions();
+    let t = tache::courante();
+    let r = loop {
+        let erreur = s.prendre_erreur();
+        if erreur != 0 {
+            break Err(-(erreur as i64));
+        }
+        if s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0 {
+            break Err(-EPIPE);
+        }
+        if s.envois.place() {
+            break Ok(());
+        }
+        if non_bloquant {
+            break Err(-EAGAIN);
+        }
+        if tache::signal_en_attente() {
+            break Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS });
+        }
+        if echeance.is_some_and(|e| e <= temps::ns_monotone()) {
+            break Err(-EAGAIN);
+        }
+        s.attente.inscrire();
+        attente::dormir(echeance, Sommeil::Interruptible);
+        s.attente.retirer(t);
+    };
+    if interruptions {
+        cpu::activer_interruptions();
+    }
+    r
 }

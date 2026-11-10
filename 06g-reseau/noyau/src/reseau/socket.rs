@@ -34,7 +34,7 @@
 //! dort dans un autre fil n'est pas réveillé (Linux non plus, mesuré) : il
 //! tient la socket (le `fdget` de 6e) jusqu'à ce qu'un datagramme arrive.
 
-use super::paquet::Paquet;
+use super::paquet::{Paquet, Retenue};
 use crate::appels_fichiers::FichierTenu;
 use crate::attente::{self, FileAttente, Mutex, Sommeil};
 use crate::descripteurs::{FichierOuvert, Prive};
@@ -43,6 +43,7 @@ use crate::tache::{self, Reveil};
 use crate::verrou::Verrou;
 use crate::{cpu, temps};
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -304,8 +305,10 @@ pub struct Socket {
     /// L'utilisateur qui l'a créée (`sk_uid` : SO_REUSEPORT) ;
     /// pas ses droits (`appelant_privilegie`).
     pub uid: u32,
-    /// Qui attend : `recv`, `poll`, epoll (le `sk_wq`).
-    pub attente: FileAttente,
+    /// Qui attend : `recv`, un envoi, `poll`, epoll (le `sk_wq`). Dans un
+    /// `Arc` : la `Retenue` de ses envois la garde, pour réveiller qui
+    /// attend la place (paquet.rs).
+    pub attente: Arc<FileAttente>,
     pub reception: Verrou<Reception>,
     pub appels: Mutex<Inet>,
     /// SO_RCVBUF et SO_SNDBUF (lus par la tâche du réseau sans le Mutex).
@@ -319,15 +322,20 @@ pub struct Socket {
     pub connectee: AtomicBool,
     pub recverr: AtomicBool,
     pub pmtudisc: AtomicU8,
+    /// Ce que ses datagrammes en route tiennent, borné par SO_SNDBUF (le
+    /// `sk_wmem_alloc`, paquet.rs).
+    pub envois: Arc<Retenue>,
 }
 
 impl Socket {
     /// Une socket neuve, sans port.
     pub fn new(protocole: Protocole, sorte: u16, proto: u16, uid: u32) -> Socket {
+        let attente = Arc::new(FileAttente::new());
         Socket {
             numero: NUMEROS.fetch_add(1, Ordering::Relaxed),
             protocole, sorte, proto, uid,
-            attente: FileAttente::new(),
+            envois: Arc::new(Retenue::new(TAMPON_DEFAUT as usize, attente.clone())),
+            attente,
             reception: Verrou::new(Reception { file: VecDeque::new(), erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0 }),
             appels: Mutex::new(Inet {
                 lie: false, adresse: [0; 4], port: 0, port_choisi: false, adresse_choisie: false, connecte: false,
@@ -455,12 +463,12 @@ impl Socket {
     /// Ce qu'on peut faire de la socket sans attendre (le `datagram_poll`
     /// de Linux) : une erreur en attente ou en file (POLLERR), l'arrêt de la lecture (POLLRDHUP,
     /// et POLLIN : un recv rendra 0), les deux arrêts (POLLHUP), un
-    /// datagramme en file (POLLIN), et toujours l'écriture (nos envois ne
-    /// comptent pas dans SO_SNDBUF : « Reste à faire »).
+    /// datagramme en file (POLLIN), et l'écriture si moins de la moitié de
+    /// SO_SNDBUF est en route (`sock_writeable`).
     pub fn sonder(&self, table: &mut Table, tenu: &FichierTenu) -> u32 {
         table.attendre(&self.attente, tenu);
+        let mut m = if self.envois.ecriture_possible() { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
         let r = self.reception.verrouiller();
-        let mut m = POLLOUT | POLLWRNORM | POLLWRBAND;
         if r.erreur != 0 || !r.erreurs.is_empty() {
             m |= POLLERR;
         }

@@ -837,9 +837,11 @@ texte: boot.bin
 # dort, courses), 8,8 s en tout, mesurées sur une machine tranquille. En 6c
 # (la glibc dans l'archive), 3,9 s devenaient 14,6 s quand trois relectures
 # se partageaient les 12 cœurs de la
-# machine : d'où la marge. verifier.sh le demande par `make duree` ; ne
-# pas le lancer sur une machine saturée.
-DUREE = 30
+# machine : d'où la marge. En 6g, les tests de l'étape et des précédentes
+# (pidfd, les signaux ; reseau, dont les attentes de SO_SNDBUF) : 30,4 s
+# en tout, mesurées sur une machine tranquille, et le double. verifier.sh
+# le demande par `make duree` ; ne pas le lancer sur une machine saturée.
+DUREE = 60
 
 duree:
 	@echo $(DUREE)

@@ -18,6 +18,9 @@
 //! lanceur les montre quand « memoire rendue » échoue, pour qu'un écart
 //! dise tout de suite s'il vient d'une file du réseau.
 
+use crate::attente::FileAttente;
+use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -39,10 +42,111 @@ pub const MARGE: usize = 96;
 /// sockets) : son `sk_buff` (256 octets) et sa `skb_shared_info` (320).
 pub const SURCOUT: usize = 576;
 
+/// Ce qu'une socket de datagrammes (UDP, ping) a encore en route : le
+/// `sk_wmem_alloc` de Linux, que SO_SNDBUF borne. Chaque paquet qu'elle
+/// envoie y compte, à sa taille vraie, depuis sa création jusqu'à ce qu'il
+/// soit libéré (`skb_set_owner_w`, puis le destructeur `sock_wfree`) : quand
+/// la carte l'a recopié dans une de ses cases, quand lo l'orpheline
+/// (`skb_orphan`), quand il est jeté (la file du voisin pleine, la
+/// résolution échouée, la petite file de la carte pleine). Ce qui attend un
+/// voisin muet compte donc jusqu'à l'échec de la résolution : c'est là
+/// qu'un programme doit attendre, plutôt que remplir la file sans fin.
+///
+/// Choix de conception :
+///   - un `Arc` à part, partagé par la socket et ses paquets, plutôt que le
+///     paquet qui tiendrait la socket elle-même : un paquet encore dans la
+///     file d'un voisin ne fait pas durer une socket fermée (son port, sa
+///     file de réception), seulement ce petit compte. Il garde une copie de
+///     SO_SNDBUF (`limite`, le `sk_sndbuf`) et la file d'attente de la
+///     socket : ce qu'il faut pour rendre la place sans elle ;
+///   - le paquet compte jusqu'à sa libération, et notre carte le libère
+///     dès qu'elle l'a recopié dans sa case : SO_SNDBUF borne la mémoire
+///     que les paquets d'une socket tiennent dans le noyau, et la case est
+///     à la carte. Écarté : le garder jusqu'à la fin d'émission, comme le
+///     virtio_net de Linux, qui donne à la carte le tampon du `sk_buff`
+///     lui-même (et le libère à la fin d'émission, d'où son compte) ; chez
+///     nous, rien de la socket n'y reste ;
+///   - la place rendue réveille tout de suite qui attend (un envoi, poll,
+///     epoll), dans le contexte qui libère le paquet, comme le `sock_wfree`
+///     de Linux à la fin d'émission : la tâche du réseau (la résolution
+///     échouée, la petite file de la carte), ou le programme qui envoie
+///     (la carte qui recopie, un paquet jeté). Le réveil d'une file
+///     d'attente se fait sous n'importe quel `Verrou` (celui de la carte,
+///     celui des voisins), comme depuis une interruption.
+pub struct Retenue {
+    octets: AtomicUsize,
+    limite: AtomicUsize,
+    attente: Arc<FileAttente>,
+}
+
+impl Retenue {
+    /// Celle d'une socket de file d'attente `attente` et de SO_SNDBUF
+    /// `limite`.
+    pub fn new(limite: usize, attente: Arc<FileAttente>) -> Retenue {
+        Retenue { octets: AtomicUsize::new(0), limite: AtomicUsize::new(limite), attente }
+    }
+
+    /// SO_SNDBUF a changé (sa copie).
+    pub fn poser_limite(&self, limite: usize) {
+        self.limite.store(limite, Ordering::Relaxed);
+    }
+
+    /// Ce que la socket tient encore : ses paquets que la carte ou le
+    /// voisin n'ont pas libérés (le `sk_wmem_alloc_get` de Linux :
+    /// SIOCOUTQ).
+    pub fn octets(&self) -> usize {
+        self.octets.load(Ordering::Relaxed)
+    }
+
+    /// Un envoi a de la place : moins que SO_SNDBUF en route
+    /// (`sock_alloc_send_pskb` ; un seul paquet peut donc le dépasser).
+    pub fn place(&self) -> bool {
+        self.octets.load(Ordering::Relaxed) < self.limite.load(Ordering::Relaxed)
+    }
+
+    /// `poll` dit POLLOUT : moins que la moitié de SO_SNDBUF en route
+    /// (`sock_writeable`), à un octet près : `sk_wmem_alloc` naît à 1
+    /// (`sk_alloc`), et c'est lui, tel quel, que Linux compare ici, quand
+    /// `place` en retire cet octet (`sk_wmem_alloc_get`).
+    pub fn ecriture_possible(&self) -> bool {
+        self.octets.load(Ordering::Relaxed) + 1 < self.limite.load(Ordering::Relaxed) / 2
+    }
+
+    /// `sk_write_space` (le `sock_def_write_space` de Linux) : s'il y a de
+    /// quoi progresser vraiment (« Do not wake up a writer until he can make
+    /// "significant" progress », moins de la moitié de SO_SNDBUF en route),
+    /// et que quelqu'un attend (`skwq_has_sleeper`), le réveiller.
+    pub fn reveiller_les_ecrivains(&self) {
+        if self.ecriture_possible() && self.attente.active() {
+            self.attente.reveiller(POLLOUT | POLLWRNORM | POLLWRBAND, 0);
+        }
+    }
+}
+
+/// Le lien d'un paquet à sa socket, jusqu'à sa libération (le `skb->sk` et
+/// son destructeur) : sa taille vraie, comptée dans la `Retenue`.
+pub struct Proprietaire {
+    retenue: Arc<Retenue>,
+    taille: usize,
+}
+
+impl Proprietaire {
+    /// Le paquet est libéré (`sock_wfree`) : sa place rendue, et qui
+    /// l'attend réveillé. Sur un seul processeur, sans perte : qui attend la
+    /// place la revoit interruptions coupées avant de s'inscrire et de
+    /// dormir (datagramme::attendre_place), et la file d'attente est lue ici
+    /// sous son verrou, après la place rendue.
+    pub fn rendre(self) {
+        self.retenue.octets.fetch_sub(self.taille, Ordering::Relaxed);
+        self.retenue.reveiller_les_ecrivains();
+    }
+}
+
 pub struct Paquet {
     tampon: Vec<u8>,
     debut: usize,
     fin: usize,
+    proprietaire: Option<Proprietaire>,
 }
 
 impl Paquet {
@@ -53,7 +157,7 @@ impl Paquet {
         tampon.try_reserve_exact(MARGE + longueur).ok()?;
         tampon.resize(MARGE + longueur, 0);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: MARGE, fin: MARGE })
+        Some(Paquet { tampon, debut: MARGE, fin: MARGE, proprietaire: None })
     }
 
     /// Une copie de la trame `octets` (reçue), sans marge.
@@ -62,7 +166,7 @@ impl Paquet {
         tampon.try_reserve_exact(octets.len()).ok()?;
         tampon.extend_from_slice(octets);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: 0, fin: octets.len() })
+        Some(Paquet { tampon, debut: 0, fin: octets.len(), proprietaire: None })
     }
 
     /// Les données.
@@ -118,10 +222,26 @@ impl Paquet {
     pub fn couper(&mut self, n: usize) {
         self.fin = self.fin.min(self.debut + n);
     }
+
+    /// Le paquet compte dans la `Retenue` de sa socket jusqu'à sa
+    /// libération (`skb_set_owner_w`).
+    pub fn attacher(&mut self, retenue: &Arc<Retenue>) {
+        let taille = self.taille_vraie();
+        retenue.octets.fetch_add(taille, Ordering::Relaxed);
+        self.proprietaire = Some(Proprietaire { retenue: retenue.clone(), taille });
+    }
+
+    /// `skb_orphan` : sa place rendue dès maintenant (lo).
+    pub fn orpheliner(&mut self) {
+        if let Some(p) = self.proprietaire.take() {
+            p.rendre();
+        }
+    }
 }
 
 impl Drop for Paquet {
     fn drop(&mut self) {
         VIVANTS.fetch_sub(self.tampon.capacity(), Ordering::Relaxed);
+        self.orpheliner();
     }
 }
