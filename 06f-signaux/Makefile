@@ -188,8 +188,9 @@ boot.bin: programmes.cpio FORCE
 #     ppoll, select, pselect6, epoll : le sondage de chaque sorte, les
 #     délais, les masques, les réveils par un autre fil) ; sur l'hôte aussi ;
 #   - tubes : gcc -static, les tubes (pipe2, les pages et la fusion, la
-#     capacité, la fin, SIGPIPE, les paquets, 10 Mo entre deux fils) ; sur
-#     l'hôte aussi ; `tubes sigpipe` meurt de SIGPIPE (code 141) ;
+#     capacité, la fin, SIGPIPE, les paquets, 10 Mo entre deux fils), les
+#     tubes nommés et les autres sortes de mknod ; sur l'hôte aussi ;
+#     `tubes sigpipe` meurt de SIGPIPE (code 141) ;
 #   - systeme : gcc -static, les petits appels de claude (uname,
 #     sched_getaffinity, futex, prctl) ; sur l'hôte aussi ;
 #   - evenements : gcc -static, eventfd et epoll ; sur l'hôte aussi ;

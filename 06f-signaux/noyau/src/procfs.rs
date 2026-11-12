@@ -468,8 +468,9 @@ impl Monte for ProcVue<'_> {
             (LIEN_FD, n, fd) => {
                 let Some(f) = self.ouvert(n, fd) else { return Texte::Emprunte(&[]) };
                 let chemin = if f.chemin.is_empty() { f.nom.octets() } else { &f.chemin[..] };
-                // Un tube n'est jamais « effacé » : il n'a pas eu de nom.
-                let efface = f.numero().filter(|_| f.sorte != Sorte::Tube).is_some_and(|i| self.fs.attributs(i).nlink == 0);
+                // Un tube sans nom n'est jamais « effacé » ; un tube nommé,
+                // oui.
+                let efface = f.numero().filter(|&i| !self.fs.est_tube(i)).is_some_and(|i| self.fs.attributs(i).nlink == 0);
                 (Texte::Emprunte(chemin), efface)
             }
             _ => return Texte::Emprunte(&[]),

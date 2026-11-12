@@ -74,7 +74,7 @@ pub enum Sorte {
     /// `Prive::Epoll`.
     Epoll,
     /// Un bout de tube (6f) : son objet dans `Prive::Tube`, son inode dans
-    /// le tmpfs (sans nom).
+    /// le tmpfs (sans nom ; ou celui d'un tube nommé).
     Tube,
     /// Un minuteur (timerfd, 6f) : son objet dans `Prive::TimerFd`.
     TimerFd,
@@ -140,7 +140,9 @@ pub enum Prive {
     Aucun,
     EventFd(Arc<crate::evenements::EventFd>),
     Epoll(Arc<crate::epoll::Epoll>),
-    Tube(Arc<crate::tube::Tube>),
+    /// Un bout de tube, et ce qu'il retient du compte des ouvertures en
+    /// écriture (le `f_pipe` de Linux, voir `Tube::sonder`).
+    Tube(Arc<crate::tube::Tube>, u32),
     TimerFd(Arc<crate::timerfd::TimerFd>),
     SignalFd(Arc<crate::signalfd::SignalFd>),
 }
@@ -200,10 +202,10 @@ impl FichierOuvert {
         // /dev/urandom (la table `devlist` de drivers/char/mem.c ; pas
         // /dev/full), un eventfd, un timerfd et un signalfd
         // (`anon_inode_getfile_fmode`). Un tube seulement s'il vient de
-        // pipe2 (`create_pipe_files`) : pas un tube rouvert par
-        // /proc/<pid>/fd, qui passe par `fifo_open` (tube.rs : `pipe2` le met
-        // lui-même). Ni un fichier du tmpfs (shmem ne le met pas), ni un
-        // dossier, ni la console (un terminal).
+        // pipe2 (`create_pipe_files`) : pas un tube nommé, ni un tube rouvert
+        // par /proc/<pid>/fd, qui passent par `fifo_open` (tube.rs : `pipe2`
+        // le met lui-même). Ni un fichier du tmpfs (shmem ne le met pas), ni
+        // un dossier, ni la console (un terminal).
         let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::EventFd | Sorte::TimerFd
                                            | Sorte::SignalFd);
         FichierOuvert { sorte, tenu, lecture, ecriture, drapeaux, sans_attente, position: 0, donnees: Donnees::Aucune, prive: Prive::Aucun,
@@ -304,6 +306,18 @@ impl Ouverts {
     /// (epoll::fichier_ferme, le `eventpoll_release` de Linux) : un élément
     /// ne tient pas son fichier, il le désigne par sa case.
     pub fn lacher(&mut self, f: Fichier) -> Option<FichierOuvert> {
+        self.lacher_en(f, true)
+    }
+
+    /// Comme `lacher`, pour le fichier d'une ouverture qui n'a pas abouti
+    /// (vfs.rs, `abandonner`) : le bout d'un tube n'est pas fermé (pas de
+    /// `pipe_release`), son compte seulement défait
+    /// (`tube::fichier_jamais_ouvert`).
+    pub fn abandonner(&mut self, f: Fichier) -> Option<FichierOuvert> {
+        self.lacher_en(f, false)
+    }
+
+    fn lacher_en(&mut self, f: Fichier, ouvert: bool) -> Option<FichierOuvert> {
         let fichier = self.fichier(f);
         fichier.references -= 1;
         if fichier.references > 0 {
@@ -314,7 +328,11 @@ impl Ouverts {
             // Ses verrous OFD et son flock (`locks_remove_file`).
             crate::verrous_de_fichiers::derniere_fermeture(f);
             crate::epoll::fichier_ferme(self, o);
-            crate::tube::fichier_ferme(o);
+            if ouvert {
+                crate::tube::fichier_ferme(o);
+            } else {
+                crate::tube::fichier_jamais_ouvert(o);
+            }
         }
         while self.cases.last().is_some_and(Option::is_none) {
             self.cases.pop();

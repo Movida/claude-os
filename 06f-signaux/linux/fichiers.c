@@ -1306,8 +1306,9 @@ static void vecteurs_a_une_position(void)
      * fichier du dessous, ouvert avec O_APPEND : RWF_NOAPPEND n'y fait rien
      * (mesuré). Nous n'avons pas de /dev/shm. */
     const char *dossier = access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
-    char n[64], lu[16] = {0};
+    char n[64], f[64], lu[16] = {0};
     snprintf(n, sizeof n, "%s/fichiers.%d.v", dossier, getpid());
+    snprintf(f, sizeof f, "%s/fichiers.%d.fifo", dossier, getpid());
     int fd = open(n, O_CREAT | O_EXCL | O_RDWR, 0600);
     verifier(write(fd, "0123456789", 10) == 10 && lseek(fd, 2, SEEK_SET) == 2, "preadv : un fichier de 10 octets, a la position 2");
     char x[3], y[4];
@@ -1385,6 +1386,11 @@ static void vecteurs_a_une_position(void)
     int r = open(chemin, O_RDONLY | O_NONBLOCK);
     verifier(ERREUR(v2(r, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(r, 0, lu, 1, -1, V_HIPRI), EAGAIN),
              "le meme tube rouvert par /proc/self/fd : pas de RWF_NOWAIT (fifo_open)");
+    verifier(mkfifo(f, 0600) == 0, "un tube nomme");
+    int fi = open(f, O_RDWR);
+    verifier(ERREUR(v2(fi, 0, lu, 1, -1, V_NOWAIT), EOPNOTSUPP) && ERREUR(v2(fi, 1, "z", 1, -1, V_NOWAIT), EOPNOTSUPP)
+             && v2(fi, 1, "z", 1, -1, V_DSYNC | V_NOSIGNAL) == 1 && v2(fi, 0, lu, 1, -1, V_DSYNC) == 1,
+             "tube nomme : pas de RWF_NOWAIT, les autres permis");
     uint64_t compte = 1;
     int ev = eventfd(0, 0);
     verifier(ERREUR(v2(ev, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(ev, 1, &compte, 8, -1, V_DSYNC), EOPNOTSUPP)
@@ -1440,10 +1446,10 @@ static void vecteurs_a_une_position(void)
              "tube sans lecteur : RWF_NOSIGNAL, EPIPE sans SIGPIPE");
     sigaction(SIGPIPE, &ancien, NULL);
     sigprocmask(SIG_SETMASK, &avant, NULL);
-    int tous[] = {fd, ro, aj, d, nul, plein, p[1], ev, tf, sf, ep, ma, ve, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, p[1], fi, ev, tf, sf, ep, ma, ve, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
-    verifier(unlink(n) == 0, "preadv : effacer le fichier");
+    verifier(unlink(n) == 0 && unlink(f) == 0, "preadv : effacer le fichier et le tube nomme");
 }
 
 /* `chemin` est-il un point de montage en lecture seule (d'après

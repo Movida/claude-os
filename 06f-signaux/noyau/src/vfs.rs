@@ -54,7 +54,7 @@ use fichiers::montages::{Interne, Monte, Objet, Vue};
 use fichiers::noyaufs::NoyauFs;
 use fichiers::tmpfs::Attributs;
 use fichiers::tmpfs::{Cadres, Horodatage, Limites, Numero, Tmpfs};
-use fichiers::{Erreur, Identite, PAGE, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Temps};
+use fichiers::{Erreur, Identite, PAGE, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Temps};
 
 /// Les pages des fichiers : des cadres de la mémoire, pris au-dessus de la
 /// réserve du noyau, lus et écrits par la projection directe.
@@ -241,7 +241,20 @@ impl Systeme {
     /// fermé : le tmpfs rend son inode (et ses pages, si plus rien ne le
     /// tient).
     pub fn lacher(&mut self, f: Fichier, cadres: &mut CadresDuNoyau) {
-        if let Some(ferme) = self.ouverts.lacher(f)
+        self.lacher_en(f, cadres, true);
+    }
+
+    /// Lâche le fichier `f` d'une ouverture qui n'a pas abouti (un tube
+    /// nommé dont l'attente de l'autre bout a été interrompue) : comme
+    /// `lacher`, mais son bout de tube défait sans être fermé
+    /// (`Ouverts::abandonner`).
+    pub fn abandonner(&mut self, f: Fichier, cadres: &mut CadresDuNoyau) {
+        self.lacher_en(f, cadres, false);
+    }
+
+    fn lacher_en(&mut self, f: Fichier, cadres: &mut CadresDuNoyau, ouvert: bool) {
+        let ferme = if ouvert { self.ouverts.lacher(f) } else { self.ouverts.abandonner(f) };
+        if let Some(ferme) = ferme
             && let Tenu::Tmpfs(ouvert) = ferme.tenu
         {
             self.fs.fermer(&ouvert, cadres);
@@ -556,13 +569,13 @@ fn deballer_entree(entree: &formats::cpio::Entree, chemin: &[u8], d: &mut Deball
     let maintenant = temps::maintenant();
     let genre = entree.mode & S_IFMT;
     // Les types que notre tmpfs sait créer : un fichier, un dossier, un lien
-    // symbolique, un périphérique caractère. Linux crée aussi les FIFO, les
-    // sockets et les périphériques blocs (`do_name`), qui n'ont pas d'inode
-    // chez nous : leur entrée est refusée, dite, et la suite continue. Les
-    // types que Linux ne crée pas, le lecteur de l'archive les a déjà
-    // refusés (cpio.rs, avant de rien déballer) : ceci ne garde que d'une
-    // entrée faite ailleurs.
-    if !matches!(genre, S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR) {
+    // symbolique, un périphérique (caractères ou blocs), un tube nommé.
+    // Linux crée aussi les sockets (`do_name`), qui n'ont pas d'inode chez
+    // nous : leur entrée est refusée, dite, et la suite continue. Les types
+    // que Linux ne crée pas, le lecteur de l'archive les a déjà refusés
+    // (cpio.rs, avant de rien déballer) : ceci ne garde que d'une entrée
+    // faite ailleurs.
+    if !matches!(genre, S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO) {
         return Err(Erreur::EINVAL);
     }
     // Les liens physiques (`maybe_link`) : tout ce qui n'est ni un dossier
