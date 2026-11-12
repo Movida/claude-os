@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <sys/timerfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1348,13 +1349,17 @@ static void vecteurs_a_une_position(void)
     int ev = eventfd(0, 0);
     verifier(ERREUR(v2(ev, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(ev, 1, &compte, 8, -1, V_DSYNC), EOPNOTSUPP)
              && v2(ev, 1, &compte, 8, -1, V_HIPRI) == 8, "eventfd : lu par read_iter (RWF_NOWAIT : EAGAIN), ecrit par write (RWF_HIPRI seul)");
+    int tf = timerfd_create(CLOCK_MONOTONIC, 0);
+    verifier(ERREUR(v2(tf, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(tf, 1, &compte, 8, -1, 0), EINVAL),
+             "timerfd : RWF_NOWAIT, EAGAIN ; ne s'ecrit pas, EINVAL");
     struct iovec vide = {lu, 0};
-    verifier(readv(ev, &vide, 1) == 0 && ERREUR(read(ev, lu, 0), EINVAL), "eventfd : readv de 0 octet, 0 (un read de 0 octet : EINVAL)");
+    verifier(readv(ev, &vide, 1) == 0 && readv(tf, &vide, 1) == 0 && ERREUR(read(ev, lu, 0), EINVAL) && ERREUR(read(tf, lu, 0), EINVAL),
+             "eventfd, timerfd : readv de 0 octet, 0 (un read de 0 octet : EINVAL)");
     struct iovec au_noyau = {(void *)0xffff800000000000UL, 8};
     int ep = epoll_create1(0);
     errno = 0;
-    verifier(ERREUR(readv(ep, &au_noyau, 1), EINVAL) && ERREUR(readv(ep, &vide, 1), EINVAL),
-             "readv d'un epoll : EINVAL avant les morceaux, meme vides");
+    verifier(ERREUR(readv(ep, &au_noyau, 1), EINVAL) && ERREUR(readv(ep, &vide, 1), EINVAL) && ERREUR(writev(tf, &au_noyau, 1), EINVAL),
+             "readv d'un epoll, writev d'un timerfd : EINVAL avant les morceaux, meme vides");
     /* /proc et /sys : par read (/proc/<pid>) ou par read_iter ; aucun sans
      * attendre ; pwrite, ESPIPE pour un seq_file (même en lecture seule),
      * EBADF pour /proc/sys. */
@@ -1372,7 +1377,7 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(pwrite(co, "x", 1, 0), ESPIPE) && ERREUR(syscall(SYS_pwritev, co, &nouveau, 1, 0L, 0L), ESPIPE),
              "/proc/self/comm ouvert en ecriture : pwrite et pwritev, ESPIPE");
     close(co);
-    int tous[] = {fd, ro, aj, d, nul, plein, ev, ep, ma, oc, cpu};
+    int tous[] = {fd, ro, aj, d, nul, plein, ev, tf, ep, ma, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0, "preadv : effacer le fichier");

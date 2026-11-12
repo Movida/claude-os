@@ -35,6 +35,7 @@ file  /bin/clone           linux/construits/clone 755 0 0
 file  /bin/fils            linux/construits/fils 755 0 0
 file  /bin/courses         linux/construits/courses 755 0 0
 file  /bin/evenements      linux/construits/evenements 755 0 0
+file  /bin/minuteurs       linux/construits/minuteurs 755 0 0
 file  /bin/proc            linux/construits/proc 755 0 0
 file  /bin/partage         linux/construits/partage 755 0 0
 file  /bin/ajout           linux/construits/ajout 755 0 0

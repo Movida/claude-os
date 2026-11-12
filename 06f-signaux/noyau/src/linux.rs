@@ -154,6 +154,10 @@ const EPOLL_CTL: u64 = 233;
 const EPOLL_PWAIT: u64 = 281;
 const EVENTFD: u64 = 284;
 const EVENTFD2: u64 = 290;
+// timerfd (timerfd.rs).
+const TIMERFD_CREATE: u64 = 283;
+const TIMERFD_SETTIME: u64 = 286;
+const TIMERFD_GETTIME: u64 = 287;
 const EPOLL_CREATE1: u64 = 291;
 const EPOLL_PWAIT2: u64 = 441;
 const POLL: u64 = 7;
@@ -262,6 +266,9 @@ pub fn appel(numero: u64, a: [u64; 6], cadre: &mut Cadre) -> i64 {
         FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         EVENTFD => evenements::eventfd(a[0]),
         EVENTFD2 => evenements::eventfd2(a[0], a[1]),
+        TIMERFD_CREATE => crate::timerfd::timerfd_create(a[0], a[1]),
+        TIMERFD_SETTIME => crate::timerfd::timerfd_settime(a[0], a[1], a[2], a[3]),
+        TIMERFD_GETTIME => crate::timerfd::timerfd_gettime(a[0], a[1]),
         EPOLL_CREATE => crate::epoll::epoll_create(a[0]),
         EPOLL_CREATE1 => crate::epoll::epoll_create1(a[0]),
         EPOLL_CTL => crate::epoll::epoll_ctl(a[0], a[1], a[2], a[3]),
@@ -425,6 +432,9 @@ fn tracer(numero: u64, a: [u64; 6], resultat: Option<i64>) {
         FUTEX => ("futex", 6),
         EVENTFD => ("eventfd", 1),
         EVENTFD2 => ("eventfd2", 2),
+        TIMERFD_CREATE => ("timerfd_create", 2),
+        TIMERFD_SETTIME => ("timerfd_settime", 4),
+        TIMERFD_GETTIME => ("timerfd_gettime", 2),
         EPOLL_CREATE => ("epoll_create", 1),
         EPOLL_CREATE1 => ("epoll_create1", 1),
         EPOLL_CTL => ("epoll_ctl", 4),
@@ -1295,13 +1305,11 @@ fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
     }
     let secondes = i64::from_le_bytes(o[..8].try_into().unwrap_or([0; 8]));
     let nanosecondes = i64::from_le_bytes(o[8..].try_into().unwrap_or([0; 8]));
-    if secondes < 0 || !(0..1_000_000_000).contains(&nanosecondes) {
-        return -EINVAL;
-    }
+    // Vérifiée, puis ramenée à KTIME_MAX (`timespec64_to_ktime`).
+    let Some(demande) = temps::duree(secondes, nanosecondes) else { return -EINVAL };
     if alarme {
         return if drapeaux & !TIMER_ABSTIME != 0 { -EINVAL } else { -EPERM };
     }
-    let demande = (secondes as u128 * 1_000_000_000 + nanosecondes as u128).min(u64::MAX as u128) as u64;
     let absolue = drapeaux & TIMER_ABSTIME != 0;
     let reste = if absolue { None } else { Some(reste) };
     if let Some(c) = calcul {
@@ -1319,18 +1327,19 @@ fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
         return sommeil(Some((c, qui)), cible, reste);
     }
     // L'échéance en temps monotone : les horloges de dates (REALTIME, TAI)
-    // ne diffèrent du temps monotone que d'un écart fixe (la date ne se
-    // règle pas encore).
+    // n'en diffèrent que d'un écart fixe (la date ne se règle pas encore).
+    // Relative, au plus le KTIME_MAX de la base de l'attente
+    // (`ktime_add_safe`) : celle de l'horloge, sauf REALTIME, qui dort dans
+    // la base MONOTONIC (minuteurs.rs, l'en-tête) ; une échéance passée est
+    // servie tout de suite.
+    let decalage = if h == CLOCK_TAI || (h == CLOCK_REALTIME && absolue) { temps::decalage_de_la_date() } else { 0 };
     let mono = temps::ns_monotone();
     let cible = if !absolue {
-        mono.saturating_add(demande)
-    } else if matches!(h, CLOCK_REALTIME | CLOCK_TAI) {
-        let reel = temps::maintenant();
-        let reel = reel.secondes as i128 * 1_000_000_000 + reel.nanosecondes as i128;
-        (demande as i128 - reel + mono as i128).clamp(0, u64::MAX as i128) as u64
+        (mono as i64).saturating_add_unsigned(demande).min((temps::KTIME_MAX as i64).saturating_sub(decalage))
     } else {
-        demande
+        (demande as i64).saturating_sub(decalage)
     };
+    let cible = cible.max(0) as u64;
     sommeil(None, cible, reste)
 }
 

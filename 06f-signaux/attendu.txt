@@ -42,8 +42,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 43, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 42 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 44, liens symboliques 5, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 43 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -140,6 +140,8 @@
 [linux] evenements : ses dates : celles du demarrage, avant le programme, fixes : ok
 [linux] evenements : toutes les verifications : ok
 [noyau] evenements : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] minuteurs : toutes les verifications : ok
+[noyau] minuteurs : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] proc : toutes les verifications : ok
 [noyau] proc : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] proc : maps et statm d'un autre processus, vivant : lus : ok

@@ -73,6 +73,8 @@ pub enum Sorte {
     /// Une liste de fichiers à surveiller (epoll, 6d) : son objet dans
     /// `Prive::Epoll`.
     Epoll,
+    /// Un minuteur (timerfd, 6f) : son objet dans `Prive::TimerFd`.
+    TimerFd,
     /// Un fichier d'un système du noyau (/proc, /sys, 6d), dont le contenu
     /// est fabriqué à la lecture (`Donnees::Noyau`), d'une des trois façons
     /// de Linux.
@@ -105,7 +107,7 @@ impl Sorte {
     /// Linux 6.18 : /dev/null, /dev/zero, /dev/full et /dev/urandom refusés,
     /// /dev/random et les terminaux acceptés.
     pub fn sait_attendre(self) -> bool {
-        matches!(self, Sorte::Aleatoire { random: true } | Sorte::Console | Sorte::EventFd | Sorte::Epoll
+        matches!(self, Sorte::Aleatoire { random: true } | Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd
                        | Sorte::Noyau { lecture: Lecture::Valeur | Lecture::Attribut })
     }
 }
@@ -132,6 +134,7 @@ pub enum Prive {
     Aucun,
     EventFd(Arc<crate::evenements::EventFd>),
     Epoll(Arc<crate::epoll::Epoll>),
+    TimerFd(Arc<crate::timerfd::TimerFd>),
 }
 
 /// Ce que tient un fichier ouvert : un inode du tmpfs, avec ce qu'a rendu
@@ -187,10 +190,10 @@ impl FichierOuvert {
         // FMODE_NOWAIT, là où Linux 6.18 le met à l'ouverture (mesuré par
         // `linux/fichiers.c`) : /dev/null, /dev/zero, /dev/random et
         // /dev/urandom (la table `devlist` de drivers/char/mem.c ; pas
-        // /dev/full), un eventfd (`anon_inode_getfile_fmode`). Ni un fichier
-        // du tmpfs (shmem ne le met pas), ni un dossier, ni la console (un
-        // terminal).
-        let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::EventFd);
+        // /dev/full), un eventfd et un timerfd (`anon_inode_getfile_fmode`).
+        // Ni un fichier du tmpfs (shmem ne le met pas), ni un dossier, ni la
+        // console (un terminal).
+        let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire { .. } | Sorte::EventFd | Sorte::TimerFd);
         FichierOuvert { sorte, tenu, lecture, ecriture, drapeaux, sans_attente, position: 0, donnees: Donnees::Aucune, prive: Prive::Aucun,
                        surveillants: Vec::new(), nom, chemin: Vec::new(), references: 1 }
     }

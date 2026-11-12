@@ -550,6 +550,9 @@ pub fn tic() {
         tache::reveiller(t, Reveil::Echeance);
     }
     drop(m);
+    // Les minuteurs du noyau (minuteurs.rs : les timerfd), après celles des
+    // tâches : chacun prend ses propres verrous.
+    crate::minuteurs::tic(maintenant);
     for a in ATTENTES_CALCUL.verrouiller().iter_mut() {
         if !a.reveillee && a.cible.temps(a.mesure) >= a.echeance {
             a.reveillee = true;
@@ -570,7 +573,7 @@ pub fn tic() {
 /// tâches du noyau (init qui attend un programme, le clavier) ne sont pas
 /// concernées. Rend vrai s'il a arrêté quelqu'un.
 pub fn detecter_interblocage() -> bool {
-    if !MINUTERIES.verrouiller().is_empty() || !ATTENTES_CALCUL.verrouiller().is_empty() {
+    if !MINUTERIES.verrouiller().is_empty() || !ATTENTES_CALCUL.verrouiller().is_empty() || crate::minuteurs::un_arme() {
         return false;
     }
     let mut bloquees: Vec<Arc<Tache>> = Vec::new();
