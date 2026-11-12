@@ -162,6 +162,12 @@ const SETITIMER: u64 = 38;
 const TIMERFD_CREATE: u64 = 283;
 const TIMERFD_SETTIME: u64 = 286;
 const TIMERFD_GETTIME: u64 = 287;
+// Les minuteurs POSIX (minuteurs_posix.rs).
+const TIMER_CREATE: u64 = 222;
+const TIMER_SETTIME: u64 = 223;
+const TIMER_GETTIME: u64 = 224;
+const TIMER_GETOVERRUN: u64 = 225;
+const TIMER_DELETE: u64 = 226;
 const EPOLL_CREATE1: u64 = 291;
 const EPOLL_PWAIT2: u64 = 441;
 const POLL: u64 = 7;
@@ -274,6 +280,11 @@ pub fn appel(numero: u64, a: [u64; 6], cadre: &mut Cadre) -> i64 {
         ALARM => crate::alarmes::alarm(a[0]),
         SETITIMER => crate::alarmes::setitimer(a[0], a[1], a[2]),
         TIMERFD_CREATE => crate::timerfd::timerfd_create(a[0], a[1]),
+        TIMER_CREATE => crate::minuteurs_posix::timer_create(a[0], a[1], a[2]),
+        TIMER_SETTIME => crate::minuteurs_posix::timer_settime(a[0], a[1], a[2], a[3]),
+        TIMER_GETTIME => crate::minuteurs_posix::timer_gettime(a[0], a[1]),
+        TIMER_GETOVERRUN => crate::minuteurs_posix::timer_getoverrun(a[0]),
+        TIMER_DELETE => crate::minuteurs_posix::timer_delete(a[0]),
         TIMERFD_SETTIME => crate::timerfd::timerfd_settime(a[0], a[1], a[2], a[3]),
         TIMERFD_GETTIME => crate::timerfd::timerfd_gettime(a[0], a[1]),
         EPOLL_CREATE => crate::epoll::epoll_create(a[0]),
@@ -443,6 +454,11 @@ fn tracer(numero: u64, a: [u64; 6], resultat: Option<i64>) {
         ALARM => ("alarm", 1),
         SETITIMER => ("setitimer", 3),
         TIMERFD_CREATE => ("timerfd_create", 2),
+        TIMER_CREATE => ("timer_create", 3),
+        TIMER_SETTIME => ("timer_settime", 4),
+        TIMER_GETTIME => ("timer_gettime", 2),
+        TIMER_GETOVERRUN => ("timer_getoverrun", 1),
+        TIMER_DELETE => ("timer_delete", 1),
         TIMERFD_SETTIME => ("timerfd_settime", 4),
         TIMERFD_GETTIME => ("timerfd_gettime", 2),
         EPOLL_CREATE => ("epoll_create", 1),

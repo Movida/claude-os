@@ -58,7 +58,7 @@
 #                  linux/signaux (nos codes d'erreur des signaux),
 #                  linux/systeme (uname, futex, prctl...),
 #                  linux/evenements (eventfd, epoll), linux/minuteurs
-#                  (timerfd ; setitimer et alarm), linux/proc,
+#                  (timerfd ; setitimer et alarm ; timer_create), linux/proc,
 #                  linux/clone (clone, clone3), linux/fils et
 #                  linux/courses (des programmes à plusieurs fils)
 #   make suite  -> seulement télécharger et convertir la suite
@@ -190,8 +190,8 @@ boot.bin: programmes.cpio FORCE
 #   - systeme : gcc -static, les petits appels de claude (uname,
 #     sched_getaffinity, futex, prctl) ; sur l'hôte aussi ;
 #   - evenements : gcc -static, eventfd et epoll ; sur l'hôte aussi ;
-#   - minuteurs : gcc -static, timerfd ; setitimer et alarm ; sur l'hôte
-#     aussi ;
+#   - minuteurs : gcc -static, timerfd ; setitimer et alarm ; timer_create ;
+#     sur l'hôte aussi ;
 #   - proc : gcc -static, /proc (maps, statm, exe, /proc/sys) et /sys
 #     (cpu/online, transparent_hugepage) ; sur l'hôte aussi ;
 #   - ajout : gcc -static, deux programmes qui ajoutent au même fichier

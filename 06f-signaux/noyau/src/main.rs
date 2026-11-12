@@ -55,6 +55,7 @@ mod linux;
 mod memoire;
 mod minuteurs;
 mod alarmes;
+mod minuteurs_posix;
 mod pagination;
 mod pile;
 mod ordonnanceur;

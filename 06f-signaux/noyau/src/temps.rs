@@ -307,9 +307,9 @@ pub fn duree(secondes: i64, nanosecondes: i64) -> Option<u64> {
     Some(if secondes >= KTIME_MAX / 1_000_000_000 { KTIME_MAX } else { secondes * 1_000_000_000 + nanosecondes as u64 })
 }
 
-/// Un `struct itimerspec` (timerfd_settime) : la période, puis la
-/// valeur, chacune en `timespec`, en nanosecondes (`duree`). None : l'une
-/// est invalide (`itimerspec64_valid`).
+/// Un `struct itimerspec` (timerfd_settime, timer_settime) : la période,
+/// puis la valeur, chacune en `timespec`, en nanosecondes (`duree`). None :
+/// l'une est invalide (`itimerspec64_valid`).
 pub fn lire_itimerspec(o: &[u8; 32]) -> Option<(u64, u64)> {
     let mot = |i: usize| i64::from_le_bytes(o[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
     Some((duree(mot(0), mot(1))?, duree(mot(2), mot(3))?))
