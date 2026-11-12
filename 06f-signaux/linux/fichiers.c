@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <sys/signalfd.h>
 #include <sys/timerfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1352,9 +1353,17 @@ static void vecteurs_a_une_position(void)
     int tf = timerfd_create(CLOCK_MONOTONIC, 0);
     verifier(ERREUR(v2(tf, 0, &compte, 8, -1, V_NOWAIT), EAGAIN) && ERREUR(v2(tf, 1, &compte, 8, -1, 0), EINVAL),
              "timerfd : RWF_NOWAIT, EAGAIN ; ne s'ecrit pas, EINVAL");
+    sigset_t m, avant;
+    sigemptyset(&m);
+    sigaddset(&m, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &m, &avant);
+    int sf = signalfd(-1, &m, 0);
+    struct signalfd_siginfo si;
+    verifier(ERREUR(v2(sf, 0, &si, sizeof si, -1, V_NOWAIT), EAGAIN), "signalfd : RWF_NOWAIT, EAGAIN");
     struct iovec vide = {lu, 0};
-    verifier(readv(ev, &vide, 1) == 0 && readv(tf, &vide, 1) == 0 && ERREUR(read(ev, lu, 0), EINVAL) && ERREUR(read(tf, lu, 0), EINVAL),
-             "eventfd, timerfd : readv de 0 octet, 0 (un read de 0 octet : EINVAL)");
+    verifier(readv(ev, &vide, 1) == 0 && readv(tf, &vide, 1) == 0 && readv(sf, &vide, 1) == 0 && ERREUR(read(ev, lu, 0), EINVAL)
+             && ERREUR(read(tf, lu, 0), EINVAL) && ERREUR(read(sf, lu, 0), EINVAL),
+             "eventfd, timerfd, signalfd : readv de 0 octet, 0 (un read de 0 octet : EINVAL)");
     struct iovec au_noyau = {(void *)0xffff800000000000UL, 8};
     int ep = epoll_create1(0);
     errno = 0;
@@ -1377,7 +1386,8 @@ static void vecteurs_a_une_position(void)
     verifier(ERREUR(pwrite(co, "x", 1, 0), ESPIPE) && ERREUR(syscall(SYS_pwritev, co, &nouveau, 1, 0L, 0L), ESPIPE),
              "/proc/self/comm ouvert en ecriture : pwrite et pwritev, ESPIPE");
     close(co);
-    int tous[] = {fd, ro, aj, d, nul, plein, ev, tf, ep, ma, oc, cpu};
+    sigprocmask(SIG_SETMASK, &avant, NULL);
+    int tous[] = {fd, ro, aj, d, nul, plein, ev, tf, sf, ep, ma, oc, cpu};
     for (unsigned i = 0; i < sizeof tous / sizeof *tous; i++)
         close(tous[i]);
     verifier(unlink(n) == 0, "preadv : effacer le fichier");

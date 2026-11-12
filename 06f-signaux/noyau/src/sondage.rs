@@ -36,7 +36,7 @@
 //! rendent ERESTARTNOHAND, et leur délai restant est déjà écrit.
 
 use crate::appels_fichiers::{FichierTenu, tenir};
-use crate::attente::{self, EntreeAttente, FileAttente, Rappel, Sommeil};
+use crate::attente::{self, EntreeAttente, FileAttente, FileVisee, Rappel, Sommeil};
 use crate::copie_utilisateur::{copier_depuis_utilisateur, copier_vers_utilisateur};
 use crate::descripteurs::Sorte;
 use crate::reprise::{self, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, Reprise};
@@ -57,6 +57,9 @@ pub const POLLPRI: u32 = 0x002;
 pub const POLLOUT: u32 = 0x004;
 pub const POLLERR: u32 = 0x008;
 pub const POLLHUP: u32 = 0x010;
+/// Le dernier réveil d'une file qui va disparaître (la file des signaux
+/// d'un processus qui finit, `Signaux::drop`) : jamais rendu à un programme.
+pub const POLLFREE: u32 = 0x4000;
 pub const POLLNVAL: u32 = 0x020;
 pub const POLLRDNORM: u32 = 0x040;
 pub const POLLRDBAND: u32 = 0x080;
@@ -72,7 +75,7 @@ pub const PAR_DEFAUT: u32 = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
 pub trait Inscrire {
     /// `tenu` peut changer quand `file` est réveillée ; `cle` : ce qui
     /// intéresse.
-    fn inscrire(&mut self, file: &FileAttente, tenu: &FichierTenu, cle: u32);
+    fn inscrire(&mut self, file: FileVisee<'_>, tenu: &FichierTenu, cle: u32);
 }
 
 /// La table d'un sondage (le `poll_table` de Linux).
@@ -96,7 +99,16 @@ impl<'a> Table<'a> {
     /// le verrou des fichiers).
     pub fn attendre(&mut self, file: &FileAttente, tenu: &FichierTenu) {
         if let Some(i) = self.inscrire.as_deref_mut() {
-            i.inscrire(file, tenu, self.cle);
+            i.inscrire(FileVisee::Empruntee(file), tenu, self.cle);
+        }
+    }
+
+    /// Comme `attendre`, pour une file qui n'appartient pas au fichier
+    /// sondé : l'entrée inscrite la tiendra (`FileVisee::Partagee` : la
+    /// file des signaux d'un processus, pour un signalfd).
+    pub fn attendre_partagee(&mut self, file: &Arc<FileAttente>, tenu: &FichierTenu) {
+        if let Some(i) = self.inscrire.as_deref_mut() {
+            i.inscrire(FileVisee::Partagee(file), tenu, self.cle);
         }
     }
 
@@ -120,6 +132,7 @@ pub fn sonder(o: &FichierTenu, table: &mut Table) -> u32 {
     match o.sorte {
         Sorte::EventFd => o.eventfd().sonder(table, o),
         Sorte::TimerFd => o.timerfd().sonder(table, o),
+        Sorte::SignalFd => o.signalfd().sonder(table, o),
         // /dev/random : prêt à lire dès que son générateur l'est, et le
         // nôtre l'est dès le démarrage (`random_poll` : POLLIN | POLLRDNORM,
         // 0x41 mesuré). /dev/urandom n'a pas d'opération de sondage.
@@ -147,11 +160,13 @@ struct Attente {
 /// file d'un fichier.
 struct EntreeSondage {
     entree: EntreeAttente,
-    /// La file où elle est inscrite (le `wait_address`).
-    file: *const FileAttente,
+    /// Ce qu'elle garde de la file où elle est inscrite (`FileVisee::garder`,
+    /// le `wait_address`).
+    file: *mut FileAttente,
     /// Ce qu'elle attend (le `key`).
     cle: u32,
-    /// Le fichier, tenu tant qu'elle est inscrite : sa file ne disparaît pas.
+    /// Le fichier, tenu tant qu'elle est inscrite : une file qui est à lui ne
+    /// disparaît pas (une file partagée, l'entrée la tient elle-même).
     _tenu: FichierTenu,
     /// L'attente dont elle fait partie.
     attente: *const Attente,
@@ -201,13 +216,13 @@ impl Entrees<'_> {
 
 impl Inscrire for Entrees<'_> {
     /// Le `__pollwait` de Linux.
-    fn inscrire(&mut self, file: &FileAttente, tenu: &FichierTenu, cle: u32) {
+    fn inscrire(&mut self, file: FileVisee<'_>, tenu: &FichierTenu, cle: u32) {
         let attente: *const Attente = self.attente;
         let Some(bloc) = self.place() else {
             self.erreur = true;
             return;
         };
-        bloc.push(EntreeSondage { entree: EntreeAttente::new(), file, cle, _tenu: tenu.dupliquer(), attente });
+        bloc.push(EntreeSondage { entree: EntreeAttente::new(), file: file.garder(), cle, _tenu: tenu.dupliquer(), attente });
         let Some(e) = bloc.last() else { return };
         let qui: *const dyn Rappel = e;
         // SAFETY : l'entrée est dans `e`, qui ne bouge plus (son bloc n'est
@@ -215,7 +230,7 @@ impl Inscrire for Entrees<'_> {
         // (`drop`).
         unsafe { e.entree.preparer_rappel(qui, false) };
         // SAFETY : comme ci-dessus.
-        file.ajouter(unsafe { Pin::new_unchecked(&e.entree) });
+        file.file().ajouter(unsafe { Pin::new_unchecked(&e.entree) });
     }
 }
 
@@ -224,8 +239,10 @@ impl Drop for Entrees<'_> {
     /// fichiers rendus ensuite, avec les blocs.
     fn drop(&mut self) {
         for e in self.blocs.iter().flatten() {
-            // SAFETY : la file vit tant que l'entrée tient son fichier.
-            unsafe { (*e.file).enlever(&e.entree) };
+            // SAFETY : `e.file` vient de `FileVisee::garder`, retirée une
+            // seule fois (ici) ; une file empruntée vit tant que l'entrée
+            // tient son fichier.
+            unsafe { attente::retirer_de(e.file, &e.entree) };
         }
     }
 }

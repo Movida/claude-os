@@ -45,7 +45,7 @@
 //! la `struct file`.
 
 use crate::appels_fichiers::{FichierTenu, installer_fichier_puis, tenir, tenir_ouvert};
-use crate::attente::{self, EntreeAttente, FileAttente, Mutex, Rappel, Sommeil};
+use crate::attente::{self, EntreeAttente, FileAttente, FileVisee, Mutex, Rappel, Sommeil};
 use crate::copie_utilisateur::{copier_depuis_utilisateur, copier_vers_utilisateur, dans_les_bornes};
 use crate::descripteurs::{Fichier, FichierOuvert, Ouverts, Prive, Sorte, Tenu};
 use crate::sondage::{self, Delai, Inscrire, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, Table};
@@ -151,7 +151,8 @@ struct Prets {
 /// celle d'écrivains) : l'élément les porte, sans allocation.
 struct EntreeElement {
     entree: EntreeAttente,
-    /// La file où elle est inscrite (le `whead`).
+    /// Ce qu'elle garde de la file où elle est inscrite (`FileVisee::garder`,
+    /// le `whead`).
     file: AtomicPtr<FileAttente>,
     /// Son élément (le `base`).
     element: AtomicPtr<Element>,
@@ -450,13 +451,14 @@ impl Element {
     fn desinscrire(&self) {
         let n = self.inscrites.swap(0, Relaxed);
         for e in &self.entrees[..n] {
-            let file = e.file.load(Relaxed);
-            // SAFETY : la file vit tant que son fichier est ouvert, et une
+            let file = e.file.swap(core::ptr::null_mut(), Relaxed);
+            // SAFETY : `file` vient de `FileVisee::garder` (`Inscription`),
+            // pris une seule fois (le `swap` d'`inscrites`, puis le sien) ;
+            // une file empruntée vit tant que son fichier est ouvert, et une
             // entrée est retirée avant qu'il ne soit fermé (à DEL, ou à sa
-            // fermeture, sous le verrou des fichiers).
-            if let Some(f) = unsafe { file.as_ref() } {
-                f.enlever(&e.entree);
-            }
+            // fermeture, sous le verrou des fichiers) ; une file partagée,
+            // l'entrée la tient.
+            unsafe { attente::retirer_de(file, &e.entree) };
         }
     }
 
@@ -528,20 +530,20 @@ struct Inscription<'a> {
 }
 
 impl Inscrire for Inscription<'_> {
-    fn inscrire(&mut self, file: &FileAttente, _tenu: &FichierTenu, _cle: u32) {
+    fn inscrire(&mut self, file: FileVisee<'_>, _tenu: &FichierTenu, _cle: u32) {
         let n = self.element.inscrites.load(Relaxed);
         let Some(e) = self.element.entrees.get(n) else {
             self.echec = true;
             return;
         };
-        e.file.store(file as *const FileAttente as *mut FileAttente, Relaxed);
+        e.file.store(file.garder(), Relaxed);
         let qui: *const dyn Rappel = e;
         let exclusive = self.element.evenements.load(Relaxed) & EPOLLEXCLUSIVE != 0;
         // SAFETY : l'entrée est dans l'élément, qui est dans un Arc (il ne
         // bouge pas) et n'est rendu qu'après `desinscrire`.
         unsafe { e.entree.preparer_rappel(qui, exclusive) };
         // SAFETY : comme ci-dessus.
-        file.ajouter(unsafe { Pin::new_unchecked(&e.entree) });
+        file.file().ajouter(unsafe { Pin::new_unchecked(&e.entree) });
         self.element.inscrites.store(n + 1, Relaxed);
     }
 }

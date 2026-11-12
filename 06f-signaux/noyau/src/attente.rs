@@ -248,6 +248,86 @@ fn tache_de(e: &EntreeAttente) -> Option<*const Tache> {
     }
 }
 
+/// La file où inscrire l'entrée d'un rappel (sondage.rs, epoll.rs :
+/// `Inscrire::inscrire`).
+///   - `Empruntee` : celle d'un objet que le possesseur de l'entrée garde en
+///     vie tant qu'elle y est (le fichier sondé, que tient l'entrée d'un
+///     `poll` ; celui d'un élément d'epoll, qui retire ses entrées avant
+///     qu'il ne se ferme) ; le cas de presque toutes les files.
+///   - `Partagee` : une file qui n'appartient pas au fichier sondé, et meurt
+///     sans lui : celle des signaux d'un processus, où attend un signalfd
+///     (le `signalfd_wqh` de Linux, signalfd.rs). L'entrée tient alors une
+///     référence de son Arc, jusqu'à son retrait : la file vit tant qu'une
+///     entrée y est, sans dépendre de l'ordre des fins (un processus ferme
+///     aujourd'hui ses descripteurs avant de rendre ses signaux,
+///     `Processus::drop` ; un descripteur passé à un autre processus, par
+///     SCM_RIGHTS ou fork, pourra lui survivre).
+///     Option écartée, celle de Linux : la file meurt avec le processus,
+///     après un dernier réveil POLLFREE qui fait sortir chaque entrée
+///     d'elle-même (`wake_up_pollfree`, et `ep_poll_callback`) ; mais un
+///     retrait qui se croise avec ce réveil peut encore lire la file, que
+///     Linux ne rend donc qu'après une période de grâce RCU (le
+///     SLAB_TYPESAFE_BY_RCU des `sighand_struct`), et nous n'avons pas de
+///     RCU. Le dernier réveil, lui, est gardé (`Signaux::drop`) : ce que
+///     voit le programme ne change pas.
+#[derive(Clone, Copy)]
+pub enum FileVisee<'a> {
+    Empruntee(&'a FileAttente),
+    Partagee(&'a Arc<FileAttente>),
+}
+
+/// Le bit de ce qu'une entrée garde de sa file (`FileVisee::garder`) qui
+/// dit qu'elle la tient : libre dans l'adresse d'une file, alignée sur 8
+/// (son verrou et ses pointeurs).
+const TENUE: usize = 1;
+const _: () = assert!(core::mem::align_of::<FileAttente>() > TENUE);
+
+impl FileVisee<'_> {
+    /// La file elle-même.
+    pub fn file(&self) -> &FileAttente {
+        match self {
+            FileVisee::Empruntee(f) => f,
+            FileVisee::Partagee(a) => a,
+        }
+    }
+
+    /// Ce que l'entrée garde de la file jusqu'à son retrait (`retirer_de`) :
+    /// son adresse ; pour une file partagée, une référence de son Arc
+    /// (`Arc::into_raw`), marquée par le bit `TENUE`. Dans la même valeur que
+    /// l'adresse, pas dans un second champ : une seule chose à prendre au
+    /// retrait, et à rendre.
+    pub fn garder(self) -> *mut FileAttente {
+        match self {
+            FileVisee::Empruntee(f) => core::ptr::from_ref(f).cast_mut(),
+            FileVisee::Partagee(a) => Arc::into_raw(a.clone()).cast_mut().map_addr(|x| x | TENUE),
+        }
+    }
+}
+
+/// Retire l'entrée de rappel `e` de la file que désigne `garde` (rendue par
+/// `FileVisee::garder` ; nulle : aucune), puis rend la référence de la file
+/// si l'entrée la tenait (la dernière peut la détruire : vide, puisque
+/// chacune de ses entrées tenues en a une).
+///
+/// # Safety
+/// `garde` vient de `FileVisee::garder`, pour la file où `e` est inscrite,
+/// et n'est passée ici qu'une fois ; la file d'une `FileVisee::Empruntee`
+/// vit encore (voir le type).
+pub unsafe fn retirer_de(garde: *mut FileAttente, e: &EntreeAttente) {
+    let tenue = garde.addr() & TENUE != 0;
+    let file = garde.map_addr(|x| x & !TENUE);
+    // SAFETY : la file vit encore : l'appelant le garantit pour une file
+    // empruntée, et l'entrée tient une file partagée.
+    if let Some(f) = unsafe { file.as_ref() } {
+        f.enlever(e);
+    }
+    if tenue {
+        // SAFETY : l'adresse vient d'`Arc::into_raw` (`garder`), et la
+        // référence n'est rendue qu'une fois (l'appelant).
+        drop(unsafe { Arc::from_raw(file.cast_const()) });
+    }
+}
+
 impl FileAttente {
     pub const fn new() -> FileAttente {
         FileAttente { liste: Verrou::new(Liste { tete: core::ptr::null(), queue: core::ptr::null() }) }

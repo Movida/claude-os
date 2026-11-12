@@ -69,6 +69,7 @@ mod reprise;
 mod rusage;
 mod serie;
 mod signaux;
+mod signalfd;
 mod sondage;
 mod statistiques;
 mod sysfs;

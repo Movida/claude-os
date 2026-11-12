@@ -224,6 +224,14 @@ impl FichierTenu {
         }
     }
 
+    /// Le signalfd d'un fichier de sorte SignalFd.
+    pub fn signalfd(&self) -> &crate::signalfd::SignalFd {
+        match &self.prive {
+            Prive::SignalFd(s) => s,
+            _ => unreachable!("un signalfd sans masque"),
+        }
+    }
+
     /// L'epoll d'un fichier de sorte Epoll.
     pub fn epoll(&self) -> &crate::epoll::Epoll {
         match &self.prive {
@@ -1153,9 +1161,10 @@ fn verifier_transfert(tampon: u64, longueur: u64, position: u64) -> Result<u64, 
 
 /// Une position donnée a un sens (FMODE_PREAD et FMODE_PWRITE ; sinon
 /// ESPIPE) : pas pour la console, un terminal chez Linux (`tty_open` passe
-/// par `nonseekable_open`), ni pour un eventfd, un epoll ou un timerfd.
+/// par `nonseekable_open`), ni pour un eventfd, un epoll, un timerfd ou un
+/// signalfd.
 fn a_des_positions(o: &FichierTenu) -> bool {
-    !matches!(o.sorte, Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd)
+    !matches!(o.sorte, Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd)
 }
 
 /// Une position donnée a un sens pour écrire (FMODE_PWRITE ; sinon ESPIPE) :
@@ -1210,6 +1219,7 @@ fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u6
         Sorte::Chemin => Err(-EBADF),
         Sorte::EventFd => evenements::lire(o.eventfd(), o.drapeaux as u64 & O_NONBLOCK != 0, tampon, longueur),
         Sorte::TimerFd => crate::timerfd::lire_morceaux(o, &[(tampon, longueur)], o.drapeaux as u64 & O_NONBLOCK != 0),
+        Sorte::SignalFd => crate::signalfd::lire_morceaux(o, &[(tampon, longueur)], o.drapeaux as u64 & O_NONBLOCK != 0),
         Sorte::Epoll => Err(-EINVAL),
         Sorte::Noyau { .. } => {
             let contenu = procfs::lire(o.fichier(), ici, longueur)?;
@@ -1248,13 +1258,13 @@ pub fn verrou_d_ecriture(n: Numero) -> GardeMutex<'static, ()> {
 fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u64, rwf: u64) -> Result<u64, i64> {
     // Comme pour lire : ESPIPE avant tout (FMODE_PWRITE, qui manque aussi à
     // /proc : `ecrit_a_une_position`), puis EINVAL pour un fichier sans
-    // opération write (FMODE_CAN_WRITE manque : un epoll, un timerfd), avant
-    // le tampon (`vfs_write`) ; tous deux s'ouvrent en lecture et écriture,
-    // EBADF ne peut pas venir avant.
+    // opération write (FMODE_CAN_WRITE manque : un epoll, un timerfd, un
+    // signalfd), avant le tampon (`vfs_write`) ; tous s'ouvrent en lecture et
+    // écriture, EBADF ne peut pas venir avant.
     if position.is_some() && !ecrit_a_une_position(o) {
         return Err(-ESPIPE);
     }
-    if matches!(o.sorte, Sorte::Epoll | Sorte::TimerFd) {
+    if matches!(o.sorte, Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd) {
         return Err(-EINVAL);
     }
     if !o.ecriture {
@@ -1303,7 +1313,7 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
         Sorte::Plein => Err(-ENOSPC),
         Sorte::Dossier | Sorte::Chemin => Err(-EBADF),
         Sorte::EventFd => evenements::ecrire(o.eventfd(), non_bloquant(o, rwf), tampon, longueur),
-        Sorte::Epoll | Sorte::TimerFd => Err(-EINVAL),
+        Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd => Err(-EINVAL),
         // Un fichier du noyau qui s'écrit (procfs::ecrivable : comm) :
         // seuls ses 15 premiers octets comptent, copiés d'abord, sans rien
         // tenir ; pas de position (pwrite : ESPIPE, plus haut ; `comm_write`).
@@ -1442,13 +1452,14 @@ enum Operation {
 /// `generic_read_dir` (EISDIR), les fichiers de /proc faits
 /// d'enregistrements par `seq_read` (maps, statm : /proc/<pid>), et /dev/full
 /// et un eventfd s'écrivent par `write` (ils se lisent par `read_iter`) ;
-/// un epoll ne se lit ni ne s'écrit, un timerfd ne s'écrit pas (il se lit
-/// par `read_iter`) ; tous nos autres fichiers, le tmpfs,
+/// un epoll ne se lit ni ne s'écrit, un timerfd et un signalfd ne
+/// s'écrivent pas (ils se lisent par `read_iter`) ; tous nos autres
+/// fichiers, le tmpfs,
 /// /dev/null, /dev/zero, l'aléa, la console (un terminal chez Linux) et
 /// /proc/sys, par `read_iter` et `write_iter`.
 fn operation(o: &FichierTenu, ecrire: bool) -> Operation {
     match (o.sorte, ecrire) {
-        (Sorte::Epoll, _) | (Sorte::TimerFd, true) => Operation::Aucune,
+        (Sorte::Epoll, _) | (Sorte::TimerFd | Sorte::SignalFd, true) => Operation::Aucune,
         (Sorte::Dossier, false) | (Sorte::Plein | Sorte::EventFd, true) => Operation::Boucle,
         (Sorte::Noyau { lecture: Lecture::Sequence }, _) => Operation::Boucle,
         _ => Operation::Iter,
@@ -1542,10 +1553,15 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u6
     if let Err(e) = verifier_rwf(&o, operation, rwf) {
         return e;
     }
-    // Un timerfd se lit d'un coup, sur tous les morceaux (timerfd.rs) ; il
-    // ne s'écrit pas (`operation` : EINVAL, plus haut).
-    if !ecrire && o.sorte == Sorte::TimerFd {
-        return match crate::timerfd::lire_morceaux(&o, &morceaux, non_bloquant(&o, rwf)) {
+    // Un timerfd et un signalfd se lisent d'un coup, sur tous les morceaux
+    // (timerfd.rs, signalfd.rs) ; ils ne s'écrivent pas (`operation` :
+    // EINVAL, plus haut).
+    if !ecrire && matches!(o.sorte, Sorte::TimerFd | Sorte::SignalFd) {
+        let r = match o.sorte {
+            Sorte::TimerFd => crate::timerfd::lire_morceaux(&o, &morceaux, non_bloquant(&o, rwf)),
+            _ => crate::signalfd::lire_morceaux(&o, &morceaux, non_bloquant(&o, rwf)),
+        };
+        return match r {
             Ok(n) => n as i64,
             Err(e) => e,
         };
@@ -1700,7 +1716,7 @@ pub fn lseek(fd: u64, decalage: u64, depuis: u64) -> i64 {
         (Sorte::Console, _) => return -ESPIPE,
         (Sorte::Null | Sorte::Zero | Sorte::Plein | Sorte::Aleatoire { .. }, _) => return 0,
         // Ni position ni taille : `noop_llseek`, qui rend la position, nulle.
-        (Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd, _) => return position as i64,
+        (Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd, _) => return position as i64,
         (Sorte::Noyau { lecture }, _) => match procfs::deplacer(lecture, position, decalage, depuis) {
             p if p >= 0 => Some(p),
             e => return e,

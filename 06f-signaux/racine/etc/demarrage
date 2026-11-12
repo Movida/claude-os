@@ -36,9 +36,9 @@ LANG=C.UTF-8 HOME=/tmp /bin/pile un 'deux mots'
 wait
 /bin/arbre
 /bin/segments
-# Les signaux (6d) : enregistrés et rendus comme Linux, puis leur file et
-# leur siginfo (6f) ; et livrés à leurs gestionnaires (6f) : le cadre de
-# signal, rt_sigreturn, la pile de secours.
+# Les signaux (6d) : enregistrés et rendus comme Linux, puis leur file, leur
+# siginfo et signalfd (6f) ; et livrés à leurs gestionnaires (6f) : le cadre
+# de signal, rt_sigreturn, la pile de secours.
 /bin/signaux
 /bin/gestionnaires
 # Les appels interrompus par un gestionnaire (6f) : EINTR, ou repris ; et

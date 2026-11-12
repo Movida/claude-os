@@ -162,6 +162,9 @@ const SETITIMER: u64 = 38;
 const TIMERFD_CREATE: u64 = 283;
 const TIMERFD_SETTIME: u64 = 286;
 const TIMERFD_GETTIME: u64 = 287;
+// signalfd (signalfd.rs).
+const SIGNALFD: u64 = 282;
+const SIGNALFD4: u64 = 289;
 // Les minuteurs POSIX (minuteurs_posix.rs).
 const TIMER_CREATE: u64 = 222;
 const TIMER_SETTIME: u64 = 223;
@@ -287,6 +290,8 @@ pub fn appel(numero: u64, a: [u64; 6], cadre: &mut Cadre) -> i64 {
         TIMER_DELETE => crate::minuteurs_posix::timer_delete(a[0]),
         TIMERFD_SETTIME => crate::timerfd::timerfd_settime(a[0], a[1], a[2], a[3]),
         TIMERFD_GETTIME => crate::timerfd::timerfd_gettime(a[0], a[1]),
+        SIGNALFD => crate::signalfd::signalfd(a[0], a[1], a[2]),
+        SIGNALFD4 => crate::signalfd::signalfd4(a[0], a[1], a[2], a[3]),
         EPOLL_CREATE => crate::epoll::epoll_create(a[0]),
         EPOLL_CREATE1 => crate::epoll::epoll_create1(a[0]),
         EPOLL_CTL => crate::epoll::epoll_ctl(a[0], a[1], a[2], a[3]),
@@ -461,6 +466,8 @@ fn tracer(numero: u64, a: [u64; 6], resultat: Option<i64>) {
         TIMER_DELETE => ("timer_delete", 1),
         TIMERFD_SETTIME => ("timerfd_settime", 4),
         TIMERFD_GETTIME => ("timerfd_gettime", 2),
+        SIGNALFD => ("signalfd", 3),
+        SIGNALFD4 => ("signalfd4", 4),
         EPOLL_CREATE => ("epoll_create", 1),
         EPOLL_CREATE1 => ("epoll_create1", 1),
         EPOLL_CTL => ("epoll_ctl", 4),
