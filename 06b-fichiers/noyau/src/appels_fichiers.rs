@@ -207,7 +207,8 @@ pub fn ouvrir_pour_le_noyau(chemin: &[u8], lecture: bool, ecriture: bool) -> Res
 ///   - les drapeaux (`build_open_flags`) : O_PATH ne garde que
 ///     O_DIRECTORY, O_NOFOLLOW et O_CLOEXEC, et n'ouvre ni en lecture ni en
 ///     écriture ; O_CREAT avec O_DIRECTORY : EINVAL ; O_TMPFILE (un fichier
-///     sans nom) : pas pris en charge, EOPNOTSUPP avec un message ;
+///     sans nom, voir `ouvrir_temporaire`) sans O_DIRECTORY (le O_TMPFILE
+///     de la glibc les a tous deux) ou sans le droit d'écrire : EINVAL ;
 ///   - le chemin, copié (EFAULT, ENAMETOOLONG ; vide : ENOENT, comme
 ///     `getname`) ;
 ///   - le numéro de descripteur : plus de numéro libre, EMFILE, avant de
@@ -245,9 +246,14 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
     if drapeaux & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
         return Err(-EINVAL);
     }
-    if drapeaux & O_TMPFILE != 0 {
-        afficherln!("[noyau] open : O_TMPFILE pas pris en charge");
-        return Err(-EOPNOTSUPP);
+    // O_TMPFILE demande O_DIRECTORY : un vieux noyau, qui l'ignore, prend
+    // l'ouverture pour celle d'un dossier, et la refuse (EISDIR) au lieu de
+    // créer un fichier ailleurs. O_ACCMODE à 3 passe (il demande le droit
+    // d'écrire, sans rien ouvrir pour écrire) ; O_TRUNC
+    // n'est pas une écriture ici (vérifié avant qu'il en ajoute le droit).
+    let temporaire = drapeaux & O_TMPFILE != 0;
+    if temporaire && (drapeaux & O_DIRECTORY == 0 || drapeaux & O_ACCMODE == O_RDONLY) {
+        return Err(-EINVAL);
     }
     let chemin = chemin(adresse)?;
     if chemin.is_empty() {
@@ -272,7 +278,16 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
         sans_heure_d_acces: drapeaux & O_NOATIME != 0,
     };
     let maintenant = temps::maintenant();
+    // Ce que rendra F_GETFL : les drapeaux d'état, O_LARGEFILE toujours
+    // (un noyau 64 bits l'impose), sauf pour O_PATH, dont Linux ne garde
+    // que les drapeaux d'O_PATH ; pas ceux qui ne servent qu'à open.
+    let largefile = if chemin_seul { 0 } else { O_LARGEFILE };
+    let gardes = (drapeaux & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)) | largefile;
     let fichier = avec_fin(dirfd, &chemin, suivre_pour(&o, drapeaux & O_NOFOLLOW != 0), |s, cadres, fin, depart| {
+        if temporaire {
+            let liable = drapeaux & O_EXCL == 0;
+            return ouvrir_temporaire(s, cadres, &fin, depart.qui, &o, liable, gardes as u32, maintenant);
+        }
         let ouvert = s.fs.ouvrir(depart.qui, &fin, &o, maintenant).map_err(errno)?;
         let a = s.fs.attributs(ouvert.numero);
         let sorte = match if chemin_seul { Ok(Sorte::Chemin) } else { sorte(a.mode, a.rdev) } {
@@ -289,11 +304,6 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
             let _ = s.fs.tronquer(ouvert.numero, 0, maintenant, cadres);
             s.fs.retirer_les_privileges(depart.qui, ouvert.numero, maintenant);
         }
-        // Ce que rendra F_GETFL : les drapeaux d'état, O_LARGEFILE toujours
-        // (un noyau 64 bits l'impose), sauf pour O_PATH, dont Linux ne garde
-        // que les drapeaux d'O_PATH ; pas ceux qui ne servent qu'à open.
-        let largefile = if chemin_seul { 0 } else { O_LARGEFILE };
-        let gardes = (drapeaux & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)) | largefile;
         s.ouverts.ajouter(FichierOuvert::new(sorte, ouvert, o.lecture, o.ecriture, gardes as u32)).map_err(|f| {
             s.fs.fermer(&f.ouvert, cadres);
             -ENOMEM
@@ -318,6 +328,31 @@ fn ouvrir(dirfd: u64, adresse: u64, drapeaux: u64, mode: u64) -> Result<u64, i64
         return Err(-ENOMEM);
     }
     Ok(fd)
+}
+
+/// La branche O_TMPFILE d'`ouvrir` (le `do_o_tmpfile` de Linux), sous le
+/// verrou des fichiers : un fichier ordinaire sans nom, dans le dossier que
+/// désigne `fin`. Dans l'ordre de Linux :
+///   - le chemin, résolu en suivant un lien final (sauf O_NOFOLLOW : un
+///     lien n'est pas un dossier, ENOTDIR ; « lien/ » le suit), doit être
+///     un dossier : rien, ENOENT ; autre chose, ENOTDIR (`path_lookupat`
+///     avec LOOKUP_DIRECTORY) ;
+///   - `Tmpfs::creer_temporaire` : le droit d'écrire dans le dossier
+///     (EACCES) ; un dossier effacé convient.
+/// O_TRUNC n'y fait rien (Linux ne passe pas par `do_open`) ; sans O_EXCL,
+/// linkat pourra lui donner un nom (`liable`), par AT_EMPTY_PATH.
+#[allow(clippy::too_many_arguments)]
+fn ouvrir_temporaire(s: &mut Systeme, cadres: &mut CadresDuNoyau, fin: &Fin<Numero>, qui: Identite, o: &Ouverture,
+                     liable: bool, gardes: u32, maintenant: fichiers::Temps) -> Result<Fichier, i64> {
+    let dossier = fin.objet.ok_or(errno(Erreur::ENOENT))?;
+    if s.fs.attributs(dossier).mode & S_IFMT != S_IFDIR {
+        return Err(errno(Erreur::ENOTDIR));
+    }
+    let ouvert = s.fs.creer_temporaire(qui, dossier, o.mode, liable, o.ecriture, maintenant).map_err(errno)?;
+    s.ouverts.ajouter(FichierOuvert::new(Sorte::Fichier, ouvert, o.lecture, o.ecriture, gardes)).map_err(|f| {
+        s.fs.fermer(&f.ouvert, cadres);
+        -ENOMEM
+    })
 }
 
 /// open(chemin, drapeaux, droits) : openat depuis le dossier courant. Bun
