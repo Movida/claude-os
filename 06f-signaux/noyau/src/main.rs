@@ -54,6 +54,7 @@ mod irq;
 mod linux;
 mod memoire;
 mod minuteurs;
+mod alarmes;
 mod pagination;
 mod pile;
 mod ordonnanceur;

@@ -745,19 +745,24 @@ fn executer_elf(l: &mut Lanceur, nom: NomCourt, n: Numero, lancement: &Lancement
     // Son dossier de /proc, à lui, avec le lien vers son exécutable.
     let pid = processus::numero_neuf();
     procfs::ajouter_processus(pid, (identite.uid, identite.gid), lancement.complet);
-    let entree = processus::ajouter(processus::Processus {
-        pid,
-        memoire: programme.memoire,
-        descripteurs,
-        dossier: Objet::Tmpfs(racine),
-        racine: Objet::Tmpfs(racine),
-        umask: 0o022,
-        identite,
-        limites: processus::limites_par_defaut(),
-        signaux: crate::signaux::Signaux::new(),
-        fils: Vec::new(),
-        fin_de_groupe: None,
-    }, nom);
+    // Ses alarmes réservent leur minuteur (alarmes.rs) : sans mémoire pour
+    // lui, pas de processus.
+    let entree = crate::alarmes::Alarmes::nouvelles(pid).and_then(|alarmes| {
+        processus::ajouter(processus::Processus {
+            pid,
+            memoire: programme.memoire,
+            descripteurs,
+            dossier: Objet::Tmpfs(racine),
+            racine: Objet::Tmpfs(racine),
+            umask: 0o022,
+            identite,
+            limites: processus::limites_par_defaut(),
+            signaux: crate::signaux::Signaux::new(),
+            alarmes,
+            fils: Vec::new(),
+            fin_de_groupe: None,
+        }, nom)
+    });
     let lance = entree.and_then(|e| tache::lancer_programme(nom, e.clone(), pml4, depart, rsp).map(|_| e));
     match lance {
         Some(processus) => {

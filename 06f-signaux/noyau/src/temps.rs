@@ -368,6 +368,23 @@ pub enum Mesure {
     Sched,
 }
 
+/// Le temps que lit une horloge de mesure `mesure`, d'après le temps de
+/// calcul exact et les tics (en anneau 3, dans le noyau). Un tic compte
+/// TIC_NS, comme sous Linux avec CONFIG_TICK_CPU_ACCOUNTING
+/// (`account_process_tick`, qui ajoute TICK_NSEC à utime ou à stime).
+pub fn mesurer(mesure: Mesure, exact: u64, (programme, noyau): (u64, u64)) -> u64 {
+    match mesure {
+        Mesure::Sched => exact,
+        Mesure::Prof => programme.saturating_add(noyau).saturating_mul(TIC_NS),
+        Mesure::Virt => programme.saturating_mul(TIC_NS),
+    }
+}
+
+/// La durée d'un tic du temps compté au tic (le TICK_NSEC de Linux,
+/// `(NSEC_PER_SEC + HZ / 2) / HZ`) : un HZ de 1000 en donne une
+/// milliseconde juste, quand le tic du PIT dure un peu moins (`duree_tic`).
+pub const TIC_NS: u64 = (1_000_000_000 + horloge::HZ as u64 / 2) / horloge::HZ as u64;
+
 /// Une horloge de calcul (le posix-cpu-timers.c de Linux). Son numéro,
 /// négatif, porte le pid ou le tid visé (complémenté, décalé de trois
 /// bits : le CPUCLOCK_PID ; 0, le processus ou le fil courant), s'il vise

@@ -9,6 +9,8 @@
  */
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <sys/syscall.h>
@@ -39,6 +41,11 @@ static long long ns(struct timespec t)
 #define PROF 0
 #define VIRT 1
 #define SCHED 2
+
+static void sur_alarme(int sig)
+{
+    (void)sig;
+}
 
 static long erreur(long r)
 {
@@ -331,6 +338,30 @@ int main(void)
              "clock_nanosleep : echeances absolues sur MONOTONIC et REALTIME, pas avant");
 
     horloges_de_calcul();
+
+    /* Une durée énorme, interrompue : le reste dit où l'échéance a été
+     * ramenée, au KTIME_MAX (292 ans) de la base de l'attente : TAI dort
+     * dans la sienne, REALTIME relatif dans MONOTONIC (mesuré). */
+    struct sigaction rien = { 0 };
+    rien.sa_handler = sur_alarme;
+    sigaction(SIGALRM, &rien, NULL);
+    clockid_t enormes[] = { CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_TAI }, bases[] = { CLOCK_MONOTONIC, CLOCK_MONOTONIC, CLOCK_TAI };
+    int bornees = 1;
+    for (int k = 0; k < 3; k++) {
+        struct timespec enorme = { INT64_MAX, 0 }, reste = { 0, 0 };
+        /* Répétée : si la machine cale 20 ms entre ces deux lignes, la première alarme passe avant
+         * le sommeil, que plus rien n'interromprait. */
+        ualarm(20000, 20000);
+        int r = clock_nanosleep(enormes[k], 0, &enorme, &reste);
+        clock_gettime(bases[k], &apres);
+        long long attendu = INT64_MAX / 1000000000 - apres.tv_sec;
+        if (r != EINTR || reste.tv_sec < attendu - 1 || reste.tv_sec > attendu + 1) {
+            printf("[linux] temps : clock_nanosleep(%d) de LONG_MAX s : %d, reste %lld au lieu de %lld\n", enormes[k], r, (long long)reste.tv_sec, attendu);
+            bornees = 0;
+        }
+    }
+    ualarm(0, 0);
+    verifier(bornees, "clock_nanosleep de LONG_MAX s, interrompu : le reste jusqu'a KTIME_MAX de sa base");
 
     printf("[linux] temps : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;

@@ -154,6 +154,10 @@ const EPOLL_CTL: u64 = 233;
 const EPOLL_PWAIT: u64 = 281;
 const EVENTFD: u64 = 284;
 const EVENTFD2: u64 = 290;
+// Les alarmes d'un processus (alarmes.rs).
+const GETITIMER: u64 = 36;
+const ALARM: u64 = 37;
+const SETITIMER: u64 = 38;
 // timerfd (timerfd.rs).
 const TIMERFD_CREATE: u64 = 283;
 const TIMERFD_SETTIME: u64 = 286;
@@ -266,6 +270,9 @@ pub fn appel(numero: u64, a: [u64; 6], cadre: &mut Cadre) -> i64 {
         FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),
         EVENTFD => evenements::eventfd(a[0]),
         EVENTFD2 => evenements::eventfd2(a[0], a[1]),
+        GETITIMER => crate::alarmes::getitimer(a[0], a[1]),
+        ALARM => crate::alarmes::alarm(a[0]),
+        SETITIMER => crate::alarmes::setitimer(a[0], a[1], a[2]),
         TIMERFD_CREATE => crate::timerfd::timerfd_create(a[0], a[1]),
         TIMERFD_SETTIME => crate::timerfd::timerfd_settime(a[0], a[1], a[2], a[3]),
         TIMERFD_GETTIME => crate::timerfd::timerfd_gettime(a[0], a[1]),
@@ -432,6 +439,9 @@ fn tracer(numero: u64, a: [u64; 6], resultat: Option<i64>) {
         FUTEX => ("futex", 6),
         EVENTFD => ("eventfd", 1),
         EVENTFD2 => ("eventfd2", 2),
+        GETITIMER => ("getitimer", 2),
+        ALARM => ("alarm", 1),
+        SETITIMER => ("setitimer", 3),
         TIMERFD_CREATE => ("timerfd_create", 2),
         TIMERFD_SETTIME => ("timerfd_settime", 4),
         TIMERFD_GETTIME => ("timerfd_gettime", 2),
@@ -1271,11 +1281,10 @@ fn sysinfo(info: u64) -> i64 {
 ///      gestionnaire : `hrtimer_nanosleep`, reprise.rs).
 /// L'attente se fait au tic qui suit l'échéance, jamais avant (attente.rs).
 /// Sur une horloge de calcul, on attend que le temps de calcul de ce
-/// qu'elle vise (un processus, ou un autre fil du processus) atteigne
-/// l'échéance (il n'a qu'un compte, que lisent les trois mesures :
-/// `processus::Cible::temps`) : un programme d'un seul fil qui dort sur
-/// CLOCK_PROCESS_CPUTIME_ID ne calcule plus, il attend pour toujours
-/// (mesuré sous Linux).
+/// qu'elle vise (un processus, ou un autre fil du processus), dans sa
+/// mesure (`processus::Cible::temps`), atteigne l'échéance : un programme
+/// d'un seul fil qui dort sur CLOCK_PROCESS_CPUTIME_ID ne calcule plus, il
+/// attend pour toujours (mesuré sous Linux).
 fn clock_nanosleep(horloge: u64, drapeaux: u64, duree: u64, reste: u64) -> i64 {
     // Un `int` : ses 32 bits bas, le reste du registre ne compte pas.
     let drapeaux = drapeaux as u32 as u64;
