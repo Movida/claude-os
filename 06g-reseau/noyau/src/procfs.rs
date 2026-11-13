@@ -147,6 +147,8 @@ const NET_PNP: u32 = 20;
 const NET_ROUTE: u32 = 21;
 const NET_DEV: u32 = 22;
 const NET_ARP: u32 = 23;
+/// /proc/net/snmp (reseau/snmp.rs).
+const NET_SNMP: u32 = 26;
 /// /proc/sys/kernel/yama/ptrace_scope (pidfd.rs) : 1, le réglage d'Ubuntu,
 /// que suit pidfd_getfd.
 const YAMA_PTRACE_SCOPE: u32 = 43;
@@ -191,6 +193,7 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     p.ajouter(net, b"dev", 0o444, (0, 0), net_fichier(NET_DEV), maintenant)?;
     p.ajouter(net, b"pnp", 0o444, (0, 0), net_fichier(NET_PNP), maintenant)?;
     p.ajouter(net, b"route", 0o444, (0, 0), net_fichier(NET_ROUTE), maintenant)?;
+    p.ajouter(net, b"snmp", 0o444, (0, 0), net_fichier(NET_SNMP), maintenant)?;
     p.ajouter(racine, b"stat", 0o444, (0, 0), Contenu::Fichier { source: STAT_NOYAU, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"uptime", 0o444, (0, 0), Contenu::Fichier { source: UPTIME, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, maintenant)?;
@@ -883,7 +886,7 @@ pub fn lecture(source: u32) -> Lecture {
         OVERCOMMIT_MEMORY | MMAP_MIN_ADDR | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | PIPE_USER_PAGES_HARD
         | YAMA_PTRACE_SCOPE => Lecture::Valeur,
         MAPS | MAPS_SANS_MEMOIRE | STATM | COMM | STAT | STAT_FIL | STATUS | FDINFO | BANNIERE | STAT_NOYAU | UPTIME | CPUINFO | NET_PNP
-        | NET_ROUTE | NET_DEV | NET_ARP => Lecture::Sequence,
+        | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP => Lecture::Sequence,
         // Nommées une à une, sans cas par défaut : une source que cette liste
         // ne connaît pas est une erreur du noyau, pas un attribut.
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
@@ -1126,11 +1129,12 @@ fn produire(source: u32, argument: u64, curseur: u64) -> Result<Enregistrement, 
                 None => Ok(None),
             }
         }
-        NET_PNP | NET_ROUTE | NET_DEV | NET_ARP => {
+        NET_PNP | NET_ROUTE | NET_DEV | NET_ARP | NET_SNMP => {
             let f = match source {
                 NET_PNP => crate::reseau::proc::Fichier::Pnp,
                 NET_ROUTE => crate::reseau::proc::Fichier::Route,
                 NET_DEV => crate::reseau::proc::Fichier::Dev,
+                NET_SNMP => crate::reseau::proc::Fichier::Snmp,
                 _ => crate::reseau::proc::Fichier::Arp,
             };
             match crate::reseau::proc::ligne(f, curseur) {

@@ -23,13 +23,31 @@
 //! sur place (`compiler_options`, l'`ip_options_compile` de Linux) ; une
 //! option fausse reçoit un « problème de paramètre » qui dit son octet, et
 //! le paquet est jeté ; un paquet à route source (LSRR, SSRR) est jeté sans
-//! rien dire, comme Linux par défaut (`accept_source_route` à 0). Un fragment est jeté (pas de réassemblage :
+//! rien dire, comme Linux par défaut (`accept_source_route` à 0). Un
+//! fragment pour nous est jeté à la livraison (pas de réassemblage :
 //! « Reste à faire »). Avant la configuration, les réponses au client DHCP
 //! (port 68) lui sont passées quelle que soit leur destination (le
 //! `ic_bootp_recv` de Linux, branché avant ce tri, qui ne prend qu'un paquet
 //! entier, sans options).
 //! Puis le protocole : UDP (udp.rs), ICMP (icmp.rs) ; un autre, ou un
 //! datagramme UDP sans socket, reçoit l'erreur ICMP de Linux.
+//!
+//! LES COMPTEURS d'IP (/proc/net/snmp, snmp.rs), aux places de Linux :
+//! chaque paquet arrivé (InReceives), avant tout examen ; un en-tête ou une
+//! option faux (InHdrErrors), sauf un paquet plus court que ne le dit un
+//! en-tête juste (InTruncatedPkts, d'IpExt, que /proc/net/snmp ne montre
+//! pas) ; un paquet pas pour nous (InAddrErrors : `ip_error`, nous ne
+//! routons pas) ; livré à un protocole (InDelivers), ou d'un protocole
+//! inconnu (InUnknownProtos) ; un fragment, que nous ne recollons pas : une
+//! demande de réassemblage et un échec (ReasmReqds, ReasmFails), ce que
+//! compte Linux d'un morceau qu'il ne peut pas mettre en file. Les martiens
+//! et les routes sources ne sont pas des compteurs de snmp (Linux :
+//! /proc/net/stat/rt_cache, et un message) : les nôtres (MARTIENS,
+//! ROUTES_SOURCES) ne sont pas montrés. À la sortie : chaque paquet à
+//! émettre (OutRequests : `__ip_local_out`), chaque paquet confié à une
+//! interface (OutTransmits : `ip_finish_output2`) ; rien n'est découpé
+//! (FragOKs, FragFails et FragCreates restent à zéro). OutNoRoutes et
+//! OutDiscards sont comptés par qui envoie (datagramme.rs, icmp.rs).
 //!
 //! LA SORTIE (`ip_queue_xmit`, `ip_make_skb`) : la route (`router`), puis
 //! l'en-tête, puis l'interface : `lo` pour une de nos adresses (Linux
@@ -46,24 +64,27 @@
 
 use super::interface::{self, Interface};
 use super::paquet::Paquet;
+use super::snmp::MIB;
 use crate::verrou::Verrou;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use formats::reseau::{dhcp as format_dhcp, ethernet, icmp, ipv4, udp};
+use formats::reseau::{Erreur, dhcp as format_dhcp, ethernet, icmp, ipv4, udp};
+use inet::snmp::Ip;
 use inet::routes::{Chemin, Table};
 
 const ENETUNREACH: i64 = 101;
 
+/// Le TTL d'un paquet sans IP_TTL (le réglage `ip_default_ttl`, que
+/// montrent /proc/sys/net et /proc/net/snmp).
+pub const TTL_DEFAUT: u8 = 64;
+
 /// Les adresses et les routes ; faites au démarrage.
 static TABLE: Verrou<Option<Table>> = Verrou::new(None);
 
-/// Les paquets jetés à l'entrée, pas encore montrés : en-tête faux, pas
-/// pour nous, fragments, options fausses (les compteurs
-/// d'`/proc/net/snmp` de Linux), martiens, routes sources.
-static ENTETES_FAUX: AtomicU64 = AtomicU64::new(0);
+/// Les paquets jetés à l'entrée qui ne sont pas des compteurs de
+/// /proc/net/snmp : les martiens (le `in_martian_src` et `in_martian_dst`
+/// de /proc/net/stat/rt_cache chez Linux), les routes sources (un message,
+/// avec `log_martians`). Pas montrés.
 static MARTIENS: AtomicU64 = AtomicU64::new(0);
-static PAS_POUR_NOUS: AtomicU64 = AtomicU64::new(0);
-static FRAGMENTS: AtomicU64 = AtomicU64::new(0);
-static OPTIONS: AtomicU64 = AtomicU64::new(0);
 static ROUTES_SOURCES: AtomicU64 = AtomicU64::new(0);
 
 /// L'identifiant des paquets qui en demandent un sans être d'une socket
@@ -140,9 +161,23 @@ fn lire_options(i: &Interface, h: &ipv4::Ipv4, p: &mut Paquet) -> Option<Result<
 /// du réseau ; `trame_diffusee` : sa trame allait à toutes les machines
 /// (jamais d'erreur ICMP en réponse).
 pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
-    let Ok((h, charge)) = ipv4::lire(p.donnees()) else { return compter(&ENTETES_FAUX) };
+    MIB.ip(Ip::InReceives);
+    let (h, charge) = match ipv4::lire(p.donnees()) {
+        Ok(x) => x,
+        Err(e) => {
+            if !(e == Erreur::Tronque && ipv4::lire_cite(p.donnees()).is_ok()) {
+                MIB.ip(Ip::InHdrErrors);
+            }
+            return;
+        }
+    };
     // Le client DHCP d'abord, avant le tri des destinations : l'interface
-    // n'a pas encore d'adresse.
+    // n'a pas encore d'adresse. Linux lui passe la trame à côté d'IP (deux
+    // gestionnaires de trames IPv4, `ic_bootp_recv` et `ip_rcv`) ; nous ne la
+    // passons qu'à lui : notre client peut prendre son adresse avant qu'IP
+    // ne trie la trame, qui serait alors « pour nous », vers un port 68 sans
+    // socket : une erreur ICMP partirait vers le serveur. Comptée à
+    // l'arrivée seulement.
     if h.protocole == ipv4::UDP && !h.est_un_fragment() && h.longueur_entete == ipv4::ENTETE && super::dhcp::en_cours(i.index) {
         if let Ok((u, message)) = udp::lire(charge, h.source, h.destination, true) {
             if u.source == format_dhcp::PORT_SERVEUR && u.destination == format_dhcp::PORT_CLIENT {
@@ -173,7 +208,7 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
             // octet, dans les 8 bits forts de ses 4 octets (`icmp_send`
             // d'`ip_options_compile`) ; jamais pour une diffusion.
             Some(Err(place)) => {
-                compter(&OPTIONS);
+                MIB.ip(Ip::InHdrErrors);
                 if !diffusion {
                     super::icmp::envoyer_erreur(icmp::PARAMETRE, 0, (place as u32) << 24, p.donnees(), i.boucle(), pour_nous,
                                                 trame_diffusee);
@@ -184,11 +219,8 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
             Some(Ok(_)) => {}
         }
     }
-    if h.est_un_fragment() {
-        return compter(&FRAGMENTS);
-    }
     if !pour_nous {
-        return compter(&PAS_POUR_NOUS);
+        return MIB.ip(Ip::InAddrErrors);
     }
     livrer(i, h, p, diffusion, trame_diffusee, !i.boucle());
 }
@@ -198,8 +230,10 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
 /// le tri de l'entrée (Linux garde la route de la sortie, `skb_dst` : la
 /// source, qui est à nous, n'est pas un martien) ni d'options (nous n'en
 /// écrivons pas), sa somme d'UDP tenue pour juste (CHECKSUM_UNNECESSARY,
-/// `dev_loopback_xmit`).
+/// `dev_loopback_xmit`). Elle compte comme un paquet arrivé (Linux la fait
+/// repasser par `ip_rcv`).
 pub fn recevoir_la_diffusion(i: &'static Interface, p: Paquet) {
+    MIB.ip(Ip::InReceives);
     let Ok((h, _)) = ipv4::lire(p.donnees()) else { return };
     livrer(i, h, p, true, false, false);
 }
@@ -212,6 +246,14 @@ pub fn recevoir_la_diffusion(i: &'static Interface, p: Paquet) {
 /// sa somme d'UDP reste à vérifier (venu par une carte ; par lo, Linux
 /// laisse l'envoi à CHECKSUM_PARTIAL, qui vaut une somme juste).
 fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, diffusion: bool, trame_diffusee: bool, a_verifier: bool) {
+    // Un morceau : jeté, sans réassemblage (`ip_local_deliver` recolle
+    // avant tout protocole). Linux compte ainsi un morceau qu'il ne peut pas
+    // mettre en file (le `ip_find` raté d'`ip_defrag`).
+    if h.est_un_fragment() {
+        MIB.ip(Ip::ReasmReqds);
+        MIB.ip(Ip::ReasmFails);
+        return;
+    }
     let longueur = h.longueur as usize - h.longueur_entete;
     let _ = p.retirer_entete(h.longueur_entete);
     p.couper(longueur);
@@ -225,6 +267,9 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, diffusion: bool, 
         }
         super::icmp::envoyer_erreur(icmp::INJOIGNABLE, code, 0, p.donnees(), i.boucle(), true, trame_diffusee);
     };
+    // Livré, même jeté ensuite par le protocole (`ip_protocol_deliver_rcu`) ;
+    // un protocole que nous n'avons pas (TCP compris) : InUnknownProtos.
+    MIB.ip(if matches!(h.protocole, ipv4::UDP | ipv4::ICMP) { Ip::InDelivers } else { Ip::InUnknownProtos });
     match h.protocole {
         ipv4::UDP => {
             if let Err(p) = super::udp::recevoir(i.index, h.source, h.destination, diffusion, a_verifier, p) {
@@ -320,6 +365,7 @@ pub fn identifiant() -> u16 {
 /// `dev_queue_xmit` de Linux). Rien ne revient : un paquet perdu en route
 /// (file pleine, voisin muet) l'est sans le dire, comme sur un câble.
 pub fn emettre(c: Chemin, e: &Envoi, mut p: Paquet) {
+    MIB.ip(Ip::OutRequests);
     let longueur = (p.longueur() + ipv4::ENTETE) as u16;
     let Some(entete) = p.ajouter_entete(ipv4::ENTETE) else { return };
     let entete: &mut [u8; ipv4::ENTETE] = entete.try_into().expect("20 octets");
@@ -337,6 +383,7 @@ pub fn emettre(c: Chemin, e: &Envoi, mut p: Paquet) {
         longueur_entete: ipv4::ENTETE,
     });
     let Some(i) = interface_de(&c) else { return };
+    MIB.ip(Ip::OutTransmits);
     match c {
         // lo : pas de voisin (IFF_NOARP), une adresse matérielle nulle.
         Chemin::Locale { .. } => super::ethernet::emettre(i, [0; 6], ethernet::IPV4, p),
@@ -363,7 +410,7 @@ fn rendre_une_copie(i: &'static Interface, p: &Paquet) {
 /// Émet par `i` le paquet `p` (sa charge en place) en diffusion limitée
 /// (255.255.255.255), de la source `source` (0.0.0.0 avant d'avoir une
 /// adresse), pour le protocole `protocole` : le client DHCP. TTL 64 (le
-/// `ip_default_ttl` de Linux), DF (comme `ipconfig.c`), identifiant 0 (DF :
+/// `ip_default_ttl`), DF (comme `ipconfig.c`), identifiant 0 (DF :
 /// le paquet ne sera jamais fragmenté).
 pub fn emettre_en_diffusion(i: &'static Interface, source: [u8; 4], protocole: u8, mut p: Paquet) {
     let longueur = (p.longueur() + ipv4::ENTETE) as u16;
@@ -376,7 +423,7 @@ pub fn emettre_en_diffusion(i: &'static Interface, source: [u8; 4], protocole: u
         ne_pas_fragmenter: true,
         fragments_suivants: false,
         decalage: 0,
-        ttl: 64,
+        ttl: TTL_DEFAUT,
         protocole,
         source,
         destination: ipv4::DIFFUSION,

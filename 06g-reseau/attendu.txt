@@ -54,8 +54,8 @@
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 50, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 52 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 51, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 53 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -191,6 +191,8 @@
 [noyau] courses : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] reseau : toutes les verifications : ok
 [noyau] reseau : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] snmp : toutes les verifications : ok
+[noyau] snmp : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] passerelle : /proc/net/route comme Linux : ok
 [linux] passerelle : /proc/net/route lu par morceaux : ok
 [linux] passerelle : /etc/resolv.conf -> /proc/net/pnp : ok

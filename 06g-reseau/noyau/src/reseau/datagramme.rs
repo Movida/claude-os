@@ -4,8 +4,13 @@
 //! l'ordre de vérification de Linux ; la table où une socket prend son
 //! port est celle de son protocole (`table`). Ce que fait chaque protocole
 //! d'un envoi et d'une arrivée est dans le sien (udp.rs, ping.rs).
+//! Deux compteurs d'IP (/proc/net/snmp) sont communs à leurs envois : pas de
+//! route (OutNoRoutes, `router` : l'ENETUNREACH d'`udp_sendmsg`, de
+//! `ping_v4_sendmsg` et d'`__ip4_datagram_connect`), et un paquet qu'on ne
+//! peut pas faire (OutDiscards, `jete` : le `error:` d'`__ip_append_data`).
 
 use super::ipv4;
+use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
 use crate::{cpu, tache, temps};
@@ -14,6 +19,7 @@ use core::sync::atomic::Ordering;
 use formats::reseau::ipv4 as format_ipv4;
 use inet::ports;
 use inet::routes::Chemin;
+use inet::snmp::Ip;
 
 const EAGAIN: i64 = 11;
 const EACCES: i64 = 13;
@@ -233,7 +239,6 @@ pub struct Trajet {
 pub fn router(inet: &Inet, destination: [u8; 4], c: &Controle, drapeaux: u64) -> Result<Trajet, i64> {
     const MSG_DONTROUTE: u64 = 4;
     const ENODEV: i64 = 19;
-    const ENETUNREACH: i64 = 101;
     // IP_PKTINFO remplace l'adresse liée, même par 0.0.0.0 : la route choisit
     // alors (`ip_cmsg_send` : `ipc->addr`, mesuré).
     let demandee = c.source.or_else(|| source_liee(inet)).filter(|&a| a != format_ipv4::AUCUNE);
@@ -242,16 +247,16 @@ pub fn router(inet: &Inet, destination: [u8; 4], c: &Controle, drapeaux: u64) ->
             return Err(-EINVAL);
         }
         if !ipv4::avec_table(|t| t.est_a_nous(a)).unwrap_or(false) {
-            return Err(-ENETUNREACH);
+            return Err(sans_route());
         }
     }
     if c.interface.is_some_and(|k| k != 0 && super::interface::par_index(k).is_none()) {
         return Err(-ENODEV);
     }
-    let (chemin, destination) = ipv4::router(destination, demandee)?;
+    let (chemin, destination) = ipv4::router(destination, demandee).map_err(|_| sans_route())?;
     if (inet.options.dontroute || drapeaux & MSG_DONTROUTE != 0)
         && matches!(chemin, Chemin::Unicast { prochain, .. } if prochain != destination) {
-        return Err(-ENETUNREACH);
+        return Err(sans_route());
     }
     let source = demandee.unwrap_or_else(|| ipv4::source(&chemin));
     if format_ipv4::boucle(source) && !ipv4::par_lo(&chemin) {
@@ -300,7 +305,7 @@ impl Depart {
         };
         ipv4::Envoi {
             source: self.source, destination: self.destination, protocole,
-            ttl: self.ttl.or(inet.options.ttl).unwrap_or(64), tos: self.tos,
+            ttl: self.ttl.or(inet.options.ttl).unwrap_or(ipv4::TTL_DEFAUT), tos: self.tos,
             identifiant, ne_pas_fragmenter: matches!(pmtudisc, 1..=3), confirmer: self.confirmer,
         }
     }
@@ -330,12 +335,14 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
         }
         return Err(-EMSGSIZE);
     }
+    // (Chez Linux, ces deux refus viennent de l'attente de la place, dans
+    // `__ip_append_data` : des paquets jetés.)
     let erreur = s.prendre_erreur();
     if erreur != 0 {
-        return Err(-(erreur as i64));
+        return Err(jete(-(erreur as i64)));
     }
     if s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0 {
-        return Err(-EPIPE);
+        return Err(jete(-EPIPE));
     }
     Ok(Depart {
         chemin, source, destination, ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos), confirmer: drapeaux & MSG_CONFIRM != 0,
@@ -357,7 +364,12 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
 /// Chaque tour se fait interruptions coupées, de ce qu'on voit jusqu'au
 /// sommeil, comme `Socket::attendre_lecture` : la place ne peut pas être
 /// rendue entre les deux sans réveiller (un seul processeur).
+/// Chaque erreur jette le paquet (OutDiscards).
 pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
+    attendre_la_place(s, non_bloquant, delai).map_err(jete)
+}
+
+fn attendre_la_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Result<(), i64> {
     const EINTR: i64 = 4;
     const EPIPE: i64 = 32;
     let echeance = delai.map(|d| temps::ns_monotone().saturating_add(d));
@@ -374,6 +386,9 @@ pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Res
         if s.envois.place() {
             break Ok(());
         }
+        // SOCK_NOSPACE, tel que le lit `udp_sendmsg` : posé à chaque place
+        // manquée, il ne s'efface pas (`place_manquee`).
+        s.place_manquee.store(true, Ordering::Relaxed);
         if non_bloquant {
             break Err(-EAGAIN);
         }
@@ -391,4 +406,18 @@ pub fn attendre_place(s: &Socket, non_bloquant: bool, delai: Option<u64>) -> Res
         cpu::activer_interruptions();
     }
     r
+}
+
+/// Pas de route : ENETUNREACH, compté (OutNoRoutes).
+fn sans_route() -> i64 {
+    const ENETUNREACH: i64 = 101;
+    MIB.ip(Ip::OutNoRoutes);
+    -ENETUNREACH
+}
+
+/// Le paquet d'un envoi ne peut pas être fait (la place, la mémoire, la copie : le
+/// `error:` d'`__ip_append_data`) : l'erreur `e`, et un paquet jeté (OutDiscards).
+pub fn jete(e: i64) -> i64 {
+    MIB.ip(Ip::OutDiscards);
+    e
 }

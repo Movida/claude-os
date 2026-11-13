@@ -6,7 +6,9 @@
 //!     de fib_trie.c), chaque ligne complétée à 127 colonnes ;
 //!   - `dev` : les compteurs de chaque interface (le `dev_seq_show` de
 //!     net-procfs.c) ;
-//!   - `arp` : la table des voisins (le `arp_seq_show` d'arp.c).
+//!   - `arp` : la table des voisins (le `arp_seq_show` d'arp.c) ;
+//!   - `snmp` : les compteurs d'IP, d'ICMP, de TCP et d'UDP (le
+//!     `snmp_seq_show` de proc.c), en une fois.
 //! Les adresses de `route` s'écrivent comme Linux les imprime : le mot de
 //! 32 bits gros-boutiste lu comme un nombre de la machine (petit-boutiste),
 //! en hexadécimal : 10.0.2.2 donne 0202000A.
@@ -24,6 +26,7 @@ pub enum Fichier {
     Route,
     Dev,
     Arp,
+    Snmp,
 }
 
 /// Un bloc du tas où écrire avec `write!`, qui échoue sans paniquer.
@@ -52,6 +55,7 @@ pub fn ligne(f: Fichier, n: u64) -> Result<Option<Vec<u8>>, ()> {
         Fichier::Route => route(&mut t, n),
         Fichier::Dev => dev(&mut t, n),
         Fichier::Arp => super::arp::ligne_proc(n, &mut t),
+        Fichier::Snmp => snmp(&mut t, n),
     };
     match ecrite {
         Ok(true) => Ok(Some(t.0)),
@@ -104,6 +108,15 @@ enum Ligne {
     Domaine,
     Dns([u8; 4]),
     Serveur([u8; 4]),
+}
+
+/// /proc/net/snmp : un seul enregistrement, tout le texte (`single_open`).
+fn snmp(t: &mut Texte, n: u64) -> Result<bool, fmt::Error> {
+    if n > 0 {
+        return Ok(false);
+    }
+    super::snmp::MIB.ecrire(super::ipv4::TTL_DEFAUT, t)?;
+    Ok(true)
 }
 
 /// Complète la ligne à 127 colonnes, puis le saut de ligne (le

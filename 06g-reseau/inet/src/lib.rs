@@ -10,7 +10,7 @@
 //! (voisins.rs), à quelle socket UDP va un datagramme et quels ports une
 //! socket peut prendre (ports.rs), et de même pour les sockets de ping et
 //! leurs identifiants (idents.rs), combien d'erreurs ICMP envoyer à chaque
-//! machine (pairs.rs). Rien
+//! machine (pairs.rs) ; et les compteurs de /proc/net/snmp (snmp.rs). Rien
 //! ici ne lit l'horloge ni ne tire au hasard : l'heure (en nanosecondes) et
 //! le hasard sont des arguments, si bien qu'un test peut faire passer 45
 //! secondes en une ligne, et rejouer exactement un cas.
@@ -27,4 +27,5 @@ pub mod idents;
 pub mod pairs;
 pub mod ports;
 pub mod routes;
+pub mod snmp;
 pub mod voisins;

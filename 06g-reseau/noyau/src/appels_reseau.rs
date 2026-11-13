@@ -1259,7 +1259,7 @@ fn lire_option_ip(s: &Socket, option: i32) -> Result<i32, i64> {
         IP_PKTINFO => op.pktinfo as i32,
         IP_RECVERR => op.recverr as i32,
         IP_TOS => op.tos as i32,
-        IP_TTL => op.ttl.unwrap_or(64) as i32,
+        IP_TTL => op.ttl.unwrap_or(crate::reseau::ipv4::TTL_DEFAUT) as i32,
         IP_MTU_DISCOVER => op.pmtudisc as i32,
         _ => return Err(-ENOPROTOOPT),
     })

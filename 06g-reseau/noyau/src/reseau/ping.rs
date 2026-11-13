@@ -21,6 +21,7 @@ use super::datagramme::{self, Controle};
 use super::icmp::ErreurRecue;
 use super::ipv4;
 use super::paquet::Paquet;
+use super::snmp::MIB;
 use super::socket::{self, Admission, AF_INET, Datagramme, Inet, Socket};
 use crate::verrou::Verrou;
 use alloc::sync::Arc;
@@ -40,7 +41,8 @@ const ENOBUFS: i64 = 105;
 /// La table des identifiants ; faite au démarrage.
 static IDENTS: Verrou<Option<Table<Arc<Socket>>>> = Verrou::new(None);
 
-/// Les réponses jetées : sans socket, ou la file pleine.
+/// Les réponses jetées : sans socket, ou la file pleine (pas des compteurs
+/// de /proc/net/snmp, chez Linux non plus : pas montrés).
 static SANS_SOCKET: AtomicU64 = AtomicU64::new(0);
 static FILE_PLEINE: AtomicU64 = AtomicU64::new(0);
 
@@ -146,13 +148,15 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
     let delai = inet.options.sndtimeo;
     drop(inet);
     datagramme::attendre_place(s, drapeaux & MSG_DONTWAIT != 0, delai)?;
-    let Some(mut p) = Paquet::vide(longueur) else { return Err(-ENOBUFS) };
+    let Some(mut p) = Paquet::vide(longueur) else { return Err(datagramme::jete(-ENOBUFS)) };
     p.attacher(&s.envois);
-    let Some(m) = p.ajouter_fin(longueur) else { return Err(-ENOBUFS) };
-    remplir(icmp::ENTETE, &mut m[icmp::ENTETE..])?;
+    let Some(m) = p.ajouter_fin(longueur) else { return Err(datagramme::jete(-ENOBUFS)) };
+    remplir(icmp::ENTETE, &mut m[icmp::ENTETE..]).map_err(datagramme::jete)?;
     let numero = u16::from_be_bytes([entete[6], entete[7]]);
     icmp::ecrire(m, &Icmp { genre, code: 0, reste: icmp::reste_echo(ident, numero) });
     let envoi = d.envoi(&mut s.appels.verrouiller(), format_ipv4::ICMP);
+    // Un message ICMP qui part (`icmp_out_count`, dans `__ip_make_skb`).
+    MIB.icmp_sortie(genre);
     ipv4::emettre(d.chemin, &envoi, p);
     Ok(longueur)
 }
@@ -170,7 +174,7 @@ pub fn recevoir(interface: u32, source: [u8; 4], destination: [u8; 4], p: Paquet
     };
     let taille = p.taille_vraie();
     let d = Datagramme { paquet: p, source, port: 0, destination, interface, taille };
-    if !s.deposer(d, Admission::Ordinaire) {
+    if s.deposer(d, Admission::Ordinaire).is_err() {
         FILE_PLEINE.fetch_add(1, Ordering::Relaxed);
     }
 }
