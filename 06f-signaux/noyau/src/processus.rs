@@ -105,6 +105,9 @@ pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_SIGPENDING: usize = 11;
+/// La limite du RSS : sans effet chez Linux depuis 2.6, mais gardée et
+/// montrée (`rsslim` de /proc/<pid>/stat).
+pub const RLIMIT_RSS: usize = 5;
 /// RLIM_INFINITY.
 pub const INFINI: u64 = u64::MAX;
 
@@ -227,10 +230,6 @@ impl Drop for Processus {
 pub struct Entree {
     pid: u32,
     processus: Verrou<Option<Processus>>,
-    /// Ses limites, gardées à la mort de sa tâche : prlimit64 les lit et les
-    /// change jusqu'à son recueil, comme chez Linux, dont la `signal_struct`
-    /// les garde.
-    limites: Verrou<[(u64, u64); LIMITES]>,
     code: AtomicI32,
     /// Son temps de calcul, en nanosecondes : celui de tous ses fils,
     /// vivants et morts, compté avec celui de chaque fil (tache.rs), sans
@@ -276,6 +275,77 @@ pub struct Entree {
     identite: Identite,
     lance: fichiers::Temps,
     exe: Verrou<(Vec<u8>, Option<Numero>)>,
+    /// La tâche de son fil principal, gardée jusqu'au recueil, même morte
+    /// (Linux garde le `task_struct` du leader jusqu'à `release_task`) :
+    /// /proc/<pid>/stat et status la lisent vivante, partie avant les autres
+    /// fils, ou zombie. Posée par `attacher`, prise par `recueillir`, hors
+    /// du verrou de la table : le cycle tâche → entrée → tâche est rompu là.
+    /// Option écartée : recopier dans l'entrée, à la fin du fil principal,
+    /// ce que /proc montre de sa tâche (ses comptes, son état, ses
+    /// drapeaux...) ; deux sources pour la même chose, et une recopie à
+    /// tenir à jour à chaque champ ajouté.
+    principal: Verrou<Option<Arc<Tache>>>,
+    /// Ce que /proc montre encore du fil principal parti, ou du processus
+    /// fini (voir `Souvenir`).
+    souvenir: Verrou<Souvenir>,
+}
+
+/// Ce qui vivait dans le `Fil` du fil principal et dans le `Processus`,
+/// rendus avant le recueil, et que /proc/<pid>/stat et status montrent
+/// encore (Linux garde jusqu'au recueil les `pending` et `blocked` de la
+/// tâche du leader, le `signal_struct` et le `sighand_struct` du
+/// processus) : leurs valeurs seules. Et ses limites, que prlimit64 lit et
+/// change encore.
+#[derive(Clone, Copy)]
+struct Souvenir {
+    /// À la fin du fil principal : les signaux qui l'attendaient lui seul,
+    /// et son masque.
+    attente_du_principal: u64,
+    masque_du_principal: u64,
+    /// À la fin du dernier fil : les signaux ignorés et attrapés, ceux qui
+    /// attendaient le processus, le statut de la fin du groupe, l'identité,
+    /// les limites.
+    ignores: u64,
+    attrapes: u64,
+    attente: u64,
+    fin_de_groupe: Option<i32>,
+    identite: Identite,
+    limites: [(u64, u64); LIMITES],
+}
+
+impl Souvenir {
+    const VIDE: Souvenir = Souvenir {
+        attente_du_principal: 0, masque_du_principal: 0, ignores: 0, attrapes: 0, attente: 0, fin_de_groupe: None,
+        identite: Identite::ROOT, limites: [(INFINI, INFINI); LIMITES],
+    };
+}
+
+/// Ce que /proc/<pid>/stat et status montrent d'un processus et de l'un de
+/// ses fils (`vue`), pris sous le verrou du processus s'il vit encore,
+/// sinon de son souvenir.
+pub struct VueDuProcessus {
+    pub identite: Identite,
+    pub umask: u32,
+    /// Le nombre de ses fils (le `num_threads` de Linux) : les vivants,
+    /// plus le principal parti (Linux le compte jusqu'au recueil) ; 1 pour
+    /// un processus fini.
+    pub fils: u64,
+    pub ignores: u64,
+    pub attrapes: u64,
+    /// Les signaux qui attendent le processus, ceux qui attendent le fil
+    /// seul, et le masque du fil.
+    pub attente_partagee: u64,
+    pub attente: u64,
+    pub masque: u64,
+    pub fin_de_groupe: Option<i32>,
+    pub limite_rss: u64,
+    pub limite_signaux: u64,
+    /// Ce qu'a consommé tout le processus (ses fils morts et vivants), et le
+    /// partage de son temps de calcul, en nanosecondes (utime, stime : le
+    /// `thread_group_cputime_adjusted` de Linux, celui de getrusage).
+    pub cumul: crate::rusage::Cumul,
+    pub utime: u64,
+    pub stime: u64,
 }
 
 impl Entree {
@@ -306,6 +376,13 @@ impl Entree {
             self.usage.garder(usage);
             let Some(p) = garde.as_mut() else { return };
             let a_reconfier = p.fil(tid).and_then(|f| f.signaux.a_reconfier());
+            if tid == self.pid
+                && let Some(f) = p.fil(tid)
+            {
+                let mut s = self.souvenir.verrouiller();
+                s.attente_du_principal = f.signaux.en_attente();
+                s.masque_du_principal = f.signaux.bloques();
+            }
             p.fils.retain(|f| f.tid != tid);
             if !p.fils.is_empty() {
                 // Les signaux du processus qui l'attendaient vont à un
@@ -318,7 +395,16 @@ impl Entree {
                 return;
             }
             self.code.store(p.fin_de_groupe.unwrap_or(statut), Ordering::Relaxed);
-            *self.limites.verrouiller() = core::array::from_fn(|r| p.limite(r));
+            {
+                let (ignores, attrapes) = p.signaux.ignores_et_attrapes();
+                let mut s = self.souvenir.verrouiller();
+                s.ignores = ignores;
+                s.attrapes = attrapes;
+                s.attente = p.signaux.en_attente();
+                s.fin_de_groupe = p.fin_de_groupe;
+                s.identite = p.identite;
+                s.limites = core::array::from_fn(|r| p.limite(r));
+            }
             garde.take()
         };
         drop(fini);
@@ -341,7 +427,7 @@ impl Entree {
         match self.processus.verrouiller().as_mut() {
             Some(p) if ressource == RLIMIT_NOFILE => changer(&mut p.descripteurs.limite),
             Some(p) => changer(&mut p.limites[ressource]),
-            None => changer(&mut self.limites.verrouiller()[ressource]),
+            None => changer(&mut self.souvenir.verrouiller().limites[ressource]),
         }
     }
 
@@ -380,6 +466,7 @@ impl Entree {
         p.fils.try_reserve(1).map_err(|_| ())?;
         p.fils.push(Fil::de(t));
         self.vivants.fetch_add(1, Ordering::Relaxed);
+        *self.principal.verrouiller() = Some(t.clone());
         Ok(())
     }
 
@@ -463,7 +550,6 @@ pub fn ajouter(processus: Processus, nom: NomCourt) -> Option<Arc<Entree>> {
     let identite = processus.identite;
     let e = Arc::new(Entree {
         pid: processus.pid,
-        limites: Verrou::new(processus.limites),
         processus: Verrou::new(Some(processus)),
         code: AtomicI32::new(0),
         calcul: AtomicU64::new(0),
@@ -477,6 +563,8 @@ pub fn ajouter(processus: Processus, nom: NomCourt) -> Option<Arc<Entree>> {
         identite,
         lance: crate::temps::maintenant(),
         exe: Verrou::new((Vec::new(), None)),
+        principal: Verrou::new(None),
+        souvenir: Verrou::new(Souvenir::VIDE),
     });
     table.push(e.clone());
     Some(e)
@@ -542,9 +630,17 @@ pub fn pour_chaque_fil(pid: u32, mut f: impl FnMut(u32)) {
 /// Retire de la table le zombie `pid`, recueilli (programmes.rs) : son
 /// statut de sortie.
 pub fn recueillir(pid: u32) -> Option<i32> {
-    let mut table = TABLE.verrouiller();
-    let i = table.iter().position(|e| e.pid == pid)?;
-    Some(table.swap_remove(i).code())
+    let e = {
+        let mut table = TABLE.verrouiller();
+        let i = table.iter().position(|e| e.pid == pid)?;
+        table.swap_remove(i)
+    };
+    // La tâche du fil principal, lâchée hors du verrou de la table : sa
+    // dernière référence rend sa structure (et, avec elle, la sienne vers
+    // l'entrée).
+    let principal = e.principal.verrouiller().take();
+    drop(principal);
+    Some(e.code())
 }
 
 /// Exécute `f` sur le processus de la tâche courante (il y en a toujours
@@ -594,6 +690,51 @@ pub fn pour_chaque_pid(mut f: impl FnMut(u32)) {
     for e in TABLE.verrouiller().iter() {
         f(e.pid);
     }
+}
+
+/// La tâche du fil principal du processus `pid`, vivante ou morte, jusqu'au
+/// recueil (/proc/<pid>/stat et status).
+pub fn principal(pid: u32) -> Option<Arc<Tache>> {
+    entree(pid)?.principal.verrouiller().clone()
+}
+
+/// Ce que /proc/<pid>/stat et status montrent du processus `pid` et de son
+/// fil `tid` (`VueDuProcessus`) : sous le verrou du processus s'il vit,
+/// sinon de son souvenir. None s'il a été recueilli.
+pub fn vue(pid: u32, tid: u32) -> Option<VueDuProcessus> {
+    let e = entree(pid)?;
+    let v = {
+        let garde = e.processus.verrouiller();
+        let s = *e.souvenir.verrouiller();
+        let principal = |attente: u64, masque: u64| if tid == pid { (attente, masque) } else { (0, 0) };
+        match garde.as_ref() {
+            Some(p) => {
+                let (ignores, attrapes) = p.signaux.ignores_et_attrapes();
+                let (attente, masque) = match p.fils.iter().find(|f| f.tid == tid) {
+                    Some(f) => (f.signaux.en_attente(), f.signaux.bloques()),
+                    None => principal(s.attente_du_principal, s.masque_du_principal),
+                };
+                let principal_parti = !p.fils.iter().any(|f| f.tid == pid);
+                VueDuProcessus {
+                    identite: p.identite, umask: p.umask, fils: p.fils.len() as u64 + principal_parti as u64, ignores, attrapes,
+                    attente_partagee: p.signaux.en_attente(), attente, masque, fin_de_groupe: p.fin_de_groupe,
+                    limite_rss: p.courante(RLIMIT_RSS), limite_signaux: p.courante(RLIMIT_SIGPENDING),
+                    cumul: e.usage.cumul(Some(p)), utime: 0, stime: 0,
+                }
+            }
+            None => {
+                let (attente, masque) = principal(s.attente_du_principal, s.masque_du_principal);
+                VueDuProcessus {
+                    identite: s.identite, umask: 0, fils: 1, ignores: s.ignores, attrapes: s.attrapes, attente_partagee: s.attente,
+                    attente, masque, fin_de_groupe: s.fin_de_groupe, limite_rss: s.limites[RLIMIT_RSS].0,
+                    limite_signaux: s.limites[RLIMIT_SIGPENDING].0,
+                    cumul: e.usage.cumul(None), utime: 0, stime: 0,
+                }
+            }
+        }
+    };
+    let (utime, stime) = e.usage.partager(&v.cumul, e.temps_de_calcul());
+    Some(VueDuProcessus { utime, stime, ..v })
 }
 
 /// Le nom du fil principal du processus `pid`, s'il est dans la table
@@ -648,7 +789,12 @@ pub fn cible_d_horloge(h: crate::temps::DeCalcul, lecture: bool) -> Option<Cible
         if h.pid == 0 || h.pid == t.tid() {
             return Some(Cible::Fil(t));
         }
-        return avec(|p| p.fil(h.pid).and_then(|f| f.tache.upgrade())).map(Cible::Fil);
+        if let Some(f) = avec(|p| p.fil(h.pid).and_then(|f| f.tache.upgrade())) {
+            return Some(Cible::Fil(f));
+        }
+        // Le fil principal parti, que Linux garde jusqu'à la fin du groupe
+        // (un zombie) : sa tâche.
+        return if h.pid == e.pid { e.principal.verrouiller().clone().map(Cible::Fil) } else { None };
     }
     if h.pid == 0 || (lecture && h.pid == t.tid()) {
         return Some(Cible::Processus(e));

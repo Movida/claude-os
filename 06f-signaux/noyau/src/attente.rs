@@ -531,13 +531,13 @@ pub fn dormir(echeance: Option<u64>, sommeil: Sommeil) -> Reveil {
         }
         armer(e);
     }
-    t.dort_interruptible(sommeil == Sommeil::Interruptible);
+    t.dort(Some(sommeil));
     ordonnanceur::retirer_courante();
     ordonnanceur::ordonnancer();
     if echeance.is_some() {
         annuler(t);
     }
-    t.dort_interruptible(false);
+    t.dort(None);
     t.raison_du_reveil()
 }
 
@@ -607,7 +607,7 @@ pub fn dormir_calcul(cible: &Cible, mesure: Mesure, echeance: u64) -> Reveil {
         tache: tache::courante_arc(),
         reveillee: false,
     });
-    t.dort_interruptible(true);
+    t.dort(Some(Sommeil::Interruptible));
     ordonnanceur::retirer_courante();
     ordonnanceur::ordonnancer();
     // Retirée, puis lâchée hors du verrou.
@@ -616,7 +616,7 @@ pub fn dormir_calcul(cible: &Cible, mesure: Mesure, echeance: u64) -> Reveil {
         a.iter().position(|x| core::ptr::eq(Arc::as_ptr(&x.tache), t)).map(|i| a.remove(i))
     };
     drop(retiree);
-    t.dort_interruptible(false);
+    t.dort(None);
     t.raison_du_reveil()
 }
 

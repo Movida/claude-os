@@ -65,9 +65,9 @@ use core::arch::{asm, global_asm};
 use core::cell::{Cell, UnsafeCell};
 use core::fmt;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use crate::attente::EntreeAttente;
+use crate::attente::{EntreeAttente, Sommeil};
 use crate::interruptions::Cadre;
 use crate::linux::{self, Signal};
 use crate::programmes::NomCourt;
@@ -196,6 +196,19 @@ pub struct Tache {
     /// par `terminer` : celui d'un fil de programme est le statut d'attente
     /// (`mourir`, linux.rs : exit) ; celui d'une tâche du noyau, son code.
     code_sortie: AtomicI32,
+    /// Sa naissance, en nanosecondes du temps monotone (le `start_boottime`
+    /// de Linux : notre CLOCK_BOOTTIME est le monotone) : le `starttime` de
+    /// /proc/<pid>/stat.
+    debut: u64,
+    /// Ceux des drapeaux PF_* de Linux (`task->flags`) qui ont un sens chez
+    /// nous, pour /proc/<pid>/stat : PF_FORKNOEXEC pour un fil créé par
+    /// clone ; en finissant, PF_EXITING et PF_POSTCOREDUMP (à l'entrée de
+    /// `terminer`), PF_SIGNALED (tuée par un signal, ou par la fin de son
+    /// groupe), PF_NOFREEZE (morte : le `do_task_dead` de Linux). Ni
+    /// PF_RANDOMIZE (pas d'ASLR avant 6m), ni PF_SUPERPRIV (aucun droit de
+    /// root exercé). Relaxed : des indications, posées par la tâche
+    /// elle-même et lues par /proc.
+    drapeaux: AtomicU32,
     /// Son temps de calcul, en nanosecondes : compté par l'ordonnanceur à
     /// chaque tic et à chaque bascule, d'après le temps monotone (le TSC
     /// quand il est fiable : le `sum_exec_runtime` de Linux), en anneau 3
@@ -220,8 +233,11 @@ pub struct Tache {
     /// Pourquoi elle a été réveillée (`Reveil`, en u8) : le premier qui la
     /// réveille l'écrit ; 0 tant que personne ne l'a fait.
     reveil: AtomicU8,
-    /// Elle dort, et un signal peut la réveiller (TASK_INTERRUPTIBLE).
-    interruptible: AtomicBool,
+    /// Comment elle dort : 0 éveillée (sur le processeur, ou prête :
+    /// TASK_RUNNING), 1 sans qu'un signal la réveille (TASK_UNINTERRUPTIBLE),
+    /// 2 un signal aussi (TASK_INTERRUPTIBLE). Posé par `dormir` autour du
+    /// sommeil ; /proc/<pid>/stat en tire son état (R, D, S).
+    sommeil: AtomicU8,
     /// Le futex qu'elle attend (futex.rs), sous le verrou de son seau.
     futex: Cell<Option<crate::futex::Attente>>,
     /// Une faute de page du noyau, dans une copie depuis ou vers son
@@ -327,6 +343,8 @@ impl Tache {
             effacer_tid: AtomicU64::new(0),
             liste_robuste: AtomicU64::new(0),
             code_sortie: AtomicI32::new(0),
+            debut: crate::temps::ns_monotone(),
+            drapeaux: AtomicU32::new(0),
             calcul: AtomicU64::new(0),
             lag: AtomicI64::new(0),
             // (La tâche inactive n'attend personne : elle ne doit jamais
@@ -334,7 +352,7 @@ impl Tache {
             attendant: Verrou::new((noyau && en_service() && !core::ptr::eq(courante(), inactive())).then(courante_arc)),
             entree_attente: EntreeAttente::new(),
             reveil: AtomicU8::new(0),
-            interruptible: AtomicBool::new(false),
+            sommeil: AtomicU8::new(0),
             futex: Cell::new(None),
             sans_faute: AtomicBool::new(false),
             temps_a_verifier: AtomicBool::new(false),
@@ -430,7 +448,18 @@ impl Tache {
 
     /// Dort-elle, interruptible ?
     pub fn dort_interruptible_maintenant(&self) -> bool {
-        self.interruptible.load(Ordering::Relaxed)
+        self.sommeil.load(Ordering::Relaxed) == 2
+    }
+
+    /// Comment elle dort (None : éveillée), pour /proc/<pid>/stat et
+    /// status : une indication, qui peut changer aussitôt (Linux lit
+    /// `__state` de même, sans verrou).
+    pub fn sommeil(&self) -> Option<Sommeil> {
+        match self.sommeil.load(Ordering::Relaxed) {
+            1 => Some(Sommeil::Ininterruptible),
+            2 => Some(Sommeil::Interruptible),
+            _ => None,
+        }
     }
 
     /// Prévoit sa fin par `signal`, avec ce message (voir `forcer`).
@@ -439,7 +468,7 @@ impl Tache {
         let remplacer = match &*fin {
             None => true,
             Some(Fin::Signal(s, _)) => signal.numero == linux::SIGKILL.numero && s.numero != linux::SIGKILL.numero,
-            Some(Fin::Sortie(_)) => false,
+            Some(Fin::Sortie(_) | Fin::Groupe(_)) => false,
         };
         if remplacer {
             *fin = Some(Fin::Signal(signal, Message::de(raison)));
@@ -461,9 +490,15 @@ impl Tache {
         self.reveil.store(0, Ordering::Relaxed);
     }
 
-    /// Elle dort, et un signal peut la réveiller (ou plus).
-    pub fn dort_interruptible(&self, oui: bool) {
-        self.interruptible.store(oui, Ordering::Relaxed);
+    /// Elle s'endort, et comment (un signal peut-il la réveiller ?), ou
+    /// elle est réveillée (None).
+    pub fn dort(&self, sommeil: Option<Sommeil>) {
+        let valeur = match sommeil {
+            None => 0,
+            Some(Sommeil::Ininterruptible) => 1,
+            Some(Sommeil::Interruptible) => 2,
+        };
+        self.sommeil.store(valeur, Ordering::Relaxed);
     }
 
     /// Pourquoi elle a été réveillée (par une file, si personne ne l'a dit :
@@ -493,6 +528,60 @@ impl Tache {
     /// Le dernier partage de son temps rendu par getrusage.
     pub fn precedent(&self) -> &crate::rusage::Precedent {
         &self.precedent
+    }
+
+    /// Ses drapeaux PF_* (voir le champ).
+    pub fn drapeaux(&self) -> u32 {
+        self.drapeaux.load(Ordering::Relaxed)
+    }
+
+    fn poser_drapeaux(&self, d: u32) {
+        self.drapeaux.fetch_or(d, Ordering::Relaxed);
+    }
+
+    /// Sa naissance, en nanosecondes du temps monotone.
+    pub fn debut(&self) -> u64 {
+        self.debut
+    }
+
+    /// Son statut de sortie (le `exit_code` de Linux) : 0 tant qu'elle vit.
+    pub fn code_sortie(&self) -> i32 {
+        self.code_sortie.load(Ordering::Relaxed)
+    }
+
+    /// A-t-elle encore la mémoire de son processus, la « mm » de /proc (voir
+    /// `a_sa_memoire`) ?
+    pub fn a_sa_memoire(&self) -> bool {
+        self.programme.is_some() && self.espace.load(Ordering::Relaxed) != pagination::pml4_noyau()
+    }
+
+    /// Les registres du programme, (rsp, rip), d'un fil DANS SA SORTIE dont
+    /// la pile du noyau est encore là : ceux du cadre de sa dernière entrée
+    /// dans le noyau, en haut de sa pile (les KSTK_ESP et KSTK_EIP de
+    /// /proc/<pid>/stat, que Linux ne lit plus que pour une tâche qui finit,
+    /// `PF_EXITING | PF_DUMPCORE | PF_POSTCOREDUMP`, sa pile tenue par
+    /// `try_get_task_stack`). (0, 0) sinon. Option écartée : les lire pour
+    /// toute tâche, comme Linux avant 4.x ; les registres d'une tâche en
+    /// marche changent pendant qu'on les lit, et ils disaient où en est un
+    /// autre processus (une fuite que Linux a fermée).
+    pub fn registres_de_sortie(&self) -> (u64, u64) {
+        if self.programme.is_none() || self.drapeaux() & (PF_EXITING | PF_POSTCOREDUMP) == 0 {
+            return (0, 0);
+        }
+        let pile = self.pile.verrouiller();
+        if pile.is_none() {
+            return (0, 0);
+        }
+        let cadre = self.cadre_du_programme();
+        // SAFETY : la pile de la tâche est tenue par son verrou (le rendeur
+        // ne la reprend, `take`, qu'après nous) et reste projetée dans la
+        // moitié du noyau de tous les espaces ; le cadre de l'entrée dans le
+        // noyau d'un fil de programme est en haut de sa pile
+        // (`cadre_du_programme`), et une tâche qui finit n'en ressort plus :
+        // deux mots lus tels quels, au pire d'un instant plus tôt.
+        let (rsp, rip) = unsafe { (core::ptr::read_volatile(&raw const (*cadre).rsp), core::ptr::read_volatile(&raw const (*cadre).rip)) };
+        drop(pile);
+        (rsp, rip)
     }
 
     /// Garde ce que reprendra `restart_syscall` (None : rien, rt_sigreturn).
@@ -555,12 +644,15 @@ pub fn initialiser() {
         effacer_tid: AtomicU64::new(0),
         liste_robuste: AtomicU64::new(0),
         code_sortie: AtomicI32::new(0),
+        // Née au démarrage, l'origine du temps monotone.
+        debut: 0,
+        drapeaux: AtomicU32::new(0),
         calcul: AtomicU64::new(0),
         lag: AtomicI64::new(0),
         attendant: Verrou::new(None),
         entree_attente: EntreeAttente::new(),
         reveil: AtomicU8::new(0),
-        interruptible: AtomicBool::new(false),
+        sommeil: AtomicU8::new(0),
         futex: Cell::new(None),
         sans_faute: AtomicBool::new(false),
         temps_a_verifier: AtomicBool::new(false),
@@ -640,7 +732,7 @@ pub fn reveiller(t: Arc<Tache>, pourquoi: Reveil) -> bool {
 /// pas : s'il dort interruptible, il est réveillé (le `signal_wake_up` de
 /// Linux).
 pub fn reveiller_par_signal(t: Arc<Tache>) {
-    if t.interruptible.load(Ordering::Relaxed) {
+    if t.dort_interruptible_maintenant() {
         reveiller(t, Reveil::Signal);
     }
 }
@@ -870,6 +962,9 @@ pub fn lancer_fil(n: NouveauFil) -> Result<u32, i64> {
     let t = Tache::creer(createur.nom(), espace, Some(etat), Some(processus.clone()), tid).ok_or(-EAGAIN)?;
     t.ecrire_tid.store(n.ecrire_tid, Ordering::Relaxed);
     t.effacer_tid.store(n.effacer_tid, Ordering::Relaxed);
+    // Créée par clone, sans exécuter de programme (un fil n'en exécute
+    // jamais : execve, 6k, effacera ce drapeau).
+    t.poser_drapeaux(PF_FORKNOEXEC);
     t.preparer(premier_depart, 0, Some(n.cadre));
     processus.attacher_fil(&t, createur).map_err(|r| match r {
         processus::RefusFil::Interrompu => -EINTR,
@@ -938,8 +1033,8 @@ fn liberer_le_fil(t: &Tache, p: &crate::processus::Entree) {
 /// vers l'anneau 3, réveillé s'il dort interruptible (son appel rend
 /// EINTR). Sous le verrou de son processus.
 pub fn arreter_avec_le_groupe(t: Arc<Tache>, code: i32) {
-    *t.fin.verrouiller() = Some(Fin::Sortie(code));
-    if t.interruptible.load(Ordering::Relaxed) {
+    *t.fin.verrouiller() = Some(Fin::Groupe(code));
+    if t.dort_interruptible_maintenant() {
         reveiller(t, Reveil::Signal);
     }
 }
@@ -982,6 +1077,9 @@ extern "C" fn tache_noyau(f: *mut FonctionNoyau) -> ! {
 /// dernier fil est rendue (fin_de_bascule), ce qui réveille son parent.
 pub fn terminer(statut: i32) -> ! {
     let t = courante();
+    // Dans sa sortie (le `exit_signals` de `do_exit`, puis
+    // `coredump_task_exit`, qui pose PF_POSTCOREDUMP même sans image).
+    t.poser_drapeaux(PF_EXITING | PF_POSTCOREDUMP);
     t.code_sortie.store(statut, Ordering::Relaxed);
     if let Some(p) = &t.processus {
         liberer_le_fil(t, p);
@@ -999,6 +1097,7 @@ pub fn terminer(statut: i32) -> ! {
         p.fil_termine(t.tid, statut, &t.usage);
     }
     cpu::couper_interruptions();
+    t.poser_drapeaux(PF_NOFREEZE);
     t.morte.store(true, Ordering::Relaxed);
     // Une référence à elle-même, pour la fin de bascule qui rendra sa pile.
     A_RENDRE.store(Arc::into_raw(courante_arc()) as *mut Tache, Ordering::Relaxed);
@@ -1034,6 +1133,7 @@ pub fn terminer(statut: i32) -> ! {
 /// `code_du_shell`), comme bash d'après WTERMSIG.
 fn mourir(signal: Signal, raison: impl fmt::Display) -> ! {
     afficherln!("[noyau] {} : {} ({})", courante().nom(), raison, signal.nom);
+    courante().poser_drapeaux(PF_SIGNALED);
     let statut = signal.numero as i32;
     let tid = courante().tid;
     let statut = processus::essayer_avec(|p| p.finir_le_groupe(statut, tid)).unwrap_or(statut);
@@ -1074,10 +1174,30 @@ impl fmt::Display for Message {
     }
 }
 
+// Les drapeaux PF_* de Linux que nous posons (include/linux/sched.h ; voir
+// `Tache::drapeaux`).
+/// Dans sa sortie (`do_exit`).
+pub const PF_EXITING: u32 = 0x4;
+/// Après le point où elle aurait laissé une image de sa mémoire
+/// (`coredump_task_exit`).
+pub const PF_POSTCOREDUMP: u32 = 0x8;
+/// Créée par clone, sans avoir exécuté de programme depuis.
+pub const PF_FORKNOEXEC: u32 = 0x40;
+/// Tuée par un signal.
+pub const PF_SIGNALED: u32 = 0x400;
+/// Morte : plus rien ne la gèle (`do_task_dead`).
+pub const PF_NOFREEZE: u32 = 0x8000;
+
 /// Comment le programme doit finir, à son retour vers l'anneau 3.
 enum Fin {
     /// exit ou exit_group, avec son statut (linux.rs : le code << 8).
     Sortie(i32),
+    /// La fin de son groupe, décidée par un autre fil (exit_group, une
+    /// faute, un signal mortel : `arreter_avec_le_groupe`), avec le statut
+    /// du groupe. Comme une sortie, mais le fil meurt « tué par un signal »
+    /// (PF_SIGNALED) : Linux le tue par le SIGKILL de `zap_other_threads`,
+    /// et `get_signal` pose ce drapeau avant `do_group_exit` (mesuré).
+    Groupe(i32),
     /// Un signal qu'il ne peut ni bloquer ni ignorer (une faute, SIGKILL),
     /// et ce qu'il faudra dire.
     Signal(Signal, Message),
@@ -1159,10 +1279,18 @@ pub fn a_sa_memoire(tid: u32) -> bool {
     let mut oui = false;
     pour_chaque(|t| {
         if t.tid == tid && tid != 0 {
-            oui = t.programme.is_some() && t.espace.load(Ordering::Relaxed) != pagination::pml4_noyau();
+            oui = t.a_sa_memoire();
         }
     });
     oui
+}
+
+/// La tâche du fil `tid`, s'il vit (/proc/<tid>/stat et status).
+pub fn trouver(tid: u32) -> Option<Arc<Tache>> {
+    if tid == 0 {
+        return None;
+    }
+    TOUTES.verrouiller().iter().find(|t| t.tid == tid).cloned()
 }
 
 /// Le nom du fil `tid`, s'il vit.
@@ -1348,6 +1476,10 @@ pub fn verifier_au_retour(cadre: &mut Cadre) {
     cpu::activer_interruptions();
     match arret {
         Arret::Sortie(code) => terminer(code),
+        Arret::Groupe(code) => {
+            courante().poser_drapeaux(PF_SIGNALED);
+            terminer(code)
+        }
         Arret::Force(signal, message) => mourir(signal, message),
         Arret::PlusDeMemoire => arreter_plus_de_memoire(),
         Arret::LimiteDure(secondes) => {
@@ -1390,6 +1522,7 @@ fn decider() -> Option<Arret> {
     let t = courante();
     match t.fin.verrouiller().take() {
         Some(Fin::Sortie(code)) => return Some(Arret::Sortie(code)),
+        Some(Fin::Groupe(code)) => return Some(Arret::Groupe(code)),
         Some(Fin::Signal(signal, message)) => return Some(Arret::Force(signal, message)),
         None => {}
     }
@@ -1466,6 +1599,8 @@ fn decider() -> Option<Arret> {
 enum Arret {
     /// exit, exit_group.
     Sortie(i32),
+    /// La fin du groupe, décidée par un autre fil (`Fin::Groupe`).
+    Groupe(i32),
     /// Un signal forcé, et son message.
     Force(Signal, Message),
     /// Le tueur OOM.
