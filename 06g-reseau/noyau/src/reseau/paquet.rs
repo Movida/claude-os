@@ -147,6 +147,11 @@ pub struct Paquet {
     debut: usize,
     fin: usize,
     proprietaire: Option<Proprietaire>,
+    /// Son émetteur a calculé sa somme en entier (`ip_summed` à CHECKSUM_NONE), au
+    /// lieu de la laisser à lo ou à la carte (CHECKSUM_PARTIAL) : un datagramme d'UDP
+    /// bouché. Par lo, c'est le seul dont l'arrivée vérifie la somme, et que rende
+    /// IP_CHECKSUM (udp.rs, `recevoir`).
+    pub somme_faite: bool,
 }
 
 impl Paquet {
@@ -157,7 +162,7 @@ impl Paquet {
         tampon.try_reserve_exact(MARGE + longueur).ok()?;
         tampon.resize(MARGE + longueur, 0);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: MARGE, fin: MARGE, proprietaire: None })
+        Some(Paquet { tampon, debut: MARGE, fin: MARGE, proprietaire: None, somme_faite: false })
     }
 
     /// Une copie de la trame `octets` (reçue), sans marge.
@@ -166,7 +171,7 @@ impl Paquet {
         tampon.try_reserve_exact(octets.len()).ok()?;
         tampon.extend_from_slice(octets);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: 0, fin: octets.len(), proprietaire: None })
+        Some(Paquet { tampon, debut: 0, fin: octets.len(), proprietaire: None, somme_faite: false })
     }
 
     /// Les données.

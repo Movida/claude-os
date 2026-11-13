@@ -802,6 +802,15 @@ claude-p.cpio: programmes.cpio racine/etc/demarrage-claude-p
 	{ sed 's|racine/etc/demarrage |racine/etc/demarrage-claude-p |' archive.txt; echo "file /usr/local/bin/claude $(CLAUDE) 755 0 0"; } \
 	  | sh archive.sh $@ -
 
+# Le scénario de la carte (make tests-qemu, test-carte) : l'archive de l'étape, dont
+# /etc/demarrage ne lance que `reseau carte` (racine/etc/demarrage-carte).
+carte.cpio: programmes.cpio racine/etc/demarrage-carte
+	sed 's|racine/etc/demarrage |racine/etc/demarrage-carte |' archive.txt | sh archive.sh $@ -
+
+carte.bin: carte.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),carte.cpio,carte)
+
 claude-p.bin: claude-p.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau
 	$(call image,$(NOYAU_ELF),claude-p.cpio,claude-p)
@@ -1070,6 +1079,11 @@ $(WAST2JSON):
 #     l'enregistrement de QEMU (`filter-dump`, un fichier pcap, compté par
 #     outils/erreurs-icmp.awk). Le port de l'hôte est tiré au hasard ; s'il
 #     est pris (QEMU s'arrête aussitôt), un autre (6g) ;
+#   - des datagrammes de l'hôte vers un port ouvert de la machine (slirp,
+#     `hostfwd`, carte.bin : `reseau carte`) : la somme d'UDP d'un
+#     datagramme venu par une carte (IP_CHECKSUM : faite à l'arrivée pour un
+#     petit, à la lecture qui coupe ou regarde pour un grand) ; ni lo, ni la
+#     carte de l'hôte (qui vérifie les sommes elle-même) ne la montrent (6g) ;
 #   - une carte sur un réseau sans serveur DHCP (-netdev hubport, un
 #     concentrateur relié à rien) : le DHCP abandonne au bout de 12 à 17 s,
 #     et le démarrage continue (6g) ;
@@ -1097,7 +1111,7 @@ MON_TESTS = mon-tests.sock
 QEMU_PROGRAMMES = timeout 60 qemu-system-x86_64 -display none -no-reboot $(QEMU_RESEAU) \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -drive format=raw,file=test-programmes.bin
 
-tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin claude-p
+tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin carte.bin claude-p
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
 	$(call attendre,$(QEMU_TEST) -cpu EPYC -m 2G $(QEMU_RESEAU) -drive format=raw$(,)file=boot.bin$(,)if=$(QEMU_DISQUE) -serial file:test-sans-tsc.log,test-sans-tsc.log,"[noyau] Compteur d'horloge : HPET et PM timer$(,) ",sleep 1)
 	grep -F "[noyau] TSC non fiable (le processeur ne le dit pas constant) : pas d'heure par lui." test-sans-tsc.log
@@ -1139,6 +1153,23 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	done; \
 	[ "$$n" = 6 ] || { echo "ICMP par machine : $${n:-aucune mesure,} erreurs pour 20 datagrammes (6 attendues) : ECHEC"; exit 1; }; \
 	echo "ICMP par machine : 6 erreurs pour 20 datagrammes : ok"
+	rm -f test-carte.log; fin=; \
+	for essai in 1 2 3 4 5; do \
+	  port=$$(( 20000 + ($$$$ * 37 + essai * 7907) % 40000 )); \
+	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:4000 -device virtio-net-pci,netdev=n0 \
+	    -drive format=raw,file=carte.bin -serial file:test-carte.log & q=$$!; \
+	  etat=mort; for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	    grep -qF "[reseau] eth0 : 10.0.2.15/24" test-carte.log 2>/dev/null && grep -qF "reseau carte : en attente" test-carte.log && { etat=pret; break; }; \
+	    kill -0 $$q 2>/dev/null || { etat=mort; break; }; etat=lent; sleep 0.1; done; \
+	  [ $$etat = mort ] && { wait $$q 2>/dev/null; continue; }; \
+	  [ $$etat = pret ] && { bash -c 'exec 3>/dev/udp/127.0.0.1/'$$port'; printf "petit datagramme de la carte" >&3; \
+	    for i in 1 2 3; do yes "claude-os, la carte " | head -c 1000 | dd bs=1000 count=1 iflag=fullblock status=none >&3; done'; \
+	    for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	      grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; }; \
+	  kill $$q 2>/dev/null; wait $$q 2>/dev/null; break; \
+	done; \
+	grep -F "[linux] reseau" test-carte.log; \
+	[ -n "$$fin" ] && grep -qF "[linux] reseau carte : toutes les verifications : ok" test-carte.log || { echo "la carte : ECHEC"; exit 1; }
 	rm -f test-lien.log $(MON_TESTS); \
 	$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-lien.log 2>/dev/null && return 0; \
@@ -1231,7 +1262,8 @@ test-%.bin: vide.cpio FORCE
 	$(call image,target/test-$*/x86_64-unknown-none/noyau/noyau,vide.cpio,test-$*)
 
 clean:
-	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio tests-demarrage.txt serial.log trace.log \
+	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin carte*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio carte.cpio \
+	  tests-demarrage.txt serial.log trace.log \
 	  capture.log qemu.log ecran.png test-*.log test-*.pcap claude-p.log $(MON_TESTS)
 	rm -rf $(LINUX)
 	rm -rf $(GLIBC)

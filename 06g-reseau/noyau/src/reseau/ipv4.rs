@@ -80,6 +80,53 @@ pub const TTL_DEFAUT: u8 = 64;
 /// Les adresses et les routes ; faites au démarrage.
 static TABLE: Verrou<Option<Table>> = Verrou::new(None);
 
+/// Ce que la réception garde de l'en-tête IPv4 d'un paquet pour nous, que relisent les
+/// messages de contrôle d'une réception (IP_RECVTTL, IP_RECVTOS, IP_RECVOPTS,
+/// IP_RETOPTS : `ip_cmsg_recv_offset`), d'un datagramme en file ou d'une erreur ICMP en
+/// file (alors celui du message ICMP).
+///
+/// Choix de conception : une copie à part, une soixantaine d'octets avec chaque
+/// datagramme en file. Linux relit l'en-tête dans le paquet même (`ip_hdr(skb)`), et
+/// garde à côté ce que la réception en a tiré (`IPCB(skb)` : les options vérifiées) ;
+/// ses copies d'une diffusion partagent le paquet (`skb_clone`). Les nôtres ne copient
+/// que la charge (udp.rs, `Paquet::copie`), et une erreur en file ne garde que ce que le
+/// programme lira : y garder aussi l'en-tête coûterait sa place à chaque copie, et
+/// lierait la lecture à la forme du tampon. Écarté aussi : ne garder que ce qu'ont
+/// demandé les options de la socket à l'arrivée ; Linux lit les options au moment de la
+/// lecture, un drapeau posé entre les deux vaut pour ce qui est en file.
+#[derive(Clone, Copy)]
+pub struct EnteteRecu {
+    pub ttl: u8,
+    pub tos: u8,
+    /// Les options après ce que la réception y a noté (`opt.optlen` octets, bourrage
+    /// compris), et ce qu'elle en a tiré.
+    pub options: [u8; ipv4::OPTIONS_MAX],
+    pub longueur_options: u8,
+    pub compilees: ipv4::Options,
+}
+
+impl EnteteRecu {
+    /// Rien (une erreur locale, qui n'a pas de message de contrôle IP).
+    pub const AUCUN: EnteteRecu =
+        EnteteRecu { ttl: 0, tos: 0, options: [0; ipv4::OPTIONS_MAX], longueur_options: 0, compilees: ipv4::Options::AUCUNES };
+
+    /// Celui du paquet `paquet` (son en-tête au début), lu `h`, aux options vérifiées
+    /// `compilees`.
+    pub fn de(h: &ipv4::Ipv4, paquet: &[u8], compilees: ipv4::Options) -> EnteteRecu {
+        let mut options = [0; ipv4::OPTIONS_MAX];
+        let n = h.longueur_entete.saturating_sub(ipv4::ENTETE).min(ipv4::OPTIONS_MAX);
+        if let Some(o) = paquet.get(ipv4::ENTETE..ipv4::ENTETE + n) {
+            options[..n].copy_from_slice(o);
+        }
+        EnteteRecu { ttl: h.ttl, tos: h.tos, options, longueur_options: n as u8, compilees }
+    }
+
+    /// Les octets des options.
+    pub fn options(&self) -> &[u8] {
+        &self.options[..self.longueur_options as usize]
+    }
+}
+
 /// Les paquets jetés à l'entrée qui ne sont pas des compteurs de
 /// /proc/net/snmp : les martiens (le `in_martian_src` et `in_martian_dst`
 /// de /proc/net/stat/rt_cache chez Linux), les routes sources (un message,
@@ -201,6 +248,7 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
         None => return,
     };
     let mut p = p;
+    let mut compilees = ipv4::Options::AUCUNES;
     if h.longueur_entete > ipv4::ENTETE {
         match lire_options(i, &h, &mut p) {
             None => return,
@@ -216,36 +264,51 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
                 return;
             }
             Some(Ok(o)) if o.route_source != 0 => return compter(&ROUTES_SOURCES),
-            Some(Ok(_)) => {}
+            Some(Ok(o)) => compilees = o,
         }
     }
     if !pour_nous {
         return MIB.ip(Ip::InAddrErrors);
     }
-    livrer(i, h, p, diffusion, trame_diffusee, !i.boucle());
+    let a_verifier = !i.boucle() || p.somme_faite;
+    livrer(i, h, p, compilees, Arrivee { diffusion, trame_diffusee, a_verifier });
+}
+
+/// Comment un paquet est arrivé : sa destination est une diffusion ; sa trame Ethernet
+/// allait à toutes les machines (jamais d'erreur ICMP en réponse) ; sa somme UDP reste à
+/// calculer en entier (udp.rs, IP_CHECKSUM).
+///
+/// La dernière est le `CHECKSUM_NONE` de Linux : notre virtio-net ne demande pas à la
+/// carte de vérifier les sommes (VIRTIO_NET_F_GUEST_CSUM), comme une carte sans ce
+/// réglage chez Linux. Par `lo`, Linux laisse UDP à CHECKSUM_PARTIAL (l'envoi ne l'a
+/// pas calculée : `lo` « sait » le faire), sauf un datagramme bouché, que son émetteur
+/// a sommé (`Paquet::somme_faite`) ; la copie d'une diffusion qu'il se rend est
+/// CHECKSUM_UNNECESSARY (`dev_loopback_xmit`) : ceux-là n'auront pas de somme complète.
+#[derive(Clone, Copy)]
+struct Arrivee {
+    diffusion: bool,
+    trame_diffusee: bool,
+    a_verifier: bool,
 }
 
 /// La copie `p` d'une diffusion que nous avons envoyée par la carte `i`
 /// (boucle.rs, `rendre_la_diffusion`) : livrée comme arrivée par `i`, sans
 /// le tri de l'entrée (Linux garde la route de la sortie, `skb_dst` : la
 /// source, qui est à nous, n'est pas un martien) ni d'options (nous n'en
-/// écrivons pas), sa somme d'UDP tenue pour juste (CHECKSUM_UNNECESSARY,
-/// `dev_loopback_xmit`). Elle compte comme un paquet arrivé (Linux la fait
+/// écrivons pas). Elle compte comme un paquet arrivé (Linux la fait
 /// repasser par `ip_rcv`).
 pub fn recevoir_la_diffusion(i: &'static Interface, p: Paquet) {
     MIB.ip(Ip::InReceives);
     let Ok((h, _)) = ipv4::lire(p.donnees()) else { return };
-    livrer(i, h, p, true, false, false);
+    livrer(i, h, p, ipv4::Options::AUCUNES, Arrivee { diffusion: true, trame_diffusee: false, a_verifier: false });
 }
 
-/// Livre aux protocoles le paquet `p` pour nous (son en-tête : `h`) arrivé
-/// par `i` (`ip_local_deliver`) ; `diffusion` : sa destination est une
-/// diffusion (la limitée, ou celle d'un réseau de l'interface), qui va à
-/// chaque socket qui l'accepte ; `trame_diffusee` : sa trame allait à
-/// toutes les machines (jamais d'erreur ICMP en réponse) ; `a_verifier` :
-/// sa somme d'UDP reste à vérifier (venu par une carte ; par lo, Linux
-/// laisse l'envoi à CHECKSUM_PARTIAL, qui vaut une somme juste).
-fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, diffusion: bool, trame_diffusee: bool, a_verifier: bool) {
+/// Livre aux protocoles le paquet `p` pour nous (son en-tête : `h`, ses
+/// options vérifiées : `compilees`) arrivé par `i` (`ip_local_deliver`),
+/// comme le dit `a` : une diffusion (la limitée, ou celle d'un réseau de
+/// l'interface) va à chaque socket qui l'accepte.
+fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::Options, a: Arrivee) {
+    let Arrivee { diffusion, trame_diffusee, a_verifier } = a;
     // Un morceau : jeté, sans réassemblage (`ip_local_deliver` recolle
     // avant tout protocole). Linux compte ainsi un morceau qu'il ne peut pas
     // mettre en file (le `ip_find` raté d'`ip_defrag`).
@@ -254,6 +317,7 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, diffusion: bool, 
         MIB.ip(Ip::ReasmFails);
         return;
     }
+    let entete = EnteteRecu::de(&h, p.donnees(), compilees);
     let longueur = h.longueur as usize - h.longueur_entete;
     let _ = p.retirer_entete(h.longueur_entete);
     p.couper(longueur);
@@ -272,11 +336,11 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, diffusion: bool, 
     MIB.ip(if matches!(h.protocole, ipv4::UDP | ipv4::ICMP) { Ip::InDelivers } else { Ip::InUnknownProtos });
     match h.protocole {
         ipv4::UDP => {
-            if let Err(p) = super::udp::recevoir(i.index, h.source, h.destination, diffusion, a_verifier, p) {
+            if let Err(p) = super::udp::recevoir(i.index, h.source, h.destination, &entete, diffusion, a_verifier, p) {
                 injoignable(icmp::PORT, p);
             }
         }
-        ipv4::ICMP => super::icmp::recevoir(i, &h, diffusion, p),
+        ipv4::ICMP => super::icmp::recevoir(i, &h, &entete, diffusion, p),
         _ => injoignable(icmp::PROTOCOLE, p),
     }
 }

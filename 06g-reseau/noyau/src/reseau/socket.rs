@@ -35,6 +35,7 @@
 //! (Linux non plus, mesuré) : il tient la socket (le `fdget` de 6e)
 //! jusqu'à ce qu'un datagramme arrive.
 
+use super::ipv4::EnteteRecu;
 use super::paquet::{Paquet, Retenue};
 use super::snmp::MIB;
 use crate::appels_fichiers::FichierTenu;
@@ -170,8 +171,10 @@ pub const ORIGINE_ICMP: u8 = 2;
 /// l'origine, le genre et le code du message ICMP, son `info`), la
 /// destination du paquet qui l'a causée (le `msg_name` rendu), qui l'a dite
 /// (SO_EE_OFFENDER : la source du message ICMP), où ce message est arrivé
-/// (IP_PKTINFO), et ce que lira le programme : ce que le message portait de
-/// la charge d'origine (rien pour une erreur locale).
+/// (IP_PKTINFO), ce que la réception a gardé de son en-tête et sa somme
+/// (les autres messages de contrôle IP), et ce que lira le programme : ce
+/// que le message portait de la charge d'origine (rien pour une erreur
+/// locale).
 pub struct ErreurEnFile {
     pub errno: i32,
     pub origine: u8,
@@ -183,20 +186,49 @@ pub struct ErreurEnFile {
     pub emetteur: [u8; 4],
     pub interface: u32,
     pub arrivee: [u8; 4],
+    pub entete: EnteteRecu,
+    /// La somme de tout le message ICMP (IP_CHECKSUM : `icmp_rcv` l'a
+    /// calculée en le vérifiant, CHECKSUM_COMPLETE).
+    pub somme: u32,
     pub donnees: Paquet,
     /// Sa taille vraie (elle compte dans SO_RCVBUF, avec les datagrammes).
     pub taille: usize,
 }
 
+/// La somme d'un datagramme que rendra IP_CHECKSUM (le `skb->csum` de
+/// Linux, quand il est CHECKSUM_COMPLETE) : voir udp.rs, `recevoir`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Somme {
+    /// Jamais calculée en entier.
+    Aucune,
+    /// Calculée (la valeur de `formats::reseau::somme_linux`).
+    Calculee(u32),
+    /// Pour la lecture qui coupe le datagramme : Linux le vérifie alors avant la
+    /// copie, et la somme lui reste (`udp_recvmsg`, `__udp_lib_checksum_complete`) ;
+    /// une lecture entière la fait en copiant, et ne la garde pas. MSG_PEEK vérifie
+    /// aussi avant de copier, mais sur un `sk_buff` que la file partage avec lui
+    /// (`skb_shared`) : rien n'en est gardé ni rendu (mesuré).
+    ALaLecture,
+    /// Pour toute lecture : FIONREAD, ou `poll` sur un fichier bloquant, a déjà fait
+    /// vérifier ce datagramme en tête de file (`first_packet_length`).
+    Voulue,
+}
+
 /// Un datagramme reçu, en file : sa charge (les données du paquet), qui
 /// l'a envoyé, à quelle adresse et par quelle interface il est arrivé (pour
-/// IP_PKTINFO), et sa taille vraie (ce qu'il compte dans SO_RCVBUF).
+/// IP_PKTINFO), ce que la réception a gardé de son en-tête IP, les deux
+/// octets 2 et 3 de son en-tête de transport (IP_ORIGDSTADDR : le port de
+/// destination d'UDP, la somme d'un message ICMP), sa somme, et sa taille
+/// vraie (ce qu'il compte dans SO_RCVBUF).
 pub struct Datagramme {
     pub paquet: Paquet,
     pub source: [u8; 4],
     pub port: u16,
     pub destination: [u8; 4],
     pub interface: u32,
+    pub entete: EnteteRecu,
+    pub port_destination: u16,
+    pub somme: Somme,
     pub taille: usize,
 }
 
@@ -207,9 +239,36 @@ impl ErreurEnFile {
         let donnees = Paquet::vide(0)?;
         Some(ErreurEnFile {
             errno, origine: ORIGINE_LOCALE, genre: 0, code: 0, info, adresse, port, emetteur: [0; 4], interface: 0,
-            arrivee: [0; 4], taille: donnees.taille_vraie(), donnees,
+            arrivee: [0; 4], entete: EnteteRecu::AUCUN, somme: 0, taille: donnees.taille_vraie(), donnees,
         })
     }
+
+    /// Ce que diront ses messages de contrôle IP : pour une erreur venue
+    /// d'ICMP seulement (`ipv4_datagram_support_cmsg`). Les « ports »
+    /// d'IP_ORIGDSTADDR sont les octets 2 et 3 de ce que lira le programme :
+    /// Linux fait de sa charge l'en-tête de transport de l'erreur
+    /// (`ip_icmp_error`), et n'en dit rien si elle a moins de 4 octets
+    /// (mesuré : UDP « abc », aucun ; un écho, sa somme).
+    pub fn controle(&self) -> Option<ControleIp> {
+        if self.origine != ORIGINE_ICMP {
+            return None;
+        }
+        let port = self.donnees.donnees().get(..4).map(|o| u16::from_be_bytes([o[2], o[3]]));
+        Some(ControleIp { entete: self.entete, source: self.emetteur, port, somme: Some(self.somme) })
+    }
+}
+
+/// Ce que disent les messages de contrôle IP d'une réception, après
+/// IP_PKTINFO (`ip_cmsg_recv_offset`) : l'en-tête reçu et sa source (que
+/// retire l'écho d'une route source), les octets 2 et 3 de l'en-tête de
+/// transport (None : il n'y en a pas quatre), et la somme (None : pas de
+/// somme complète).
+#[derive(Clone, Copy)]
+pub struct ControleIp {
+    pub entete: EnteteRecu,
+    pub source: [u8; 4],
+    pub port: Option<u16>,
+    pub somme: Option<u32>,
 }
 
 /// Ce que touche la tâche du réseau (sous le `Verrou`).
@@ -224,6 +283,19 @@ pub struct Reception {
     pub erreur: i32,
     /// ARRET_LECTURE, ARRET_ECRITURE.
     pub arret: u8,
+}
+
+impl Reception {
+    /// UDP, `first_packet_length` : la somme du premier datagramme vérifiée (déjà, chez
+    /// nous : udp.rs, `recevoir`), qui lui reste (`Somme`) : calculée seulement si une
+    /// lecture la demande.
+    fn verifier_le_premier(&mut self) {
+        if let Some(d) = self.file.front_mut()
+            && d.somme == Somme::ALaLecture
+        {
+            d.somme = Somme::Voulue;
+        }
+    }
 }
 
 /// Les options d'une socket que lisent ses appels (sous le `Mutex`).
@@ -525,7 +597,12 @@ impl Socket {
     pub fn sonder(&self, table: &mut Table, tenu: &FichierTenu) -> u32 {
         table.attendre(&self.attente, tenu);
         let mut m = if self.envois.ecriture_possible() { POLLOUT | POLLWRNORM | POLLWRBAND } else { 0 };
-        let r = self.reception.verrouiller();
+        let mut r = self.reception.verrouiller();
+        // UDP, un fichier bloquant à lire, la lecture pas arrêtée (`udp_poll`) : Linux
+        // cherche le premier datagramme, pour ne pas annoncer un datagramme faux.
+        if self.protocole == Protocole::Udp && tenu.drapeaux as u64 & SOCK_NONBLOCK == 0 && r.arret & ARRET_LECTURE == 0 {
+            r.verifier_le_premier();
+        }
         if r.erreur != 0 || !r.erreurs.is_empty() {
             m |= POLLERR;
         }
@@ -595,14 +672,19 @@ impl Socket {
     /// La longueur du premier datagramme en file (FIONREAD, SIOCINQ : pas le
     /// total, mesuré), 0 sans datagramme.
     pub fn premier(&self) -> usize {
-        self.reception.verrouiller().file.front().map_or(0, |d| d.paquet.longueur())
+        let mut r = self.reception.verrouiller();
+        if self.protocole == Protocole::Udp {
+            r.verifier_le_premier();
+        }
+        r.file.front().map_or(0, |d| d.paquet.longueur())
     }
 }
 
 /// Ce que rend une réception : la longueur copiée (ou, avec MSG_TRUNC, la
 /// vraie), l'émetteur, l'adresse d'arrivée et son interface, si le
-/// datagramme a été coupé ; `vide` : aucun datagramme (la lecture
-/// arrêtée), donc pas d'émetteur à dire.
+/// datagramme a été coupé, et ses messages de contrôle IP (None : il n'en a
+/// pas) ; `vide` : aucun datagramme (la lecture arrêtée), donc pas
+/// d'émetteur à dire.
 pub struct Recu {
     pub vide: bool,
     pub longueur: usize,
@@ -611,6 +693,15 @@ pub struct Recu {
     pub destination: [u8; 4],
     pub interface: u32,
     pub coupe: bool,
+    pub ip: Option<ControleIp>,
+}
+
+impl Recu {
+    /// Rien de reçu (la lecture arrêtée) : ni émetteur, ni messages de
+    /// contrôle IP.
+    pub fn sans_emetteur(longueur: usize, coupe: bool) -> Recu {
+        Recu { vide: true, longueur, source: [0; 4], port: 0, destination: [0; 4], interface: 0, coupe, ip: None }
+    }
 }
 
 /// Prend (ou lit, MSG_PEEK) le premier datagramme et le copie par `copier`
@@ -630,7 +721,10 @@ pub struct Recu {
 /// copié d'abord dans un tampon du noyau, sous le `Verrou`, puis de là au
 /// programme : une copie de plus (un écart, pour MSG_PEEK seulement), et
 /// pas de paquet partagé entre la file et l'appel.
-pub fn prendre(s: &Socket, drapeaux: u64, non_bloquant: bool, mut copier: impl FnMut(&[u8]) -> Result<usize, i64>)
+///
+/// `place` : ce qu'offre le programme (la somme de ses morceaux), qui dit
+/// avant la copie si la lecture coupera le datagramme (sa somme d'UDP, `Somme`).
+pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut copier: impl FnMut(&[u8]) -> Result<usize, i64>)
                -> Result<Recu, i64> {
     // MSG_TRUNC fait rendre la vraie longueur à UDP (`udp_recvmsg`), pas à
     // ping (`ping_recvmsg` rend ce qu'il a copié).
@@ -648,21 +742,35 @@ pub fn prendre(s: &Socket, drapeaux: u64, non_bloquant: bool, mut copier: impl F
             return Err(-(erreur as i64));
         }
         {
-            let _appel = s.appels.verrouiller();
+            let appel = s.appels.verrouiller();
             let mut r = s.reception.verrouiller();
             if let Some(premier) = r.file.front() {
                 let (source, port, destination, interface) = (premier.source, premier.port, premier.destination, premier.interface);
                 let total = premier.paquet.longueur();
-                let copie = if drapeaux & MSG_PEEK != 0 {
+                let regarder = drapeaux & MSG_PEEK != 0;
+                // La somme que rendra IP_CHECKSUM : seulement si elle est demandée, et pas
+                // celle qui attendait une lecture qui coupe (`Somme`). Ce qu'il en reste à
+                // calculer se fait hors du `Verrou` (jusqu'à 64 Kio, interruptions coupées
+                // sinon : la tâche du réseau attendrait), sur la copie de MSG_PEEK ou sur
+                // le datagramme pris (`somme_lue`).
+                let somme = match premier.somme {
+                    _ if !appel.options.checksum => Somme::Aucune,
+                    Somme::ALaLecture if regarder || place >= total => Somme::Aucune,
+                    somme => somme,
+                };
+                let mut ip = ControleIp { entete: premier.entete, source: premier.source, port: Some(premier.port_destination), somme: None };
+                let copie = if regarder {
                     let mut v = Vec::new();
                     v.try_reserve_exact(total).map_err(|_| -ENOMEM)?;
                     v.extend_from_slice(premier.paquet.donnees());
                     drop(r);
+                    ip.somme = somme_lue(somme, &v);
                     copier(&v)?
                 } else {
                     let d = r.file.pop_front().expect("le premier datagramme");
                     r.octets = r.octets.saturating_sub(d.taille);
                     drop(r);
+                    ip.somme = somme_lue(somme, d.paquet.donnees());
                     let copie = copier(d.paquet.donnees());
                     // `udp_recvmsg` : un datagramme retiré est lu (InDatagrams), ou perdu
                     // dans une copie qui faute (InErrors) ; MSG_PEEK ne compte rien.
@@ -674,7 +782,7 @@ pub fn prendre(s: &Socket, drapeaux: u64, non_bloquant: bool, mut copier: impl F
                 return Ok(Recu {
                     vide: false,
                     longueur: if vraie && drapeaux & MSG_TRUNC != 0 { total } else { copie },
-                    source, port, destination, interface, coupe: copie < total,
+                    source, port, destination, interface, coupe: copie < total, ip: Some(ip),
                 });
             }
         }
@@ -685,9 +793,19 @@ pub fn prendre(s: &Socket, drapeaux: u64, non_bloquant: bool, mut copier: impl F
             return Err(-EAGAIN);
         }
         if s.reception.verrouiller().arret & ARRET_LECTURE != 0 {
-            return Ok(Recu { vide: true, longueur: 0, source: [0; 4], port: 0, destination: [0; 4], interface: 0, coupe: false });
+            return Ok(Recu::sans_emetteur(0, false));
         }
         s.attendre_lecture(echeance)?;
+    }
+}
+
+/// La somme `somme` à rendre avec un datagramme lu, pour IP_CHECKSUM : calculée ici, sur
+/// ses `donnees` entières, si elle ne l'a pas été à l'arrivée (`prendre`).
+fn somme_lue(somme: Somme, donnees: &[u8]) -> Option<u32> {
+    match somme {
+        Somme::Aucune => None,
+        Somme::Calculee(v) => Some(v),
+        Somme::ALaLecture | Somme::Voulue => Some(formats::reseau::somme_linux(donnees)),
     }
 }
 
