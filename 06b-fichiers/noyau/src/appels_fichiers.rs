@@ -404,6 +404,8 @@ struct Ouvert {
     lecture: bool,
     ecriture: bool,
     drapeaux: u32,
+    /// RWF_NOWAIT permis (`FichierOuvert::sans_attente`).
+    sans_attente: bool,
     position: u64,
 }
 
@@ -418,6 +420,7 @@ fn ouvert(fd: u64) -> Result<Ouvert, i64> {
             lecture: f.lecture,
             ecriture: f.ecriture,
             drapeaux: f.drapeaux,
+            sans_attente: f.sans_attente,
             position: f.position,
         }
     }))
@@ -623,8 +626,9 @@ fn lire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64) ->
     }
 }
 
-/// Écrire, selon la sorte du fichier.
-fn ecrire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64) -> Result<u64, i64> {
+/// Écrire, selon la sorte du fichier. `rwf` : les drapeaux RWF_* de
+/// pwritev2, déjà vérifiés (`verifier_rwf`) ; 0 pour les autres appels.
+fn ecrire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64, rwf: u64) -> Result<u64, i64> {
     // Comme pour lire : ESPIPE avant tout (FMODE_PWRITE, `ksys_pwrite64`).
     if position.is_some() && !a_des_positions(o) {
         return Err(-ESPIPE);
@@ -636,9 +640,10 @@ fn ecrire_ouvert(o: &Ouvert, position: Option<u64>, tampon: u64, longueur: u64) 
     match o.sorte {
         Sorte::Fichier => {
             // O_APPEND : toujours à la fin, même pour pwrite (une
-            // bizarrerie de Linux, que décrit sa page de manuel).
+            // bizarrerie de Linux, que décrit sa page de manuel), sauf
+            // RWF_NOAPPEND ; RWF_APPEND : à la fin, même sans O_APPEND.
             let fin = vfs::avec(|fs, _| fs.attributs(o.numero).taille);
-            let ici = if o.drapeaux as u64 & O_APPEND != 0 { fin } else { position.unwrap_or(o.position) };
+            let ici = if en_ajout(o, rwf) { fin } else { position.unwrap_or(o.position) };
             // La limite (EFBIG), puis les bits setuid et setgid, avant
             // d'écrire (`generic_write_checks`, puis `file_remove_privs`).
             limite_ecriture(ici, longueur as usize).map_err(errno)?;
@@ -689,7 +694,7 @@ pub fn read(fd: u64, tampon: u64, longueur: u64) -> i64 {
 
 /// write(fd, tampon, longueur).
 pub fn write(fd: u64, tampon: u64, longueur: u64) -> i64 {
-    resultat(ouvert(fd).and_then(|o| ecrire_ouvert(&o, None, tampon, longueur)))
+    resultat(ouvert(fd).and_then(|o| ecrire_ouvert(&o, None, tampon, longueur, 0)))
 }
 
 /// pread64(fd, tampon, longueur, position) : sans bouger la position.
@@ -707,7 +712,7 @@ pub fn pwrite64(fd: u64, tampon: u64, longueur: u64, position: u64) -> i64 {
     if (position as i64) < 0 {
         return -EINVAL;
     }
-    resultat(ouvert(fd).and_then(|o| ecrire_ouvert(&o, Some(position), tampon, longueur)))
+    resultat(ouvert(fd).and_then(|o| ecrire_ouvert(&o, Some(position), tampon, longueur, 0)))
 }
 
 /// Les morceaux d'un readv ou d'un writev : le tableau de `struct iovec`
@@ -750,18 +755,99 @@ fn morceaux(adresse: u64, nombre: u64) -> Result<Vec<(u64, u64)>, i64> {
     Ok(v)
 }
 
-/// readv et writev, dans l'ordre de `vfs_readv` et `vfs_writev` : pas
-/// ouvert pour cela, EBADF ; les morceaux (EINVAL, EFAULT) ; rien à
-/// transférer, 0 (`if (!tot_len) goto out`) ; la position plus le TOTAL
-/// au-delà de 2^63 - 1, EINVAL, avant de rien transférer
-/// (`rw_verify_area`) ; puis morceau par morceau, jusqu'au premier qui
-/// n'est pas fait en entier (une fin de fichier, une faute) : le total
-/// transféré, ou l'erreur du premier morceau si rien ne l'a été.
-fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool) -> i64 {
+/// Les drapeaux de preadv2 et pwritev2 (include/uapi/linux/fs.h de 6.18),
+/// ceux d'une requête plutôt que du fichier ouvert : RWF_HIPRI (attendre
+/// un disque en le sondant), RWF_DSYNC et RWF_SYNC (O_DSYNC et O_SYNC pour
+/// cette écriture), RWF_NOWAIT (O_NONBLOCK pour cette requête), RWF_APPEND
+/// et RWF_NOAPPEND (O_APPEND pour cette écriture, ou pas), RWF_ATOMIC (une
+/// écriture tout ou rien sur le disque), RWF_DONTCACHE (ne pas garder les
+/// pages lues ou écrites), RWF_NOSIGNAL (EPIPE sans SIGPIPE).
+const RWF_HIPRI: u64 = 0x1;
+const RWF_NOWAIT: u64 = 0x8;
+const RWF_APPEND: u64 = 0x10;
+const RWF_NOAPPEND: u64 = 0x20;
+const RWF_ATOMIC: u64 = 0x40;
+const RWF_DONTCACHE: u64 = 0x80;
+const RWF_SUPPORTED: u64 = 0x1ff;
+
+/// Par quelle opération Linux lit ou écrit un fichier de cette sorte : ce
+/// qui décide des drapeaux RWF_* qu'il accepte (mesuré sous Linux 6.18 pour
+/// chaque sorte, `linux/fichiers.c`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    /// `read_iter` ou `write_iter` : les drapeaux passent par
+    /// `kiocb_set_rw_flags` (`verifier_rwf`).
+    Iter,
+    /// `read` ou `write` seulement : `do_loop_readv_writev` ne permet que
+    /// RWF_HIPRI (EOPNOTSUPP pour tout autre, même RWF_APPEND avec
+    /// RWF_NOAPPEND).
+    Boucle,
+}
+
+/// L'opération de `o` pour lire, ou pour écrire. Un dossier se lit par
+/// `generic_read_dir` (EISDIR), et /dev/full s'écrit par `write` (il se lit
+/// par `read_iter`) ; tous nos autres fichiers, le tmpfs, /dev/null,
+/// /dev/zero, l'aléa et la console (un terminal chez Linux), par
+/// `read_iter` et `write_iter`.
+fn operation(o: &Ouvert, ecrire: bool) -> Operation {
+    match (o.sorte, ecrire) {
+        (Sorte::Dossier, false) | (Sorte::Plein, true) => Operation::Boucle,
+        _ => Operation::Iter,
+    }
+}
+
+/// Les drapeaux RWF_* de `rwf` sont-ils permis à `o` (`kiocb_set_rw_flags`,
+/// ou `do_loop_readv_writev`) ? Dans l'ordre de Linux : un drapeau inconnu,
+/// EOPNOTSUPP ; RWF_APPEND avec RWF_NOAPPEND, EINVAL ; RWF_NOWAIT sur un
+/// fichier qui ne sait pas ne pas attendre (`sans_attente`), EOPNOTSUPP ;
+/// RWF_ATOMIC et RWF_DONTCACHE, EOPNOTSUPP sur tous nos fichiers : le
+/// premier demande une écriture O_DIRECT d'un système qui l'a promise
+/// (FMODE_CAN_ATOMIC_WRITE : ext4, xfs), le second un système qui sait
+/// lâcher ses pages (FOP_DONTCACHE : ext4, xfs, btrfs), ce que tmpfs ne
+/// fait pas. (Linux refuse aussi RWF_NOAPPEND à un inode en ajout seul,
+/// EPERM : chattr +a, que nous n'avons pas.) RWF_HIPRI, RWF_DSYNC,
+/// RWF_SYNC et RWF_NOSIGNAL sont permis et sans effet ici : pas de disque à
+/// sonder, le tmpfs n'a rien à écrire ailleurs (son fsync ne fait rien), et
+/// aucun de nos fichiers n'envoie SIGPIPE. RWF_NOWAIT permis ne change rien
+/// non plus : aucun d'eux n'attend.
+fn verifier_rwf(o: &Ouvert, operation: Operation, rwf: u64) -> Result<(), i64> {
+    match operation {
+        _ if rwf == 0 => Ok(()),
+        Operation::Boucle if rwf & !RWF_HIPRI != 0 => Err(-EOPNOTSUPP),
+        Operation::Boucle => Ok(()),
+        Operation::Iter if rwf & !RWF_SUPPORTED != 0 => Err(-EOPNOTSUPP),
+        Operation::Iter if rwf & RWF_APPEND != 0 && rwf & RWF_NOAPPEND != 0 => Err(-EINVAL),
+        Operation::Iter if rwf & RWF_NOWAIT != 0 && !o.sans_attente => Err(-EOPNOTSUPP),
+        Operation::Iter if rwf & (RWF_ATOMIC | RWF_DONTCACHE) != 0 => Err(-EOPNOTSUPP),
+        Operation::Iter => Ok(()),
+    }
+}
+
+/// Écrire à la fin de `o` (l'IOCB_APPEND de Linux) : O_APPEND, sauf
+/// RWF_NOAPPEND ; ou RWF_APPEND.
+fn en_ajout(o: &Ouvert, rwf: u64) -> bool {
+    (o.drapeaux as u64 & O_APPEND != 0 && rwf & RWF_NOAPPEND == 0) || rwf & RWF_APPEND != 0
+}
+
+/// readv, writev et leurs variantes à une position (preadv, pwritev,
+/// preadv2, pwritev2 : `position`, et les drapeaux RWF_* `rwf`), dans
+/// l'ordre de `do_preadv` et `vfs_readv` (de même pour écrire) : une
+/// position donnée à un fichier qui n'en a pas, ESPIPE, avant tout le
+/// reste ; pas ouvert pour cela, EBADF ; les morceaux (EINVAL, EFAULT) ;
+/// rien à transférer, 0, sans regarder ni la position, ni les drapeaux
+/// (`if (!tot_len) goto out`) ; la position plus le TOTAL au-delà de
+/// 2^63 - 1, EINVAL, avant de rien transférer (`rw_verify_area`) ; les
+/// drapeaux ; puis morceau par morceau, jusqu'au premier qui n'est pas fait
+/// en entier (une fin de fichier, une faute) : le total transféré, ou
+/// l'erreur du premier morceau si rien ne l'a été.
+fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: Option<u64>, rwf: u64) -> i64 {
     let o = match ouvert(fd) {
         Ok(o) => o,
         Err(e) => return e,
     };
+    if position.is_some() && !a_des_positions(&o) {
+        return -ESPIPE;
+    }
     if (ecrire && !o.ecriture) || (!ecrire && !o.lecture) {
         return -EBADF;
     }
@@ -774,9 +860,13 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool) -> i64 {
     if total == 0 {
         return 0;
     }
-    if o.position.saturating_add(total) > i64::MAX as u64 {
+    if position.unwrap_or(o.position).saturating_add(total) > i64::MAX as u64 {
         return -EINVAL;
     }
+    if let Err(e) = verifier_rwf(&o, operation(&o, ecrire), rwf) {
+        return e;
+    }
+    let mut ici = position;
     let mut fait = 0u64;
     for (base, longueur) in morceaux {
         if longueur == 0 {
@@ -787,10 +877,16 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool) -> i64 {
             Ok(o) => o,
             Err(e) => return e,
         };
-        let r = if ecrire { ecrire_ouvert(&o, None, base, longueur) } else { lire_ouvert(&o, None, base, longueur) };
+        let r = if ecrire { ecrire_ouvert(&o, ici, base, longueur, rwf) } else { lire_ouvert(&o, ici, base, longueur) };
         match r {
             Ok(n) => {
                 fait += n;
+                // Une position donnée avance de morceau en morceau, celle du
+                // fichier restant où elle est (pour `None`, c'est
+                // `lire_ouvert` et `ecrire_ouvert` qui l'avancent).
+                if let Some(p) = ici.as_mut() {
+                    *p += n;
+                }
                 if n < longueur {
                     break;
                 }
@@ -804,13 +900,67 @@ fn vecteur(fd: u64, adresse: u64, nombre: u64, ecrire: bool) -> i64 {
 
 /// readv(fd, morceaux, nombre).
 pub fn readv(fd: u64, adresse: u64, nombre: u64) -> i64 {
-    vecteur(fd, adresse, nombre, false)
+    vecteur(fd, adresse, nombre, false, None, 0)
 }
 
 /// writev(fd, morceaux, nombre) : la glibc s'en sert pour ses messages
 /// d'erreur fatale, et pour vider ses tampons d'un coup.
 pub fn writev(fd: u64, adresse: u64, nombre: u64) -> i64 {
-    vecteur(fd, adresse, nombre, true)
+    vecteur(fd, adresse, nombre, true, None, 0)
+}
+
+/// La position de preadv, pwritev, preadv2 et pwritev2, en deux moitiés
+/// (`pos_from_hilo`), pour qu'un programme de 32 bits la passe en deux
+/// registres. Sur x86_64, la basse est la position entière : la haute,
+/// décalée deux fois de 32 bits dans un entier de 64, disparaît (un
+/// programme peut y mettre n'importe quoi : mesuré).
+fn position_en_deux(basse: u64, _haute: u64) -> i64 {
+    basse as i64
+}
+
+/// preadv et pwritev, et preadv2 et pwritev2 à une position : négative,
+/// EINVAL, avant même de regarder le descripteur.
+fn vecteur_a(fd: u64, adresse: u64, nombre: u64, ecrire: bool, position: i64, rwf: u64) -> i64 {
+    if position < 0 {
+        return -EINVAL;
+    }
+    vecteur(fd, adresse, nombre, ecrire, Some(position as u64), rwf)
+}
+
+/// preadv(fd, morceaux, nombre, position basse, haute) : readv à une
+/// position, sans bouger celle du fichier (libuv, donc Node.js, lit ainsi
+/// les fichiers).
+pub fn preadv(fd: u64, adresse: u64, nombre: u64, basse: u64, haute: u64) -> i64 {
+    vecteur_a(fd, adresse, nombre, false, position_en_deux(basse, haute), 0)
+}
+
+/// pwritev(fd, morceaux, nombre, position basse, haute). Sur un fichier en
+/// O_APPEND, à la fin quand même, comme pwrite.
+pub fn pwritev(fd: u64, adresse: u64, nombre: u64, basse: u64, haute: u64) -> i64 {
+    vecteur_a(fd, adresse, nombre, true, position_en_deux(basse, haute), 0)
+}
+
+/// preadv2(fd, morceaux, nombre, position basse, haute, drapeaux) : preadv
+/// avec des drapeaux RWF_* ; à la position -1, celle du fichier, qui avance
+/// (un readv avec drapeaux). Bun s'en sert pour essayer une lecture sans
+/// attendre sur un descripteur bloquant (RWF_NOWAIT ; EOPNOTSUPP sur un
+/// terminal, où il fait autrement). Les drapeaux sont un `int` (rwf_t) : la
+/// moitié haute du registre ne compte pas.
+pub fn preadv2(fd: u64, adresse: u64, nombre: u64, basse: u64, haute: u64, rwf: u64) -> i64 {
+    let rwf = rwf as u32 as u64;
+    match position_en_deux(basse, haute) {
+        -1 => vecteur(fd, adresse, nombre, false, None, rwf),
+        position => vecteur_a(fd, adresse, nombre, false, position, rwf),
+    }
+}
+
+/// pwritev2(fd, morceaux, nombre, position basse, haute, drapeaux).
+pub fn pwritev2(fd: u64, adresse: u64, nombre: u64, basse: u64, haute: u64, rwf: u64) -> i64 {
+    let rwf = rwf as u32 as u64;
+    match position_en_deux(basse, haute) {
+        -1 => vecteur(fd, adresse, nombre, true, None, rwf),
+        position => vecteur_a(fd, adresse, nombre, true, position, rwf),
+    }
 }
 
 /// lseek(fd, décalage, d'où) : SEEK_SET, SEEK_CUR, SEEK_END, et pour un

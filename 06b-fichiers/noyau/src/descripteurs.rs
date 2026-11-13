@@ -65,6 +65,10 @@ pub struct FichierOuvert {
     /// Les drapeaux d'état qui restent (O_APPEND, O_NONBLOCK...), comme
     /// les rend F_GETFL.
     pub drapeaux: u32,
+    /// Il sait lire et écrire sans attendre à la demande, sans O_NONBLOCK :
+    /// preadv2 et pwritev2 y acceptent RWF_NOWAIT (le FMODE_NOWAIT de Linux,
+    /// propre au fichier ouvert, pas à l'inode : voir `new`).
+    pub sans_attente: bool,
     /// La position (pour un dossier : celle de `lire_dossier`).
     pub position: u64,
     /// Combien le tiennent : ses descripteurs, et plus tard les zones qui
@@ -74,7 +78,13 @@ pub struct FichierOuvert {
 
 impl FichierOuvert {
     pub fn new(sorte: Sorte, ouvert: Ouvert, lecture: bool, ecriture: bool, drapeaux: u32) -> FichierOuvert {
-        FichierOuvert { sorte, ouvert, lecture, ecriture, drapeaux, position: 0, references: 1 }
+        // FMODE_NOWAIT, là où Linux 6.18 le met à l'ouverture (mesuré par
+        // `linux/fichiers.c`) : /dev/null, /dev/zero, /dev/random et
+        // /dev/urandom (la table `devlist` de drivers/char/mem.c ; pas
+        // /dev/full). Ni un fichier du tmpfs (shmem ne le met pas), ni un
+        // dossier, ni la console (un terminal).
+        let sans_attente = matches!(sorte, Sorte::Null | Sorte::Zero | Sorte::Aleatoire);
+        FichierOuvert { sorte, ouvert, lecture, ecriture, drapeaux, sans_attente, position: 0, references: 1 }
     }
 }
 
