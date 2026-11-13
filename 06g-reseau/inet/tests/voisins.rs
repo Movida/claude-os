@@ -144,6 +144,20 @@ fn confirmations() {
     t.temps(20 * S + 1, 0, &mut noter(&mut f));
     assert_eq!((etat(&t, GW), t.echeance()), (Some(Etat::Joignable), Some(17 * S + 15 * S)));
     assert!(f.iter().all(|x| matches!(x, Fait::Envoye(..))), "aucune requête : {f:?}");
+    // La même, sans rien envoyer (MSG_PROBE et MSG_CONFIRM).
+    let mut t = avec_passerelle();
+    t.envoyer(ETH0, GW, 1, 100, false, 14 * S, &mut noter(&mut f));
+    t.temps(15 * S + 1, 0, &mut noter(&mut f));
+    t.confirmer(ETH0, GW, 17 * S);
+    t.temps(20 * S + 1, 0, &mut noter(&mut f));
+    assert_eq!((etat(&t, GW), t.echeance()), (Some(Etat::Joignable), Some(17 * S + 15 * S)));
+    // Un voisin inconnu, ou pas encore résolu : rien.
+    let muet = [10, 0, 2, 9];
+    t.confirmer(ETH0, muet, 21 * S);
+    assert_eq!(etat(&t, muet), None);
+    t.envoyer(ETH0, muet, 2, 100, false, 21 * S, &mut noter(&mut f));
+    t.confirmer(ETH0, muet, 21 * S);
+    assert_eq!(etat(&t, muet), Some(Etat::Incomplet));
 }
 
 #[test]

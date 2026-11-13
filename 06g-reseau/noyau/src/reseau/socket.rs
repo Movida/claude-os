@@ -30,9 +30,10 @@
 //! La socket vit tant qu'on la tient : son fichier ouvert, un appel en
 //! cours, la table des ports. Son DERNIER `close` (le fichier ouvert rendu,
 //! `fichier_ferme`) la retire de la table des ports : elle ne reçoit plus
-//! rien, et ce qui restait dans sa file est rendu avec elle. Un `recv` qui
-//! dort dans un autre fil n'est pas réveillé (Linux non plus, mesuré) : il
-//! tient la socket (le `fdget` de 6e) jusqu'à ce qu'un datagramme arrive.
+//! rien, et ce qui restait dans sa file (et le bouchon d'UDP, udp.rs) est
+//! rendu avec elle. Un `recv` qui dort dans un autre fil n'est pas réveillé
+//! (Linux non plus, mesuré) : il tient la socket (le `fdget` de 6e)
+//! jusqu'à ce qu'un datagramme arrive.
 
 use super::paquet::{Paquet, Retenue};
 use super::snmp::MIB;
@@ -255,6 +256,8 @@ pub struct Options {
     pub recverr: bool,
     /// IP_MTU_DISCOVER (IP_PMTUDISC_WANT, 1, par défaut).
     pub pmtudisc: u8,
+    /// UDP_CORK : tout envoi bouche la socket (udp.rs, `Bouchon`).
+    pub udp_cork: bool,
 }
 
 /// Le HZ de Linux, la résolution des délais des sockets : 1 000 tics par
@@ -284,12 +287,12 @@ impl Options {
         reuseaddr: false, reuseport: false, broadcast: false, keepalive: false, debug: false, dontroute: false,
         oobinline: false, no_check: false, priority: 0, linger: (false, 0), rcvlowat: 1,
         rcvtimeo: None, sndtimeo: None, tos: 0, ttl: None, pktinfo: false, recverr: false, pmtudisc: 1,
+        udp_cork: false,
     };
 }
 
 /// Où est la socket (l'`inet_sock` de Linux), et ses options : sous le
 /// `Mutex`.
-#[derive(Clone, Copy)]
 pub struct Inet {
     /// A-t-elle un port (dans la table des ports) ?
     pub lie: bool,
@@ -307,6 +310,8 @@ pub struct Inet {
     /// L'identifiant IP des paquets d'une socket connectée (l'`inet_id`).
     pub identifiant: u16,
     pub options: Options,
+    /// Le datagramme d'UDP qui s'assemble (MSG_MORE, UDP_CORK).
+    pub bouchon: Option<super::udp::Bouchon>,
 }
 
 pub struct Socket {
@@ -363,6 +368,7 @@ impl Socket {
                 // `inet_create`, mesuré) : deux pings du même identifiant se
                 // partagent ses réponses tant qu'aucune ne l'a retiré (idents.rs).
                 options: Options { reuseaddr: protocole == Protocole::Ping, ..Options::DEFAUT },
+                bouchon: None,
             }),
             rcvbuf: AtomicU32::new(TAMPON_DEFAUT),
             sndbuf: AtomicU32::new(TAMPON_DEFAUT),

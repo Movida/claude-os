@@ -10,6 +10,7 @@
 //! peut pas faire (OutDiscards, `jete` : le `error:` d'`__ip_append_data`).
 
 use super::ipv4;
+use super::paquet::Paquet;
 use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
@@ -269,17 +270,21 @@ pub fn router(inet: &Inet, destination: [u8; 4], c: &Controle, drapeaux: u64) ->
 }
 
 /// Ce que fixe un envoi quand il commence (le `flowi4` et l'`inet_cork` de
-/// Linux, `ip_setup_cork`) : la route, les adresses, le TOS (celui de ses
-/// messages de contrôle, sinon celui de la socket à cet instant,
-/// `ipcm_init_sk`), et le TTL que ses messages de contrôle demandent
-/// (`cork->ttl` ; sinon, celui de la socket quand il part).
+/// Linux, `ip_setup_cork`) : la route, les adresses, la MTU du chemin (le
+/// `cork->fragsize`, que le datagramme ne doit pas dépasser : pas de
+/// fragmentation), le TOS (`cork->tos` : celui de ses messages de contrôle,
+/// sinon celui de la socket d'alors, `ipcm_init_sk`), et le TTL de ses
+/// messages de contrôle (`cork->ttl` : sinon, celui de la socket quand il
+/// part). Le bouchon d'UDP le garde d'un envoi à l'autre.
+#[derive(Clone, Copy)]
 pub struct Depart {
     pub chemin: Chemin,
     pub source: [u8; 4],
     pub destination: [u8; 4],
+    pub mtu: u32,
     ttl: Option<u8>,
     tos: u8,
-    /// MSG_CONFIRM : la machine voisine est là (arp.rs).
+    /// MSG_CONFIRM, au premier envoi : la machine voisine est là (arp.rs).
     confirmer: bool,
 }
 
@@ -291,8 +296,9 @@ impl Depart {
     /// (même pour un autre destinataire), qui avance d'un paquet parti (pas
     /// d'un envoi refusé en route) ; 0 avec DO et PROBE (un paquet que rien
     /// ne fragmentera, pas même nous : `ignore_df` faux) ; sinon
-    /// `ipv4::identifiant` ; le TTL des messages de contrôle de l'envoi,
-    /// sinon celui de la socket d'alors.
+    /// `ipv4::identifiant` ; le TTL des messages de contrôle du premier
+    /// envoi, sinon celui de la socket quand il part (le TOS, lui, est celui
+    /// du premier envoi : `Depart`).
     pub fn envoi(&self, inet: &mut Inet, protocole: u8) -> ipv4::Envoi {
         let pmtudisc = inet.options.pmtudisc;
         let identifiant = if inet.connecte {
@@ -311,29 +317,55 @@ impl Depart {
     }
 }
 
+/// Trop gros pour la MTU de `d` : EMSGSIZE, et avec IP_RECVERR une erreur
+/// « locale » en file (`ip_local_error` : la destination, le port de la
+/// connexion, la MTU).
+pub fn trop_gros(s: &Socket, inet: &Inet, d: &Depart) -> i64 {
+    const EMSGSIZE: i64 = 90;
+    if inet.options.recverr
+        && let Some(e) = socket::ErreurEnFile::locale(EMSGSIZE as i32, d.mtu, d.destination, inet.port_distant)
+    {
+        s.mettre_en_file(e);
+    }
+    -EMSGSIZE
+}
+
+/// MSG_PROBE : chercher la route, sans rien envoyer (tracepath s'en sert
+/// pour sonder la MTU d'un chemin).
+pub const MSG_PROBE: u64 = 0x10;
+
 /// Le début d'un envoi, une fois sa destination connue (`ip_make_skb`,
 /// `__ip_append_data`, `sock_alloc_send_pskb`), commun à UDP et ping, sous
 /// le `Mutex` : la route et ses refus (`router`) ; `charge` octets
 /// (l'en-tête du protocole compris) plus l'en-tête IPv4 au-delà de la MTU
-/// du chemin : EMSGSIZE, et avec IP_RECVERR une erreur « locale » en file
-/// (`ip_local_error` : la destination, le port de la connexion, la MTU) ;
-/// l'erreur en attente (lue et effacée : un ECONNREFUSED revenu après
-/// l'envoi précédent sort ici) ; l'écriture arrêtée : EPIPE, sans SIGPIPE
-/// (le signal est l'affaire de TCP). Rend ce que l'envoi fixe (`Depart`) :
-/// l'en-tête IPv4 se décide quand le paquet part (`Depart::envoi`).
+/// du chemin : `trop_gros` ; l'erreur en attente (lue et effacée : un
+/// ECONNREFUSED revenu après l'envoi précédent sort ici) ; l'écriture
+/// arrêtée : EPIPE, sans SIGPIPE (le signal est l'affaire de TCP). Avec
+/// MSG_PROBE, rien après la route : Linux ne fait aucun paquet
+/// (`ip_make_skb` rend NULL, `ip_append_data` 0, avant `__ip_append_data`),
+/// donc ni la taille, ni l'erreur en attente, ni l'arrêt ne comptent ;
+/// l'envoi rend sa longueur sans rien envoyer ; et avec MSG_CONFIRM, la
+/// machine voisine est dite là (`dst_confirm_neigh`), ce que dit un envoi
+/// en partant. Rend ce que l'envoi fixe
+/// (`Depart`) : l'en-tête IPv4 se décide quand le paquet part
+/// (`Depart::envoi`).
 pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize, drapeaux: u64, c: &Controle) -> Result<Depart, i64> {
     const MSG_CONFIRM: u64 = 0x800;
     const EPIPE: i64 = 32;
-    const EMSGSIZE: i64 = 90;
     let Trajet { chemin, destination, source } = router(inet, destination, c, drapeaux)?;
-    let mtu = ipv4::mtu(&chemin);
-    if charge + format_ipv4::ENTETE > mtu as usize {
-        if inet.options.recverr {
-            if let Some(e) = socket::ErreurEnFile::locale(EMSGSIZE as i32, mtu, destination, inet.port_distant) {
-                s.mettre_en_file(e);
-            }
+    let d = Depart {
+        chemin, source, destination, mtu: ipv4::mtu(&chemin), ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos), confirmer: drapeaux & MSG_CONFIRM != 0,
+    };
+    if drapeaux & MSG_PROBE != 0 {
+        if d.confirmer
+            && let Chemin::Unicast { interface, prochain, .. } = d.chemin
+        {
+            super::arp::confirmer(interface, prochain);
         }
-        return Err(-EMSGSIZE);
+        return Ok(d);
+    }
+    if charge + format_ipv4::ENTETE > d.mtu as usize {
+        return Err(trop_gros(s, inet, &d));
     }
     // (Chez Linux, ces deux refus viennent de l'attente de la place, dans
     // `__ip_append_data` : des paquets jetés.)
@@ -344,9 +376,22 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
     if s.reception.verrouiller().arret & socket::ARRET_ECRITURE != 0 {
         return Err(jete(-EPIPE));
     }
-    Ok(Depart {
-        chemin, source, destination, ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos), confirmer: drapeaux & MSG_CONFIRM != 0,
-    })
+    Ok(d)
+}
+
+/// Le paquet d'un envoi de `charge` octets (sans l'en-tête IPv4 ;
+/// `remplir` y copie ceux du programme), commun à UDP et ping : la place
+/// dans SO_SNDBUF (`attendre_place`), le paquet (ENOBUFS) attaché à la
+/// socket, la copie (EFAULT). Chaque refus jette le paquet (OutDiscards).
+pub fn faire_paquet(s: &Socket, charge: usize, non_bloquant: bool, delai: Option<u64>,
+                    remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<Paquet, i64> {
+    const ENOBUFS: i64 = 105;
+    attendre_place(s, non_bloquant, delai)?;
+    let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
+    p.attacher(&s.envois);
+    let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
+    remplir(segment).map_err(jete)?;
+    Ok(p)
 }
 
 /// Attend qu'un envoi de la socket `s` ait de la place dans SO_SNDBUF

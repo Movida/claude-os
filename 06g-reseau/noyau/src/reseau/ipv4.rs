@@ -347,7 +347,7 @@ pub fn mtu(c: &Chemin) -> u32 {
 
 /// Un identifiant pour un paquet qui n'est pas d'une socket connectée :
 /// un envoi d'UDP ou de ping (sauf IP_PMTUDISC_DO et PROBE, qui ont 0 :
-/// voir `datagramme::preparer`), et chaque réponse et erreur d'ICMP. Linux
+/// voir `datagramme::Depart::envoi`), et chaque réponse et erreur d'ICMP. Linux
 /// le tire de compteurs choisis par un hachage à clé secrète de la
 /// destination (`__ip_select_ident`), pour qu'un tiers ne puisse pas
 /// compter, par la différence de deux identifiants qu'il reçoit, ce que la

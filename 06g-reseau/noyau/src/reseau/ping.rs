@@ -104,12 +104,12 @@ fn permis(genre: u8, code: u8) -> bool {
 ///     qu'AF_INET : EAFNOSUPPORT (AF_UNSPEC aussi, au contraire d'UDP) ;
 ///     aucune, et pas connectée : EDESTADDRREQ ;
 ///   - les messages de contrôle, puis ce que fait toute socket de
-///     datagrammes (`datagramme::preparer`), et la place dans SO_SNDBUF
-///     (`datagramme::attendre_place`, comme UDP : `ping_v4_sendmsg` passe
-///     par `ip_append_data`) ;
-///   - le paquet (ENOBUFS), compté dans SO_SNDBUF, le reste copié
-///     (EFAULT), l'identifiant de la socket mis à la place de celui du
-///     programme, la somme, et il part.
+///     datagrammes (`datagramme::preparer`) ; avec MSG_PROBE, rien de plus :
+///     la longueur, sans rien envoyer ;
+///   - le paquet (`datagramme::faire_paquet`, comme UDP : `ping_v4_sendmsg`
+///     passe par `ip_append_data`) : la place dans SO_SNDBUF, le paquet
+///     (ENOBUFS), le reste copié (EFAULT) ; l'identifiant de la socket mis à
+///     la place de celui du programme, la somme, et il part.
 pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u64, controle: Result<Controle, i64>,
                mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const MSG_OOB: u64 = 1;
@@ -144,16 +144,21 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
     };
     let c = controle?;
     let d = datagramme::preparer(s, &mut inet, adresse, longueur, drapeaux, &c)?;
+    // MSG_PROBE : la route seulement (`preparer`) ; rien à pousser.
+    if drapeaux & datagramme::MSG_PROBE != 0 {
+        return Ok(longueur);
+    }
     let ident = inet.port;
     let delai = inet.options.sndtimeo;
     drop(inet);
-    datagramme::attendre_place(s, drapeaux & MSG_DONTWAIT != 0, delai)?;
-    let Some(mut p) = Paquet::vide(longueur) else { return Err(datagramme::jete(-ENOBUFS)) };
-    p.attacher(&s.envois);
-    let Some(m) = p.ajouter_fin(longueur) else { return Err(datagramme::jete(-ENOBUFS)) };
-    remplir(icmp::ENTETE, &mut m[icmp::ENTETE..]).map_err(datagramme::jete)?;
+    // MSG_MORE n'y change rien : ping pousse aussitôt ce qu'il a ajouté
+    // (`ping_v4_push_pending_frames`).
     let numero = u16::from_be_bytes([entete[6], entete[7]]);
-    icmp::ecrire(m, &Icmp { genre, code: 0, reste: icmp::reste_echo(ident, numero) });
+    let p = datagramme::faire_paquet(s, longueur, drapeaux & MSG_DONTWAIT != 0, delai, |m| {
+        remplir(icmp::ENTETE, &mut m[icmp::ENTETE..])?;
+        icmp::ecrire(m, &Icmp { genre, code: 0, reste: icmp::reste_echo(ident, numero) });
+        Ok(())
+    })?;
     let envoi = d.envoi(&mut s.appels.verrouiller(), format_ipv4::ICMP);
     // Un message ICMP qui part (`icmp_out_count`, dans `__ip_make_skb`).
     MIB.icmp_sortie(genre);

@@ -96,6 +96,14 @@ pub fn envoyer(i: &'static Interface, prochain: [u8; 4], p: Paquet, confirmer: b
     super::tache::signaler(super::tache::VOISINS);
 }
 
+/// La machine `prochain` du réseau de l'interface d'index `interface` est là, dit
+/// un envoi qui ne part pas (MSG_PROBE et MSG_CONFIRM, `dst_confirm_neigh`).
+pub fn confirmer(interface: u32, prochain: [u8; 4]) {
+    if let Some(t) = VOISINS.verrouiller().as_mut() {
+        t.confirmer(interface, prochain, temps::ns_monotone());
+    }
+}
+
 /// Les minuteurs des voisins (dans la tâche du réseau), et la prochaine
 /// échéance. Un voisin passé en ÉCHEC jette sa file : pour chacun de ses
 /// paquets, une erreur ICMP « hôte injoignable » de nous vers nous (le

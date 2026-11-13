@@ -244,6 +244,16 @@ impl<T> Table<T> {
         v.octets += taille;
     }
 
+    /// L'appelant sait que `adresse` est là, sans rien lui envoyer
+    /// (`dst_confirm_neigh`) ; pas de voisin connu : rien.
+    pub fn confirmer(&mut self, interface: u32, adresse: [u8; 4], maintenant: u64) {
+        if let Some(i) = self.trouver(interface, adresse)
+            && self.voisins[i].etat.valide()
+        {
+            self.voisins[i].confirme = maintenant;
+        }
+    }
+
     /// L'adresse matérielle `mac` apprise pour `adresse` par un message ARP
     /// (`appris`, voir l'en-tête), comme `__neigh_update` : une adresse
     /// différente d'une adresse valide n'est prise qu'avec le droit de la
