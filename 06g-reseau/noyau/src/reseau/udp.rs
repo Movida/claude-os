@@ -117,6 +117,15 @@ pub fn reutilisation_changee(s: &Socket, inet: &Inet) {
 /// réception (socket.rs). Linux le vide dès ce close (`udp_destroy_sock`) ;
 /// nous ne pouvons pas prendre le `Mutex` sous le verrou des fichiers, où
 /// le dernier close retire la socket de la table des ports.
+///
+/// Un écart voulu, avec une route source (IP_OPTIONS) : bouché, Linux
+/// adresse le datagramme à sa destination finale (le `flowi4` du bouchon
+/// garde `daddr`, pas la première étape : l'en-tête, la somme d'UDP et
+/// l'erreur locale la prennent ; mesuré), quand le même envoi sans bouchon
+/// part vers la première étape, comme le veut la route source. Un accident
+/// de `udp_sendmsg` (le chemin bouché remplit un autre `flowi4`), qu'aucun
+/// programme ne peut attendre : le nôtre part toujours vers la première
+/// étape.
 pub struct Bouchon {
     /// Le segment : la place de l'en-tête UDP, puis les données.
     paquet: Paquet,
@@ -250,7 +259,7 @@ fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bo
         return Ok(longueur);
     }
     let Some(b) = inet.bouchon.as_mut() else { return Ok(0) };
-    let r = if b.paquet.longueur() + longueur + format_ipv4::ENTETE > b.depart.mtu as usize {
+    let r = if b.paquet.longueur() + longueur + b.depart.entete() > b.depart.mtu as usize {
         let d = b.depart;
         Err(trop_gros(s, inet, &d))
     } else {

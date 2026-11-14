@@ -358,6 +358,9 @@ pub struct Options {
     pub local_port_range: u32,
     /// IP_MULTICAST_TTL : le TTL des paquets de multidiffusion (`mc_ttl`, 1).
     pub mc_ttl: u8,
+    /// IP_OPTIONS : les options de chaque envoi (`inet_opt`), vérifiées pour
+    /// l'envoi (formats, `options_a_envoyer`).
+    pub ip_options: formats::reseau::ipv4::OptionsSortantes,
 }
 
 /// Le HZ de Linux, la résolution des délais des sockets : 1 000 tics par
@@ -390,6 +393,7 @@ impl Options {
         udp_cork: false, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
         origdstaddr: false, checksum: false, recvfragsize: false, rfc4884: false, freebind: false, transparent: false,
         bind_no_port: false, minttl: 0, local_port_range: 0, mc_ttl: 1,
+        ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE,
     };
 }
 
