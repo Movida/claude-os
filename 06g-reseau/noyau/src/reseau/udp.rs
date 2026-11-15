@@ -304,19 +304,22 @@ fn pousser(inet: &mut Inet) {
 /// Le segment `p` (la place de l'en-tête UDP, puis les données) part vers
 /// `d`, au port `port` (`udp_send_skb`), sous le `Mutex` : l'en-tête IPv4
 /// d'alors (`Depart::envoi`), l'en-tête UDP (le port de la socket d'alors)
-/// et sa somme, sur tout le segment. Par lo, un datagramme qui n'a pas
-/// été bouché (`bouche` : MSG_MORE ou UDP_CORK) n'a que la somme
-/// partielle : lo « sait » la finir, et personne ne la vérifie à l'arrivée
-/// (CHECKSUM_PARTIAL, `udp4_hwcsum`). Un bouché a la sienne entière, même
-/// par lo (mesuré), que l'arrivée vérifie et que rend IP_CHECKSUM
-/// (`Paquet::somme_faite`) : `__ip_append_data` ne laisse la somme à la carte que
-/// pour un datagramme fait d'un seul envoi sans MSG_MORE, qui tient dans
-/// la MTU (celle de lo, 65 536, laisse passer tout paquet IPv4, et ne
-/// change pas ici).
+/// et sa somme, sur tout le segment ; avec SO_NO_CHECK d'alors, aucune
+/// (`sk_no_check_tx` : 0, CHECKSUM_NONE ; mesuré, une socket brute). Par lo,
+/// un datagramme qui n'a pas été bouché (`bouche` : MSG_MORE ou UDP_CORK)
+/// n'a que la somme partielle : lo « sait » la finir, et personne ne la
+/// vérifie à l'arrivée (CHECKSUM_PARTIAL, `udp4_hwcsum`). Un bouché a la
+/// sienne entière, même par lo (mesuré), que l'arrivée vérifie et que rend
+/// IP_CHECKSUM (`Paquet::somme_faite`) : `__ip_append_data` ne laisse la
+/// somme à la carte que pour un datagramme fait d'un seul envoi sans
+/// MSG_MORE, qui tient dans la MTU (celle de lo, 65 536, laisse passer tout
+/// paquet IPv4, et ne change pas ici).
 fn emettre(inet: &mut Inet, d: &Depart, port: u16, mut p: Paquet, bouche: bool) {
     let envoi = d.envoi(inet, format_ipv4::UDP);
     let u = udp::Udp { source: inet.port, destination: port };
-    if !bouche && ipv4::par_lo(&d.chemin) {
+    if inet.options.no_check {
+        udp::ecrire_sans_somme(p.donnees_mut(), &u);
+    } else if !bouche && ipv4::par_lo(&d.chemin) {
         udp::ecrire_partielle(p.donnees_mut(), &u, envoi.source, envoi.destination);
     } else {
         udp::ecrire(p.donnees_mut(), &u, envoi.source, envoi.destination);

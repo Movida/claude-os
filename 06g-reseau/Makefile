@@ -1153,7 +1153,7 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	done; \
 	[ "$$n" = 6 ] || { echo "ICMP par machine : $${n:-aucune mesure,} erreurs pour 20 datagrammes (6 attendues) : ECHEC"; exit 1; }; \
 	echo "ICMP par machine : 6 erreurs pour 20 datagrammes : ok"
-	rm -f test-carte.log test-carte.pcap; fin=; igmp=; \
+	rm -f test-carte.log test-carte.pcap; fin=; igmp=; udp=; \
 	for essai in 1 2 3 4 5; do \
 	  port=$$(( 20000 + ($$$$ * 37 + essai * 7907) % 40000 )); \
 	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:4000 -device virtio-net-pci,netdev=n0 \
@@ -1168,7 +1168,8 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	    for i in $$(seq $$(( $(DUREE) * 10 ))); do \
 	      grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; \
 	    [ -n "$$fin" ] && for i in $$(seq $$(( $(DUREE) * 10 ))); do \
-	      grep -qF "[noyau] reseau : termine" test-carte.log && { igmp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/igmp.awk); break; }; \
+	      grep -qF "[noyau] reseau : termine" test-carte.log && { igmp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/igmp.awk); \
+	        udp=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -f outils/udp.awk); break; }; \
 	      sleep 0.1; done; }; \
 	  kill $$q 2>/dev/null; wait $$q 2>/dev/null; break; \
 	done; \
@@ -1178,7 +1179,11 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	attendu="$$v3 {4 239.1.2.3} somme juste|$$v3 {4 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste"; \
 	[ "$$(echo "$$igmp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les messages IGMP de la carte :"; echo "$$igmp"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, IGMP : ECHEC"; exit 1; }; \
-	echo "la carte, IGMP (deux TO_EX a l'adhesion, deux TO_IN au depart) : ok"
+	echo "la carte, IGMP (deux TO_EX a l'adhesion, deux TO_IN au depart) : ok"; \
+	attendu="10.0.2.15:4004>10.0.2.2:9 longueur 18 somme nulle|10.0.2.15:4004>10.0.2.2:9 longueur 18 somme juste"; \
+	[ "$$(echo "$$udp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes UDP de la carte :"; echo "$$udp"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, SO_NO_CHECK : ECHEC"; exit 1; }; \
+	echo "la carte, SO_NO_CHECK (un datagramme sans somme, puis un avec) : ok"
 	rm -f test-lien.log $(MON_TESTS); \
 	$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-lien.log 2>/dev/null && return 0; \

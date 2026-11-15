@@ -56,7 +56,8 @@
  *   - les messages de contrôle de la réception IP, dans l'ordre de Linux,
  *     d'un datagramme, d'une réponse de ping et d'une erreur en file ;
  *     `reseau carte`, que lance make tests-qemu (test-carte) : ceux de
- *     datagrammes envoyés par l'hôte, venus par la carte (la somme d'UDP).
+ *     datagrammes envoyés par l'hôte, venus par la carte (la somme d'UDP),
+ *     et SO_NO_CHECK (un datagramme sans somme, lu par le Makefile).
  * Sur l'hôte comme chez nous. Les délais sont des multiples de 4 ms (le
  * tic du noyau : HZ = 250 sous WSL, 1000 sous le Linux de référence).
  */
@@ -3426,6 +3427,19 @@ static int carte(void)
     n = recevoir_controles(r, o, 10, 0, 512, t, sizeof t, &f, &l);
     verifier(n == 10 && f == MSG_TRUNC && strstr(t, "23:4:"), "carte, 1 000 octets lus dans 10 : coupe, la somme");
     close(r);
+    /* SO_NO_CHECK : deux datagrammes de 10 octets vers la passerelle
+     * (slirp, qui les relaie au port 9 de l'hôte), du port 4004 : sans somme
+     * (0), puis l'option retirée, avec. L'option est lue à l'envoi. Le
+     * Makefile les lit dans l'enregistrement de la carte (outils/udp.awk). */
+    int nc = udp(0);
+    struct sockaddr_in na = adresse(0, 4004), nd = adresse(0x0a000202, 9);
+    int zero = 0, un = 1;
+    ok = bind(nc, (struct sockaddr *)&na, sizeof na) == 0 && setsockopt(nc, SOL_SOCKET, SO_NO_CHECK, &un, sizeof un) == 0;
+    ok = ok && sendto(nc, "sans somme", 10, 0, (struct sockaddr *)&nd, sizeof nd) == 10;
+    ok = ok && setsockopt(nc, SOL_SOCKET, SO_NO_CHECK, &zero, sizeof zero) == 0;
+    ok = ok && sendto(nc, "avec somme", 10, 0, (struct sockaddr *)&nd, sizeof nd) == 10;
+    verifier(ok, "carte, SO_NO_CHECK : un datagramme envoye sans somme, puis un avec");
+    close(nc);
     char proc_igmp[1024];
     contenu("/proc/net/igmp", proc_igmp, sizeof proc_igmp);
     int ok_mc = strstr(proc_igmp, "eth0      :     2      V3\n\t\t\t\t030201EF     1 0:00000000\t\t0\n") != NULL;
