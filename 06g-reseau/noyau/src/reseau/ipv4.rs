@@ -83,7 +83,7 @@ use crate::verrou::Verrou;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use formats::reseau::{Erreur, dhcp as format_dhcp, ethernet, icmp, ipv4, udp};
 use inet::snmp::Ip;
-use inet::routes::{Chemin, Table};
+use inet::routes::{Chemin, Portee, Table};
 
 const ENETUNREACH: i64 = 101;
 
@@ -414,14 +414,15 @@ pub struct Envoi {
 /// machine », et devient la source demandée (`source` : celle de `bind` ou
 /// d'IP_PKTINFO), ou l'adresse que propose l'interface demandée, ou
 /// 127.0.0.1 (inet::routes, `Table::router`, comme
-/// `ip_route_output_key_hash_rcu`). Une interface qui n'existe pas : ENODEV ;
-/// pas de route : ENETUNREACH.
-pub fn router(destination: [u8; 4], source: Option<[u8; 4]>, oif: u32) -> Result<(Chemin, [u8; 4]), i64> {
+/// `ip_route_output_key_hash_rcu`), parmi les routes de portée `portee` au
+/// moins (« lien » : SO_DONTROUTE, voir inet::routes). Une interface qui
+/// n'existe pas : ENODEV ; pas de route : ENETUNREACH.
+pub fn router(destination: [u8; 4], source: Option<[u8; 4]>, oif: u32, portee: Portee) -> Result<(Chemin, [u8; 4]), i64> {
     const ENODEV: i64 = 19;
     if oif != 0 && interface::par_index(oif).is_none() {
         return Err(-ENODEV);
     }
-    TABLE.verrouiller().as_ref().and_then(|t| t.router(destination, source, oif)).ok_or(-ENETUNREACH)
+    TABLE.verrouiller().as_ref().and_then(|t| t.router(destination, source, oif, portee)).ok_or(-ENETUNREACH)
 }
 
 /// Le chemin `c` passe-t-il par `lo` ?

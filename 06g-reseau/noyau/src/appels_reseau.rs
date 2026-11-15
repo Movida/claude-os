@@ -1137,6 +1137,9 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         // CAP_NET_ADMIN de qui appelle.
         SO_DEBUG if oui && !socket::appelant_privilegie() => return Err(-EACCES),
         SO_DEBUG => op.debug = oui,
+        // La route gardée oubliée, posé ou retiré (`sk_dst_reset`) : IP_MTU
+        // dit ENOTCONN ; une connexion UDP n'en garde plus tant qu'il est
+        // posé (`preparer`).
         SO_DONTROUTE => op.dontroute = oui,
         SO_OOBINLINE => op.oobinline = oui,
         SO_NO_CHECK => op.no_check = oui,
@@ -1186,6 +1189,9 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         SO_RCVTIMEO | SO_RCVTIMEO_NEW => op.rcvtimeo = delai(valeur, longueur)?,
         SO_SNDTIMEO | SO_SNDTIMEO_NEW => op.sndtimeo = delai(valeur, longueur)?,
         _ => return Err(-ENOPROTOOPT),
+    }
+    if option == SO_DONTROUTE {
+        inet.route_gardee = None;
     }
     Ok(())
 }
