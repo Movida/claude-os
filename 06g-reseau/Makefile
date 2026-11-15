@@ -1153,10 +1153,11 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	done; \
 	[ "$$n" = 6 ] || { echo "ICMP par machine : $${n:-aucune mesure,} erreurs pour 20 datagrammes (6 attendues) : ECHEC"; exit 1; }; \
 	echo "ICMP par machine : 6 erreurs pour 20 datagrammes : ok"
-	rm -f test-carte.log; fin=; \
+	rm -f test-carte.log test-carte.pcap; fin=; igmp=; \
 	for essai in 1 2 3 4 5; do \
 	  port=$$(( 20000 + ($$$$ * 37 + essai * 7907) % 40000 )); \
 	  $(QEMU_TEST) -netdev user,id=n0,hostfwd=udp:127.0.0.1:$$port-:4000 -device virtio-net-pci,netdev=n0 \
+	    -object filter-dump,id=f0,netdev=n0,file=test-carte.pcap \
 	    -drive format=raw,file=carte.bin -serial file:test-carte.log & q=$$!; \
 	  etat=mort; for i in $$(seq $$(( $(DUREE) * 10 ))); do \
 	    grep -qF "[reseau] eth0 : 10.0.2.15/24" test-carte.log 2>/dev/null && grep -qF "reseau carte : en attente" test-carte.log && { etat=pret; break; }; \
@@ -1165,11 +1166,19 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	  [ $$etat = pret ] && { bash -c 'exec 3>/dev/udp/127.0.0.1/'$$port'; printf "petit datagramme de la carte" >&3; \
 	    for i in 1 2 3; do yes "claude-os, la carte " | head -c 1000 | dd bs=1000 count=1 iflag=fullblock status=none >&3; done'; \
 	    for i in $$(seq $$(( $(DUREE) * 10 ))); do \
-	      grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; }; \
+	      grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; \
+	    [ -n "$$fin" ] && for i in $$(seq $$(( $(DUREE) * 10 ))); do \
+	      grep -qF "[noyau] reseau : termine" test-carte.log && { igmp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/igmp.awk); break; }; \
+	      sleep 0.1; done; }; \
 	  kill $$q 2>/dev/null; wait $$q 2>/dev/null; break; \
 	done; \
 	grep -F "[linux] reseau" test-carte.log; \
-	[ -n "$$fin" ] && grep -qF "[linux] reseau carte : toutes les verifications : ok" test-carte.log || { echo "la carte : ECHEC"; exit 1; }
+	[ -n "$$fin" ] && grep -qF "[linux] reseau carte : toutes les verifications : ok" test-carte.log || { echo "la carte : ECHEC"; exit 1; }; \
+	v3="01:00:5e:00:00:16 10.0.2.15>224.0.0.22 tos c0 ttl 1 df 1 id 0 ihl 24 opt 94 04 00 00 v3"; \
+	attendu="$$v3 {4 239.1.2.3} somme juste|$$v3 {4 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste|$$v3 {3 239.1.2.3} somme juste"; \
+	[ "$$(echo "$$igmp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les messages IGMP de la carte :"; echo "$$igmp"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, IGMP : ECHEC"; exit 1; }; \
+	echo "la carte, IGMP (deux TO_EX a l'adhesion, deux TO_IN au depart) : ok"
 	rm -f test-lien.log $(MON_TESTS); \
 	$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-lien.log 2>/dev/null && return 0; \

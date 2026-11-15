@@ -20,9 +20,9 @@
 //! est reprise au tour suivant. Une rafale coûte une interruption, pas une
 //! par trame.
 //!
-//! Les minuteurs du réseau (ceux des voisins, arp.rs) : la tâche dort
-//! jusqu'à la prochaine échéance, ou un réveil, et les fait tourner à
-//! chaque tour.
+//! Les minuteurs du réseau (ceux des voisins, arp.rs ; IGMP,
+//! multidiffusion.rs) : la tâche dort jusqu'à la plus proche de leurs
+//! échéances, ou un réveil, et les fait tourner à chaque tour.
 //!
 //! Sans réveil perdu : le travail est un mot de bits, sous un verrou ; une
 //! interruption pose son bit puis réveille ; la tâche prend le mot, et ne
@@ -41,6 +41,9 @@ pub const CONFIGURATION: u32 = 1 << 0;
 /// Un minuteur de la table des voisins a pu changer (une résolution
 /// commence) : recalculer l'échéance.
 pub const VOISINS: u32 = 1 << 1;
+/// Un minuteur d'IGMP a pu changer (un rapport à faire) : recalculer
+/// l'échéance.
+pub const IGMP: u32 = 1 << 2;
 /// Le travail d'une interface (sa réception, ses émissions finies) : le
 /// bit `INTERFACES << index`.
 const INTERFACES: u32 = 1 << 8;
@@ -126,6 +129,9 @@ fn boucle() {
                 signaler_interface(index);
             }
         }
-        echeance = super::arp::temps();
+        echeance = match (super::arp::temps(), super::multidiffusion::temps()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 }

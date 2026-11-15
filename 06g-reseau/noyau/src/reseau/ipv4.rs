@@ -253,6 +253,7 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
     // filtre refuse la source, jeté sans rien compter ; puis les martiens ;
     // pour nous, comme une diffusion (`ip_route_input_mc`). (Les groupes
     // d'abord, seuls : jamais sous le verrou de la table, multidiffusion.rs.)
+    let de_nous = p.sortie().is_some();
     let tri = match p.sortie() {
         Some(s) if !s.livre => return,
         Some(s) => Some(Some((true, s.diffusion, s.interface))),
@@ -301,7 +302,7 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
         return MIB.ip(Ip::InAddrErrors);
     }
     let a_verifier = !i.boucle() || p.somme_faite;
-    livrer(i, h, p, compilees, Arrivee { diffusion, trame_diffusee, a_verifier, interface });
+    livrer(i, h, p, compilees, Arrivee { diffusion, trame_diffusee, a_verifier, interface, de_nous });
 }
 
 /// Comment un paquet est arrivé : sa destination est une diffusion ; sa trame Ethernet
@@ -322,6 +323,9 @@ struct Arrivee {
     trame_diffusee: bool,
     a_verifier: bool,
     interface: u32,
+    /// Il vient de nous : parti par lo, ou la copie d'un envoi par une
+    /// carte (sa route est celle d'une sortie, `rt_is_output_route`).
+    de_nous: bool,
 }
 
 /// Où un datagramme pour nous est arrivé, ce que prépare IP_PKTINFO pour une
@@ -356,7 +360,7 @@ pub fn recevoir_la_diffusion(i: &'static Interface, p: Paquet) {
             Some(Ok(o)) => compilees = o,
         }
     }
-    livrer(i, h, p, compilees, Arrivee { diffusion: true, trame_diffusee: false, a_verifier: false, interface: i.index });
+    livrer(i, h, p, compilees, Arrivee { diffusion: true, trame_diffusee: false, a_verifier: false, interface: i.index, de_nous: true });
 }
 
 /// Livre aux protocoles le paquet `p` pour nous (son en-tête : `h`, ses
@@ -364,7 +368,7 @@ pub fn recevoir_la_diffusion(i: &'static Interface, p: Paquet) {
 /// comme le dit `a` : une diffusion (la limitée, ou celle d'un réseau de
 /// l'interface) va à chaque socket qui l'accepte.
 fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::Options, a: Arrivee) {
-    let Arrivee { diffusion, trame_diffusee, a_verifier, interface } = a;
+    let Arrivee { diffusion, trame_diffusee, a_verifier, interface, de_nous } = a;
     // Un morceau : jeté, sans réassemblage (`ip_local_deliver` recolle
     // avant tout protocole). Linux compte ainsi un morceau qu'il ne peut pas
     // mettre en file (le `ip_find` raté d'`ip_defrag`).
@@ -389,7 +393,7 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
     };
     // Livré, même jeté ensuite par le protocole (`ip_protocol_deliver_rcu`) ;
     // un protocole que nous n'avons pas (TCP compris) : InUnknownProtos.
-    MIB.ip(if matches!(h.protocole, ipv4::UDP | ipv4::ICMP) { Ip::InDelivers } else { Ip::InUnknownProtos });
+    MIB.ip(if matches!(h.protocole, ipv4::UDP | ipv4::ICMP | ipv4::IGMP) { Ip::InDelivers } else { Ip::InUnknownProtos });
     match h.protocole {
         ipv4::UDP => {
             // Ce que préparera IP_PKTINFO : l'adresse par laquelle l'émetteur
@@ -408,6 +412,8 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
             }
         }
         ipv4::ICMP => super::icmp::recevoir(i, interface, &h, &entete, diffusion, p),
+        // Par l'interface qui l'a reçu (le `skb->dev` d'`igmp_rcv`).
+        ipv4::IGMP => super::multidiffusion::recevoir(i.index, p.donnees(), de_nous, trame_diffusee),
         _ => injoignable(icmp::PROTOCOLE, p),
     }
 }

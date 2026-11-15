@@ -3307,6 +3307,16 @@ static int carte(void)
     if (bind(r, (struct sockaddr *)&a, sizeof a) != 0)
         return printf("[linux] reseau carte : bind : ECHEC (%s)\n", strerror(errno)), 1;
     tous_les_controles(r);
+    /* Une adhésion à 239.1.2.3 (port 4003), par la carte (la route vers les
+     * groupes, que le DHCP a donnée avant le lancement) : la machine
+     * l'annonce aux routeurs, deux rapports IGMPv3 TO_EX {} (le Makefile les
+     * lit dans l'enregistrement de la carte, outils/igmp.awk). */
+    int m = udp(0);
+    struct sockaddr_in ma = adresse(0, 4003);
+    struct ip_mreqn mr = { .imr_multiaddr.s_addr = inet_addr("239.1.2.3") };
+    if (bind(m, (struct sockaddr *)&ma, sizeof ma) != 0 || setsockopt(m, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr) != 0)
+        return printf("[linux] reseau carte : l'adhesion : ECHEC (%s)\n", strerror(errno)), 1;
+    double adhesion = maintenant();
     printf("[linux] reseau carte : en attente\n");
     fflush(stdout);
     static unsigned char o[4000];
@@ -3359,6 +3369,22 @@ static int carte(void)
     n = recevoir_controles(r, o, 10, 0, 512, t, sizeof t, &f, &l);
     verifier(n == 10 && f == MSG_TRUNC && strstr(t, "23:4:"), "carte, 1 000 octets lus dans 10 : coupe, la somme");
     close(r);
+    char proc_igmp[1024];
+    contenu("/proc/net/igmp", proc_igmp, sizeof proc_igmp);
+    int ok_mc = strstr(proc_igmp, "eth0      :     2      V3\n\t\t\t\t030201EF     1 0:00000000\t\t0\n") != NULL;
+    verifier(ok_mc, "carte, IGMP : aucun routeur v1 ni v2 entendu, aucun rapport v1 ni v2 fait (/proc/net/igmp)");
+    if (!ok_mc)
+        printf("[linux] reseau :   %s", proc_igmp);
+    /* Le départ, en IGMPv3 : deux rapports TO_IN {}, deux jiffies après,
+     * puis au hasard dans la seconde ; les derniers messages que lit le
+     * Makefile, une fois le programme fini (le lanceur attend qu'IGMP n'ait
+     * plus rien à dire, reseau::au_repos). Le second rapport de l'adhésion
+     * part lui aussi au hasard dans la seconde : le départ attend qu'elle
+     * soit passée, sinon il le remplacerait (le groupe va dans la tombe, et
+     * ses rapports disent TO_IN : Linux de même). */
+    while (maintenant() - adhesion < 1.1)
+        usleep(10000);
+    close(m);
     printf("[linux] reseau carte : %s\n", echecs ? "ECHEC" : "toutes les verifications : ok");
     return echecs != 0;
 }

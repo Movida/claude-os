@@ -62,6 +62,28 @@ pub fn remplir(octets: &mut [u8]) {
     }
 }
 
+/// Un nombre de 32 bits (`get_random_u32`).
+fn u32() -> u32 {
+    let mut o = [0; 4];
+    remplir(&mut o);
+    u32::from_le_bytes(o)
+}
+
+/// Un nombre au hasard dans 0..borne (`get_random_u32_below`), sans biais :
+/// la méthode de Lemire, comme Linux (le produit de 64 bits, retiré quand
+/// il tombe dans la petite zone qui avantagerait certaines valeurs).
+pub fn u32_sous(borne: u32) -> u32 {
+    if borne <= 1 {
+        return 0;
+    }
+    loop {
+        let m = u32() as u64 * borne as u64;
+        if (m as u32) >= borne.wrapping_neg() % borne {
+            return (m >> 32) as u32;
+        }
+    }
+}
+
 /// La source qu'utilise `remplir`, pour l'affichage.
 pub fn source() -> &'static str {
     if cryptographique() { "RDRAND" } else { "TSC (non cryptographique)" }
