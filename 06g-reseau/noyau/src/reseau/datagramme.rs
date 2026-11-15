@@ -278,14 +278,13 @@ pub struct Trajet {
 /// `ping_v4_sendmsg` et d'`__ip4_datagram_connect`) : celle d'IP_PKTINFO si
 /// elle n'est pas nulle ; sinon celle de la liaison (SO_BINDTODEVICE,
 /// `ipcm_init_sk`) ; sinon, vers une multidiffusion, IP_MULTICAST_IF
-/// (`mc_index`, que nous n'avons pas : aucune), vers le reste, IP_UNICAST_IF
-/// (`uc_index`) ; 0 : aucune.
+/// (`mc_index`), vers le reste, IP_UNICAST_IF (`uc_index`) ; 0 : aucune.
 /// (Mesuré : IP_PKTINFO, puis la liaison, puis IP_UNICAST_IF.)
 fn interface_demandee(inet: &Inet, destination: [u8; 4], c: &Controle) -> u32 {
     match c.interface {
         Some(k) if k != 0 => k,
         _ if inet.options.interface != 0 => inet.options.interface,
-        _ if format_ipv4::multidiffusion(destination) => 0,
+        _ if format_ipv4::multidiffusion(destination) => inet.options.mc_index,
         _ => inet.options.unicast_if,
     }
 }

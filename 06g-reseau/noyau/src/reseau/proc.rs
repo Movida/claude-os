@@ -27,6 +27,8 @@ pub enum Fichier {
     Dev,
     Arp,
     Snmp,
+    Igmp,
+    Mcfilter,
 }
 
 /// Un bloc du tas où écrire avec `write!`, qui échoue sans paniquer.
@@ -56,6 +58,8 @@ pub fn ligne(f: Fichier, n: u64) -> Result<Option<Vec<u8>>, ()> {
         Fichier::Dev => dev(&mut t, n),
         Fichier::Arp => super::arp::ligne_proc(n, &mut t),
         Fichier::Snmp => snmp(&mut t, n),
+        Fichier::Igmp => super::multidiffusion::ligne_igmp(n, &mut t),
+        Fichier::Mcfilter => super::multidiffusion::ligne_mcfilter(n, &mut t),
     };
     match ecrite {
         Ok(true) => Ok(Some(t.0)),
