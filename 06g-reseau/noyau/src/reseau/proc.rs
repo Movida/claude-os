@@ -8,7 +8,10 @@
 //!     net-procfs.c) ;
 //!   - `arp` : la table des voisins (le `arp_seq_show` d'arp.c) ;
 //!   - `snmp` : les compteurs d'IP, d'ICMP, de TCP et d'UDP (le
-//!     `snmp_seq_show` de proc.c), en une fois.
+//!     `snmp_seq_show` de proc.c), en une fois ;
+//!   - `igmp`, `mcfilter` et `dev_mcast` : les groupes de multidiffusion de
+//!     chaque interface, leurs sources, et les adresses MAC de groupe des
+//!     cartes (multidiffusion.rs).
 //! Les adresses de `route` s'écrivent comme Linux les imprime : le mot de
 //! 32 bits gros-boutiste lu comme un nombre de la machine (petit-boutiste),
 //! en hexadécimal : 10.0.2.2 donne 0202000A.
@@ -29,6 +32,7 @@ pub enum Fichier {
     Snmp,
     Igmp,
     Mcfilter,
+    DevMcast,
 }
 
 /// Un bloc du tas où écrire avec `write!`, qui échoue sans paniquer.
@@ -60,6 +64,7 @@ pub fn ligne(f: Fichier, n: u64) -> Result<Option<Vec<u8>>, ()> {
         Fichier::Snmp => snmp(&mut t, n),
         Fichier::Igmp => super::multidiffusion::ligne_igmp(n, &mut t),
         Fichier::Mcfilter => super::multidiffusion::ligne_mcfilter(n, &mut t),
+        Fichier::DevMcast => super::multidiffusion::ligne_dev_mcast(n, &mut t),
     };
     match ecrite {
         Ok(true) => Ok(Some(t.0)),

@@ -44,6 +44,9 @@ pub const VOISINS: u32 = 1 << 1;
 /// Un minuteur d'IGMP a pu changer (un rapport à faire) : recalculer
 /// l'échéance.
 pub const IGMP: u32 = 1 << 2;
+/// Les adresses MAC des groupes ont changé : refaire le filtre de la carte
+/// (le `rx_mode_work` du pilote de Linux).
+pub const FILTRE: u32 = 1 << 3;
 /// Le travail d'une interface (sa réception, ses émissions finies) : le
 /// bit `INTERFACES << index`.
 const INTERFACES: u32 = 1 << 8;
@@ -118,6 +121,9 @@ fn boucle() {
         let travail = attendre(echeance);
         if travail & CONFIGURATION != 0 {
             super::virtio_net::configuration_changee();
+        }
+        if travail & FILTRE != 0 {
+            super::virtio_net::filtrer();
         }
         for index in 1..=16u32 {
             if travail & INTERFACES << (index - 1) == 0 {

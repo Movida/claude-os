@@ -2791,6 +2791,31 @@ static void igmp_attendu(char *o, size_t n, const char *lo, int carte, const cha
     }
 }
 
+/* /proc/net/dev_mcast, les adresses MAC de groupe de la carte d'index
+ * `carte` (la liste `dev->mc` que son pilote donne à son filtre) : celles
+ * d'IPv4 seulement (01:00:5e ; Linux a aussi celles d'IPv6, 33:33:..., que
+ * notre noyau n'a pas), dans l'ordre du fichier, « leurs trois derniers
+ * octets/le nombre de groupes qui y mènent », séparées d'espaces. Une ligne
+ * qui n'est pas exactement au format de Linux (`%-4d %-15s %-5d %-5d %*phN`,
+ * le deuxième nombre à 0) y ajoute un « ! ». */
+static void dev_mcast(int carte, char *o, size_t n)
+{
+    char ligne[128], refaite[128], nom[16], mac[16];
+    int index, groupes, global;
+    size_t p = 0;
+    o[0] = 0;
+    FILE *f = fopen("/proc/net/dev_mcast", "r");
+    while (f && fgets(ligne, sizeof ligne, f)) {
+        if (sscanf(ligne, "%d %15s %d %d %15s", &index, nom, &groupes, &global, mac) != 5 || index != carte
+            || strncmp(mac, "01005e", 6) != 0)
+            continue;
+        snprintf(refaite, sizeof refaite, "%-4d %-15s %-5d %-5d %s\n", index, nom, groupes, 0, mac);
+        p += snprintf(o + p, n - p, "%s%s/%d%s", p ? " " : "", mac + 6, groupes, strcmp(ligne, refaite) == 0 ? "" : "!");
+    }
+    if (f)
+        fclose(f);
+}
+
 static void multidiffusion(void)
 {
     uint32_t passerelle, diffusion;
@@ -2900,6 +2925,16 @@ static void multidiffusion(void)
     contenu("/proc/net/igmp", lu, sizeof lu);
     igmp_attendu(attendu, sizeof attendu, "239.1.2.4/1 239.1.2.3/1 224.0.0.1/1", eth, nom, "239.1.2.5/1 239.1.2.3/1 224.0.0.1/2");
     verifier(strcmp(lu, attendu) == 0, "/proc/net/igmp : les groupes de lo et de la carte, le plus recent d'abord");
+    /* /proc/net/dev_mcast : la MAC de chaque groupe de la carte (01:00:5e,
+     * puis les 23 bits bas du groupe : 239.129.2.3 a celle de 239.1.2.3),
+     * une fois, avec le nombre de ses groupes, dans l'ordre de leur venue. */
+    int q = udp(0);
+    ok = mc_mreq(q, IP_ADD_MEMBERSHIP, "239.129.2.3", 0, 0, 8) == 0;
+    dev_mcast(eth, lu, sizeof lu);
+    verifier(ok && strcmp(lu, "000001/1 010203/2 010205/1") == 0,
+             "/proc/net/dev_mcast : une MAC par groupe de la carte, dans l'ordre ; 239.129.2.3 sur celle de 239.1.2.3");
+    if (strcmp(lu, "000001/1 010203/2 010205/1") != 0)
+        printf("[linux] reseau :   %s\n", lu);
     /* 20 adhésions par socket : 15 de plus, puis ENOBUFS. */
     char g[20];
     int n;
@@ -2911,17 +2946,39 @@ static void multidiffusion(void)
     verifier(n == 15 && mc_mreq(s, IP_ADD_MEMBERSHIP, g, 0, 0, 8) == ENOBUFS, "20 adhesions, puis ENOBUFS");
     /* IP_DROP_MEMBERSHIP : par la route, l'index, l'adresse ; pas de
      * contrôle du groupe. */
-    ok = mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == 0 && mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == EADDRNOTAVAIL;
+    ok = mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == 0;
+    /* Sa MAC reste à sa place : 239.129.2.3 y mène encore ; puis elle part
+     * avec lui. */
+    int k = snprintf(attendu, sizeof attendu, "000001/1 010203/1 010205/1");
+    for (int i = 0; i < 15; i++)
+        k += snprintf(attendu + k, sizeof attendu - k, " 0200%02x/1", i);
+    dev_mcast(eth, lu, sizeof lu);
+    int ok_mac = strcmp(lu, attendu) == 0;
+    ok_mac = ok_mac && mc_mreq(q, IP_DROP_MEMBERSHIP, "239.129.2.3", 0, 0, 8) == 0;
+    dev_mcast(eth, lu, sizeof lu);
+    ok_mac = ok_mac && strncmp(lu, "000001/1 010205/1 020000/1", 26) == 0 && !strstr(lu, "010203");
+    verifier(ok_mac, "/proc/net/dev_mcast : un groupe parti, sa MAC reste a sa place pour l'autre, puis part avec lui");
+    if (!ok_mac)
+        printf("[linux] reseau :   %s\n", lu);
+    close(q);
+    ok = ok && mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == EADDRNOTAVAIL;
     ok = ok && mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", 0, 9999, 12) == EADDRNOTAVAIL
          && mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", ailleurs, 0, 8) == EADDRNOTAVAIL;
     ok = ok && mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", boucle, 0, 8) == 0 && mc_mreq(s, IP_DROP_MEMBERSHIP, "10.0.0.1", 0, 0, 8) == EADDRNOTAVAIL;
     ok = ok && mc_mreq(s, IP_DROP_MEMBERSHIP, "239.1.2.3", 0, 0, 7) == EINVAL && mc_mreq(s, IP_ADD_MEMBERSHIP, "239.1.2.3", 0, 0, 8) == 0;
     verifier(ok, "IP_DROP_MEMBERSHIP : par la route, l'index, l'adresse ; EADDRNOTAVAIL, EINVAL");
+    /* 239.1.2.3 revenu : sa MAC, à la fin. */
+    dev_mcast(eth, lu, sizeof lu);
+    k = strlen(lu);
+    verifier(k > 9 && strcmp(lu + k - 9, " 010203/1") == 0 && strncmp(lu, "000001/1 010205/1 020000/1", 26) == 0,
+             "/proc/net/dev_mcast : un groupe revenu, sa MAC a la fin");
     /* La fermeture rend tout. */
     close(s);
     contenu("/proc/net/igmp", lu, sizeof lu);
     igmp_attendu(attendu, sizeof attendu, "224.0.0.1/1", eth, nom, "224.0.0.1/1");
     verifier(strcmp(lu, attendu) == 0, "close : chaque interface n'a plus que 224.0.0.1");
+    dev_mcast(eth, lu, sizeof lu);
+    verifier(strcmp(lu, "000001/1") == 0, "close : la carte n'a plus que la MAC de 224.0.0.1");
 
     /* MCAST_JOIN_GROUP, MCAST_LEAVE_GROUP : une group_req (136 octets au
      * moins), AF_INET ; l'index (0 : la route). */
