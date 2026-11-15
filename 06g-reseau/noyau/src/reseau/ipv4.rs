@@ -383,7 +383,7 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
                 injoignable(icmp::PORT, p);
             }
         }
-        ipv4::ICMP => super::icmp::recevoir(i, &h, &entete, diffusion, p),
+        ipv4::ICMP => super::icmp::recevoir(i, interface, &h, &entete, diffusion, p),
         _ => injoignable(icmp::PROTOCOLE, p),
     }
 }
