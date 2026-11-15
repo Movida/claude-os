@@ -142,11 +142,23 @@ impl Proprietaire {
     }
 }
 
+/// La route de sortie que garde un paquet envoyé par lo (le `skb_dst` que
+/// `loopback_xmit` ne lâche pas, et que relit son arrivée, ipv4.rs) :
+/// l'interface par laquelle on le verra arrivé (le `rt_iif` de sa route, que
+/// lit `inet_iif`), et s'il est une diffusion (RTCF_BROADCAST : à toutes les
+/// sockets de son port).
+#[derive(Clone, Copy)]
+pub struct Sortie {
+    pub interface: u32,
+    pub diffusion: bool,
+}
+
 pub struct Paquet {
     tampon: Vec<u8>,
     debut: usize,
     fin: usize,
     proprietaire: Option<Proprietaire>,
+    sortie: Option<Sortie>,
     /// Son émetteur a calculé sa somme en entier (`ip_summed` à CHECKSUM_NONE), au
     /// lieu de la laisser à lo ou à la carte (CHECKSUM_PARTIAL) : un datagramme d'UDP
     /// bouché. Par lo, c'est le seul dont l'arrivée vérifie la somme, et que rende
@@ -162,7 +174,7 @@ impl Paquet {
         tampon.try_reserve_exact(MARGE + longueur).ok()?;
         tampon.resize(MARGE + longueur, 0);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: MARGE, fin: MARGE, proprietaire: None, somme_faite: false })
+        Some(Paquet { tampon, debut: MARGE, fin: MARGE, proprietaire: None, sortie: None, somme_faite: false })
     }
 
     /// Une copie de la trame `octets` (reçue), sans marge.
@@ -171,7 +183,7 @@ impl Paquet {
         tampon.try_reserve_exact(octets.len()).ok()?;
         tampon.extend_from_slice(octets);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: 0, fin: octets.len(), proprietaire: None, somme_faite: false })
+        Some(Paquet { tampon, debut: 0, fin: octets.len(), proprietaire: None, sortie: None, somme_faite: false })
     }
 
     /// Les données.
@@ -270,6 +282,16 @@ impl Paquet {
         if let Some(p) = self.proprietaire.take() {
             p.rendre();
         }
+    }
+
+    /// Il part par lo, et garde sa route (ipv4::emettre).
+    pub fn marquer(&mut self, s: Sortie) {
+        self.sortie = Some(s);
+    }
+
+    /// La route qu'il a gardée, s'il est parti par lo.
+    pub fn sortie(&self) -> Option<Sortie> {
+        self.sortie
     }
 }
 
