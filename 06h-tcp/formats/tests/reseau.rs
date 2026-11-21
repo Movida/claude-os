@@ -222,9 +222,9 @@ fn tcp_somme_partielle() {
     let mut o = vec![0u8; 30];
     tcp::ecrire(&mut o, &t, lo, lo, false);
     assert_eq!(o[16..18], [0xfe, 0x26]);
-    assert_eq!(tcp::lire(&o, lo, lo, true), Err(Erreur::Somme));
+    assert!(!tcp::somme_juste(&o, lo, lo));
     tcp::ecrire(&mut o, &t, lo, lo, true);
-    assert!(tcp::lire(&o, lo, lo, true).is_ok());
+    assert!(tcp::somme_juste(&o, lo, lo));
 }
 
 #[test]

@@ -433,7 +433,8 @@ impl<P: Charge> Tcb<P> {
     /// `tcp_prune_ofo_queue` : jeter ce qui attend hors d'ordre, par la fin, un
     /// huitième de SO_RCVBUF à la fois, jusqu'à ce que la file reprenne un segment,
     /// mais jamais ce qui précède le segment `seq`, qui le comble ou le suit. Les blocs
-    /// SACK sont oubliés (comme à un RTO : l'émetteur le supporte, RFC 2018).
+    /// SACK sont oubliés (comme à un RTO : l'émetteur le supporte, RFC 2018). Chaque
+    /// charge jetée est une perte (TCP_OFO_QUEUE_PRUNE ; `jeter_la_derniere` la compte).
     fn elaguer_hors_ordre(&mut self, seq: u32) -> bool {
         let mut but = (self.rcvbuf >> 3) as i64;
         let mut elague = false;
