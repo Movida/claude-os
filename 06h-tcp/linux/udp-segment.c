@@ -9,7 +9,8 @@
  *   - la découpe : un datagramme plus long que `gso_size` arrive en un datagramme par
  *     segment (le dernier ce qui reste), chacun à sa lecture, avec ses octets à leur place ;
  *     plus court, un datagramme ordinaire ; UDP compte un envoi (OutDatagrams) et autant de
- *     lectures (InDatagrams) ;
+ *     lectures (InDatagrams) ; la mémoire de la réception compte 960 octets et ceux de
+ *     chaque segment ;
  *   - les limites d'`udp_send_skb` : 128 segments au plus (EINVAL au 129e, sur 1, 2
  *     octets par segment), SO_NO_CHECK (EINVAL, même pour un seul segment), EMSGSIZE à
  *     65 508 octets comme sans UDP_SEGMENT, un segment de 65 535 octets : un seul
@@ -58,6 +59,9 @@
 #endif
 #ifndef UDP_GRO
 #define UDP_GRO 104
+#endif
+#ifndef SO_MEMINFO
+#define SO_MEMINFO 55
 #endif
 #ifndef SO_NO_CHECK
 #define SO_NO_CHECK 11
@@ -213,6 +217,16 @@ static int recu_ok(int r, const size_t *voulu, int n)
     return 1;
 }
 
+/* SO_MEMINFO : la mémoire de la réception (le premier compteur). */
+static unsigned rmem(int s)
+{
+    unsigned m[12];
+    socklen_t l = sizeof m;
+    memset(m, 0x55, sizeof m);
+    getsockopt(s, SOL_SOCKET, SO_MEMINFO, m, &l);
+    return m[0];
+}
+
 static int lire_option(int s, int niveau, int option, void *v, socklen_t *l)
 {
     return getsockopt(s, niveau, option, v, l);
@@ -326,7 +340,7 @@ static void controle(void)
     close(r), close(e);
 }
 
-/* La découpe, et ce qu'UDP et IP en comptent. */
+/* La découpe, ce qu'UDP et IP en comptent, la mémoire de la réception. */
 static void decoupe(void)
 {
     int r, e;
@@ -335,9 +349,12 @@ static void decoupe(void)
     poser(e, UDP_SEGMENT, 1000);
     unsigned long sortis = snmp("Udp", "OutDatagrams"), lus = snmp("Udp", "InDatagrams");
     verifier(envoyer(e, &a, 2500, -1, 0, 0) == 2500, "2500 octets, UDP_SEGMENT 1000 : envoyes d'un coup");
+    unsigned m = rmem(r);
+    verifier(m == 960 + 1000 + 960 + 1000 + 960 + 500, "la memoire de la reception : 960 et les octets de chaque segment");
     verifier(recu_ok(r, (size_t[]){ 1000, 1000, 500 }, 3), "trois datagrammes : 1000, 1000, 500, leurs octets a leur place");
     unsigned long d_sortis = snmp("Udp", "OutDatagrams") - sortis, d_lus = snmp("Udp", "InDatagrams") - lus;
     verifier(d_sortis >= 1 && d_sortis <= 2 && d_lus >= 3 && d_lus <= 5, "UDP : un envoi, trois lectures");
+    verifier(rmem(r) == 0, "la memoire rendue a la lecture");
     /* IP : un seul paquet par envoi, 1 InReceives et 1 OutRequests (un noyau qui en compterait un
      * par segment en ferait 3). Chez nous, rien d'autre ne parle sur lo : exactement 1 et 1. Sur
      * l'hote, d'autres programmes y parlent (un envoi mesure 1 a 6 sans rien prouver) : vingt
@@ -528,6 +545,9 @@ static void sndbuf(void)
     for (int i = 0; i < 60; i++)
         voulu[i] = 1000;
     verifier(envoyer(e, &a, 60000, -1, 0, 0) == 60000 && recu_ok(r, voulu, 60), "SO_SNDBUF 4096 : 60 000 octets en 60 segments passent");
+    unsigned m[12];
+    socklen_t l = sizeof m;
+    verifier(getsockopt(e, SOL_SOCKET, SO_MEMINFO, m, &l) == 0 && m[2] == 0, "la memoire d'envoi est rendue (wmem 0)");
     close(r), close(e);
 }
 
@@ -560,6 +580,7 @@ static void gro(void)
     int fionread = -1;
     ioctl(r, FIONREAD, &fionread);
     verifier(fionread == 2500, "FIONREAD en dit le total");
+    verifier(rmem(r) == 960 + 2500, "la memoire de la reception : 960 et tous les octets");
     int d, gso;
     ssize_t k = lire_gro(r, 4000, &d, &gso);
     verifier(k == 2500 && gso == 1000 && !(d & MSG_TRUNC), "un recvmsg rend les 2500 octets, avec le message UDP_GRO de 1000");

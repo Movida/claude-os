@@ -32,10 +32,9 @@
 //! `sk_forward_alloc` : inet::reserve) : un datagramme que l'avance ne
 //! couvre pas demande les pages qui manquent, accordées sous le premier
 //! seuil, ou sous le dernier à une socket qui garde moins de
-//! `udp_rmem_min` (4096 octets) ; sinon il est jeté sans erreur (ni
-//! MemErrors ni InErrors : `__udp_enqueue_schedule_skb` le rend par
-//! `to_drop`, « TODO: update SNMP values », en 6.18), compté seulement
-//! dans les pertes de la socket (`sk_drops`, que nous n'avons pas). UDP n'a
+//! `udp_rmem_min` (4096 octets) ; sinon il est jeté, compté dans les pertes
+//! de la socket et nulle part ailleurs (`to_drop` d'`__udp_enqueue_schedule_skb`,
+//! 6.18 : « TODO: update SNMP values » : ni MemErrors ni InErrors). UDP n'a
 //! pas de pression, ni de juste part. Pour toucher moins souvent ce compte
 //! et la file de la réception (que remplit l'arrivée), la lecture prend
 //! dans une file à elle, celle du lecteur, qu'elle remplit d'un coup de
@@ -106,6 +105,17 @@ pub fn initialiser() {
     SEUILS[0].store(limite / 4 * 3 * 4096, Ordering::Relaxed);
     SEUILS[1].store(limite * 4096, Ordering::Relaxed);
     SEUILS[2].store(limite / 4 * 3 * 2 * 4096, Ordering::Relaxed);
+}
+
+/// Pose les seuils d'`udp_mem` (en octets) et rend les anciens : l'auto-test du démarrage
+/// (autotest.rs) les baisse un instant, pour que la machine refuse un datagramme, ce que seule
+/// une machine à court de mémoire fait.
+pub fn poser_seuils(neufs: [usize; 3]) -> [usize; 3] {
+    let anciens = seuils_memoire();
+    for (s, v) in SEUILS.iter().zip(neufs) {
+        s.store(v, Ordering::Relaxed);
+    }
+    anciens
 }
 
 /// `udp_mem`, en octets.
@@ -621,13 +631,18 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
     let (u, charge) = match udp::lire(p.donnees(), source, destination, a_verifier) {
         Ok(x) => x,
         // (La longueur d'UDP : `udp::lire` l'a vérifiée avant la somme.)
+        // Plus long, et pour une socket, Linux le jette à la lecture, qui compte une perte pour
+        // elle (`__sk_queue_drop_skb`) : nous, à l'arrivée, comme les compteurs.
         Err(Erreur::Somme) if diffusion && u16::from_be_bytes([p.donnees()[4], p.donnees()[5]]) > 76 => {
             let o = p.donnees();
             let ports = (u16::from_be_bytes([o[0], o[1]]), u16::from_be_bytes([o[2], o[3]]));
             let mut sockets = 0;
             if let Some(t) = PORTS.verrouiller().as_ref() {
                 t.pour_chaque_diffusion(source, ports.0, destination, ports.1, lieu.interface, |s| {
-                    sockets += super::multidiffusion::permet(s, destination, source, lieu.interface) as usize;
+                    if super::multidiffusion::permet(s, destination, source, lieu.interface) {
+                        sockets += 1;
+                        s.pertes.fetch_add(1, Ordering::Relaxed);
+                    }
                 });
             }
             if sockets == 0 {
@@ -642,6 +657,22 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
         Err(e) => {
             if e == Erreur::Somme {
                 MIB.udp(Compteur::InCsumErrors);
+                let o = p.donnees();
+                let longueur = u16::from_be_bytes([o[4], o[5]]) as usize;
+                if longueur > 76 {
+                    let ports = (u16::from_be_bytes([o[0], o[1]]), u16::from_be_bytes([o[2], o[3]]));
+                    // La recherche de Linux, avec le paquet : le programme d'un groupe
+                    // le voit sans son en-tête, coupé à la longueur d'UDP comme le
+                    // chemin ordinaire (`pskb_trim_rcsum`, avant la somme) : sans les
+                    // octets que le paquet IP porte après lui. (`udp::lire` a vérifié
+                    // la longueur avant la somme : au moins l'en-tête, au plus le paquet.)
+                    let _ = p.retirer_entete(udp::ENTETE);
+                    p.couper(longueur - udp::ENTETE);
+                    let s = trouver(&p, source, ports.0, destination, ports.1, lieu);
+                    if let Some(s) = s {
+                        s.pertes.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             MIB.udp(Compteur::InErrors);
             return Ok(());
@@ -701,6 +732,7 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
                         None => jete_par_le_filtre(),
                     },
                     None => {
+                        s.pertes.fetch_add(1, Ordering::Relaxed);
                         MIB.udp(Compteur::RcvbufErrors);
                         MIB.udp(Compteur::InErrors);
                     }
@@ -824,7 +856,7 @@ fn deposer(s: &Socket, p: Paquet, a: &Arrivee, gso: u16) {
     };
     // `__udp_queue_rcv_skb` : la file pleine (RcvbufErrors) ou notre manque de mémoire
     // (MemErrors), avec InErrors ; la mémoire de la machine qui refuse n'en compte aucun
-    // (`Rejet::Reserve` : 6.18 ne le compte que dans les pertes de la socket).
+    // (`Rejet::Reserve` : la perte de la socket, déjà comptée, est tout ce que 6.18 en dit).
     if let Err(r) = s.deposer(d, Admission::Udp) {
         match r {
             Rejet::Pleine => MIB.udp(Compteur::RcvbufErrors),
@@ -849,8 +881,8 @@ fn deposer(s: &Socket, p: Paquet, a: &Arrivee, gso: u16) {
 ///     (`Datagramme::gso`) ; son filtre ne passe qu'une fois, sur le tout.
 /// La mémoire manque pour une copie. Découpé (`udp_rcv_segment`), Linux fait tous les
 /// segments d'un coup (`__skb_gso_segment`) : s'il n'y arrive pas, il jette le `sk_buff`
-/// entier et compte autant d'InErrors (et de pertes de la socket, `sk_drops`, que nous
-/// n'avons pas) qu'il avait de segments (`gso_segs`), sans RcvbufErrors (la file n'est pas pleine) ; nous de même, toutes les
+/// entier et compte autant de pertes de la socket et d'InErrors qu'il avait de segments
+/// (`gso_segs`), sans RcvbufErrors (la file n'est pas pleine) ; nous de même, toutes les
 /// copies d'abord, aucun segment déposé tant que la dernière n'est pas faite. Gardé
 /// entier (UDP_GRO), Linux n'a rien à copier : la copie qui manque de place est notre
 /// manque de mémoire à nous, et se compte comme celui de `deposer` (MemErrors, InErrors).
@@ -862,6 +894,7 @@ fn deposer_gso(s: &Socket, p: &Paquet, a: &Arrivee, carte: inet::filtre::Carte) 
     let charge = p.longueur();
     if s.gro.load(Ordering::Relaxed) {
         let Some(mut entier) = copie_avec_en_tetes(p, 0, charge, 0) else {
+            s.pertes.fetch_add(1, Ordering::Relaxed);
             MIB.udp(Compteur::MemErrors);
             MIB.udp(Compteur::InErrors);
             return;
@@ -883,11 +916,14 @@ fn deposer_gso(s: &Socket, p: &Paquet, a: &Arrivee, carte: inet::filtre::Carte) 
     let n = charge.div_ceil(gso);
     // Toutes les copies d'abord (la place du tableau, puis chaque segment) : un échec rend
     // les segments déjà faits avec le tableau, et le `sk_buff` est perdu en entier.
-    let perdus = || MIB.udp_de(Compteur::InErrors, n as u64);
-    let Ok(mut segments) = faillible::avec_capacite::<Paquet>(n) else { return perdus() };
+    let perdus = |s: &Socket| {
+        s.pertes.fetch_add(n as u32, Ordering::Relaxed);
+        MIB.udp_de(Compteur::InErrors, n as u64);
+    };
+    let Ok(mut segments) = faillible::avec_capacite::<Paquet>(n) else { return perdus(s) };
     for k in 0..n {
         let debut = k * gso;
-        let Some(mut segment) = copie_avec_en_tetes(p, debut, (debut + gso).min(charge), k as u16) else { return perdus() };
+        let Some(mut segment) = copie_avec_en_tetes(p, debut, (debut + gso).min(charge), k as u16) else { return perdus(s) };
         segment.poser_contexte(Contexte { segments: 0, taille_segments: 0, tete: 1, ..c });
         segment.poser_taille_vraie(assemblage::segment_gso(ip, segment.longueur()));
         segments.ajouter_dans_la_place(segment);

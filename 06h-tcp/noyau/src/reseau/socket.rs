@@ -587,6 +587,14 @@ pub struct Socket {
     /// SO_RCVBUF et SO_SNDBUF (lus par la tâche du réseau sans le Mutex).
     pub rcvbuf: AtomicU32,
     pub sndbuf: AtomicU32,
+    /// Ce qui a été jeté en arrivant pour elle (`sk_drops` : SO_MEMINFO, et
+    /// SO_RXQ_OVFL) : un datagramme que sa file ne prend pas (`deposer` :
+    /// `__udp_enqueue_schedule_skb`, `__sock_queue_rcv_skb`), la copie ratée
+    /// d'une diffusion, une somme fausse (udp.rs), un segment que la file
+    /// `backlog` de TCP ne prend pas (`tcp_add_backlog`), ce que jette une
+    /// écoute (`tcp_listendrop`, `tcp_drop_reason`). Un `atomic_t` chez Linux :
+    /// il fait le tour.
+    pub pertes: AtomicU32,
     /// Ce que la tâche du réseau doit savoir d'une socket quand une erreur
     /// ICMP arrive, sans prendre le `Mutex` : est-elle connectée (le
     /// `sk_state` de Linux) ? a-t-elle IP_RECVERR (un bit atomique de
@@ -690,6 +698,7 @@ impl Socket {
             }),
             rcvbuf: AtomicU32::new(TAMPON_DEFAUT),
             sndbuf: AtomicU32::new(TAMPON_DEFAUT),
+            pertes: AtomicU32::new(0),
             connectee: AtomicBool::new(false),
             recverr: AtomicBool::new(false),
             place_manquee: AtomicBool::new(false),
@@ -785,9 +794,11 @@ impl Socket {
                 Admission::Ordinaire => r.octets >= rcvbuf,
             };
             if refuse {
+                self.pertes.fetch_add(1, Ordering::Relaxed);
                 return Err(Rejet::Pleine);
             }
             if r.file.try_reserve(1).is_err() {
+                self.pertes.fetch_add(1, Ordering::Relaxed);
                 return Err(Rejet::Memoire);
             }
             // UDP (`__udp_enqueue_schedule_skb`) : dans une file plus qu'à moitié pleine,
@@ -799,6 +810,7 @@ impl Socket {
                     d.taille = d.condensee;
                 }
                 if !super::udp::prevoir(&mut r, d.taille) {
+                    self.pertes.fetch_add(1, Ordering::Relaxed);
                     return Err(Rejet::Reserve);
                 }
                 r.reserve.charger(d.taille);
@@ -863,6 +875,12 @@ impl Socket {
         self.attente.reveiller(POLLERR, 1);
         self.asynchrone.evenement(raison);
         true
+    }
+
+    /// La mémoire de ses options (`sk_omem_alloc`, SO_MEMINFO) : ses
+    /// adhésions à des groupes et leurs listes de sources.
+    pub fn memoire_des_options(&self) -> usize {
+        if self.protocole == Protocole::Unix { 0 } else { self.adhesions.verrouiller().memoire() }
     }
 
     /// Prend la première erreur de la file (`sock_dequeue_err_skb`) : l'erreur
@@ -1151,9 +1169,15 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                     ip.somme = somme_lue(somme, d.paquet.donnees());
                     let copie = copier(d.paquet.donnees());
                     // `udp_recvmsg` : un datagramme retiré est lu (InDatagrams), ou perdu
-                    // dans une copie qui faute (InErrors) ; MSG_PEEK ne compte rien.
+                    // dans une copie qui faute : une perte de la socket (`udp_drops_inc`,
+                    // que dira SO_RXQ_OVFL) et InErrors ; MSG_PEEK ne compte rien.
                     if s.protocole == Protocole::Udp {
-                        MIB.udp(if copie.is_ok() { Udp::InDatagrams } else { Udp::InErrors });
+                        if copie.is_ok() {
+                            MIB.udp(Udp::InDatagrams);
+                        } else {
+                            s.pertes.fetch_add(1, Ordering::Relaxed);
+                            MIB.udp(Udp::InErrors);
+                        }
                     }
                     copie?
                 };

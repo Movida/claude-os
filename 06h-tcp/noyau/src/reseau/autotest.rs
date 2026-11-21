@@ -16,10 +16,12 @@
 use super::boucle;
 use super::paquet::Paquet;
 use super::socket::{Protocole, Socket};
+use super::snmp::MIB;
 use super::{datagramme, icmp, tcp};
 use crate::partage::{Arc, ArcVide};
 use formats::reseau::icmp as ficmp;
 use formats::reseau::ipv4 as fipv4;
+use inet::snmp::Udp as CompteurUdp;
 
 const SOCK_STREAM: u16 = 1;
 const SOCK_DGRAM: u16 = 2;
@@ -227,6 +229,62 @@ fn options() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// La mémoire d'UDP de la machine refuse un datagramme (voir l'en-tête du module) : une socket
+/// qui garde déjà `udp_rmem_min` (4096 octets) reçoit un datagramme alors que les seuils de
+/// `udp_mem` sont à zéro. Linux 6.18 le jette dans les pertes de la socket, sans MemErrors ni
+/// InErrors (`__udp_enqueue_schedule_skb` : « TODO: update SNMP values », puis 0) ; aucune
+/// machine de test n'a assez de mémoire à épuiser pour que la limite se montre sans cela
+/// (un huitième des pages libres, d'un seul bloc).
+fn udp_mem() -> Result<(), &'static str> {
+    const D: [u8; 4] = [127, 0, 0, 80];
+    const ETAPE: &str = "udp_mem : la mise en place";
+    let s = creer(Protocole::Udp, SOCK_DGRAM, 17).ok_or(ETAPE)?;
+    let r = creer(Protocole::Udp, SOCK_DGRAM, 17).ok_or(ETAPE)?;
+    datagramme::connecter(&s, &adresse(D, 9)).map_err(|_| ETAPE)?;
+    datagramme::lier(&r, &adresse(D, 40080)).map_err(|_| ETAPE)?;
+    let (source, port) = {
+        let i = s.appels.verrouiller();
+        (i.source, i.port)
+    };
+    // Des datagrammes d'un octet jusqu'à garder `udp_rmem_min`, sous les seuils de la machine.
+    for _ in 0..32 {
+        if r.reception.verrouiller().octets >= super::udp::RMEM_MIN {
+            break;
+        }
+        datagramme_a_options(source, port, D, 40080, &[]).ok_or(ETAPE)?;
+    }
+    let (en_file, pertes) = (r.reception.verrouiller().file.len(), r.pertes.load(core::sync::atomic::Ordering::Relaxed));
+    if r.reception.verrouiller().octets < super::udp::RMEM_MIN {
+        return Err("udp_mem : la socket ne garde pas udp_rmem_min");
+    }
+    let avant = (MIB.valeur_udp(CompteurUdp::MemErrors), MIB.valeur_udp(CompteurUdp::InErrors), MIB.valeur_udp(CompteurUdp::RcvbufErrors));
+    // Sous des seuils à zéro, ce que la réserve de la socket couvre encore passe sans rien
+    // demander (`udp_rmem_schedule` : `size <= sk_forward_alloc`) ; le premier datagramme qu'elle
+    // ne couvre plus est refusé.
+    let anciens = super::udp::poser_seuils([0; 3]);
+    let mut acceptes = 0;
+    let mut envoi = Some(());
+    while acceptes < 8 && envoi.is_some() && r.pertes.load(core::sync::atomic::Ordering::Relaxed) == pertes {
+        envoi = datagramme_a_options(source, port, D, 40080, &[]);
+        acceptes += 1;
+    }
+    super::udp::poser_seuils(anciens);
+    envoi.ok_or(ETAPE)?;
+    if r.pertes.load(core::sync::atomic::Ordering::Relaxed) != pertes + 1 {
+        return Err("udp_mem : une perte de la socket, comptee");
+    }
+    if r.reception.verrouiller().file.len() != en_file + acceptes - 1 {
+        return Err("udp_mem : le datagramme refuse est entre en file");
+    }
+    let apres = (MIB.valeur_udp(CompteurUdp::MemErrors), MIB.valeur_udp(CompteurUdp::InErrors), MIB.valeur_udp(CompteurUdp::RcvbufErrors));
+    if apres != avant {
+        return Err("udp_mem : ni MemErrors, ni InErrors, ni RcvbufErrors (6.18)");
+    }
+    super::socket::fermer(&s);
+    super::socket::fermer(&r);
+    Ok(())
+}
+
 /// Tout, avant les programmes.
 pub fn lancer() {
     match udp().and_then(|()| tcp_mtu()) {
@@ -236,5 +294,9 @@ pub fn lancer() {
     match options() {
         Ok(()) => afficherln!("[reseau] les options IP d'un paquet recu, comme Linux : ok."),
         Err(e) => afficherln!("[reseau] les options IP : {} : ECHEC", e),
+    }
+    match udp_mem() {
+        Ok(()) => afficherln!("[reseau] la memoire d'UDP de la machine refuse un datagramme, comme Linux 6.18 : une perte, aucune erreur : ok."),
+        Err(e) => afficherln!("[reseau] la memoire d'UDP de la machine : {} : ECHEC", e),
     }
 }
