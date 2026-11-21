@@ -130,6 +130,7 @@ const SO_PEEK_OFF: i32 = 42;
 const SO_BINDTODEVICE: i32 = 25;
 const SO_BINDTOIFINDEX: i32 = 62;
 const SO_DOMAIN: i32 = 39;
+const SO_BUF_LOCK: i32 = 72;
 const SO_RCVTIMEO_NEW: i32 = 66;
 const SO_SNDTIMEO_NEW: i32 = 67;
 /// Les filtres (reseau/filtre.rs) : SO_GET_FILTER est
@@ -1826,6 +1827,7 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         // structures du noyau, dit Linux), au moins les minimums.
         SO_SNDBUF => {
             let v = (v as u32).min(TAMPON_MAX).min(i32::MAX as u32 / 2);
+            op.verrous_tampons |= socket::VERROU_SNDBUF;
             s.sndbuf.store((v * 2).max(SNDBUF_MIN), Ordering::Relaxed);
             // La copie que lit la place rendue (paquet.rs), et qui attendait
             // la place réveillé s'il y en a maintenant (« Wake up sending
@@ -1837,7 +1839,16 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         }
         SO_RCVBUF => {
             let v = (v as u32).min(TAMPON_MAX).min(i32::MAX as u32 / 2);
+            op.verrous_tampons |= socket::VERROU_RCVBUF;
             s.rcvbuf.store((v * 2).max(RCVBUF_MIN), Ordering::Relaxed);
+        }
+        // Les deux verrous à la fois, posés ou retirés (un autre bit :
+        // EINVAL) ; les tailles ne changent pas.
+        SO_BUF_LOCK => {
+            if v & !((socket::VERROU_SNDBUF | socket::VERROU_RCVBUF) as i32) != 0 {
+                return Err(-EINVAL);
+            }
+            op.verrous_tampons = v as u8;
         }
         SO_LINGER => {
             if longueur < 8 {
@@ -1866,7 +1877,7 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         inet.route_gardee = None;
     }
     drop(inet);
-    if s.protocole == Protocole::Tcp && matches!(option, SO_RCVBUF | SO_SNDBUF) {
+    if s.protocole == Protocole::Tcp && matches!(option, SO_RCVBUF | SO_SNDBUF | SO_BUF_LOCK) {
         tcp::tampons_changes(s, option == SO_SNDBUF, option == SO_RCVBUF);
     }
     if s.protocole == Protocole::Tcp && matches!(option, SO_KEEPALIVE | SO_OOBINLINE | SO_DONTROUTE) {
@@ -2836,6 +2847,7 @@ fn lire_option_socket(s: &Socket, option: i32) -> Result<([u8; 16], usize), i64>
             o[4..8].copy_from_slice(&((op.linger.1 / socket::HZ) as i32).to_le_bytes());
             8
         }
+        SO_BUF_LOCK => entier(&mut o, op.verrous_tampons as i32),
         SO_RCVTIMEO | SO_RCVTIMEO_NEW => timeval(&mut o, op.rcvtimeo),
         SO_SNDTIMEO | SO_SNDTIMEO_NEW => timeval(&mut o, op.sndtimeo),
         SO_RCVLOWAT => entier(&mut o, op.rcvlowat as i32),

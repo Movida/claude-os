@@ -366,6 +366,11 @@ pub struct Options {
     /// SO_LINGER : en marche, et le délai en tics (`sk_lingertime`, en
     /// jiffies) : LINGER_INFINI pour un délai qui ne finit pas.
     pub linger: (bool, u64),
+    /// Les tampons fixés par le programme (`sk_userlocks`, ses deux bits
+    /// que SO_BUF_LOCK lit et écrit) : VERROU_SNDBUF, posé par SO_SNDBUF,
+    /// et VERROU_RCVBUF, par SO_RCVBUF. TCP ne fait plus grandir de
+    /// lui-même un tampon fixé (tcp.rs, `tampons_changes`).
+    pub verrous_tampons: u8,
     pub rcvlowat: u32,
     /// Les délais de réception et d'émission (SO_RCVTIMEO, SO_SNDTIMEO), en
     /// nanosecondes, déjà arrondis au tic ; None : sans délai.
@@ -452,6 +457,12 @@ pub const HZ: u64 = 1_000;
 /// jiffies), ce que Linux garde pour un délai négatif ou trop grand.
 pub const LINGER_INFINI: u64 = i64::MAX as u64;
 
+/// Les deux bits de `sk_userlocks` que SO_BUF_LOCK expose
+/// (SOCK_SNDBUF_LOCK, SOCK_RCVBUF_LOCK) ; les verrous de `bind`
+/// (SOCK_BINDADDR_LOCK, SOCK_BINDPORT_LOCK) vivent avec les adresses.
+pub const VERROU_SNDBUF: u8 = 1;
+pub const VERROU_RCVBUF: u8 = 2;
+
 /// La mémoire des options d'une socket (`optmem_max`, net.core) : ce que
 /// `sock_kmalloc` lui laisse prendre en tout (son filtre, filtre.rs ; ses
 /// messages de contrôle d'un envoi le temps de les lire, appels_reseau.rs).
@@ -472,7 +483,7 @@ pub fn appelant_privilegie() -> bool {
 impl Options {
     pub const DEFAUT: Options = Options {
         reuseaddr: false, reuseport: false, broadcast: false, keepalive: false, debug: false, dontroute: false,
-        oobinline: false, no_check: false, priority: 0, linger: (false, 0), rcvlowat: 1,
+        oobinline: false, no_check: false, priority: 0, linger: (false, 0), verrous_tampons: 0, rcvlowat: 1,
         rcvtimeo: None, sndtimeo: None, tos: 0, ttl: None, pktinfo: false, unicast_if: 0, interface: 0, recverr: false, pmtudisc: 1,
         udp_cork: false, gso_size: 0, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
         origdstaddr: false, checksum: false, recvfragsize: false, rfc4884: false, freebind: false, transparent: false,

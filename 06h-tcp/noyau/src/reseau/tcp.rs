@@ -3474,27 +3474,31 @@ pub fn reutilisation_changee(s: &Socket, inet: &socket::Inet) {
     }
 }
 
-/// SO_RCVBUF ou SO_SNDBUF a changé : la connexion en tient compte, avec les
-/// tailles de la socket relues sous la possession (deux setsockopt à la fois
-/// ne peuvent pas y laisser la plus ancienne) ; un SO_SNDBUF ou un SO_RCVBUF
-/// donné par le programme ne grandit plus de lui-même (`SOCK_SNDBUF_LOCK`,
-/// `SOCK_RCVBUF_LOCK`), et le second borne l'échelle de fenêtre de la
-/// connexion à venir.
-pub fn tampons_changes(s: &Socket, sndbuf_fixe: bool, rcvbuf_fixe: bool) {
-    avec_options(s, |op, t| {
+/// SO_RCVBUF, SO_SNDBUF ou SO_BUF_LOCK a changé (`sndbuf_change`,
+/// `rcvbuf_change` : les tailles qui ont changé) : la connexion suit les
+/// verrous des tampons de la socket (socket::VERROU_SNDBUF, VERROU_RCVBUF)
+/// et ses tailles, relus sous la possession (`copies_changees`). Un SO_SNDBUF verrouillé ne grandit plus de
+/// lui-même, un SO_RCVBUF verrouillé non plus, et borne l'échelle de
+/// fenêtre de la connexion à venir ; SO_BUF_LOCK peut les déverrouiller,
+/// et la connexion recommence à les faire grandir (`tcp_sndbuf_expand`,
+/// `tcp_rcvbuf_grow` regardent `sk_userlocks` à chaque fois).
+pub fn tampons_changes(s: &Socket, sndbuf_change: bool, rcvbuf_change: bool) {
+    copies_changees(s, false, |o, op, t| {
+        let verrous = o.verrous_tampons;
         let (r, e) = (s.rcvbuf.load(Ordering::Relaxed) as usize, s.sndbuf.load(Ordering::Relaxed) as usize);
-        op.sndbuf_fixe |= sndbuf_fixe;
-        op.rcvbuf_fixe |= rcvbuf_fixe;
+        let (sndbuf_fixe, rcvbuf_fixe) = (verrous & super::socket::VERROU_SNDBUF != 0, verrous & super::socket::VERROU_RCVBUF != 0);
+        op.sndbuf_fixe = sndbuf_fixe;
+        op.rcvbuf_fixe = rcvbuf_fixe;
         if let Some(t) = t {
-            // Seulement celui qui a changé : l'autre a pu grandir depuis.
-            if rcvbuf_fixe {
+            // Seulement la taille qui a changé : l'autre a pu grandir depuis.
+            if rcvbuf_change {
                 t.rcvbuf = r;
-                t.rcvbuf_fixe = true;
             }
-            if sndbuf_fixe {
+            if sndbuf_change {
                 t.sndbuf = e;
-                t.sndbuf_fixe = true;
             }
+            t.rcvbuf_fixe = rcvbuf_fixe;
+            t.sndbuf_fixe = sndbuf_fixe;
         }
     });
 }
