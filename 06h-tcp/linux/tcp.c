@@ -3368,13 +3368,15 @@ static void lier_apres_la_fin(void)
         s = refusee(ferme);
     }
     int m = masque(s), ancien = port_de(s);
-    int avant = option(s, IPPROTO_IP, IP_MTU) > 0;
+    struct sockaddr_in d;
+    socklen_t l = sizeof d;
+    int avant = option(s, IPPROTO_IP, IP_MTU) > 0 && getsockopt(s, SOL_SOCKET, SO_PEERNAME, &d, &l) == 0;
     int ok = lier_a(s, deux, 0) == 0;
     int p = adresse_de(s, &ip);
     verifier(ok && p != 0 && ip == deux && option(s, IPPROTO_IP, IP_PROTOCOL) == p && masque(s) == m && (m & POLLERR) && !tenu(ancien),
              "bind apres un connect non bloquant refuse : 0, un port neuf, l'ancien rendu, l'erreur en attente");
-    verifier(avant && option(s, IPPROTO_IP, IP_MTU) == -1000 - ENOTCONN,
-             "plus de route : IP_MTU ENOTCONN");
+    verifier(avant && option(s, IPPROTO_IP, IP_MTU) == -1000 - ENOTCONN && erreur(getsockopt(s, SOL_SOCKET, SO_PEERNAME, &d, &l)) == ENOTCONN,
+             "plus de route ni de pair : IP_MTU, SO_PEERNAME ENOTCONN");
     /* Des options qui repassent par la connexion finie. */
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
     setsockopt(s, IPPROTO_TCP, TCP_QUICKACK, &un, sizeof un);
