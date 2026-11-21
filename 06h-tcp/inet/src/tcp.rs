@@ -629,6 +629,7 @@ pub struct Heritage {
     /// 0 : il est à la file d'acceptation de l'écoute, que `inet_csk_clone_lock` remet à zéro).
     pub reglages: Reglages,
     pub controle: Controle,
+    pub txrehash: bool,
     pub rcvlowat: u32,
     /// TCP_QUICKACK à 0 (`icsk_ack.pingpong`, copié avec le reste : mesuré).
     pub ping_pong: bool,
@@ -1102,6 +1103,9 @@ pub struct Tcb<P: Charge> {
     pub sndbuf: usize,
     pub rcvbuf_fixe: bool,
     pub sndbuf_fixe: bool,
+    /// SO_TXREHASH (`sk_txrehash`) : un RTO change-t-il le hachage du flux
+    /// (`sk_rethink_txhash`) ? Oui par défaut ; sinon `rehash` ne compte plus.
+    pub txrehash: bool,
     pub rcvbuf_max: usize,
     pub sndbuf_max: usize,
     /// SO_RCVLOWAT (`sk_rcvlowat`), et si un programme tient cette connexion
@@ -1344,6 +1348,7 @@ impl<P: Charge> Tcb<P> {
             sndbuf,
             rcvbuf_fixe: false,
             sndbuf_fixe: false,
+            txrehash: true,
             rcvbuf_max: RCVBUF_MAX,
             sndbuf_max: SNDBUF_MAX,
             rcvlowat: 1,
@@ -1731,6 +1736,7 @@ impl<P: Charge> Tcb<P> {
         self.mss_utilisateur = h.mss_utilisateur;
         self.mss_local = if h.mss_utilisateur != 0 { h.mss_route.min(h.mss_utilisateur) } else { h.mss_route };
         self.reglages = h.reglages;
+        self.txrehash = h.txrehash;
         self.rcvlowat = h.rcvlowat;
         self.poser_controle(h.controle);
         self.ack.pingpong = u8::from(h.ping_pong);
