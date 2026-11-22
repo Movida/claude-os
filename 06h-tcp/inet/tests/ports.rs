@@ -237,15 +237,15 @@ fn groupe_et_son_programme() {
     let mut t: Table<u32, u32> = Table::new().unwrap();
     // Le programme posé avant `bind`, sans SO_REUSEPORT : EINVAL ; avec : il
     // fait un groupe à la socket, que son `bind` garde.
-    assert_eq!(t.attacher_programme(1, 1, false), Err(RefusDeGroupe::Invalide));
-    assert_eq!(t.attacher_programme(1, 1, true), Ok(None));
+    assert_eq!(t.attacher_programme(1, 1, false, -1), Err(RefusDeGroupe::Invalide));
+    assert_eq!(t.attacher_programme(1, 1, true, -1), Ok(None));
     groupe(&mut t, LO, 7000, 4);
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(2), "index 1 : la deuxieme liee");
     for k in 0..4 {
-        assert_eq!(t.attacher_programme(4, k, true), Ok(Some(if k == 0 { 1 } else { k - 1 })), "pose par la derniere");
+        assert_eq!(t.attacher_programme(4, k, true, -1), Ok(Some(if k == 0 { 1 } else { k - 1 })), "pose par la derniere");
         assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(k + 1));
     }
-    t.attacher_programme(1, 7, true).unwrap();
+    t.attacher_programme(1, 7, true, -1).unwrap();
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(1), "index 7 : le hachage (nul : la premiere)");
     // Le hachage ramené au nombre de membres (`reciprocal_scale`).
     let trois_quarts = || 0xC000_0000;
@@ -253,9 +253,9 @@ fn groupe_et_son_programme() {
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &haut), Some(4));
     // La 2 part : la 4 prend sa place.
     t.oublier(2);
-    t.attacher_programme(1, 1, true).unwrap();
+    t.attacher_programme(1, 1, true, -1).unwrap();
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(4), "apres le depart de la 2, index 1");
-    t.attacher_programme(1, 2, true).unwrap();
+    t.attacher_programme(1, 2, true, -1).unwrap();
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(3));
     // Sans paquet (une erreur ICMP) : le hachage seul.
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &AUCUN), Some(1));
@@ -268,11 +268,11 @@ fn groupe_et_son_programme() {
     // Liée sans groupe (SO_REUSEPORT posé après `bind`) : EINVAL.
     t.lier(9, lien(LO, 7100), 9, 0).unwrap();
     t.reutiliser(9, false, true);
-    assert_eq!(t.attacher_programme(9, 0, true), Err(RefusDeGroupe::Invalide));
+    assert_eq!(t.attacher_programme(9, 0, true, -1), Err(RefusDeGroupe::Invalide));
     // Une autre la rejoint : un groupe est fait pour elle, à qui le programme
     // peut alors être posé.
     t.lier(10, Lien { reuseport: true, ..lien(LO, 7100) }, 10, 0).unwrap();
-    assert_eq!(t.attacher_programme(9, 1, true), Ok(None));
+    assert_eq!(t.attacher_programme(9, 1, true, -1), Ok(None));
     assert_eq!(t.trouver(ICI, 1, LO, 7100, 1, &PROGRAMME), Some(10));
 }
 
@@ -284,14 +284,14 @@ fn groupe_et_son_programme() {
 fn former_un_groupe() {
     let mut t: Table<u32, u32> = Table::new().unwrap();
     groupe(&mut t, LO, 7000, 1);
-    t.attacher_programme(5, 0, true).unwrap();
+    t.attacher_programme(5, 0, true, -1).unwrap();
     assert_eq!(t.lier(5, Lien { reuseport: true, ..lien(LO, 7000) }, 5, 0), Err(Refus::Pris), "un groupe avant bind");
     assert_eq!(t.lier(5, Lien { reuseport: true, ..lien(LO, 7001) }, 5, 0), Ok(7001), "un port libre");
     // SO_REUSEADDR des deux.
     let deux = Lien { reuseport: true, reuseaddr: true, ..lien(LO, 7200) };
     t.lier(6, deux, 6, 0).unwrap();
-    t.attacher_programme(6, 0, true).unwrap();
-    t.attacher_programme(7, 1, true).unwrap();
+    t.attacher_programme(6, 0, true, -1).unwrap();
+    t.attacher_programme(7, 1, true, -1).unwrap();
     assert_eq!(t.lier(7, deux, 7, 0), Ok(7200));
     assert_eq!(t.trouver(ICI, 1, LO, 7200, 1, &PROGRAMME), Some(6), "le programme de la premiere");
     assert_eq!(t.detacher_programme(7, true), Ok(0));
@@ -299,7 +299,7 @@ fn former_un_groupe() {
     let mut t: Table<u32, u32> = Table::new().unwrap();
     t.lier(1, Lien { reuseport: true, ..lien(LO, 7000) }, 1, 0).unwrap();
     t.lier(2, Lien { reuseport: true, ..lien(TOUT, 7000) }, 2, 0).unwrap();
-    t.attacher_programme(1, 1, true).unwrap();
+    t.attacher_programme(1, 1, true, -1).unwrap();
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(1));
     assert_eq!(t.trouver(ICI, 1, [127, 0, 0, 2], 7000, 1, &PROGRAMME), Some(2));
     // Un autre utilisateur : ni le port, ni le groupe.
@@ -315,21 +315,21 @@ fn quitter_un_groupe() {
     let mut t: Table<u32, u32> = Table::new().unwrap();
     groupe(&mut t, LO, 7000, 3);
     t.connecter(1, LO, 9, LO);
-    t.attacher_programme(2, 0, true).unwrap();
+    t.attacher_programme(2, 0, true, -1).unwrap();
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(3), "la 3 a pris la place de la 1");
-    assert_eq!(t.attacher_programme(1, 0, true), Err(RefusDeGroupe::Invalide), "la connectee n'a plus de groupe");
+    assert_eq!(t.attacher_programme(1, 0, true, -1), Err(RefusDeGroupe::Invalide), "la connectee n'a plus de groupe");
     assert_eq!(t.trouver(LO, 9, LO, 7000, 1, &PROGRAMME), Some(1), "son emetteur la trouve");
     // Liées à 0.0.0.0, la fin d'une connexion jamais faite, le port gardé et
     // l'adresse oubliée : le groupe est quitté ; l'adresse gardée : non.
     let mut t: Table<u32, u32> = Table::new().unwrap();
     groupe(&mut t, TOUT, 7000, 3);
-    t.attacher_programme(1, 0, true).unwrap();
+    t.attacher_programme(1, 0, true, -1).unwrap();
     t.deconnecter(1, true);
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(3));
     assert_eq!(t.detacher_programme(1, true), Err(RefusDeGroupe::Absent));
     let mut t: Table<u32, u32> = Table::new().unwrap();
     groupe(&mut t, LO, 7000, 3);
-    t.attacher_programme(1, 0, true).unwrap();
+    t.attacher_programme(1, 0, true, -1).unwrap();
     t.deconnecter(1, false);
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(1));
     // La fin d'une connexion délie de l'interface, sans ré-hacher : liée à une
@@ -338,7 +338,7 @@ fn quitter_un_groupe() {
     let i = Lien { reuseport: true, interface: 1, ..lien(LO, 7300) };
     t.lier(4, i, 4, 0).unwrap();
     t.lier(5, i, 5, 0).unwrap();
-    t.attacher_programme(5, 0, true).unwrap();
+    t.attacher_programme(5, 0, true, -1).unwrap();
     t.deconnecter(4, false);
     assert_eq!(t.lien(4).map(|l| l.interface), Some(0));
     assert_eq!(t.trouver(ICI, 1, LO, 7300, 1, &PROGRAMME), Some(4), "restee dans son groupe");
@@ -350,7 +350,7 @@ fn quitter_un_groupe() {
     assert_eq!(t.detacher_programme(3, true), Err(RefusDeGroupe::Absent));
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 2, &PROGRAMME), Some(2));
     // Détruite sans port : son groupe d'avant `bind` disparaît.
-    t.attacher_programme(8, 0, true).unwrap();
+    t.attacher_programme(8, 0, true, -1).unwrap();
     t.oublier(8);
     assert_eq!(t.detacher_programme(8, true), Err(RefusDeGroupe::Absent));
 }
@@ -399,9 +399,9 @@ fn recherche_et_groupes() {
     t.connecter(3, LO, 9, LO);
     t.deconnecter(3, true);
     t.lier(4, r, 4, 0).unwrap();
-    t.attacher_programme(4, 1, true).unwrap();
+    t.attacher_programme(4, 1, true, -1).unwrap();
     assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &PROGRAMME), Some(4), "le groupe de 2 et 4");
-    assert_eq!(t.attacher_programme(3, 0, true), Err(RefusDeGroupe::Invalide), "la 3 sans groupe");
+    assert_eq!(t.attacher_programme(3, 0, true, -1), Err(RefusDeGroupe::Invalide), "la 3 sans groupe");
     // La table des quadruplets (`udp4_lib_lookup4`) : la plus récemment connectée, pas la
     // plus récemment liée ; une connectée ailleurs d'abord, reconnectée ensuite, n'y est pas
     // pour le nouveau (mesuré).
@@ -439,6 +439,52 @@ fn recherche_et_groupes() {
     t.deconnecter(2, true);
     t.connecter(2, LO, 9, LO);
     assert_eq!(t.trouver(LO, 9, LO, 7000, 1, &AUCUN), Some(2), "sortie avec son adresse, rentree en tete");
+}
+
+/// SO_INCOMING_CPU dans un groupe : la membre du processeur qui cherche ;
+/// aucune : la première depuis l'index du hachage. Le groupe compte celles qui
+/// en disent un (`processeur_change`).
+#[test]
+fn groupe_et_processeurs() {
+    let mut t: Table<u32, u32> = Table::new().unwrap();
+    groupe(&mut t, LO, 7000, 4);
+    t.processeur_change(3, -1, 1);
+    let trois_sur_1 = |&o: &u32| if o == 3 { 1 } else { -1 };
+    let depuis_1 = Choix { ici: 1, processeur: &trois_sur_1, ..AUCUN };
+    assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &depuis_1), Some(3));
+    let depuis_2 = Choix { ici: 2, processeur: &trois_sur_1, ..AUCUN };
+    assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &depuis_2), Some(1));
+    // Le compte revenu à 0 : le hachage seul, même si la 3 dit encore 1.
+    t.processeur_change(3, 1, -1);
+    assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &depuis_1), Some(1));
+    // Comptée à son entrée, décomptée à sa sortie (le processeur de la table).
+    let mut t: Table<u32, u32> = Table::new().unwrap().avec_processeur(|&o| if o == 3 { 1 } else { -1 });
+    groupe(&mut t, LO, 7000, 4);
+    assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &depuis_1), Some(3));
+    t.retirer(3);
+    assert_eq!(t.trouver(ICI, 1, LO, 7000, 1, &depuis_1), Some(1));
+}
+
+/// Le compte est celui de Linux, pas les membres d'aujourd'hui : une membre
+/// connectée dont la réception a changé le processeur (sans le compte), puis
+/// déconnectée sans quitter le groupe, ne le fait pas choisir par processeur
+/// (mesuré).
+#[test]
+fn groupe_et_processeur_non_compte() {
+    let mut t: Table<u32, u32> = Table::new().unwrap();
+    let r = Lien { reuseport: true, ..lien(LO, 7000) };
+    t.lier(2, r, 2, 0).unwrap();
+    t.connecter(2, LO, 9, LO);
+    t.lier(1, r, 1, 0).unwrap();
+    t.deconnecter(2, false);
+    let deux_sur_1 = |&o: &u32| if o == 2 { 1 } else { -1 };
+    let mut vues = [false; 3];
+    for h in [0u32, 0x4000_0000, 0x8000_0000, 0xc000_0000] {
+        let hachage = move || h;
+        let c = Choix { ici: 1, processeur: &deux_sur_1, hachage: &hachage, ..AUCUN };
+        vues[t.trouver(ICI, 1, LO, 7000, 1, &c).unwrap() as usize] = true;
+    }
+    assert!(vues[1] && vues[2], "les deux membres, par le hachage");
 }
 
 fn groupe2(t: &mut Table<u32, u32>, adresse: [u8; 4], port: u16, numeros: std::ops::RangeInclusive<u64>) {

@@ -1962,9 +1962,14 @@ pub fn setsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
 
 /// Pose le programme `f` sur le groupe SO_REUSEPORT de `s`, selon son
 /// protocole (inet::groupes) ; rend l'ancien. Sous le `Mutex` des appels
-/// (`inet`).
+/// (`inet`). AF_UNIX n'a ni SO_REUSEPORT ni groupe : EINVAL.
 fn attacher_au_groupe(s: &Socket, inet: &socket::Inet, f: Arc<filtre::Filtre>) -> Result<Option<Arc<filtre::Filtre>>, i64> {
-    datagramme::table::attacher_programme(s, inet, f).map_err(errno_de_groupe)
+    match s.protocole {
+        Protocole::Tcp => tcp::attacher_programme(s, inet, f),
+        Protocole::Udp | Protocole::Ping => datagramme::table::attacher_programme(s, inet, f),
+        Protocole::Unix => Err(inet::groupes::Refus::Invalide),
+    }
+    .map_err(errno_de_groupe)
 }
 
 /// L'errno d'un refus d'un groupe SO_REUSEPORT.
@@ -2089,9 +2094,15 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
             return Ok(());
         }
         // Toute valeur, relue telle quelle (mesuré : -5, 100000) ; la
-        // réception suivante la remplace (socket.rs, `processeur`).
+        // réception suivante la remplace (socket.rs, `processeur`). Le
+        // groupe SO_REUSEPORT compte celles qui en disent un : changée sous
+        // le verrou de la table de son protocole (ping ne fait pas de groupe).
         SO_INCOMING_CPU => {
-            s.processeur.store(v, Ordering::Relaxed);
+            match s.protocole {
+                Protocole::Udp => udp::processeur_change(s, v),
+                Protocole::Tcp => tcp::processeur_change(s, v),
+                Protocole::Ping | Protocole::Unix => s.processeur.store(v, Ordering::Relaxed),
+            }
             return Ok(());
         }
         // CAP_NET_RAW ou CAP_NET_ADMIN de qui appelle (EPERM, même pour 0) :
@@ -2174,7 +2185,12 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         }
         SO_DETACH_REUSEPORT_BPF => {
             let appels = s.appels.verrouiller();
-            let ancien = datagramme::table::detacher_programme(s, &appels);
+            let ancien = match s.protocole {
+                Protocole::Tcp => tcp::detacher_programme(s, &appels),
+                Protocole::Udp | Protocole::Ping => datagramme::table::detacher_programme(s, &appels),
+                // Sans SO_REUSEPORT (AF_UNIX ne le prend pas) ni groupe.
+                Protocole::Unix => Err(inet::groupes::Refus::Invalide),
+            };
             drop(appels);
             return ancien.map(drop).map_err(errno_de_groupe);
         }

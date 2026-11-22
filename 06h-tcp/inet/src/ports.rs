@@ -30,7 +30,8 @@
 //!     destination, puis celles liées à 0.0.0.0 ; parmi elles, la mieux
 //!     notée (`compute_score` : connectée à l'émetteur, +4 pour l'adresse,
 //!     +4 pour le port ; une socket connectée ailleurs n'est pas candidate ;
-//!     liée à l'interface d'arrivée, +4, à une autre, pas candidate), la plus
+//!     liée à l'interface d'arrivée, +4, à une autre, pas candidate ; +1 si
+//!     elle dit, par SO_INCOMING_CPU, le processeur qui cherche), la plus
 //!     récente à égalité ; mais la première socket non connectée qui a un
 //!     groupe SO_REUSEPORT (groupes.rs) et passe en tête rend aussitôt la
 //!     membre que choisit le groupe, sans voir les suivantes, même mieux
@@ -161,6 +162,9 @@ pub struct Table<T, P = ()> {
     liaisons: u64,
     /// Le rang de la prochaine entrée dans la table des quadruplets.
     quadruplets: u64,
+    /// Le processeur que dit une socket (SO_INCOMING_CPU, -1 : aucun), lu à son entrée dans
+    /// un groupe et à sa sortie (le compte du groupe, groupes.rs).
+    processeur: fn(&T) -> i32,
 }
 
 /// Le lien `a` (d'une socket qui a un groupe, `a_groupe`, ou non) est-il
@@ -192,7 +196,22 @@ impl<T: Clone, P> Table<T, P> {
     pub fn new() -> Option<Table<T, P>> {
         let mut entrees = Vec::new();
         entrees.try_reserve_exact(MAX).ok()?;
-        Some(Table { entrees, groupes: Groupes::new(), liaisons: 0, quadruplets: 0 })
+        Some(Table { entrees, groupes: Groupes::new(), liaisons: 0, quadruplets: 0, processeur: |_| -1 })
+    }
+
+    /// Le processeur de ses sockets (`Choix::processeur`) ; sans, aucune n'en dit.
+    pub fn avec_processeur(self, processeur: fn(&T) -> i32) -> Table<T, P> {
+        Table { processeur, ..self }
+    }
+
+    /// La socket `numero` dit-elle un processeur ?
+    fn dit(&self, numero: u64) -> bool {
+        self.entrees.iter().find(|e| e.numero == numero).is_some_and(|e| (self.processeur)(&e.objet) >= 0)
+    }
+
+    /// Son SO_INCOMING_CPU passe de `ancien` à `nouveau` (groupes.rs).
+    pub fn processeur_change(&mut self, numero: u64, ancien: i32, nouveau: i32) {
+        self.groupes.processeur_change(numero, ancien >= 0, nouveau >= 0);
     }
 
     /// Le port `port` est-il libre pour `lien` (sauf la socket `numero`
@@ -231,8 +250,8 @@ impl<T: Clone, P> Table<T, P> {
                 .max_by_key(|e| e.liee)
                 .map(|e| e.numero);
             let entree = match autre {
-                Some(autre) => self.groupes.ajouter(numero, autre),
-                None => self.groupes.allouer(numero),
+                Some(autre) => self.groupes.ajouter(numero, (self.processeur)(&objet) >= 0, autre, self.dit(autre)),
+                None => self.groupes.allouer(numero, (self.processeur)(&objet) >= 0),
             };
             entree.map_err(|_| Refus::Pris)?;
         }
@@ -283,7 +302,8 @@ impl<T: Clone, P> Table<T, P> {
             }
             self.entrees.push(e);
         }
-        self.groupes.detacher(numero);
+        let dit = self.dit(numero);
+        self.groupes.detacher(numero, dit);
     }
 
     /// La socket `numero`, d'adresse locale `adresse`, se connecte à
@@ -309,7 +329,8 @@ impl<T: Clone, P> Table<T, P> {
             e.quadruplet = Some((self.quadruplets, distante, port_distant));
         }
         self.groupes.connectee(numero);
-        self.groupes.detacher(numero);
+        let dit = self.dit(numero);
+        self.groupes.detacher(numero, dit);
     }
 
     /// La fin de la connexion de la socket `numero`, son port gardé
@@ -332,11 +353,13 @@ impl<T: Clone, P> Table<T, P> {
     /// (SO_BINDTODEVICE) : comme SO_REUSEADDR, Linux la lit à chaque conflit
     /// et à chaque recherche, pas à son `bind`. Elle ré-hache la socket
     /// (`sock_bindtoindex_locked`, `udp_v4_rehash`) : son adresse ne change
-    /// pas, mais elle quitte son groupe (mesuré).
+    /// pas, mais elle quitte son groupe (mesuré ; TCP n'a pas de `rehash` :
+    /// une écoute garde le sien).
     pub fn changer_interface(&mut self, numero: u64, interface: u32) {
+        let dit = self.dit(numero);
         if let Some(e) = self.entrees.iter_mut().find(|e| e.numero == numero) {
             e.lien.interface = interface;
-            self.groupes.detacher(numero);
+            self.groupes.detacher(numero, dit);
         }
     }
 
@@ -352,10 +375,11 @@ impl<T: Clone, P> Table<T, P> {
     /// Retire la socket `numero` (son port est rendu), et, si elle était
     /// dans la table, de son groupe (`udp_lib_unhash`).
     pub fn retirer(&mut self, numero: u64) {
+        let dit = self.dit(numero);
         let n = self.entrees.len();
         self.entrees.retain(|e| e.numero != numero);
         if self.entrees.len() != n {
-            self.groupes.detacher(numero);
+            self.groupes.detacher(numero, dit);
         }
     }
 
@@ -363,16 +387,19 @@ impl<T: Clone, P> Table<T, P> {
     /// port (`sk_destruct` : un programme posé avant `bind`).
     pub fn oublier(&mut self, numero: u64) {
         self.retirer(numero);
-        // Un groupe sans port n'a qu'elle : il disparaît.
-        self.groupes.detacher(numero);
+        // Un groupe sans port n'a qu'elle : il disparaît, son compte avec lui.
+        self.groupes.detacher(numero, false);
     }
 
     /// SO_ATTACH_REUSEPORT_CBPF (groupes.rs, `attacher_programme`) : la socket
     /// est « dans la table » quand elle a un port ; `reuseport` : son
     /// SO_REUSEPORT. Rend l'ancien programme.
-    pub fn attacher_programme(&mut self, numero: u64, programme: P, reuseport: bool) -> Result<Option<P>, RefusDeGroupe> {
+    /// `processeur` : celui que dit la socket (SO_INCOMING_CPU), compté dans un groupe fait pour
+    /// elle.
+    pub fn attacher_programme(&mut self, numero: u64, programme: P, reuseport: bool, processeur: i32)
+                              -> Result<Option<P>, RefusDeGroupe> {
         let hachee = self.entrees.iter().any(|e| e.numero == numero);
-        self.groupes.attacher_programme(numero, programme, hachee, reuseport)
+        self.groupes.attacher_programme(numero, programme, hachee, reuseport, processeur >= 0)
     }
 
     /// SO_DETACH_REUSEPORT_BPF (groupes.rs, `detacher_programme`).
@@ -448,7 +475,8 @@ impl<T: Clone, P> Table<T, P> {
                     continue;
                 }
                 let valide = |m: u64| entree(m).is_some_and(|x| x.lien.distante == [0; 4]);
-                match self.groupes.choisir(e.numero, c, valide).and_then(entree) {
+                let processeur = |m: u64| entree(m).map_or(-1, |x| (c.processeur)(&x.objet));
+                match self.groupes.choisir(e.numero, c, valide, processeur).and_then(entree) {
                     None => resultat = Some(e),
                     Some(choisie) if !self.groupes.connexions(e.numero) => return Some(choisie.objet.clone()),
                     // La choisie prend sa propre note, si elle est meilleure.

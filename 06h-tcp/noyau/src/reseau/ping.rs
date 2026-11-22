@@ -95,7 +95,7 @@ pub fn fermer(s: &Socket) {
 /// hors du verrou.
 pub fn attacher_programme(s: &Socket, inet: &Inet, f: Arc<Filtre>) -> Result<Option<Arc<Filtre>>, RefusDeGroupe> {
     match IDENTS.verrouiller().as_mut() {
-        Some(t) => t.attacher_programme(s.numero, f, inet.options.reuseport),
+        Some(t) => t.attacher_programme(s.numero, f, inet.options.reuseport, s.processeur.load(Ordering::Relaxed)),
         None => Err(RefusDeGroupe::Invalide),
     }
 }

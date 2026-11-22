@@ -108,6 +108,23 @@
  *     la connexion, la fille qui hérite du filtre de son écoute ; les coupes, jamais
  *     sous l'en-tête) et AF_UNIX (pas en flux) ; le hachage du flux après
  *     SO_CNX_ADVICE 1, d'UDP comme de TCP, sauf SO_TXREHASH 0.
+ *   - les groupes SO_REUSEPORT de TCP et leur programme (SO_ATTACH_REUSEPORT_CBPF,
+ *     SO_DETACH_REUSEPORT_BPF ; ceux d'UDP et de ping : linux/reseau) : les refus (une
+ *     écoute ou une connexion sans groupe, AF_UNIX) ; l'ordre des membres (celui des
+ *     `listen` ; une qui part, remplacée par la dernière), que choisit le programme par
+ *     son index (trop grand : le hachage, qui répartit les connexions), ce qu'il voit
+ *     d'un SYN (ni données, ni charge) ; ce qui fait quitter un groupe (`shutdown`,
+ *     `close`) et pas SO_BINDTODEVICE ; la recherche (la plus récente écoute, en tête
+ *     avec son groupe, l'emporte même moins bien notée) ; former un groupe (pas avec un
+ *     groupe à soi) ; et SO_INCOMING_CPU dans un groupe d'UDP (la membre de ce
+ *     processeur, et le compte de celles qui en disent un, qu'un processeur donné par la
+ *     réception ne change pas).
+ *   - la naissance d'une fille TCP : elle prend les options de son écoute (SOL_SOCKET,
+ *     SOL_IP, SOL_TCP) telles qu'à la fin de sa poignée de main, pas à l'`accept` ; née
+ *     plus tard par TCP_DEFER_ACCEPT, celles d'alors, sauf ce que décide son SYN
+ *     (SO_BINDTOIFINDEX, TCP_WINDOW_CLAMP, le MSS d'envoi) ; jamais SO_PRIORITY, ni
+ *     IP_OPTIONS ; SO_RCVBUF et TCP_MAXSEG de sa naissance règlent sa fenêtre et son
+ *     advmss (TCP_INFO) ; morte avant l'`accept`, elle rend sa part de la clé des heures.
  *   - le refus d'un message de contrôle de TCP, dit après l'attente de la connexion
  *     (pas connectée, ou l'écriture fermée : EPIPE d'abord), l'avis de MSG_ZEROCOPY rendu.
  * Sur l'hôte comme chez nous.
@@ -1717,10 +1734,11 @@ static void reception_tcp(void)
 }
 
 /* SO_INCOMING_CPU dans la recherche : épinglé sur le processeur 0, une socket qui le
- * dit l'emporte à égalité (SO_REUSEADDR). Trois sockets au même port, la cible au
- * milieu : ni la plus ancienne, ni la plus récente (celle que prennent à égalité Linux,
- * `udp_lib_get_port` la met en tête, et notre noyau) ; et un émetteur neuf à chaque
- * envoi (un autre port source). Notre noyau n'a qu'un processeur, le 0, le seul que
+ * dit l'emporte à égalité, sans groupe comme dans un groupe SO_REUSEPORT. Trois sockets
+ * au même port, la cible au milieu : ni la plus ancienne, ni la plus récente (celle que
+ * prennent à égalité Linux, `udp_lib_get_port` la met en tête, et notre noyau) ; et un
+ * émetteur neuf à chaque envoi (un autre port source), pour que le hachage d'un groupe
+ * ne tombe pas sur elle par hasard. Notre noyau n'a qu'un processeur, le 0, le seul que
  * permette sched_getaffinity : le programme y est déjà épinglé (sched_setaffinity
  * n'existe pas encore chez nous). */
 static void reception_processeur(void)
@@ -1734,28 +1752,31 @@ static void reception_processeur(void)
         verifier(0, "SO_INCOMING_CPU : epingle sur le processeur 0");
         return;
     }
-    int n, f;
-    struct sockaddr_in a;
-    int x = socket(AF_INET, SOCK_DGRAM, 0), y = socket(AF_INET, SOCK_DGRAM, 0), z = socket(AF_INET, SOCK_DGRAM, 0);
-    struct vu v[8];
-    poser(x, SO_REUSEADDR, 1), poser(y, SO_REUSEADDR, 1), poser(z, SO_REUSEADDR, 1);
-    a = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    socklen_t al = sizeof a;
-    bind(x, (void *)&a, sizeof a);
-    getsockname(x, (void *)&a, &al);
-    bind(y, (void *)&a, sizeof a);
-    bind(z, (void *)&a, sizeof a);
-    poser(y, SO_INCOMING_CPU, 0);
-    int ok = 1;
-    for (int i = 0; i < 4; i++) {
-        int s = socket(AF_INET, SOCK_DGRAM, 0);
-        sendto(s, "p", 1, 0, (void *)&a, sizeof a);
-        ok &= controles(y, MSG_DONTWAIT, 512, v, &n, &f) == 1 && controles(x, MSG_DONTWAIT, 512, v, &n, &f) < 0
-              && controles(z, MSG_DONTWAIT, 512, v, &n, &f) < 0;
-        close(s);
+    for (int groupe = 0; groupe < 2; groupe++) {
+        int option = groupe ? SO_REUSEPORT : SO_REUSEADDR, n, f;
+        struct sockaddr_in a;
+        int x = socket(AF_INET, SOCK_DGRAM, 0), y = socket(AF_INET, SOCK_DGRAM, 0), z = socket(AF_INET, SOCK_DGRAM, 0);
+        struct vu v[8];
+        poser(x, option, 1), poser(y, option, 1), poser(z, option, 1);
+        a = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t al = sizeof a;
+        bind(x, (void *)&a, sizeof a);
+        getsockname(x, (void *)&a, &al);
+        bind(y, (void *)&a, sizeof a);
+        bind(z, (void *)&a, sizeof a);
+        poser(y, SO_INCOMING_CPU, 0);
+        int ok = 1;
+        for (int i = 0; i < 4; i++) {
+            int s = socket(AF_INET, SOCK_DGRAM, 0);
+            sendto(s, "p", 1, 0, (void *)&a, sizeof a);
+            ok &= controles(y, MSG_DONTWAIT, 512, v, &n, &f) == 1 && controles(x, MSG_DONTWAIT, 512, v, &n, &f) < 0
+                  && controles(z, MSG_DONTWAIT, 512, v, &n, &f) < 0;
+            close(s);
+        }
+        verifier(ok, groupe ? "SO_INCOMING_CPU : dans un groupe SO_REUSEPORT, celle du processeur"
+                            : "SO_INCOMING_CPU : a egalite (SO_REUSEADDR), celle du processeur");
+        close(x), close(y), close(z);
     }
-    verifier(ok, "SO_INCOMING_CPU : a egalite (SO_REUSEADDR), celle du processeur");
-    close(x), close(y), close(z);
     if (!deja)
         sched_setaffinity(0, sizeof avant, &avant);
 }
@@ -3760,6 +3781,518 @@ static void conseil_tcp(void)
     close(c), close(d);
 }
 
+/* --- Les groupes SO_REUSEPORT de TCP, et SO_INCOMING_CPU dans un groupe d'UDP (le reste des
+ * groupes d'UDP, et ceux de ping : linux/reseau), mesurés sous Linux. --- */
+#ifndef SO_ATTACH_REUSEPORT_CBPF
+#define SO_ATTACH_REUSEPORT_CBPF 51
+#define SO_ATTACH_REUSEPORT_EBPF 52
+#endif
+#ifndef SO_DETACH_REUSEPORT_BPF
+#define SO_DETACH_REUSEPORT_BPF 68
+#endif
+#define LOCALE 0x7f000001u
+
+static int rp_attacher(int s, struct sock_filter *f, unsigned short n)
+{
+    struct sock_fprog p = {n, f};
+    return erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &p, sizeof p));
+}
+
+/* Le programme « ret k » : l'index k. */
+static int rp_index(int s, unsigned k)
+{
+    struct sock_filter f[1] = {F(BPF_RET | BPF_K, k)};
+    return rp_attacher(s, f, 1);
+}
+
+static int rp_detacher(int s)
+{
+    int v = 0;
+    return erreur(setsockopt(s, SOL_SOCKET, SO_DETACH_REUSEPORT_BPF, &v, sizeof v));
+}
+
+static int rp_lier(int s, unsigned a, int port)
+{
+    struct sockaddr_in x = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(a)};
+    return erreur(bind(s, (struct sockaddr *)&x, sizeof x));
+}
+
+static int rp_port(int s)
+{
+    struct sockaddr_in x;
+    socklen_t l = sizeof x;
+    getsockname(s, (struct sockaddr *)&x, &l);
+    return ntohs(x.sin_port);
+}
+
+/* Une socket UDP (SO_REUSEPORT, et SO_REUSEADDR si `ra`) liée à a:port ; -1 si refusé. */
+static int rp_udp(unsigned a, int port, int rp, int ra)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    poser(s, SO_REUSEPORT, rp);
+    poser(s, SO_REUSEADDR, ra);
+    if (rp_lier(s, a, port)) {
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
+/* Un port libre de 127.0.0.1 (choisi ensuite : un port éphémère se rend). */
+static int rp_libre(void)
+{
+    int s = rp_udp(LOCALE, 0, 0, 0), p = rp_port(s);
+    close(s);
+    return p;
+}
+
+/* Un port libre de 127.0.0.1 pour TCP, choisi par TCP lui-même (le port 0 d'une socket
+ * TCP, qui le rend à sa fermeture : ni écoute, ni connexion, pas de TIME_WAIT). Pas
+ * celui de `rp_libre` : libre pour UDP, il peut être celui d'une connexion TCP en
+ * TIME_WAIT (les cas précédents en laissent des centaines, pour 60 s), et une écoute
+ * qui s'y lie échoue (EADDRINUSE) ; mesuré, 500 TIME_WAIT sur lo : 35 ports d'UDP sur
+ * 2000 refusés, aucun de TCP (`inet_csk_find_open_port` n'en choisit pas un que tient
+ * une connexion). Écarté : la première écoute liée au port 0, et les autres au sien
+ * (sans `SOCK_BINDPORT_LOCK`, l'écoute arrêtée par shutdown rend son port, et
+ * `listen` l'en lierait à un autre). */
+static int rp_libre_tcp(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0), p = rp_lier(s, LOCALE, 0) ? -1 : rp_port(s);
+    close(s);
+    return p;
+}
+
+/* Un datagramme d'une socket neuve (un flux neuf) vers a:port : l'index de celle de
+ * `s` qui l'a, livré par lo quand sendto revient (-1 : aucune). */
+static int rp_qui(int *s, int n, unsigned a, int port)
+{
+    char m[20] = {3}, b[sizeof m];
+    struct sockaddr_in x = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(a)};
+    int tx = socket(AF_INET, SOCK_DGRAM, 0), r = -1;
+    sendto(tx, m, sizeof m, 0, (struct sockaddr *)&x, sizeof x);
+    close(tx);
+    for (int i = 0; i < n; i++)
+        if (s[i] >= 0 && recv(s[i], b, sizeof b, MSG_DONTWAIT) >= 0 && r < 0)
+            r = i;
+    return r;
+}
+
+/* `fois` flux neufs : chacune de `s` en a-t-elle eu au moins un ? Sinon, -1 ; la seule qui
+ * en a eu (si une seule), son index. */
+static int rp_repartis(int *s, int n, unsigned a, int port, int fois)
+{
+    int vus[8] = {0}, nombre = 0, seule = -1;
+    for (int i = 0; i < fois; i++) {
+        int r = rp_qui(s, n, a, port);
+        if (r >= 0)
+            vus[r]++;
+    }
+    for (int i = 0; i < n; i++)
+        if (vus[i]) {
+            nombre++;
+            seule = i;
+        }
+    return nombre == n ? n : nombre == 1 ? seule : -1;
+}
+
+/* Épingle le programme sur le processeur 0, d'où se mesure SO_INCOMING_CPU (lo livre sur le
+ * processeur de l'envoi) : 0, ou -1 si c'est refusé. Notre noyau n'en a qu'un, le 0, le seul
+ * que permette sched_getaffinity : le programme y est déjà (sched_setaffinity n'existe pas
+ * encore chez nous). `avant` : son affinité d'avant, que `rp_rendre` lui rend. */
+static int rp_processeur(cpu_set_t *avant)
+{
+    cpu_set_t zero;
+    sched_getaffinity(0, sizeof *avant, avant);
+    CPU_ZERO(&zero);
+    CPU_SET(0, &zero);
+    return CPU_EQUAL(avant, &zero) || sched_setaffinity(0, sizeof zero, &zero) == 0 ? 0 : -1;
+}
+
+static void rp_rendre(cpu_set_t *avant)
+{
+    cpu_set_t zero;
+    CPU_ZERO(&zero);
+    CPU_SET(0, &zero);
+    if (!CPU_EQUAL(avant, &zero))
+        sched_setaffinity(0, sizeof *avant, avant);
+}
+
+/* Les options, pour AF_UNIX (ni SO_REUSEPORT, ni groupe) et TCP (celles d'UDP et de ping :
+ * linux/reseau) : liée (pas encore dans la table), une socket TCP a un groupe à elle ; une
+ * écoute ou une connexion sans groupe, EINVAL ; celui d'avant `connect` reste. */
+static void reuseport_options(void)
+{
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    verifier(rp_index(s, 0) == EINVAL && rp_detacher(s) == EINVAL, "SO_REUSEPORT : AF_UNIX, EINVAL");
+    close(s);
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    poser(t, SO_REUSEPORT, 1);
+    verifier(rp_index(t, 0) == 0 && rp_lier(t, LOCALE, 0) == 0 && rp_index(t, 1) == 0 && listen(t, 4) == 0
+             && rp_index(t, 2) == 0 && rp_detacher(t) == 0 && rp_detacher(t) == ENOENT,
+             "SO_REUSEPORT tcp : neuve, liee, puis ecoute : son groupe");
+    int e = socket(AF_INET, SOCK_STREAM, 0);
+    rp_lier(e, LOCALE, 0);
+    listen(e, 4);
+    poser(e, SO_REUSEPORT, 1);
+    verifier(rp_index(e, 0) == EINVAL && rp_detacher(e) == ENOENT, "SO_REUSEPORT tcp : une ecoute sans groupe, EINVAL");
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(rp_port(e)), .sin_addr.s_addr = htonl(LOCALE)};
+    int c = socket(AF_INET, SOCK_STREAM, 0), d = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (struct sockaddr *)&a, sizeof a);
+    poser(c, SO_REUSEPORT, 1);
+    poser(d, SO_REUSEPORT, 1);
+    rp_index(d, 0);
+    connect(d, (struct sockaddr *)&a, sizeof a);
+    verifier(rp_index(c, 0) == EINVAL && rp_detacher(c) == ENOENT && rp_detacher(d) == 0 && rp_detacher(d) == ENOENT
+             && rp_index(d, 0) == 0,
+             "SO_REUSEPORT tcp : une connexion sans groupe, EINVAL ; avec celui d'avant connect, garde");
+    /* Un programme posé avant `shutdown` : ENOENT ne vient alors que d'une écoute sortie de
+     * son groupe (restée, elle le retirerait : 0). Sans lui, ENOENT dans les deux cas. */
+    verifier(rp_index(t, 3) == 0 && shutdown(t, SHUT_RDWR) == 0 && rp_detacher(t) == ENOENT,
+             "SO_REUSEPORT tcp : une ecoute arretee quitte son groupe");
+    close(t);
+    close(e);
+    close(c);
+    close(d);
+}
+
+/* Le compte des membres qui disent un processeur (`incoming_cpu`) d'un groupe UDP : s2, liée
+ * et connectée, entre dans le groupe que fait s1 en se liant après elle (sans processeur, pas
+ * comptée) ; elle reçoit, connectée, ce qui lui donne le processeur 0 hors du compte ; puis
+ * AF_UNSPEC l'y laisse (adresse et port de `bind`). Le compte nul, le hachage répartit les
+ * envois de 64 ports entre les deux, même cherchés depuis le processeur 0, le sien (mesuré). */
+static void groupe_processeur_non_compte(void)
+{
+    cpu_set_t avant;
+    if (rp_processeur(&avant) < 0) {
+        verifier(0, "SO_REUSEPORT udp : epingle sur le processeur 0");
+        return;
+    }
+    /* Un port nommé (SOCK_BINDPORT_LOCK) : AF_UNSPEC rendrait un port éphémère, et le groupe. */
+    int s2 = rp_udp(LOCALE, rp_libre(), 1, 0), c = rp_udp(LOCALE, 0, 0, 0);
+    struct sockaddr_in q = {.sin_family = AF_INET, .sin_port = htons(rp_port(c)), .sin_addr.s_addr = htonl(LOCALE)},
+                       p = {.sin_family = AF_INET, .sin_port = htons(rp_port(s2)), .sin_addr.s_addr = htonl(LOCALE)};
+    connect(s2, (void *)&q, sizeof q);
+    int s1 = rp_udp(LOCALE, rp_port(s2), 1, 0);
+    sendto(c, "x", 1, 0, (void *)&p, sizeof p);
+    attendre_ms(20);
+    char o[4];
+    int recu = recv(s2, o, sizeof o, MSG_DONTWAIT), cpu2 = lire(s2, SO_INCOMING_CPU), cpu1 = lire(s1, SO_INCOMING_CPU);
+    struct sockaddr u = {.sa_family = AF_UNSPEC};
+    connect(s2, &u, sizeof u);
+    int n1 = 0, n2 = 0;
+    for (int k = 0; k < 64; k++) {
+        int e = rp_udp(LOCALE, 0, 0, 0);
+        sendto(e, "y", 1, 0, (void *)&p, sizeof p);
+        close(e);
+    }
+    attendre_ms(50);
+    while (recv(s1, o, sizeof o, MSG_DONTWAIT) == 1)
+        n1++;
+    while (recv(s2, o, sizeof o, MSG_DONTWAIT) == 1)
+        n2++;
+    verifier(recu == 1 && cpu2 == 0 && cpu1 == -1 && n1 > 0 && n2 > 0 && n1 + n2 == 64,
+             "SO_REUSEPORT udp : un processeur que la reception donne ne compte pas dans le groupe (le hachage)");
+    close(s1), close(s2), close(c);
+    rp_rendre(&avant);
+}
+
+/* SO_INCOMING_CPU dans un groupe d'UDP, cherché depuis le processeur 0 : la membre qui le dit
+ * reçoit tout ; une membre qui en dit un autre (comptée par le groupe), et aucune le 0 : le
+ * hachage, toutes. */
+static void reuseport_udp(void)
+{
+    cpu_set_t avant;
+    if (rp_processeur(&avant) < 0) {
+        verifier(0, "SO_REUSEPORT udp : epingle sur le processeur 0");
+        return;
+    }
+    int s[4], port = rp_libre();
+    for (int i = 0; i < 4; i++)
+        s[i] = rp_udp(LOCALE, port, 1, 0);
+    poser(s[2], SO_INCOMING_CPU, 0);
+    int d_ici = rp_repartis(s, 4, LOCALE, port, 16);
+    poser(s[2], SO_INCOMING_CPU, 1);
+    int d_ailleurs = rp_repartis(s, 4, LOCALE, port, 64);
+    verifier(d_ici == 2 && d_ailleurs == 4, "SO_REUSEPORT udp : SO_INCOMING_CPU, la membre de ce processeur ; aucune, le hachage");
+    for (int i = 0; i < 4; i++)
+        close(s[i]);
+    rp_rendre(&avant);
+}
+
+/* Une écoute TCP de 127.0.0.1:port avec SO_REUSEPORT, sans attendre à accept. */
+static int rp_ecoute(int port, const char *interface)
+{
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    poser(l, SO_REUSEPORT, 1);
+    if (interface)
+        setsockopt(l, SOL_SOCKET, SO_BINDTODEVICE, interface, strlen(interface) + 1);
+    if (rp_lier(l, LOCALE, port) || listen(l, 64)) {
+        close(l);
+        return -1;
+    }
+    return l;
+}
+
+/* Une connexion à 127.0.0.1:port : l'index de l'écoute de `l` qui l'accepte. */
+static int rp_accepte(int *l, int n, int port)
+{
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(LOCALE)};
+    int c = socket(AF_INET, SOCK_STREAM, 0), r = -1;
+    connect(c, (struct sockaddr *)&a, sizeof a);
+    for (int i = 0; i < n; i++) {
+        int f = l[i] < 0 ? -1 : accept(l[i], NULL, NULL);
+        if (f >= 0) {
+            close(f);
+            if (r < 0)
+                r = i;
+        }
+    }
+    close(c);
+    return r;
+}
+
+static void reuseport_tcp(void)
+{
+    int l[3], ok = 1, port = rp_libre_tcp();
+    for (int i = 0; i < 3; i++)
+        l[i] = rp_ecoute(port, NULL);
+    for (int k = 0; k < 3; k++)
+        ok &= rp_index(l[1], k) == 0 && rp_accepte(l, 3, port) == k;
+    verifier(ok, "SO_REUSEPORT tcp : l'index du programme, dans l'ordre des listen");
+    struct sock_filter charge[3] = {F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PAY_OFFSET), F(BPF_ALU | BPF_ADD | BPF_K, 1), RET_A},
+                       longueur[3] = {F(BPF_LD | BPF_W | BPF_LEN, 0), F(BPF_ALU | BPF_ADD | BPF_K, 2), RET_A};
+    verifier(rp_attacher(l[0], charge, 3) == 0 && rp_accepte(l, 3, port) == 1 && rp_attacher(l[0], longueur, 3) == 0
+             && rp_accepte(l, 3, port) == 2,
+             "SO_REUSEPORT tcp : un SYN, sans charge, vu par le programme");
+    rp_detacher(l[0]);
+    int vus[3] = {0};
+    for (int i = 0; i < 48; i++) {
+        int r = rp_accepte(l, 3, port);
+        if (r >= 0)
+            vus[r]++;
+    }
+    verifier(vus[0] && vus[1] && vus[2], "SO_REUSEPORT tcp : sans programme, les connexions reparties");
+    rp_index(l[0], 1);
+    close(l[0]);
+    l[0] = -1;
+    verifier(rp_accepte(l, 3, port) == 1 && rp_index(l[1], 0) == 0 && rp_accepte(l, 3, port) == 2,
+             "SO_REUSEPORT tcp : une ecoute fermee, la derniere prend sa place");
+    int m = socket(AF_INET, SOCK_STREAM, 0);
+    poser(m, SO_REUSEPORT, 1);
+    verifier(rp_lier(m, LOCALE, port) == 0 && rp_index(m, 0) == 0 && erreur(listen(m, 4)) == EADDRINUSE,
+             "SO_REUSEPORT tcp : un groupe a elle, pas d'ecoute sur le port d'un autre groupe");
+    close(m);
+    m = socket(AF_INET, SOCK_STREAM, 0);
+    poser(m, SO_REUSEPORT, 1);
+    rp_index(m, 0);
+    verifier(rp_lier(m, LOCALE, port) == EADDRINUSE, "SO_REUSEPORT tcp : un groupe avant bind, pas le port d'un autre groupe");
+    close(m);
+    /* Le groupe est [l2, l1]. L'index 1 : seule une l2 restée dans le groupe rend l1 ;
+     * sortie, l2 l'emporterait seule (la plus récente, et liée à lo : mieux notée). */
+    rp_index(l[1], 1);
+    setsockopt(l[2], SOL_SOCKET, SO_BINDTODEVICE, "lo", 3);
+    verifier(rp_accepte(l, 3, port) == 1, "SO_REUSEPORT tcp : SO_BINDTODEVICE ne fait pas quitter le groupe");
+    /* L'index 0 : une l2 restée dans le groupe serait choisie sans écouter. */
+    rp_index(l[1], 0);
+    shutdown(l[2], SHUT_RD);
+    verifier(rp_accepte(l, 3, port) == 1, "SO_REUSEPORT tcp : une ecoute arretee par shutdown quitte le groupe");
+    close(l[1]);
+    close(l[2]);
+    /* Deux groupes (une écoute liée à lo) : la plus récente en tête avec son groupe
+     * l'emporte, même moins bien notée. */
+    port = rp_libre_tcp();
+    l[0] = rp_ecoute(port, NULL);
+    l[1] = rp_ecoute(port, "lo");
+    int avant = rp_accepte(l, 2, port);
+    shutdown(l[0], SHUT_RD);
+    listen(l[0], 8);
+    verifier(avant == 1 && rp_accepte(l, 2, port) == 0, "SO_REUSEPORT tcp : la plus recente ecoute en tete, avec son groupe");
+    close(l[0]);
+    close(l[1]);
+}
+
+
+/* --- La naissance d'une fille. --- */
+
+/* Une option, sa valeur (au plus 16 octets), et quand la fille la prend : HERITE, à sa
+ * naissance ; SYN, à son SYN ; JAMAIS (ni SO_PRIORITY, ni IP_OPTIONS, que la naissance
+ * remet). */
+enum quand { HERITE, SYN, JAMAIS };
+struct option_fille { const char *nom; int niveau, option; unsigned char v[16]; int n; enum quand quand; };
+
+#define NF_ENTIER(x) {(x) & 0xff, ((x) >> 8) & 0xff, ((x) >> 16) & 0xff, ((unsigned)(x) >> 24) & 0xff}, 4
+
+/* Sa valeur relue, en octets (sa longueur, ou -errno). */
+static int nf_lire(int s, const struct option_fille *o, unsigned char *b)
+{
+    socklen_t l = 16;
+    memset(b, 0, 16);
+    if (o->niveau == SOL_SOCKET && (o->option == SO_RCVBUF || o->option == SO_SNDBUF))
+        l = 4;
+    return getsockopt(s, o->niveau, o->option, b, &l) < 0 ? -errno : (int)l;
+}
+
+/* Une écoute sur lo (avec TCP_DEFER_ACCEPT : ses filles ne naissent qu'avec des données),
+ * et un client qui s'y connecte. */
+static int nf_ecoute(int differee)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0), d = 10;
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    bind(l, (void *)&a, sizeof a);
+    if (differee)
+        setsockopt(l, IPPROTO_TCP, TCP_DEFER_ACCEPT, &d, sizeof d);
+    listen(l, 8);
+    return l;
+}
+
+static int nf_client(int l)
+{
+    struct sockaddr_in a;
+    socklen_t n = sizeof a;
+    getsockname(l, (void *)&a, &n);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c, (void *)&a, sizeof a);
+    return c;
+}
+
+/* accept, sans attendre plus d'une seconde (-1 : rien). */
+static int nf_accepter(int l)
+{
+    struct pollfd p = {l, POLLIN, 0};
+    return poll(&p, 1, 1000) == 1 ? accept(l, NULL, NULL) : -1;
+}
+
+/* advmss, rcv_ssthresh (TCP_INFO) et TCP_WINDOW_CLAMP : ce que la naissance a calculé. */
+static void nf_fenetre(int s, unsigned *advmss, unsigned *ssthresh, int *clamp)
+{
+    struct tcp_info i;
+    socklen_t l = sizeof i, lc = sizeof *clamp;
+    memset(&i, 0, sizeof i);
+    getsockopt(s, IPPROTO_TCP, TCP_INFO, &i, &l);
+    getsockopt(s, IPPROTO_TCP, TCP_WINDOW_CLAMP, clamp, &lc);
+    *advmss = i.tcpi_advmss, *ssthresh = i.tcpi_rcv_ssthresh;
+}
+
+static void naissance_fille(void)
+{
+    static const struct option_fille t[] = {
+        {"SO_TIMESTAMP", SOL_SOCKET, SO_TIMESTAMP, NF_ENTIER(1), HERITE},
+        {"SO_RXQ_OVFL", SOL_SOCKET, SO_RXQ_OVFL, NF_ENTIER(1), HERITE},
+        {"SO_LOCK_FILTER", SOL_SOCKET, SO_LOCK_FILTER, NF_ENTIER(1), HERITE},
+        {"SO_ZEROCOPY", SOL_SOCKET, SO_ZEROCOPY, NF_ENTIER(1), HERITE},
+        {"SO_TIMESTAMPING", SOL_SOCKET, TSG_OLD, NF_ENTIER(TSF_RX_SOFTWARE | TSF_SOFTWARE), HERITE},
+        {"SO_RCVPRIORITY", SOL_SOCKET, SO_RCVPRIORITY, NF_ENTIER(1), HERITE},
+        {"SO_KEEPALIVE", SOL_SOCKET, SO_KEEPALIVE, NF_ENTIER(1), HERITE},
+        {"SO_RCVLOWAT", SOL_SOCKET, SO_RCVLOWAT, NF_ENTIER(7), HERITE},
+        {"SO_PRIORITY", SOL_SOCKET, SO_PRIORITY, NF_ENTIER(3), JAMAIS},
+        {"SO_REUSEADDR", SOL_SOCKET, SO_REUSEADDR, NF_ENTIER(1), HERITE},
+        {"SO_DONTROUTE", SOL_SOCKET, SO_DONTROUTE, NF_ENTIER(1), HERITE},
+        {"SO_OOBINLINE", SOL_SOCKET, SO_OOBINLINE, NF_ENTIER(1), HERITE},
+        {"SO_LINGER", SOL_SOCKET, SO_LINGER, {1, 0, 0, 0, 7}, 8, HERITE},
+        {"SO_RCVTIMEO", SOL_SOCKET, SO_RCVTIMEO, {3}, 16, HERITE},
+        {"SO_BUSY_POLL", SOL_SOCKET, SO_BUSY_POLL, NF_ENTIER(9), HERITE},
+        {"SO_TXREHASH", SOL_SOCKET, SO_TXREHASH, NF_ENTIER(0), HERITE},
+        {"SO_RCVBUF", SOL_SOCKET, SO_RCVBUF, NF_ENTIER(20000), HERITE},
+        {"SO_SNDBUF", SOL_SOCKET, SO_SNDBUF, NF_ENTIER(30000), HERITE},
+        {"SO_PEEK_OFF", SOL_SOCKET, SO_PEEK_OFF, NF_ENTIER(5), HERITE},
+        {"SO_TXTIME", SOL_SOCKET, SO_TXTIME, {CLOCK_MONOTONIC}, 8, HERITE},
+        {"SO_MAX_PACING_RATE", SOL_SOCKET, SO_MAX_PACING_RATE, NF_ENTIER(1000000), HERITE},
+        {"SO_BINDTOIFINDEX", SOL_SOCKET, SO_BINDTOIFINDEX, NF_ENTIER(1), SYN},
+        {"IP_TOS", IPPROTO_IP, IP_TOS, NF_ENTIER(0x10), HERITE},
+        {"IP_TTL", IPPROTO_IP, IP_TTL, NF_ENTIER(33), HERITE},
+        {"IP_RECVERR", IPPROTO_IP, IP_RECVERR, NF_ENTIER(1), HERITE},
+        {"IP_MTU_DISCOVER", IPPROTO_IP, IP_MTU_DISCOVER, NF_ENTIER(IP_PMTUDISC_DO), HERITE},
+        {"IP_UNICAST_IF", IPPROTO_IP, IP_UNICAST_IF, {0, 0, 0, 1}, 4, HERITE},
+        {"IP_RECVTTL", IPPROTO_IP, IP_RECVTTL, NF_ENTIER(1), HERITE},
+        {"IP_FREEBIND", IPPROTO_IP, IP_FREEBIND, NF_ENTIER(1), HERITE},
+        {"IP_MINTTL", IPPROTO_IP, IP_MINTTL, NF_ENTIER(2), HERITE},
+        {"IP_MULTICAST_LOOP", IPPROTO_IP, IP_MULTICAST_LOOP, NF_ENTIER(0), HERITE},
+        {"IP_OPTIONS", IPPROTO_IP, IP_OPTIONS, {1, 1, 1, 0}, 4, JAMAIS},
+        {"TCP_NODELAY", IPPROTO_TCP, TCP_NODELAY, NF_ENTIER(1), HERITE},
+        {"TCP_KEEPIDLE", IPPROTO_TCP, TCP_KEEPIDLE, NF_ENTIER(100), HERITE},
+        {"TCP_SYNCNT", IPPROTO_TCP, TCP_SYNCNT, NF_ENTIER(3), HERITE},
+        {"TCP_LINGER2", IPPROTO_TCP, TCP_LINGER2, NF_ENTIER(30), HERITE},
+        {"TCP_QUICKACK", IPPROTO_TCP, TCP_QUICKACK, NF_ENTIER(0), HERITE},
+        {"TCP_USER_TIMEOUT", IPPROTO_TCP, TCP_USER_TIMEOUT, NF_ENTIER(5000), HERITE},
+        {"TCP_WINDOW_CLAMP", IPPROTO_TCP, TCP_WINDOW_CLAMP, NF_ENTIER(5000), SYN},
+        {"TCP_CONGESTION", IPPROTO_TCP, TCP_CONGESTION, "reno", 4, HERITE},
+    };
+    int ok = 1;
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        const struct option_fille *o = &t[i];
+        /* Une fille née avant l'option, une après ; une différée, dont le client a fini sa
+         * poignée de main avant l'option, et envoie ses données après. */
+        int l = nf_ecoute(0), d = nf_ecoute(1);
+        int c1 = nf_client(l), c3 = nf_client(d);
+        attendre_ms(30);
+        int r = erreur(setsockopt(l, o->niveau, o->option, o->v, o->n)) | erreur(setsockopt(d, o->niveau, o->option, o->v, o->n));
+        int c2 = nf_client(l);
+        send(c3, "x", 1, 0);
+        attendre_ms(30);
+        int f1 = nf_accepter(l), f2 = nf_accepter(l), f3 = nf_accepter(d);
+        unsigned char e[16], a[16], p[16], df[16];
+        int ne = nf_lire(l, o, e), na = nf_lire(f1, o, a), np = nf_lire(f2, o, p), nd = nf_lire(f3, o, df);
+        int vaut = r == 0 && ne > 0 && na == ne && np == ne && nd == ne;
+        switch (o->quand) {
+        case HERITE:
+            vaut &= memcmp(a, e, ne) != 0 && memcmp(p, e, ne) == 0 && memcmp(df, e, ne) == 0;
+            break;
+        case SYN:
+            vaut &= memcmp(a, e, ne) != 0 && memcmp(p, e, ne) == 0 && memcmp(df, a, ne) == 0;
+            break;
+        case JAMAIS:
+            /* SO_PRIORITY se relit 0 ; IP_OPTIONS, vide (l'écho de celles du SYN). */
+            vaut = r == 0 && memcmp(a, p, 16) == 0 && memcmp(p, df, 16) == 0 && na == np && np == nd
+                   && (o->option == IP_OPTIONS ? na == 0 : a[0] == 0);
+            break;
+        }
+        if (!vaut)
+            printf("[linux] options-socket : naissance %s : pose %d, longueurs %d %d %d %d\n", o->nom, r, ne, na, np, nd);
+        ok &= vaut;
+        if (o->niveau == SOL_SOCKET && o->option == SO_RCVBUF) {
+            /* La fenêtre : bornée à la naissance d'après SO_RCVBUF (`tcp_init_buffer_space`). */
+            unsigned m[3], s3[3];
+            int k[3];
+            nf_fenetre(f1, &m[0], &s3[0], &k[0]);
+            nf_fenetre(f2, &m[1], &s3[1], &k[1]);
+            nf_fenetre(f3, &m[2], &s3[2], &k[2]);
+            ok &= k[0] > 20000 && k[1] == 20000 && k[2] == 20000 && s3[1] == 20000 && s3[2] == 20000;
+        }
+        close(f1), close(f2), close(f3), close(c1), close(c2), close(c3), close(l), close(d);
+    }
+    verifier(ok, "naissance d'une fille tcp : les options de son ecoute a la fin de sa poignee de main, pas a l'accept");
+    /* TCP_MAXSEG : le MSS d'envoi vient du SYN (l'offre de l'autre bornée par lui, et le
+     * SYN-ACK l'a annoncé) ; l'advmss, de la naissance. */
+    int l = nf_ecoute(0), d = nf_ecoute(1), m = 1000;
+    int c1 = nf_client(l), c3 = nf_client(d);
+    attendre_ms(30);
+    setsockopt(l, IPPROTO_TCP, TCP_MAXSEG, &m, sizeof m);
+    setsockopt(d, IPPROTO_TCP, TCP_MAXSEG, &m, sizeof m);
+    int c2 = nf_client(l);
+    send(c3, "x", 1, 0);
+    attendre_ms(30);
+    int f1 = nf_accepter(l), f2 = nf_accepter(l), f3 = nf_accepter(d), k;
+    unsigned a1, a2, a3, s;
+    nf_fenetre(f1, &a1, &s, &k);
+    nf_fenetre(f2, &a2, &s, &k);
+    nf_fenetre(f3, &a3, &s, &k);
+    int x1 = 0, x3 = 0;
+    socklen_t lx = sizeof x1;
+    getsockopt(f1, IPPROTO_TCP, TCP_MAXSEG, &x1, &lx);
+    getsockopt(f3, IPPROTO_TCP, TCP_MAXSEG, &x3, &lx);
+    verifier(a1 > 1000 && a2 == 988 && a3 == 988 && x3 == x1 && x1 > 1000,
+             "naissance d'une fille tcp : TCP_MAXSEG de sa naissance borne son advmss, celui de son SYN son MSS d'envoi");
+    close(f1), close(f2), close(f3), close(c1), close(c2), close(c3), close(l), close(d);
+    /* La clé des heures : une fille née d'une écoute qui la compte, morte sans accept (son
+     * écoute fermée), rend sa part ; une socket qui ne demande que SOFTWARE n'a plus d'heure. */
+    l = nf_ecoute(0);
+    poser(l, TSG_OLD, TSF_RX_SOFTWARE | TSF_SOFTWARE);
+    c1 = nf_client(l);
+    attendre_ms(30);
+    close(l), close(c1);
+    verifier(sans_cle(), "naissance d'une fille tcp : morte avant l'accept, elle rend sa part de la cle des heures");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3812,6 +4345,11 @@ int main(void)
     filtres_tcp();
     conseil_udp();
     conseil_tcp();
+    reuseport_options();
+    groupe_processeur_non_compte();
+    reuseport_udp();
+    reuseport_tcp();
+    naissance_fille();
     printf("[linux] options-socket : %s\n", echecs ? "ECHEC" : "toutes les verifications : ok");
     return echecs != 0;
 }

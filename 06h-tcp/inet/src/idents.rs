@@ -139,15 +139,18 @@ impl<T: Clone, P> Table<T, P> {
     /// (`sk_destruct`).
     pub fn oublier(&mut self, numero: u64) {
         self.retirer(numero);
-        // Ping ne forme pas de groupe : le sien n'a qu'elle.
-        self.groupes.detacher(numero);
+        // Ping ne forme pas de groupe : le sien n'a qu'elle, son compte part avec lui.
+        self.groupes.detacher(numero, false);
     }
 
     /// SO_ATTACH_REUSEPORT_CBPF (groupes.rs) : la socket est « dans la table »
     /// quand elle a un identifiant. Rend l'ancien programme.
-    pub fn attacher_programme(&mut self, numero: u64, programme: P, reuseport: bool) -> Result<Option<P>, RefusDeGroupe> {
+    /// `processeur` : celui que dit la socket (SO_INCOMING_CPU), compté dans un groupe fait pour
+    /// elle.
+    pub fn attacher_programme(&mut self, numero: u64, programme: P, reuseport: bool, processeur: i32)
+                              -> Result<Option<P>, RefusDeGroupe> {
         let hachee = self.entrees.iter().any(|e| e.numero == numero);
-        self.groupes.attacher_programme(numero, programme, hachee, reuseport)
+        self.groupes.attacher_programme(numero, programme, hachee, reuseport, processeur >= 0)
     }
 
     /// SO_DETACH_REUSEPORT_BPF (groupes.rs).

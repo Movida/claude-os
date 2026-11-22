@@ -64,7 +64,7 @@ use crate::faillible::{self, VecFaillible};
 use crate::partage::Arc;
 use crate::verrou::Verrou;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use formats::reseau::{Erreur, ethernet, ipv4 as format_ipv4, ipv4::Ipv4, somme_linux, somme_linux_moins, udp};
 use inet::assemblage::{self, Assemblage};
 use inet::groupes::{Choix, Refus as RefusDeGroupe};
@@ -86,7 +86,7 @@ static PORTS: Verrou<Option<Table<Arc<Socket>, Arc<Filtre>>>> = Verrou::new(None
 /// La clé secrète du hachage des flux qui choisit dans un groupe SO_REUSEPORT
 /// (`udp_ehash_secret`) : un tiers qui la connaîtrait choisirait la socket
 /// qui reçoit ses datagrammes.
-static CLE_GROUPES: AtomicU32 = AtomicU32::new(0);
+static CLE_GROUPES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// La mémoire d'UDP de toute la machine (`udp_memory_allocated`), en octets :
 /// les pages que les sockets d'UDP ont prises dans leur réserve pour ce
@@ -98,8 +98,10 @@ static SEUILS: [AtomicUsize; 3] = [AtomicUsize::new(usize::MAX), AtomicUsize::ne
 pub const RMEM_MIN: usize = 4096;
 
 pub fn initialiser() {
-    *PORTS.verrouiller() = Table::new();
-    CLE_GROUPES.store(aleatoire::u32(), Ordering::Relaxed);
+    *PORTS.verrouiller() = Table::new().map(|t| t.avec_processeur(processeur_de));
+    for k in &CLE_GROUPES {
+        k.store(aleatoire::u64(), Ordering::Relaxed);
+    }
     // `udp_init` : un huitième des pages libres à cet instant (au moins 128) ; les
     // trois quarts de cela, cela, puis le double du premier.
     let limite = (crate::pages::libres() / 8).max(128);
@@ -168,34 +170,13 @@ pub fn oublier_reserve(pages: usize) {
 }
 
 /// Le hachage du flux de `distante`:`port_distant` vers `locale`:`port`
-/// (`udp_ehashfn`) : celui de Linux, `jhash_3words`, sous la clé secrète.
-/// Rapide, et assez sûr tant que la clé ne se devine pas (elle vaut ce que
-/// vaut notre aléa, aleatoire.rs) ; pas un hachage cryptographique.
+/// (`udp_ehashfn`) : SipHash sous la clé secrète. Linux prend jhash, plus
+/// rapide et assez sûr avec sa clé ; SipHash est celui que nous avons déjà
+/// (ipv4.rs, les identifiants).
 fn hachage_du_flux(locale: [u8; 4], port: u16, distante: [u8; 4], port_distant: u16) -> u32 {
+    let cle = [CLE_GROUPES[0].load(Ordering::Relaxed), CLE_GROUPES[1].load(Ordering::Relaxed)];
     let ports = (port as u32) << 16 | port_distant as u32;
-    jhash_3words(u32::from_ne_bytes(locale), u32::from_ne_bytes(distante), ports, CLE_GROUPES.load(Ordering::Relaxed))
-}
-
-/// `jhash_3words` (include/linux/jhash.h) : trois mots, mêlés par le mélange
-/// final du « lookup3 » de Bob Jenkins (2006, `__jhash_final`), de départ
-/// `cle`, plus JHASH_INITVAL et la longueur en octets.
-fn jhash_3words(a: u32, b: u32, c: u32, cle: u32) -> u32 {
-    let depart = cle.wrapping_add(0xdead_beef).wrapping_add(3 << 2);
-    let (mut a, mut b, mut c) = (a.wrapping_add(depart), b.wrapping_add(depart), c.wrapping_add(depart));
-    c ^= b;
-    c = c.wrapping_sub(b.rotate_left(14));
-    a ^= c;
-    a = a.wrapping_sub(c.rotate_left(11));
-    b ^= a;
-    b = b.wrapping_sub(a.rotate_left(25));
-    c ^= b;
-    c = c.wrapping_sub(b.rotate_left(16));
-    a ^= c;
-    a = a.wrapping_sub(c.rotate_left(4));
-    b ^= a;
-    b = b.wrapping_sub(a.rotate_left(14));
-    c ^= b;
-    c.wrapping_sub(b.rotate_left(24))
+    crypto::siphash::siphash_3u32(u32::from_ne_bytes(locale), u32::from_ne_bytes(distante), ports, &cle) as u32
 }
 
 /// Le processeur que dit une socket (SO_INCOMING_CPU).
@@ -257,12 +238,24 @@ pub fn deconnecter(s: &Socket, oublier_adresse: bool) {
     }
 }
 
+/// SO_INCOMING_CPU (`reuseport_update_incoming_cpu`) : le processeur que dit
+/// la socket `s` devient `v`, sous le verrou de la table, que prend aussi
+/// chaque entrée dans un groupe ou sortie : son groupe compte celles qui en
+/// disent un (inet::groupes).
+pub fn processeur_change(s: &Socket, v: i32) {
+    let mut t = PORTS.verrouiller();
+    let ancien = s.processeur.swap(v, Ordering::Relaxed);
+    if let Some(t) = t.as_mut() {
+        t.processeur_change(s.numero, ancien, v);
+    }
+}
+
 /// SO_ATTACH_REUSEPORT_CBPF : le programme `f` pour le groupe de `s`
 /// (inet::groupes, `attacher_programme` : EINVAL, ENOMEM), et rend l'ancien,
 /// à rendre hors du verrou. Sous le `Mutex` de la socket.
 pub fn attacher_programme(s: &Socket, inet: &Inet, f: Arc<Filtre>) -> Result<Option<Arc<Filtre>>, RefusDeGroupe> {
     match PORTS.verrouiller().as_mut() {
-        Some(t) => t.attacher_programme(s.numero, f, inet.options.reuseport),
+        Some(t) => t.attacher_programme(s.numero, f, inet.options.reuseport, s.processeur.load(Ordering::Relaxed)),
         None => Err(RefusDeGroupe::Invalide),
     }
 }
@@ -629,6 +622,11 @@ pub fn fermer(s: &Socket) {
 /// seules, par la lecture qui le coupe (socket.rs, `Somme`). Les deux calculs ne donnent pas toujours la
 /// même valeur pour les mêmes données (des données nulles : 0xFFFFFFFF,
 /// puis 0) : comme chez Linux.
+///
+/// Jamais dans le cadre de qui l'appelle (`ipv4::livrer`) : il grossirait de ses
+/// variables, et un segment TCP, qui passe par lui, les porterait sous toute sa
+/// suite (les piles du noyau : 96 octets, mesuré).
+#[inline(never)]
 pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete: &ipv4::EnteteRecu, diffusion: bool, a_verifier: bool,
                 mut p: Paquet) -> Result<(), Paquet> {
     // Choix de conception : la somme vérifiée à l'arrivée, pour tout datagramme.
@@ -796,7 +794,7 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
 fn trouver(p: &Paquet, source: [u8; 4], port_source: u16, destination: [u8; 4], port: u16, lieu: ipv4::Lieu)
            -> Option<Arc<Socket>> {
     let hachage = || hachage_du_flux(destination, port, source, port_source);
-    let programme = |f: &Arc<Filtre>| filtre::index_ip(f, p, udp::ENTETE, lieu.carte);
+    let programme = |f: &Arc<Filtre>| filtre::index_ip(f, p, udp::ENTETE, false, lieu.carte);
     // UNIPROCESSEUR : le processeur qui cherche, le seul qui tourne : le 0.
     let c = Choix { ici: 0, processeur: &processeur_de, hachage: &hachage, programme: Some(&programme) };
     PORTS.verrouiller().as_ref().and_then(|t| t.trouver(source, port_source, destination, port, lieu.interface, &c))
