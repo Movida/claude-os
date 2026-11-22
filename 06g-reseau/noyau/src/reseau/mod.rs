@@ -22,6 +22,7 @@ pub mod boucle;
 pub mod datagramme;
 pub mod dhcp;
 pub mod ethernet;
+pub mod filtre;
 pub mod icmp;
 pub mod interface;
 pub mod ipv4;

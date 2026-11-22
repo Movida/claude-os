@@ -24,8 +24,9 @@
 //! ou qui manque de place (SndbufErrors).
 
 use super::datagramme::{self, Controle, Depart, trop_gros};
+use super::filtre::{self, Verdict};
 use super::ipv4;
-use super::paquet::Paquet;
+use super::paquet::{Contexte, Paquet};
 use super::icmp::ErreurRecue;
 use super::snmp::MIB;
 use super::socket::{self, Admission, AF_INET, AF_UNSPEC, Datagramme, ErreurEnFile, Inet, Rejet, Socket, Somme};
@@ -310,7 +311,7 @@ fn pousser(inet: &mut Inet) {
 /// n'a que la somme partielle : lo « sait » la finir, et personne ne la
 /// vérifie à l'arrivée (CHECKSUM_PARTIAL, `udp4_hwcsum`). Un bouché a la
 /// sienne entière, même par lo (mesuré), que l'arrivée vérifie et que rend
-/// IP_CHECKSUM (`Paquet::somme_faite`) : `__ip_append_data` ne laisse la
+/// IP_CHECKSUM (`Contexte::somme_faite`) : `__ip_append_data` ne laisse la
 /// somme à la carte que pour un datagramme fait d'un seul envoi sans
 /// MSG_MORE, qui tient dans la MTU (celle de lo, 65 536, laisse passer tout
 /// paquet IPv4, et ne change pas ici).
@@ -323,7 +324,7 @@ fn emettre(inet: &mut Inet, d: &Depart, port: u16, mut p: Paquet, bouche: bool) 
         udp::ecrire_partielle(p.donnees_mut(), &u, envoi.source, envoi.destination);
     } else {
         udp::ecrire(p.donnees_mut(), &u, envoi.source, envoi.destination);
-        p.somme_faite = true;
+        p.poser_contexte(Contexte { somme_faite: true, ..p.contexte() });
     }
     ipv4::emettre(d.chemin, &envoi, p);
     MIB.udp(Compteur::OutDatagrams);
@@ -434,8 +435,16 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
                     return;
                 }
                 sockets += 1;
+                // La copie d'abord, puis le filtre de la socket, sur l'original :
+                // la copie n'a que la charge, sans les en-têtes qu'il peut lire.
                 match Paquet::copie(p.donnees()) {
-                    Some(copie) => deposer(s, copie, &arrivee),
+                    Some(mut copie) => match filtrer(s, &p, lieu.carte, arrivee.somme) {
+                        Some((n, somme)) => {
+                            copie.couper(n);
+                            deposer(s, copie, &Arrivee { somme, ..arrivee })
+                        }
+                        None => jete_par_le_filtre(),
+                    },
                     None => {
                         MIB.udp(Compteur::RcvbufErrors);
                         MIB.udp(Compteur::InErrors);
@@ -451,7 +460,13 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
     let s = PORTS.verrouiller().as_ref().and_then(|t| t.trouver(source, u.source, destination, u.destination, lieu.interface));
     match s {
         Some(s) => {
-            deposer(&s, p, &arrivee);
+            match filtrer(&s, &p, lieu.carte, arrivee.somme) {
+                Some((n, somme)) => {
+                    p.couper(n);
+                    deposer(&s, p, &Arrivee { somme, ..arrivee });
+                }
+                None => jete_par_le_filtre(),
+            }
             Ok(())
         }
         None => {
@@ -462,7 +477,40 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
     }
 }
 
+/// Le filtre de la socket `s` (filtre.rs), s'il en a un, sur le datagramme `p`
+/// (sa charge, son en-tête juste devant) arrivé par la carte `carte`
+/// (`udp_queue_rcv_one_skb`, `sk_filter_trim_cap` : au moins l'en-tête, 8 octets ;
+/// la charge commence après lui) : None, jeté ; sinon les octets de charge
+/// gardés, et sa somme (voir `recevoir`). Avec un filtre, Linux l'achève avant lui
+/// (`udp_lib_checksum_complete`), sur le segment entier, et la coupe ne la change
+/// pas (`pskb_trim` ne touche pas à `skb->csum`) : celle d'un datagramme qui
+/// l'aurait eue à la lecture (`Somme::ALaLecture`) est calculée ici, comme celle
+/// d'un petit datagramme. À part (`inline(never)`) : son cadre de pile, et celui
+/// de l'interprète, ne pèsent pas sur la réception d'une socket sans filtre.
+#[inline(never)]
+fn filtrer(s: &Socket, p: &Paquet, carte: inet::filtre::Carte, somme: Somme) -> Option<(usize, Somme)> {
+    let Some(f) = filtre::de(s) else { return Some((p.longueur(), somme)) };
+    let somme = match somme {
+        Somme::ALaLecture => {
+            let (o, d, ..) = p.pour_filtre(udp::ENTETE)?;
+            let segment = &o[d..];
+            Somme::Calculee(somme_linux_moins(somme_linux(segment), somme_linux(&segment[..udp::ENTETE])))
+        }
+        autre => autre,
+    };
+    match filtre::passer_ip(&f, p, udp::ENTETE, udp::ENTETE, carte, udp::ENTETE as u32) {
+        Verdict::Jeter => None,
+        Verdict::Garder(n) => Some((n - udp::ENTETE, somme)),
+    }
+}
+
+/// Un datagramme que le filtre de sa socket a jeté : une erreur d'UDP (mesuré).
+fn jete_par_le_filtre() {
+    MIB.udp(Compteur::InErrors);
+}
+
 /// D'où vient un datagramme reçu, et ce qu'en garde la file avec lui.
+#[derive(Clone, Copy)]
 struct Arrivee {
     source: [u8; 4],
     port: u16,

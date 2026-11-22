@@ -220,8 +220,10 @@ fn lire_options(i: &Interface, h: &ipv4::Ipv4, p: &mut Paquet, locale: bool) -> 
 /// Un paquet IPv4 (sans son en-tête Ethernet) reçu par `i`, dans la tâche
 /// du réseau ; `trame_diffusee` : sa trame allait à toutes les machines
 /// (jamais d'erreur ICMP en réponse).
-pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
+pub fn recevoir(i: &'static Interface, mut p: Paquet, trame_diffusee: bool) {
     MIB.ip(Ip::InReceives);
+    // Où commence son en-tête (`ip_rcv_core` : `skb_reset_network_header`).
+    p.noter_reseau();
     let (h, charge) = match ipv4::lire(p.donnees()) {
         Ok(x) => x,
         Err(e) => {
@@ -277,7 +279,6 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
         Some(None) => return compter(&MARTIENS),
         None => return,
     };
-    let mut p = p;
     let mut compilees = ipv4::Options::AUCUNES;
     if h.longueur_entete > ipv4::ENTETE {
         match lire_options(i, &h, &mut p, pour_nous && !diffusion) {
@@ -301,7 +302,7 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
     if !pour_nous {
         return MIB.ip(Ip::InAddrErrors);
     }
-    let a_verifier = !i.boucle() || p.somme_faite;
+    let a_verifier = !i.boucle() || p.contexte().somme_faite;
     livrer(i, h, p, compilees, Arrivee { diffusion, trame_diffusee, a_verifier, interface, de_nous });
 }
 
@@ -315,7 +316,7 @@ pub fn recevoir(i: &'static Interface, p: Paquet, trame_diffusee: bool) {
 /// carte de vérifier les sommes (VIRTIO_NET_F_GUEST_CSUM), comme une carte sans ce
 /// réglage chez Linux. Par `lo`, Linux laisse UDP à CHECKSUM_PARTIAL (l'envoi ne l'a
 /// pas calculée : `lo` « sait » le faire), sauf un datagramme bouché, que son émetteur
-/// a sommé (`Paquet::somme_faite`) ; la copie d'une diffusion qu'il se rend est
+/// a sommé (`Contexte::somme_faite`) ; la copie d'une diffusion qu'il se rend est
 /// CHECKSUM_UNNECESSARY (`dev_loopback_xmit`) : ceux-là n'auront pas de somme complète.
 #[derive(Clone, Copy)]
 struct Arrivee {
@@ -330,11 +331,15 @@ struct Arrivee {
 
 /// Où un datagramme pour nous est arrivé, ce que prépare IP_PKTINFO pour une
 /// socket qui l'a (`ipv4_pktinfo_prepare`, udp.rs) : l'interface (`inet_iif`)
-/// et l'adresse par laquelle l'émetteur nous joint (`fib_compute_spec_dst`).
+/// et l'adresse par laquelle l'émetteur nous joint (`fib_compute_spec_dst`) ;
+/// et la carte qui l'a reçu (`skb->dev` : lo pour tout ce que nous nous
+/// envoyons, même à l'adresse d'une autre carte, que dit pourtant `interface`),
+/// ce que voit un filtre (filtre.rs).
 #[derive(Clone, Copy)]
 pub struct Lieu {
     pub interface: u32,
     pub reponse: [u8; 4],
+    pub carte: inet::filtre::Carte,
 }
 
 /// La copie `p` d'une diffusion (ou d'un envoi pour un groupe qu'elle a) que
@@ -347,10 +352,13 @@ pub struct Lieu {
 /// (`ip_rcv_options`) : notées (la route notée y reçoit encore notre
 /// adresse), une route source jetée, une option fausse aussi (sans
 /// « problème de paramètre » : jamais pour une diffusion).
-pub fn recevoir_la_diffusion(i: &'static Interface, p: Paquet) {
+pub fn recevoir_la_diffusion(i: &'static Interface, mut p: Paquet) {
     MIB.ip(Ip::InReceives);
+    // Sans en-tête de liaison : celui de réseau en tient lieu (`dev_loopback_xmit` :
+    // `skb_reset_mac_header` sur l'en-tête IPv4).
+    p.noter_reseau();
+    p.noter_liaison();
     let Ok((h, _)) = ipv4::lire(p.donnees()) else { return };
-    let mut p = p;
     let mut compilees = ipv4::Options::AUCUNES;
     if h.longueur_entete > ipv4::ENTETE {
         match lire_options(i, &h, &mut p, false) {
@@ -406,7 +414,7 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
             } else {
                 h.destination
             };
-            let lieu = Lieu { interface, reponse };
+            let lieu = Lieu { interface, reponse, carte: super::filtre::carte(i) };
             if let Err(p) = super::udp::recevoir(lieu, h.source, h.destination, &entete, diffusion, a_verifier, p) {
                 injoignable(icmp::PORT, p);
             }
@@ -682,6 +690,7 @@ fn rendre_une_copie(i: &'static Interface, p: &Paquet) {
     let Some(mut q) = Paquet::vide(p.longueur()) else { return };
     let Some(o) = q.ajouter_fin(p.longueur()) else { return };
     o.copy_from_slice(p.donnees());
+    q.poser_contexte(p.contexte());
     super::boucle::rendre_la_diffusion(i, q);
 }
 

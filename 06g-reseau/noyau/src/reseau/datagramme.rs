@@ -10,7 +10,7 @@
 //! peut pas faire (OutDiscards, `jete` : le `error:` d'`__ip_append_data`).
 
 use super::ipv4;
-use super::paquet::Paquet;
+use super::paquet::{Contexte, Paquet};
 use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
@@ -166,8 +166,9 @@ pub fn source_liee(inet: &Inet) -> Option<[u8; 4]> {
 /// octets : EINVAL ; une autre famille : EAFNOSUPPORT ; la route
 /// (`router` : ENETUNREACH, EINVAL, EACCES, ENODEV). Puis l'adresse source
 /// de la route devient l'adresse locale si `bind` n'en avait pas choisi ; la
-/// route est gardée (`sk_dst_set`, voir `Inet::route_gardee`) ;
-/// l'identifiant IP de la socket est tiré (l'`inet_id`, `get_random_u16`).
+/// route est gardée (`sk_dst_set`, voir `Inet::route_gardee`) ; le hachage
+/// de son flux est tiré (`sk_set_txhash`, socket.rs : `Socket::hachage`), puis
+/// l'identifiant IP de la socket (l'`inet_id`, `get_random_u16`).
 pub fn connecter(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
     let Some(famille) = socket::famille(o) else { return Err(-EINVAL) };
     if famille == AF_UNSPEC {
@@ -190,6 +191,8 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
     inet.port_distant = a.port;
     inet.connecte = true;
     s.connectee.store(true, Ordering::Relaxed);
+    // Jamais 0 (`net_tx_rndhash`), qui dirait « pas de hachage ».
+    s.hachage.store(crate::aleatoire::u32().max(1), Ordering::Relaxed);
     let mut h = [0u8; 2];
     crate::aleatoire::remplir(&mut h);
     inet.identifiant = u16::from_le_bytes(h);
@@ -514,6 +517,7 @@ pub fn faire_paquet(s: &Socket, charge: usize, non_bloquant: bool, delai: Option
     const ENOBUFS: i64 = 105;
     attendre_place(s, non_bloquant, delai)?;
     let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
+    p.poser_contexte(Contexte { hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
     p.attacher(&s.envois);
     let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
     remplir(segment).map_err(jete)?;

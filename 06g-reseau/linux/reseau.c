@@ -57,7 +57,19 @@
  *     d'un datagramme, d'une réponse de ping et d'une erreur en file ;
  *     `reseau carte`, que lance make tests-qemu (test-carte) : ceux de
  *     datagrammes envoyés par l'hôte, venus par la carte (la somme d'UDP),
- *     et SO_NO_CHECK (un datagramme sans somme, lu par le Makefile).
+ *     et SO_NO_CHECK (un datagramme sans somme, lu par le Makefile) ;
+ *   - les filtres (SO_ATTACH_FILTER : le BPF classique), pour UDP et ping :
+ *     ce que refusent la pose (la longueur, le programme, le verrou, la
+ *     mémoire des options : le nouveau compté avant que l'ancien ne parte),
+ *     SO_GET_FILTER (la place comptée en instructions), SO_DETACH_FILTER,
+ *     SO_LOCK_FILTER, SO_ATTACH_BPF sans programme eBPF,
+ *     SO_BPF_EXTENSIONS ; puis ce que voit un filtre et ce qu'il fait du
+ *     paquet : les coupes (jamais sous l'en-tête d'UDP, ni sous un octet
+ *     pour ping), ce que compte un paquet jeté ; les octets des en-têtes
+ *     (SKF_NET_OFF, SKF_LL_OFF) et les extensions (le protocole, le genre
+ *     de la trame, la carte, la charge, le processeur, le hachage du flux :
+ *     celui d'une socket UDP connectée, gardé après la déconnexion, neuf à
+ *     chaque connexion, porté par un sendto à une autre).
  * Sur l'hôte comme chez nous. Les délais sont des multiples de 4 ms (le
  * tic du noyau : HZ = 250 sous WSL, 1000 sous le Linux de référence).
  */
@@ -66,12 +78,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/errqueue.h>
+#include <linux/filter.h>
 #include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
 #include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3342,6 +3356,349 @@ static void multidiffusion_trafic(void)
     close(s);
 }
 
+/* --- Les filtres des sockets (SO_ATTACH_FILTER : le BPF classique) --- */
+
+#define F(c, k) ((struct sock_filter){ (unsigned short)(c), 0, 0, (unsigned)(k) })
+#define RET_A F(BPF_RET | BPF_A, 0)
+#define RET_K(k) F(BPF_RET | BPF_K, k)
+
+/* Ce qu'un filtre laisse d'un datagramme, lu par recv (MSG_TRUNC : sa
+ * longueur, même au-delà de la place). */
+static char recu_filtre[2048];
+
+static int poser_filtre(int s, struct sock_filter *f, unsigned short n)
+{
+    struct sock_fprog p = { n, f };
+    return erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &p, sizeof p));
+}
+
+static int filtre_k(int s, unsigned k)
+{
+    struct sock_filter f[1] = { RET_K(k) };
+    return poser_filtre(s, f, 1);
+}
+
+static int enlever_filtre(int s)
+{
+    int v = 1;
+    return erreur(setsockopt(s, SOL_SOCKET, SO_DETACH_FILTER, &v, sizeof v));
+}
+
+/* Une option entière de SOL_SOCKET : sa valeur, ou -errno. */
+static int lire_so(int s, int option)
+{
+    int v = -1;
+    socklen_t l = sizeof v;
+    return getsockopt(s, SOL_SOCKET, option, &v, &l) == 0 ? v : -errno;
+}
+
+static int poser_so(int s, int option, int v)
+{
+    return erreur(setsockopt(s, SOL_SOCKET, option, &v, sizeof v));
+}
+
+/* Un compteur de /proc/net/snmp (`proto` : Udp, Icmp), -1 s'il manque. */
+static long snmp(const char *proto, const char *champ)
+{
+    FILE *f = fopen("/proc/net/snmp", "r");
+    char a[1024], b[1024];
+    long v = -1;
+    while (f && fgets(a, sizeof a, f) && fgets(b, sizeof b, f)) {
+        if (strncmp(a, proto, strlen(proto)) || a[strlen(proto)] != ':')
+            continue;
+        char *sa, *sb, *ta = strtok_r(a, " \n", &sa), *tb = strtok_r(b, " \n", &sb);
+        while ((ta = strtok_r(NULL, " \n", &sa)) && (tb = strtok_r(NULL, " \n", &sb)))
+            if (!strcmp(ta, champ))
+                v = atol(tb);
+    }
+    if (f)
+        fclose(f);
+    return v;
+}
+
+/* Les options, pour UDP puis ping : ce que refuse la pose, la relecture,
+ * l'enlèvement, SO_ATTACH_BPF sans appel bpf, SO_BPF_EXTENSIONS, le verrou. */
+static void filtres_options(void)
+{
+    struct sock_filter trois[3] = { F(BPF_LD | BPF_W | BPF_ABS, 0), F(BPF_ALU | BPF_ADD | BPF_K, 1), RET_A };
+    struct sock_filter sans_ret[1] = { F(BPF_LD | BPF_W | BPF_ABS, 0) };
+    struct sock_filter div0[2] = { F(BPF_ALU | BPF_DIV | BPF_K, 0), RET_A };
+    for (int sorte = 0; sorte < 2; sorte++) {
+        const char *nom = sorte == 0 ? "udp" : "ping";
+        int s = socket(AF_INET, SOCK_DGRAM, sorte == 0 ? 0 : IPPROTO_ICMP), fd = -1;
+        socklen_t l = 0;
+        char quoi[160];
+        struct sock_fprog p = { 1, trois };
+        /* La pose : au moins un entier, puis une `sock_fprog` exactement
+         * (16 octets) ; une adresse, de 1 à 4096 instructions, un programme
+         * juste, lisibles. */
+        snprintf(quoi, sizeof quoi, "%s : SO_ATTACH_FILTER, une sock_fprog de 16 octets (EINVAL, EFAULT)", nom);
+        verifier(erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &p, 2)) == EINVAL
+                 && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &p, 8)) == EINVAL
+                 && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, NULL, sizeof p)) == EFAULT,
+                 quoi);
+        struct sock_fprog nul = { 1, NULL }, vide = { 0, trois }, trop = { 4097, trois }, loin = { 1, (void *)8 };
+        snprintf(quoi, sizeof quoi, "%s : SO_ATTACH_FILTER refuse un programme absent, vide, trop long, illisible ou faux", nom);
+        verifier(erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &nul, sizeof nul)) == EINVAL
+                 && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &vide, sizeof vide)) == EINVAL
+                 && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &trop, sizeof trop)) == EINVAL
+                 && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &loin, sizeof loin)) == EFAULT
+                 && poser_filtre(s, sans_ret, 1) == EINVAL && poser_filtre(s, div0, 2) == EINVAL,
+                 quoi);
+        /* Relu : sans filtre, 0 ; la place comptée en instructions (sous
+         * la longueur, EINVAL) ; tout écrit. */
+        snprintf(quoi, sizeof quoi, "%s : SO_GET_FILTER sans filtre : 0", nom);
+        verifier(getsockopt(s, SOL_SOCKET, SO_GET_FILTER, NULL, &l) == 0 && l == 0, quoi);
+        struct sock_filter relu[4];
+        memset(relu, 0x77, sizeof relu);
+        snprintf(quoi, sizeof quoi, "%s : SO_GET_FILTER : la longueur, EINVAL sous elle, le programme", nom);
+        verifier(poser_filtre(s, trois, 3) == 0 && getsockopt(s, SOL_SOCKET, SO_GET_FILTER, NULL, &l) == 0 && l == 3
+                 && (l = 2, erreur(getsockopt(s, SOL_SOCKET, SO_GET_FILTER, relu, &l))) == EINVAL
+                 && (l = 3, getsockopt(s, SOL_SOCKET, SO_GET_FILTER, relu, &l)) == 0 && l == 3
+                 && !memcmp(relu, trois, sizeof trois) && relu[3].code == 0x7777,
+                 quoi);
+        /* Enlevé, puis plus rien à enlever. */
+        snprintf(quoi, sizeof quoi, "%s : SO_DETACH_FILTER, puis ENOENT", nom);
+        verifier(enlever_filtre(s) == 0 && enlever_filtre(s) == ENOENT
+                 && getsockopt(s, SOL_SOCKET, SO_GET_FILTER, NULL, &l) == 0 && l == 0,
+                 quoi);
+        /* Un descripteur qui n'est pas un programme d'eBPF : un entier de 4
+         * octets, un descripteur ouvert, puis un programme. */
+        snprintf(quoi, sizeof quoi, "%s : SO_ATTACH_BPF : EINVAL, EBADF, EINVAL", nom);
+        verifier(erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_BPF, &fd, 8)) == EINVAL
+                 && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_BPF, &fd, 4)) == EBADF
+                 && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_BPF, &s, 4)) == EINVAL,
+                 quoi);
+        snprintf(quoi, sizeof quoi, "%s : SO_BPF_EXTENSIONS : 64, en lecture seule", nom);
+        verifier(lire_so(s, SO_BPF_EXTENSIONS) == 64 && poser_so(s, SO_BPF_EXTENSIONS, 1) == ENOPROTOOPT, quoi);
+        /* Le verrou : posé (toute valeur non nulle), il ne s'ouvre plus ; le
+         * filtre ne change plus. */
+        snprintf(quoi, sizeof quoi, "%s : SO_LOCK_FILTER : EPERM pour l'ouvrir, changer ou enlever le filtre", nom);
+        verifier(poser_filtre(s, trois, 3) == 0 && lire_so(s, SO_LOCK_FILTER) == 0 && poser_so(s, SO_LOCK_FILTER, 2) == 0
+                 && lire_so(s, SO_LOCK_FILTER) == 1 && poser_so(s, SO_LOCK_FILTER, 0) == EPERM
+                 && poser_so(s, SO_LOCK_FILTER, 1) == 0
+                 && poser_filtre(s, trois, 3) == EPERM && poser_filtre(s, sans_ret, 1) == EPERM
+                 && enlever_filtre(s) == EPERM && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_BPF, &fd, 4)) == EPERM
+                 && getsockopt(s, SOL_SOCKET, SO_GET_FILTER, NULL, &l) == 0 && l == 3,
+                 quoi);
+        close(s);
+    }
+}
+
+/* Un programme de `n` instructions, des lectures longues (ld [40000] : 16
+ * instructions d'eBPF, 128 octets), puis ret a. */
+static int longues(int s, int n)
+{
+    static struct sock_filter f[4096];
+    for (int i = 0; i < n - 1; i++)
+        f[i] = F(BPF_LD | BPF_W | BPF_ABS, 40000);
+    f[n - 1] = RET_A;
+    return poser_filtre(s, f, n);
+}
+
+/* La mémoire des options (net.core.optmem_max, 131 072 octets) compte un
+ * filtre par sa traduction en eBPF chez Linux : 130 976 octets pour 1 023
+ * lectures longues, 131 104 pour 1 024 (de trop), 264 pour « ld [0] ;
+ * ret a ». Le nouveau est compté avant que l'ancien ne parte. */
+static void filtres_memoire(void)
+{
+    int s = udp(0);
+    struct sock_filter deux[2] = { F(BPF_LD | BPF_W | BPF_ABS, 0), RET_A };
+    verifier(longues(s, 1024) == ENOMEM && longues(s, 1023) == 0 && poser_filtre(s, deux, 2) == ENOMEM
+             && enlever_filtre(s) == 0 && poser_filtre(s, deux, 2) == 0 && longues(s, 1023) == ENOMEM
+             && enlever_filtre(s) == 0 && longues(s, 1023) == 0,
+             "un filtre trop grand pour la memoire des options : ENOMEM, l'ancien encore compte");
+    close(s);
+}
+
+/* Envoie `n` octets (le motif a, b, c...) de `tx` à `a` (NULL : connectée),
+ * puis la longueur reçue par `rx` (-1 : rien en 200 ms). */
+static int un_envoi(int tx, int rx, struct sockaddr_in *a, int n)
+{
+    char m[700];
+    for (int i = 0; i < n; i++)
+        m[i] = 'a' + i % 26;
+    if (a)
+        sendto(tx, m, n, 0, (struct sockaddr *)a, sizeof *a);
+    else
+        send(tx, m, n, 0);
+    struct pollfd p = { rx, POLLIN, 0 };
+    if (poll(&p, 1, 200) <= 0)
+        return -1;
+    return recv(rx, recu_filtre, sizeof recu_filtre, MSG_DONTWAIT | MSG_TRUNC);
+}
+
+/* Ce que vaut A au bout de `f` (n instructions) pour un datagramme UDP de
+ * 600 octets de `tx` (vers `a`, NULL : connectée), lu par la longueur
+ * reçue : le filtre finit par « add #8 ; ret a », et garde l'en-tête et A
+ * octets de charge. Pour A sous 600 ; -1 : jeté, -1000 : refusé. */
+static int vu(int tx, int rx, struct sockaddr_in *a, struct sock_filter *f, int n)
+{
+    struct sock_filter g[8];
+    memcpy(g, f, n * sizeof *f);
+    g[n] = F(BPF_ALU | BPF_ADD | BPF_K, 8);
+    g[n + 1] = RET_A;
+    if (poser_filtre(rx, g, n + 2))
+        return -1000;
+    return un_envoi(tx, rx, a, 600);
+}
+
+/* Le hachage du flux des datagrammes de `tx` (vers `a`, NULL : connectée),
+ * lu par le filtre de `rx` (SKF_AD_RXHASH : lo garde celui de l'émetteur)
+ * en quatre octets, un datagramme chacun. */
+static unsigned hachage_udp(int tx, int rx, struct sockaddr_in *a)
+{
+    unsigned h = 0;
+    for (int o = 0; o < 4; o++) {
+        struct sock_filter g[3] = { F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_RXHASH),
+                                    F(BPF_ALU | BPF_RSH | BPF_K, 8 * o), F(BPF_ALU | BPF_AND | BPF_K, 0xff) };
+        h |= (unsigned)vu(tx, rx, a, g, 3) << (8 * o);
+    }
+    return h;
+}
+
+/* Ce que fait un filtre d'un datagramme UDP, et ce qu'il en voit. Le
+ * processus est épinglé à son processeur, que lit SKF_AD_CPU (lo livre sur
+ * le processeur de l'envoi) : sur l'hôte seulement, chez nous il n'y en a
+ * qu'un (le 0, et pas encore de sched_setaffinity). */
+static void filtres_udp(void)
+{
+    cpu_set_t avant, un_seul;
+    int cpu = 0, epingle = sched_getaffinity(0, sizeof avant, &avant) == 0 && CPU_COUNT(&avant) > 1;
+    if (epingle) {
+        cpu = sched_getcpu();
+        CPU_ZERO(&un_seul);
+        CPU_SET(cpu, &un_seul);
+        sched_setaffinity(0, sizeof un_seul, &un_seul);
+    }
+    uint16_t port;
+    int rx = liee(&port), tx = udp(0);
+    struct sockaddr_in a = adresse(LO, port);
+    /* Les coupes : jamais sous l'en-tête (8) ; 0 jette, une erreur d'UDP. */
+    long e = snmp("Udp", "InErrors");
+    verifier(filtre_k(rx, 0) == 0 && un_envoi(tx, rx, &a, 100) == -1 && snmp("Udp", "InErrors") == e + 1,
+             "udp : un filtre qui rend 0 jette le datagramme (InErrors)");
+    unsigned ks[] = { 1, 8, 9, 30, 100000 }, attendus[] = { 0, 0, 1, 22, 100 };
+    int ok = 1;
+    for (int i = 0; i < 5; i++)
+        ok &= filtre_k(rx, ks[i]) == 0 && un_envoi(tx, rx, &a, 100) == (int)attendus[i];
+    verifier(ok && snmp("Udp", "InErrors") == e + 1, "udp : coupe, jamais sous l'en-tete (0, 0, 1, 22, 100 octets)");
+    /* Ce qu'il voit : les données à l'en-tête UDP, les en-têtes IP et
+     * Ethernet (nul par lo, son type excepté) derrière, et les extensions.
+     * Une valeur V se lit en recevant V octets de charge. */
+    struct sock_filter longueur[2] = { F(BPF_LD | BPF_W | BPF_LEN, 0), F(BPF_ALU | BPF_SUB | BPF_K, 600) },
+                       net0[1] = { F(BPF_LD | BPF_B | BPF_ABS, SKF_NET_OFF) },
+                       net9[1] = { F(BPF_LD | BPF_B | BPF_ABS, SKF_NET_OFF + 9) },
+                       ll0[1] = { F(BPF_LD | BPF_B | BPF_ABS, SKF_LL_OFF) },
+                       ll12[2] = { F(BPF_LD | BPF_H | BPF_ABS, SKF_LL_OFF + 12), F(BPF_ALU | BPF_SUB | BPF_K, 0x800) },
+                       msh[2] = { F(BPF_LDX | BPF_B | BPF_MSH, SKF_NET_OFF), F(BPF_MISC | BPF_TXA, 0) };
+    verifier(vu(tx, rx, &a, longueur, 2) == 8 && vu(tx, rx, &a, net0, 1) == 0x45 && vu(tx, rx, &a, net9, 1) == IPPROTO_UDP
+                 && vu(tx, rx, &a, ll0, 1) == 0 && vu(tx, rx, &a, ll12, 2) == 0 && vu(tx, rx, &a, msh, 2) == 20,
+             "udp : la longueur (en-tete compris), l'en-tete IP (SKF_NET_OFF), l'en-tete Ethernet nul de lo (SKF_LL_OFF)");
+    /* Chaque extension, moins ce qu'elle doit valoir : 0 octet de charge
+     * (au-delà de 600, une valeur se verrait mal). Le genre (PACKET_HOST),
+     * la marque, la file, le hachage (tx n'a jamais été connectée) et les
+     * étiquettes de VLAN valent 0 ; le hasard, les attributs de netlink et
+     * le ou exclusif ne se comparent pas. */
+    unsigned attendu[16] = {
+        [SKF_AD_PROTOCOL / 4] = 0x800, [SKF_AD_IFINDEX / 4] = 1, [SKF_AD_HATYPE / 4] = 772,
+        [SKF_AD_CPU / 4] = cpu, [SKF_AD_PAY_OFFSET / 4] = 8,
+    };
+    struct sock_filter ext[2];
+    int ok_ext = 1;
+    for (int k = 0; k < 16; k++) {
+        ext[0] = F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + 4 * k);
+        ext[1] = F(BPF_ALU | BPF_SUB | BPF_K, attendu[k]);
+        if (k != SKF_AD_RANDOM / 4 && k != SKF_AD_NLATTR / 4 && k != SKF_AD_NLATTR_NEST / 4 && k != SKF_AD_ALU_XOR_X / 4)
+            ok_ext &= vu(tx, rx, &a, ext, 2) == 0;
+    }
+    verifier(ok_ext, "udp : les extensions par lo (protocole, genre, carte 1 de type 772, charge a 8, processeur)");
+    /* Lire hors du paquet, ou diviser par X nul : jeté. Sous SKF_AD_OFF :
+     * refusé. */
+    struct sock_filter hors[1] = { F(BPF_LD | BPF_B | BPF_ABS, 620) },
+                       div[3] = { F(BPF_LDX | BPF_IMM, 0), F(BPF_ALU | BPF_DIV | BPF_X, 0), RET_A },
+                       moins8[2] = { F(BPF_LD | BPF_B | BPF_ABS, -8), RET_A };
+    verifier(vu(tx, rx, &a, hors, 1) == -1 && poser_filtre(rx, div, 3) == 0 && un_envoi(tx, rx, &a, 10) == -1
+                 && poser_filtre(rx, moins8, 2) == EINVAL,
+             "udp : une lecture hors du paquet, une division par zero : jete ; un decalage sous SKF_AD_OFF refuse");
+    /* Le hachage du flux : 0 pour une socket jamais connectée ; celui d'une
+     * connectée, le même d'un datagramme à l'autre, gardé après la
+     * déconnexion, neuf à la connexion, et porté par un sendto à une autre
+     * socket que son pair. */
+    struct sock_filter bas[2] = { F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_RXHASH), F(BPF_ALU | BPF_AND | BPF_K, 0xff) };
+    int c = udp(0);
+    struct sockaddr_in u = { .sin_family = AF_UNSPEC };
+    connect(c, (struct sockaddr *)&a, sizeof a);
+    unsigned hc[3];
+    for (int fois = 0; fois < 3; fois++) {
+        if (fois == 1)
+            connect(c, (struct sockaddr *)&u, sizeof u);
+        if (fois == 2)
+            connect(c, (struct sockaddr *)&a, sizeof a);
+        hc[fois] = hachage_udp(c, rx, fois == 1 ? &a : NULL);
+    }
+    uint16_t port2;
+    int rx2 = liee(&port2);
+    struct sockaddr_in a2 = adresse(LO, port2);
+    unsigned autre = hachage_udp(c, rx2, &a2);
+    verifier(vu(tx, rx, &a, bas, 2) == 0 && hc[0] != 0 && hc[1] == hc[0] && hc[2] != hc[0] && hc[2] != 0 && autre == hc[2],
+             "udp : le hachage du flux d'une socket connectee, garde apres la deconnexion, neuf a la connexion, porte par un sendto a une autre");
+    close(rx2);
+    close(c);
+    /* La diffusion par lo (127.255.255.255) : une copie, à nous
+     * (PACKET_HOST). La socket qui la reçoit est liée à toute adresse (une
+     * liée à 127.0.0.1 ne la recevrait pas), au port que le noyau choisit :
+     * un port deviné peut être tenu par une autre socket. */
+    int d = udp(0), un = 1;
+    setsockopt(tx, SOL_SOCKET, SO_BROADCAST, &un, sizeof un);
+    struct sockaddr_in b = adresse(0, 0);
+    socklen_t bl = sizeof b;
+    bind(d, (struct sockaddr *)&b, sizeof b);
+    getsockname(d, (struct sockaddr *)&b, &bl);
+    b.sin_addr.s_addr = htonl(0x7fffffff);
+    struct sock_filter genre[3] = { F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PKTTYPE), F(BPF_ALU | BPF_ADD | BPF_K, 8 + 5), RET_A };
+    poser_filtre(d, genre, 3);
+    sendto(tx, "0123456789", 10, 0, (struct sockaddr *)&b, sizeof b);
+    dormir_ms(100);
+    int n = recv(d, recu_filtre, sizeof recu_filtre, MSG_DONTWAIT), encore = recv(d, recu_filtre, sizeof recu_filtre, MSG_DONTWAIT);
+    verifier(n == 5 && encore < 0, "udp : la diffusion par lo, une copie, PACKET_HOST");
+    close(d);
+    close(rx);
+    close(tx);
+    if (epingle)
+        sched_setaffinity(0, sizeof avant, &avant);
+}
+
+/* ping : le filtre passe sur le message ICMP entier (la réponse, type 0),
+ * coupe à un octet au moins, voit la charge à 8 ; ce qu'il jette ne compte
+ * rien. */
+static void filtres_ping(void)
+{
+    int p = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    struct sockaddr_in lo = adresse(LO, 0);
+    char echo[100] = { 8 };
+    long e = snmp("Icmp", "InErrors");
+    int r[4];
+    unsigned ks[] = { 0, 1, 5, 100000 };
+    struct pollfd q = { p, POLLIN, 0 };
+    for (int k = 0; k < 4; k++) {
+        filtre_k(p, ks[k]);
+        sendto(p, echo, sizeof echo, 0, (struct sockaddr *)&lo, sizeof lo);
+        r[k] = poll(&q, 1, 200) > 0 ? recv(p, recu_filtre, sizeof recu_filtre, MSG_DONTWAIT | MSG_TRUNC) : -1;
+    }
+    struct sock_filter charge[3] = { F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PAY_OFFSET), F(BPF_ALU | BPF_ADD | BPF_K, 3), RET_A },
+                       ldb0[3] = { F(BPF_LD | BPF_B | BPF_ABS, 0), F(BPF_ALU | BPF_ADD | BPF_K, 1), RET_A };
+    poser_filtre(p, charge, 3);
+    sendto(p, echo, sizeof echo, 0, (struct sockaddr *)&lo, sizeof lo);
+    int c = poll(&q, 1, 200) > 0 ? recv(p, recu_filtre, sizeof recu_filtre, MSG_DONTWAIT | MSG_TRUNC) : -1;
+    poser_filtre(p, ldb0, 3);
+    sendto(p, echo, sizeof echo, 0, (struct sockaddr *)&lo, sizeof lo);
+    int z = poll(&q, 1, 200) > 0 ? recv(p, recu_filtre, sizeof recu_filtre, MSG_DONTWAIT | MSG_TRUNC) : -1;
+    verifier(r[0] == -1 && r[1] == 1 && r[2] == 5 && r[3] == 100 && c == 11 && z == 1 && snmp("Icmp", "InErrors") == e,
+             "ping : coupe a un octet au moins, la charge a 8, la reponse (type 0) ; jete sans rien compter");
+    close(p);
+}
+
 /* Ce que l'hôte envoie à la machine, par la carte (make tests-qemu,
  * test-carte : `hostfwd` de slirp vers le port 4000) : la somme d'UDP
  * (IP_CHECKSUM) d'un datagramme venu par une carte. 1 000 octets tiennent
@@ -3486,6 +3843,10 @@ int main(int argc, char **argv)
     liees();
     multidiffusion();
     multidiffusion_trafic();
+    filtres_options();
+    filtres_memoire();
+    filtres_udp();
+    filtres_ping();
     printf("[linux] reseau : %s\n", echecs ? "ECHEC" : "toutes les verifications : ok");
     return echecs != 0;
 }

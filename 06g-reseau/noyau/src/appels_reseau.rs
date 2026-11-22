@@ -25,7 +25,7 @@ use crate::reseau::socket::{self, Protocole, Socket, AF_INET, ARRET_ECRITURE, AR
                             IPPROTO_ICMP, IPPROTO_UDP, NPROTO, RCVBUF_MIN, SNDBUF_MIN, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_MAX,
                             SOCK_NONBLOCK, SOCK_RAW, TAMPON_MAX};
 use crate::reseau::datagramme::{self, Controle};
-use crate::reseau::{ipv4, ping, udp};
+use crate::reseau::{filtre, ipv4, ping, udp};
 use crate::{processus, temps, vfs};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -74,9 +74,6 @@ const MSG_ERRQUEUE: u64 = 0x2000;
 const MSG_WAITFORONE: u64 = 0x10000;
 const MSG_CMSG_COMPAT: u64 = 0x8000_0000;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
-/// La plus grande place de messages de contrôle d'un envoi (`optmem_max`,
-/// ce que `sock_kmalloc` accepte d'allouer pour une socket).
-const OPTMEM_MAX: u64 = 131_072;
 
 // Les niveaux et les options.
 const SOL_IP: i32 = 0;
@@ -109,6 +106,14 @@ const SO_BINDTOIFINDEX: i32 = 62;
 const SO_DOMAIN: i32 = 39;
 const SO_RCVTIMEO_NEW: i32 = 66;
 const SO_SNDTIMEO_NEW: i32 = 67;
+/// Les filtres (reseau/filtre.rs) : SO_GET_FILTER est
+/// SO_ATTACH_FILTER relu, et SO_DETACH_BPF vaut SO_DETACH_FILTER.
+const SO_ATTACH_FILTER: i32 = 26;
+const SO_DETACH_FILTER: i32 = 27;
+const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
+const SO_LOCK_FILTER: i32 = 44;
+const SO_BPF_EXTENSIONS: i32 = 48;
+const SO_ATTACH_BPF: i32 = 50;
 const IP_TOS: i32 = 1;
 const IP_TTL: i32 = 2;
 const IP_HDRINCL: i32 = 3;
@@ -715,7 +720,7 @@ fn envoyer_message(o: &FichierTenu, m: &Message, drapeaux: u64) -> i64 {
         None
     };
     let controle = if m.longueur_controle > 0 {
-        if m.longueur_controle >= OPTMEM_MAX {
+        if m.longueur_controle >= socket::OPTMEM_MAX as u64 {
             return -ENOBUFS;
         }
         let mut c = Vec::new();
@@ -1151,6 +1156,67 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
             s.appels.verrouiller().options.priority = v as u32;
             return Ok(());
         }
+        // Un programme de BPF classique (`sock_fprog` : sa longueur, en u16, puis
+        // l'adresse de ses instructions, 16 octets exactement, EINVAL ; EFAULT),
+        // dans l'ordre de `sk_attach_filter` : verrouillé, EPERM ; pas d'adresse,
+        // 0 instruction ou plus de 4096, EINVAL ; elles, lues (EFAULT) ; refusé
+        // par la vérification, EINVAL ; puis la mémoire des options (ENOMEM,
+        // filtre.rs). Sous le `Mutex` des appels (le `lock_sock` de Linux), comme
+        // les trois suivantes.
+        SO_ATTACH_FILTER => {
+            if longueur != 16 {
+                return Err(-EINVAL);
+            }
+            let mut o = [0u8; 16];
+            copier_depuis_utilisateur(&mut o, valeur).map_err(|_| -EFAULT)?;
+            let n = u16::from_le_bytes([o[0], o[1]]) as usize;
+            let adresse = u64::from_le_bytes([o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]]);
+            let appels = s.appels.verrouiller();
+            if appels.options.lock_filter {
+                return Err(-EPERM);
+            }
+            if adresse == 0 || n == 0 || n > inet::filtre::MAX_INSTRUCTIONS {
+                return Err(-EINVAL);
+            }
+            let taille = n * inet::filtre::Instruction::TAILLE;
+            let mut octets: Vec<u8> = Vec::new();
+            octets.try_reserve_exact(taille).map_err(|_| -ENOMEM)?;
+            octets.resize(taille, 0);
+            copier_depuis_utilisateur(&mut octets, adresse).map_err(|_| -EFAULT)?;
+            let f = filtre::faire(&octets)?;
+            drop(octets);
+            return filtre::attacher(s, f);
+        }
+        SO_DETACH_FILTER => {
+            let appels = s.appels.verrouiller();
+            if appels.options.lock_filter {
+                return Err(-EPERM);
+            }
+            return filtre::detacher(s);
+        }
+        // Le verrou ne s'ouvre plus (EPERM), mais se repose.
+        SO_LOCK_FILTER => {
+            let mut appels = s.appels.verrouiller();
+            if appels.options.lock_filter && !oui {
+                return Err(-EPERM);
+            }
+            appels.options.lock_filter = oui;
+            return Ok(());
+        }
+        // Un programme d'eBPF, par le descripteur que rend l'appel `bpf` : un
+        // u32 exactement (EINVAL), puis (`sk_attach_bpf`) verrouillé, EPERM ; un
+        // descripteur fermé, EBADF ; sinon ce n'est pas un programme
+        // (`bpf_prog_get_type`) : EINVAL, toujours ici, sans appel `bpf`.
+        SO_ATTACH_BPF => {
+            if longueur != 4 {
+                return Err(-EINVAL);
+            }
+            if s.appels.verrouiller().options.lock_filter {
+                return Err(-EPERM);
+            }
+            tenir_fichier(v as u32 as u64)?;
+            return Err(-EINVAL);
+        }
         // Négatif : le plus grand ; 0 se relit 1.
         SO_RCVLOWAT => {
             s.appels.verrouiller().options.rcvlowat = if v < 0 { i32::MAX as u32 } else { (v as u32).max(1) };
@@ -1536,7 +1602,7 @@ fn options_multidiffusion(s: &Socket, option: i32, valeur: u64, longueur: i32) -
             if n < entete {
                 return Err(-EINVAL);
             }
-            if n as u64 > OPTMEM_MAX {
+            if n > socket::OPTMEM_MAX {
                 return Err(-ENOBUFS);
             }
             lisible(valeur, n)?;
@@ -1745,6 +1811,30 @@ pub fn getsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
                 copier_vers_utilisateur(longueur, &(n as i32).to_le_bytes()).map_err(|_| -EFAULT)?;
                 Ok(0)
             }
+            // Le programme du filtre, tel que posé (`sk_get_filter`), et sa
+            // longueur EN INSTRUCTIONS à la place de la longueur : sans filtre, 0 ;
+            // une place nulle, la longueur seule ; une place plus petite que le
+            // nombre d'instructions (comparée à lui, pas aux octets qu'il faut :
+            // Linux compare ainsi), EINVAL ; sinon tout est écrit, 8 octets par
+            // instruction, même au-delà de la place dite (mesuré : une place de 10
+            // pour 3 instructions, 24 octets écrits).
+            SOL_SOCKET if option == SO_GET_FILTER => {
+                let place = lire_longueur(&mut l)? as usize;
+                let n = match filtre::de(s) {
+                    None => 0,
+                    Some(f) if place == 0 => f.programme().len(),
+                    Some(f) if place < f.programme().len() => return Err(-EINVAL),
+                    Some(f) => {
+                        for (k, i) in f.programme().iter().enumerate() {
+                            copier_vers_utilisateur(valeur + (k * inet::filtre::Instruction::TAILLE) as u64, &i.octets())
+                                .map_err(|_| -EFAULT)?;
+                        }
+                        f.programme().len()
+                    }
+                };
+                copier_vers_utilisateur(longueur, &(n as i32).to_le_bytes()).map_err(|_| -EFAULT)?;
+                Ok(0)
+            }
             SOL_SOCKET => {
                 let place = lire_longueur(&mut l)?;
                 let v = lire_option_socket(s, option)?;
@@ -1860,6 +1950,10 @@ fn lire_option_socket(s: &Socket, option: i32) -> Result<([u8; 16], usize), i64>
         SO_SNDTIMEO | SO_SNDTIMEO_NEW => timeval(&mut o, op.sndtimeo),
         SO_RCVLOWAT => entier(&mut o, op.rcvlowat as i32),
         SO_SNDLOWAT => entier(&mut o, 1),
+        SO_LOCK_FILTER => entier(&mut o, op.lock_filter as i32),
+        // Les extensions que connaissent les filtres (`bpf_tell_extensions` :
+        // SKF_AD_MAX, inet::filtre).
+        SO_BPF_EXTENSIONS => entier(&mut o, inet::filtre::EXTENSIONS as i32),
         _ => return Err(-ENOPROTOOPT),
     };
     Ok((o, n))

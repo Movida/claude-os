@@ -160,14 +160,52 @@ pub struct Paquet {
     tampon: Vec<u8>,
     debut: usize,
     fin: usize,
+    /// Où commencent dans `tampon` ses en-têtes de liaison (Ethernet) et de
+    /// réseau (IPv4), notés à la réception (le `mac_header` et le
+    /// `network_header` du `sk_buff`), que les étages suivants ont retirés des
+    /// données : ce que lit le filtre de sa socket (SKF_LL_OFF, SKF_NET_OFF,
+    /// filtre.rs). AUCUN : pas noté (un paquet à émettre, une copie de la
+    /// charge seule).
+    liaison: u16,
+    reseau: u16,
     proprietaire: Option<Proprietaire>,
     sortie: Option<Sortie>,
-    /// Son émetteur a calculé sa somme en entier (`ip_summed` à CHECKSUM_NONE), au
-    /// lieu de la laisser à lo ou à la carte (CHECKSUM_PARTIAL) : un datagramme d'UDP
-    /// bouché. Par lo, c'est le seul dont l'arrivée vérifie la somme, et que rende
-    /// IP_CHECKSUM (udp.rs, `recevoir`).
+    /// Son contexte (`Contexte`), que gardent ses copies.
+    contexte: Contexte,
+}
+
+/// Ce qu'un paquet porte avec lui, hors de ses octets (trois champs du
+/// `sk_buff`) :
+///   - `hachage` : le hachage de son flux (`hash`), celui que pose la socket
+///     qui l'envoie (`skb_set_hash_from_sk` : son `sk_txhash`, celui d'une
+///     socket connectée un jour, socket.rs), que lo garde jusqu'à l'arrivée ;
+///     0 sinon, et pour tout ce que livre une carte (virtio-net ne nous le
+///     calcule pas). Seul un filtre le lit (SKF_AD_RXHASH) ;
+///   - `genre` : à qui allait la trame (`pkt_type`), posé à son arrivée par
+///     Ethernet (`eth_type_trans`) : à nous (HOTE), à toutes les machines
+///     (DIFFUSEE), à un groupe (GROUPE), ou la copie d'une diffusion que nous
+///     avons envoyée (BOUCLE, `dev_loopback_xmit`). Seul un filtre le lit
+///     (SKF_AD_PKTTYPE) : IP et UDP trient par l'adresse, pas par la trame ;
+///   - `somme_faite` : son émetteur a calculé sa somme en entier (`ip_summed`
+///     à CHECKSUM_NONE), au lieu de la laisser à lo ou à la carte
+///     (CHECKSUM_PARTIAL) : un datagramme d'UDP bouché. Par lo, c'est le seul
+///     dont l'arrivée vérifie la somme, et que rende IP_CHECKSUM (udp.rs,
+///     `recevoir`).
+#[derive(Clone, Copy, Default)]
+pub struct Contexte {
+    pub hachage: u32,
+    pub genre: u8,
     pub somme_faite: bool,
 }
+
+/// Les genres de trame (`Contexte::genre`, PACKET_* de linux/if_packet.h).
+pub const HOTE: u8 = 0;
+pub const DIFFUSEE: u8 = 1;
+pub const GROUPE: u8 = 2;
+pub const BOUCLE: u8 = 5;
+
+/// Un en-tête pas noté (`Paquet::liaison`, `Paquet::reseau`).
+const AUCUN: u16 = u16::MAX;
 
 impl Paquet {
     /// Un paquet vide, avec la marge pour ses en-têtes et la place pour
@@ -177,7 +215,7 @@ impl Paquet {
         tampon.try_reserve_exact(MARGE + longueur).ok()?;
         tampon.resize(MARGE + longueur, 0);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: MARGE, fin: MARGE, proprietaire: None, sortie: None, somme_faite: false })
+        Some(Paquet::de(tampon, MARGE, MARGE))
     }
 
     /// Une copie de la trame `octets` (reçue), sans marge.
@@ -186,7 +224,12 @@ impl Paquet {
         tampon.try_reserve_exact(octets.len()).ok()?;
         tampon.extend_from_slice(octets);
         VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
-        Some(Paquet { tampon, debut: 0, fin: octets.len(), proprietaire: None, sortie: None, somme_faite: false })
+        Some(Paquet::de(tampon, 0, octets.len()))
+    }
+
+    /// Un paquet de ce tampon, ses données entre `debut` et `fin`.
+    fn de(tampon: Vec<u8>, debut: usize, fin: usize) -> Paquet {
+        Paquet { tampon, debut, fin, liaison: AUCUN, reseau: AUCUN, proprietaire: None, sortie: None, contexte: Contexte::default() }
     }
 
     /// Les données.
@@ -260,6 +303,43 @@ impl Paquet {
     /// longueur : rien ne change.
     pub fn couper(&mut self, n: usize) {
         self.fin = self.fin.min(self.debut + n);
+    }
+
+    /// Le début des données est celui de l'en-tête de liaison (`skb_reset_mac_header`,
+    /// à l'arrivée d'une trame), ou de réseau (`skb_reset_network_header`, à celle
+    /// d'un paquet IPv4).
+    pub fn noter_liaison(&mut self) {
+        self.liaison = u16::try_from(self.debut).unwrap_or(AUCUN);
+    }
+
+    pub fn noter_reseau(&mut self) {
+        self.reseau = u16::try_from(self.debut).unwrap_or(AUCUN);
+    }
+
+    /// Ce que voit un filtre (filtre.rs) : les octets du premier en-tête noté
+    /// (de liaison, ou de réseau) à la fin des données, et où y commencent les
+    /// données, reculées des `recul` octets déjà retirés (l'en-tête de
+    /// transport, d'où compte un filtre), l'en-tête de réseau et celui de
+    /// liaison. None : les en-têtes ne sont pas notés (jamais pour un paquet
+    /// arrivé par IPv4), ou le recul sort du tampon.
+    pub fn pour_filtre(&self, recul: usize) -> Option<(&[u8], usize, usize, Option<usize>)> {
+        let donnees = self.debut.checked_sub(recul)?;
+        let reseau = (self.reseau != AUCUN).then_some(self.reseau as usize).filter(|&r| r <= donnees)?;
+        let liaison = (self.liaison != AUCUN).then_some(self.liaison as usize).filter(|&l| l <= reseau);
+        let premier = liaison.unwrap_or(reseau);
+        let octets = self.tampon.get(premier..self.fin)?;
+        Some((octets, donnees - premier, reseau - premier, liaison.map(|l| l - premier)))
+    }
+
+    /// Son contexte : son hachage, son genre.
+    pub fn contexte(&self) -> Contexte {
+        self.contexte
+    }
+
+    /// Prend le contexte `c` : celui d'un envoi (le hachage de sa socket),
+    /// d'une copie, ou de son arrivée (son genre).
+    pub fn poser_contexte(&mut self, c: Contexte) {
+        self.contexte = c;
     }
 
     /// Le paquet compte dans la `Retenue` de sa socket jusqu'à sa

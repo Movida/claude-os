@@ -44,7 +44,7 @@
 //! carte ni pour `lo`.
 
 use super::interface::{self, Compteurs, Interface, Materiel};
-use super::paquet::Paquet;
+use super::paquet::{Contexte, Paquet};
 use crate::verrou::Verrou;
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -118,7 +118,9 @@ pub fn emettre(i: &Interface, mut p: Paquet) {
 /// Jetée si la file est pleine, et comptée parmi les trames que la carte
 /// a jetées en réception (`netif_rx`, `enqueue_to_backlog` :
 /// `dev_core_stats_rx_dropped_inc` de la carte de la copie).
-pub fn rendre_la_diffusion(i: &'static Interface, p: Paquet) {
+pub fn rendre_la_diffusion(i: &'static Interface, mut p: Paquet) {
+    // PACKET_LOOPBACK : ce que dit d'elle SKF_AD_PKTTYPE (paquet.rs, `Contexte`).
+    p.poser_contexte(Contexte { genre: super::paquet::BOUCLE, ..p.contexte() });
     if deposer(Trame { paquet: p, copie_de: Some(i) }) {
         livrer_tout_de_suite();
     } else {

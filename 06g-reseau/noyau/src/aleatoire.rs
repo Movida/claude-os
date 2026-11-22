@@ -63,7 +63,7 @@ pub fn remplir(octets: &mut [u8]) {
 }
 
 /// Un nombre de 32 bits (`get_random_u32`).
-fn u32() -> u32 {
+pub fn u32() -> u32 {
     let mut o = [0; 4];
     remplir(&mut o);
     u32::from_le_bytes(o)

@@ -389,6 +389,9 @@ pub struct Options {
     /// IP_OPTIONS : les options de chaque envoi (`inet_opt`), vérifiées pour
     /// l'envoi (formats, `options_a_envoyer`).
     pub ip_options: formats::reseau::ipv4::OptionsSortantes,
+    /// SO_LOCK_FILTER (SOCK_FILTER_LOCKED) : son filtre ne se change plus, ni ne
+    /// s'enlève (filtre.rs), et le verrou ne s'ouvre plus.
+    pub lock_filter: bool,
 }
 
 /// Le HZ de Linux, la résolution des délais des sockets : 1 000 tics par
@@ -400,6 +403,11 @@ pub const HZ: u64 = 1_000;
 /// SO_LINGER d'un délai qui ne finit pas : MAX_SCHEDULE_TIMEOUT (LONG_MAX
 /// jiffies), ce que Linux garde pour un délai négatif ou trop grand.
 pub const LINGER_INFINI: u64 = i64::MAX as u64;
+
+/// La mémoire des options d'une socket (`optmem_max`, net.core) : ce que
+/// `sock_kmalloc` lui laisse prendre en tout (son filtre, filtre.rs ; ses
+/// messages de contrôle d'un envoi le temps de les lire, appels_reseau.rs).
+pub const OPTMEM_MAX: usize = 131_072;
 
 /// Le programme qui appelle a-t-il les droits d'administrer le réseau
 /// (CAP_NET_ADMIN, CAP_NET_RAW, CAP_NET_BIND_SERVICE : chez nous, root les
@@ -421,7 +429,7 @@ impl Options {
         udp_cork: false, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
         origdstaddr: false, checksum: false, recvfragsize: false, rfc4884: false, freebind: false, transparent: false,
         bind_no_port: false, minttl: 0, local_port_range: 0, mc_ttl: 1, mc_index: 0, mc_addr: [0; 4], mc_loop: true,
-        ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE,
+        ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE, lock_filter: false,
     };
 }
 
@@ -505,6 +513,16 @@ pub struct Socket {
     /// Ce que ses datagrammes en route tiennent, borné par SO_SNDBUF (le
     /// `sk_wmem_alloc`, paquet.rs).
     pub envois: Arc<Retenue>,
+    /// Le hachage du flux de la socket, son `sk_txhash` : tiré à chaque `connect`
+    /// réussi (`ip4_datagram_connect` : `sk_set_txhash`), gardé après la
+    /// déconnexion, et porté par chacun de ses datagrammes, même envoyé par
+    /// `sendto` à un autre (`skb_set_hash_from_sk`, paquet.rs ; tout mesuré) ; 0 :
+    /// jamais connectée, ses datagrammes n'en ont pas.
+    pub hachage: AtomicU32,
+    /// Son filtre (SO_ATTACH_FILTER, filtre.rs). Linux le lit sous RCU à chaque paquet ;
+    /// ici, sous un verrou court, le temps d'en prendre une référence (l'`Arc`) : le
+    /// programme tourne hors de lui, et un nouveau filtre peut se poser pendant ce temps.
+    pub filtre: Verrou<Option<Arc<super::filtre::Filtre>>>,
 }
 
 impl Socket {
@@ -536,6 +554,8 @@ impl Socket {
             pktinfo: AtomicBool::new(false),
             mc_all: AtomicBool::new(true),
             adhesions: Verrou::new(inet::multidiffusion::Adhesions::new()),
+            hachage: AtomicU32::new(0),
+            filtre: Verrou::new(None),
         }
     }
 
