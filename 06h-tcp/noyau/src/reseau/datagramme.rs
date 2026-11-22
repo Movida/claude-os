@@ -319,6 +319,11 @@ pub struct Controle {
     /// à la place de ceux de la socket ; IP_TOS donne aussi la priorité.
     pub marque: Option<u32>,
     pub priorite: Option<u32>,
+    /// SO_TIMESTAMPING de cet envoi : ses drapeaux d'émission, à la place de
+    /// ceux de la socket (le `sockc.tsflags` de son `ipcm_cookie`) ; et
+    /// SCM_TS_OPT_ID, sa clé (horodatage.rs).
+    pub horodatage: Option<u32>,
+    pub ts_opt_id: Option<u32>,
     /// UDP_SEGMENT de cet envoi (`udp_cmsg_send`, un `u16`), à la place de celui de la
     /// socket, 0 compris (« pas de segmentation »).
     pub gso: Option<u16>,
@@ -423,6 +428,11 @@ pub struct Depart {
     /// (`ip_setup_cork`), qui garde son `Depart`.
     marque: u32,
     priorite: u32,
+    /// Les drapeaux d'émission de SO_TIMESTAMPING (ceux de la socket, ou de
+    /// son message de contrôle) et la clé de SCM_TS_OPT_ID : ceux du premier
+    /// envoi d'un bouchon aussi (`ip_setup_cork`, `sock_tx_timestamp`).
+    horodatage: u32,
+    ts_opt_id: Option<u32>,
     /// UDP_SEGMENT (`cork->gso_size`) : celui du premier envoi d'un bouchon, qui le garde
     /// d'un envoi à l'autre (mesuré : un changement de l'option entre deux envois bouchés ne
     /// compte pas). 0 : aucun ; toujours 0 pour ping.
@@ -581,6 +591,7 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
         ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos), confirmer: drapeaux & MSG_CONFIRM != 0, options,
         destination_finale: if p.route_source != 0 { destination } else { premiere },
         marque: c.marque.unwrap_or(inet.options.mark), priorite: c.priorite.unwrap_or(inet.options.priority),
+        horodatage: c.horodatage.unwrap_or(s.tsflags.load(Ordering::Relaxed)) & socket::SOF_TX_RECORD_MASK, ts_opt_id: c.ts_opt_id,
         gso: c.gso.unwrap_or(inet.options.gso_size),
     };
     if drapeaux & MSG_PROBE != 0 {
@@ -611,10 +622,10 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
 /// dans SO_SNDBUF (`attendre_place`), ses `sk_buff` (`Assemblage`, la taille
 /// vraie qu'il aura chez Linux, et la limite du double de SO_SNDBUF pour
 /// chacun après le premier : ENOBUFS), le paquet (ENOBUFS) attaché à la
-/// socket, la copie (EFAULT). Chaque refus jette le paquet (OutDiscards).
-/// Rend aussi l'assemblage, que les envois suivants d'un datagramme bouché
-/// (`bouche`) prolongent (udp.rs).
-pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_bloquant: bool, delai: Option<u64>,
+/// socket, la copie (EFAULT), puis ce qu'il demande d'horodater, et sa clé.
+/// Chaque refus jette le paquet (OutDiscards). Rend aussi l'assemblage, que
+/// les envois suivants d'un datagramme bouché prolongent (udp.rs).
+pub fn faire_paquet(s: &Arc<Socket>, d: &Depart, bouche: bool, charge: usize, non_bloquant: bool, delai: Option<u64>,
                     remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
     const ENOBUFS: i64 = 105;
     attendre_place(s, non_bloquant, delai)?;
@@ -638,6 +649,7 @@ pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_blo
     attacher(s, &mut p);
     let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
     remplir(segment).map_err(jete)?;
+    super::horodatage::demander_datagramme(s, &mut p, d.horodatage, d.ts_opt_id);
     Ok((p, a))
 }
 

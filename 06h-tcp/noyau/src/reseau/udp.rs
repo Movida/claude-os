@@ -994,11 +994,12 @@ fn copie_avec_en_tetes(p: &Paquet, debut: usize, fin: usize, k: u16) -> Option<P
 /// la forme de leur taille vraie : lo sait les fragments de pages (960 et les octets), une carte non
 /// (une tête pour tout : `assemblage::segment_sans_sg`).
 ///
-/// Ce que `p` portait à part ses octets : la retenue de SO_SNDBUF va à chaque segment (la somme
-/// de leurs tailles vraies, `sum_truesize` ; celle du paquet entier est rendue avec lui, `p` est
-/// consommé). Comme Linux (la liste est faite avant que le pilote en prenne un), tout ou rien : None, plus de
+/// Ce que `p` portait à part ses octets : la demande d'horodatage va au premier segment (SND :
+/// `skb_shinfo(seg)->tskey` recopié par `__udp_gso_segment`), la retenue de SO_SNDBUF à chacun (la
+/// somme de leurs tailles vraies, `sum_truesize` ; celle du paquet entier est rendue avec lui,
+/// `p` est consommé). Comme Linux (la liste est faite avant que le pilote en prenne un), tout ou rien : None, plus de
 /// mémoire pour un segment, le paquet est perdu.
-pub fn decouper_gso(p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
+pub fn decouper_gso(mut p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
     let c = p.contexte();
     let gso = usize::from(c.taille_segments).max(1);
     let o = p.donnees();
@@ -1033,9 +1034,14 @@ pub fn decouper_gso(p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
         });
         segments.ajouter_dans_la_place(s);
     }
-    if let Some(r) = p.retenue() {
-        for s in &mut segments {
+    let mut demande = p.prendre_demande();
+    let retenue = p.retenue();
+    for (k, s) in segments.iter_mut().enumerate() {
+        if let Some(r) = retenue {
             s.attacher(r, 0);
+        }
+        if let Some(d) = demande.take().filter(|_| k == 0) {
+            s.poser_demande(d);
         }
     }
     Some(segments)

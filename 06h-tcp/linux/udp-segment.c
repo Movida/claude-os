@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <linux/errqueue.h>
 #include <linux/filter.h>
+#include <linux/net_tstamp.h>
 #include <linux/sockios.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -644,11 +645,12 @@ static void gro(void)
     close(r), close(e);
 }
 
-/* Ce que dit la file d'erreurs d'une socket : une entree par message (l'erreur ICMP d'un voisin
- * muet). */
+/* Ce que dit la file d'erreurs d'une socket : une entree par message (l'horodatage SCHED ou SND avec la
+ * trame ; l'erreur ICMP d'un voisin muet avec la charge qu'elle cite). */
 struct entree {
     ssize_t octets;
     int origine, info, erreur;
+    unsigned ip, id, udp; /* si la charge commence par une trame d'Ethernet, d'IPv4 et d'UDP */
 };
 
 static int vider(int s, struct entree *t, int max)
@@ -673,6 +675,9 @@ static int vider(int s, struct entree *t, int max)
                     e->origine = x->ee_origin, e->info = x->ee_info, e->erreur = x->ee_errno;
                 }
             }
+            if (k >= 14 + 20 + 8 && d[12] == 8 && d[13] == 0) {
+                e->ip = d[16] << 8 | d[17], e->id = d[18] << 8 | d[19], e->udp = d[14 + 20 + 4] << 8 | d[14 + 20 + 5];
+            }
         }
         n++;
     }
@@ -690,16 +695,72 @@ static int machine_slirp(void)
     return ok;
 }
 
+/* SCHED, dans `__dev_queue_xmit`, voit le `sk_buff` GSO ENTIER (sa trame de 14 + 28 + n octets, la
+ * longueur d'IP et celle d'UDP de tout le datagramme) ; SND, au pilote, le premier segment, ou, par lo
+ * quand il passe entier, le meme. Mesure sous 6.18.33 : par la carte de QEMU 2542 octets puis 1042,
+ * par lo 2542 et 2542, 65 535 et 65 535 (65 493 octets), 65 536 puis 1042 (65 494, que GSO decoupe
+ * avant lo). */
+static void sched(const char *nom, const char *ip, int octets, int segment, long sched_voulu, long snd_voulu)
+{
+    int r = socket(AF_INET, SOCK_DGRAM, 0), e = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(0) };
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    int lo = strcmp(ip, "127.0.0.1") == 0;
+    if (lo) {
+        bind(r, (void *)&a, sizeof a);
+        socklen_t n = sizeof a;
+        getsockname(r, (void *)&a, &n);
+        int v = 1 << 20;
+        setsockopt(r, SOL_SOCKET, SO_RCVBUF, &v, sizeof v);
+    } else {
+        a.sin_port = htons(9);
+    }
+    connect(e, (void *)&a, sizeof a);
+    if (!lo) {
+        send(e, "a", 1, 0); /* le voisin se resout */
+        attendre_ms(300);
+    }
+    int f = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_TX_SCHED;
+    setsockopt(e, SOL_SOCKET, SO_TIMESTAMPING, &f, sizeof f);
+    poser(e, UDP_SEGMENT, segment);
+    struct entree t[4];
+    vider(e, t, 4);
+    uint8_t *b = malloc(octets);
+    memset(b, 'a', octets);
+    ssize_t k = send(e, b, octets, 0);
+    free(b);
+    attendre_ms(200);
+    int n = vider(e, t, 4);
+    char quoi[160];
+    snprintf(quoi, sizeof quoi, "%s, %d octets en segments de %d : SCHED la trame entiere, SND le premier segment", nom, octets, segment);
+    int entier_ip = 28 + octets, premier_ip = 28 + (octets > 65493 || !lo ? segment : octets);
+    verifier(k == octets && n == 2 && t[0].info == SCM_TSTAMP_SCHED && t[1].info == SCM_TSTAMP_SND
+                 && t[0].octets == sched_voulu && t[0].ip == (unsigned)entier_ip && t[0].udp == (unsigned)(8 + octets)
+                 && t[1].octets == snd_voulu && t[1].ip == (unsigned)premier_ip && t[1].id == t[0].id,
+             quoi);
+    close(r), close(e);
+}
+
+static void horodatage(void)
+{
+    sched("lo", "127.0.0.1", 2500, 1000, 2542, 2542);
+    sched("lo", "127.0.0.1", 65493, 1000, 65535, 65535);
+    sched("lo", "127.0.0.1", 65494, 1000, 65536, 1042);
+    if (!machine_slirp()) {
+        printf("[linux] udp-segment : pas la carte de QEMU (10.0.2.15) : SCHED, le voisin muet et le bouchon par la carte sont sautes\n");
+        return;
+    }
+    sched("la carte", "10.0.2.2", 2500, 1000, 2542, 1042);
+}
+
 /* Par la carte de QEMU, sans fragments de pages ni somme ni GSO (mesure sous 6.18.33 : ethtool n'en
  * annonce aucune) : un datagramme bouche prend une tete de la MTU par `sk_buff` (2304) et les envois
  * suivants y entrent ; un sk_buff GSO attend ENTIER l'ARP d'un voisin muet (960 et les 2000 octets) et
  * n'en fait qu'UNE erreur, pas une par segment. */
 static void carte(void)
 {
-    if (!machine_slirp()) {
-        printf("[linux] udp-segment : pas la carte de QEMU (10.0.2.15) : le voisin muet et le bouchon par la carte sont sautes\n");
+    if (!machine_slirp())
         return;
-    }
     int e = socket(AF_INET, SOCK_DGRAM, 0), un = 1, zero = 0;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9) };
     inet_pton(AF_INET, "10.0.2.2", &a.sin_addr);
@@ -807,6 +868,7 @@ int main(void)
     gro();
     filtre();
     diffusion();
+    horodatage();
     carte();
     printf("[linux] udp-segment : %s\n", echecs ? "ECHEC" : "toutes les verifications : ok");
     return echecs != 0;

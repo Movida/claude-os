@@ -128,7 +128,14 @@ impl Interface {
 
     /// Émet la trame `p` (le `dev_queue_xmit` de Linux), dans le contexte
     /// de qui l'envoie. Lien coupé, ou file d'émission pleine : jetée, et
-    /// comptée.
+    /// comptée. Avant tout, l'horodatage SCHED s'il est demandé
+    /// (`__dev_queue_xmit` le prend en entrant : même une trame que le lien
+    /// coupé jette l'a eu, et celle d'un `sk_buff` GSO est la trame ENTIÈRE,
+    /// avant sa découpe : mesuré sous 6.18.33, 2542 octets pour 3 segments par
+    /// une carte, 65 536 par lo). Dans le contexte réseau : les entrées
+    /// d'horodatage faites ici et par le pilote (sous son verrou) vont aux
+    /// files d'erreurs de leurs sockets en sortant (horodatage.rs), et une
+    /// trame de `lo` est livrée à ce moment-là aussi (boucle.rs).
     ///
     /// Un datagramme d'UDP de plusieurs segments (UDP_SEGMENT) arrive ici ENTIER
     /// (IP et la file des voisins l'ont gardé d'un seul tenant) : l'interface qui
@@ -139,8 +146,11 @@ impl Interface {
     /// le réseau utilisateur de QEMU, dont l'hôte n'a pas d'en-tête virtio-net : sans
     /// lui QEMU retire CSUM et GSO) : jamais entier. Lo le prend entier tant que sa
     /// trame reste sous ce qu'elle prend d'un coup (`gso_features_check` : `boucle::GSO_MAX`) ;
-    /// au-delà, GSO le découpe avant lo (mesuré : 65 494 octets de données).
+    /// au-delà, GSO le découpe avant lo (mesuré : 65 494 octets de données, SCHED de
+    /// 65 536 octets et SND du premier segment).
     pub fn emettre(&self, p: Paquet) {
+        let _contexte = super::contexte::entrer();
+        super::horodatage::passer(&p, super::horodatage::SCHED, self.index);
         if !self.lien.load(Ordering::Relaxed) {
             Compteurs::compter(&self.compteurs.jetes_emission, 1);
             return;

@@ -828,8 +828,8 @@ pub fn emettre(c: Chemin, e: &Envoi, p: Paquet) {
     // `emettre`, `Contexte::segments`) n'est jamais fragmenté (`verifier_les_segments`, udp.rs, a
     // vu que chaque segment passe la MTU) et passe ENTIER par IP, comme chez Linux
     // (`ip_finish_output_gso` : `skb_gso_validate_network_len` vrai, `ip_finish_output2`) : un seul
-    // `sk_buff` pour les compteurs d'IP (OutRequests, OutTransmits) et pour la file des voisins (un
-    // paquet, une erreur ICMP si le voisin se tait). La découpe en datagrammes de la
+    // `sk_buff` pour les compteurs d'IP (OutRequests, OutTransmits), pour la file des voisins (un
+    // paquet, une erreur ICMP si le voisin se tait), pour SCHED. La découpe en datagrammes de la
     // taille du segment est celle de `validate_xmit_skb`, au départ de l'interface qui ne le
     // prend pas entier (interface.rs : `udp::decouper_gso`).
     if e.protocole == ipv4::UDP && p.contexte().segments > 1 {
@@ -864,6 +864,7 @@ fn fragmenter(c: Chemin, e: &Envoi, options: &[u8], mut p: Paquet) {
     suite.copy_from_slice(options);
     ipv4::options_de_fragment(suite);
     let mut debut = 0;
+    let mut demande = p.prendre_demande();
     let total = p.donnees().len();
     // La taille vraie de chaque morceau chez Linux. Un datagramme que la machine a
     // assemblé (UDP, ICMP : inet::assemblage) a déjà ses `sk_buff`, un par fragment, que
@@ -892,9 +893,14 @@ fn fragmenter(c: Chemin, e: &Envoi, options: &[u8], mut p: Paquet) {
         reste_vraie = reste_vraie.saturating_sub(vraie);
         q.poser_taille_vraie(vraie);
         // Chaque morceau compte dans le SO_SNDBUF de la socket, comme le
-        // paquet entier (`__ip_append_data` les lui attache un à un).
+        // paquet entier (`__ip_append_data` les lui attache un à un) ; seul
+        // le premier est horodaté (« only the initial fragment is time
+        // stamped »).
         if let Some(r) = p.retenue() {
             q.attacher(r, 0);
+        }
+        if let Some(d) = demande.take() {
+            q.poser_demande(d);
         }
         let Some(o) = q.ajouter_fin(longueur) else { return MIB.ip(Ip::FragFails) };
         o.copy_from_slice(&p.donnees()[debut..debut + longueur]);

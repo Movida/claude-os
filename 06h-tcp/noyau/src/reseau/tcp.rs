@@ -371,10 +371,11 @@ struct Heritage {
     connexion: itcp::Heritage,
     socket: socket::Options,
     tcp: OptionsTcp,
-    /// Les drapeaux de réception et SO_TIMESTAMPING (`Socket::drapeaux`, `tsflags`) ;
-    /// SO_RCVBUF et SO_SNDBUF ; SO_PEEK_OFF ; IP_MULTICAST_ALL.
+    /// Les drapeaux de réception et SO_TIMESTAMPING (`Socket::drapeaux`, `tsflags`), le
+    /// compteur des clés d'OPT_ID ; SO_RCVBUF et SO_SNDBUF ; SO_PEEK_OFF ; IP_MULTICAST_ALL.
     drapeaux: u16,
     tsflags: u32,
+    cle_emission: u32,
     rcvbuf: u32,
     sndbuf: u32,
     peek_off: i32,
@@ -391,8 +392,8 @@ impl Heritage {
             rcvbuf: 0, sndbuf: 0, rcvbuf_fixe: false, sndbuf_fixe: false, mss_utilisateur: 0, mss_route: itcp::MSS_DEFAUT,
             reglages: itcp::Reglages::DEFAUT, controle: itcp::Controle::DEFAUT, txrehash: true, rcvlowat: 1, ping_pong: false,
         },
-        socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, drapeaux: 0, tsflags: 0, rcvbuf: 0, sndbuf: 0,
-        peek_off: -1, mc_all: true, part: socket::PartDeCle::AUCUNE,
+        socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, drapeaux: 0, tsflags: 0, cle_emission: 0, rcvbuf: 0,
+        sndbuf: 0, peek_off: -1, mc_all: true, part: socket::PartDeCle::AUCUNE,
     };
 }
 
@@ -456,6 +457,7 @@ impl Fille {
             let d = e.drapeaux.load(Ordering::Relaxed);
             h.drapeaux = d;
             h.tsflags = e.tsflags.load(Ordering::Relaxed);
+            h.cle_emission = e.cle_emission.load(Ordering::Relaxed);
             h.rcvbuf = e.rcvbuf.load(Ordering::Relaxed);
             h.sndbuf = e.sndbuf.load(Ordering::Relaxed);
             h.peek_off = e.peek_off.load(Ordering::Relaxed);
@@ -2690,7 +2692,7 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             enfant.pktinfo.store(h.socket.pktinfo, Ordering::Relaxed);
             enfant.peek_off.store(h.peek_off, Ordering::Relaxed);
             enfant.mc_all.store(h.mc_all, Ordering::Relaxed);
-            enfant.heriter(h.drapeaux, h.tsflags, &mut h.part);
+            enfant.heriter(h.drapeaux, h.tsflags, h.cle_emission, &mut h.part);
             enfant.processeur.store(processeur, Ordering::Relaxed);
             enfant.appels.verrouiller().options = h.socket;
             if let Some(t) = TABLE.verrouiller().as_mut() {
