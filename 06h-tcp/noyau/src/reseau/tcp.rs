@@ -371,13 +371,17 @@ struct Heritage {
     connexion: itcp::Heritage,
     socket: socket::Options,
     tcp: OptionsTcp,
-    /// Les drapeaux de réception (`Socket::drapeaux`) ; SO_RCVBUF et SO_SNDBUF ; SO_PEEK_OFF ;
-    /// IP_MULTICAST_ALL.
+    /// Les drapeaux de réception et SO_TIMESTAMPING (`Socket::drapeaux`, `tsflags`) ;
+    /// SO_RCVBUF et SO_SNDBUF ; SO_PEEK_OFF ; IP_MULTICAST_ALL.
     drapeaux: u16,
+    tsflags: u32,
     rcvbuf: u32,
     sndbuf: u32,
     peek_off: i32,
     mc_all: bool,
+    /// La part de la clé des horodatages qu'elle compte depuis sa naissance, que sa socket
+    /// reprend à l'`accept`, et qu'une fille morte avant rend en disparaissant.
+    part: socket::PartDeCle,
 }
 
 impl Heritage {
@@ -387,8 +391,8 @@ impl Heritage {
             rcvbuf: 0, sndbuf: 0, rcvbuf_fixe: false, sndbuf_fixe: false, mss_utilisateur: 0, mss_route: itcp::MSS_DEFAUT,
             reglages: itcp::Reglages::DEFAUT, controle: itcp::Controle::DEFAUT, txrehash: true, rcvlowat: 1, ping_pong: false,
         },
-        socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, drapeaux: 0, rcvbuf: 0, sndbuf: 0, peek_off: -1,
-        mc_all: true,
+        socket: socket::Options::DEFAUT, tcp: OptionsTcp::DEFAUT, drapeaux: 0, tsflags: 0, rcvbuf: 0, sndbuf: 0,
+        peek_off: -1, mc_all: true, part: socket::PartDeCle::AUCUNE,
     };
 }
 
@@ -449,11 +453,14 @@ impl Fille {
         h.socket = socket::Options { priority: 0, mark: self.marque, interface, ip_options, mc_ttl, rcv_tos, mc_index, ..*miroir };
         h.tcp = OptionsTcp { defer_accept: 0, ip_options, interface, ..*tcp };
         if let Some(e) = ecoute {
-            h.drapeaux = e.drapeaux.load(Ordering::Relaxed);
+            let d = e.drapeaux.load(Ordering::Relaxed);
+            h.drapeaux = d;
+            h.tsflags = e.tsflags.load(Ordering::Relaxed);
             h.rcvbuf = e.rcvbuf.load(Ordering::Relaxed);
             h.sndbuf = e.sndbuf.load(Ordering::Relaxed);
             h.peek_off = e.peek_off.load(Ordering::Relaxed);
             h.mc_all = e.mc_all.load(Ordering::Relaxed);
+            h.part = socket::PartDeCle::de(d);
         }
         self.etablie = true;
     }
@@ -2642,7 +2649,7 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             else { return Err(-ENFILE) };
             let f = filles.remove(i).expect("la fille");
             let (port, distante, port_distant, locale) = (f.tcb.port_local, f.distante, f.tcb.port_distant, f.locale);
-            let (numero, h, processeur, horodatage) = (f.numero, f.heritage, f.processeur, f.horodatage);
+            let (numero, mut h, processeur, horodatage) = (f.numero, f.heritage, f.processeur, f.horodatage);
             let enfant = enfant.avec_numero(numero);
             // Une fille fermée avant l'accept (un RST) a déjà quitté la
             // table, et rendu son port : sa lecture dira son erreur.
@@ -2671,8 +2678,9 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));
             let enfant = place_socket.remplir(enfant.avec_flux(flux));
             // Une copie de l'écoute à sa naissance (`sk_clone_lock`) : ses tampons, SO_PEEK_OFF,
-            // ses drapeaux de réception (SO_TIMESTAMP, SO_RXQ_OVFL...) et les copies de ses
-            // options que lit le réseau ; le processeur de son dernier segment (SO_INCOMING_CPU).
+            // ses drapeaux de réception et d'horodatage, avec la part de la clé que la fille
+            // compte depuis, et les copies de ses options que lit le réseau ; le processeur de
+            // son dernier segment (SO_INCOMING_CPU).
             enfant.rcvbuf.store(h.rcvbuf, Ordering::Relaxed);
             enfant.sndbuf.store(h.sndbuf, Ordering::Relaxed);
             enfant.pertes.store(pertes, Ordering::Relaxed);
@@ -2682,7 +2690,7 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             enfant.pktinfo.store(h.socket.pktinfo, Ordering::Relaxed);
             enfant.peek_off.store(h.peek_off, Ordering::Relaxed);
             enfant.mc_all.store(h.mc_all, Ordering::Relaxed);
-            enfant.drapeaux.store(h.drapeaux, Ordering::Relaxed);
+            enfant.heriter(h.drapeaux, h.tsflags, &mut h.part);
             enfant.processeur.store(processeur, Ordering::Relaxed);
             enfant.appels.verrouiller().options = h.socket;
             if let Some(t) = TABLE.verrouiller().as_mut() {
@@ -2740,6 +2748,17 @@ pub fn pair(s: &Socket) -> Option<([u8; 4], u16)> {
             Some((p.adresses.distante, p.adresses.port_distant))
         }
         _ => None,
+    }
+}
+
+/// La socket est-elle en TCP_CLOSE ou en TCP_LISTEN (SOF_TIMESTAMPING_OPT_ID
+/// les refuse) : neuve, une écoute, ou une connexion finie (TIME_WAIT
+/// compris : la socket, elle, est déjà fermée, voir `pair`).
+pub fn fermee_ou_ecoute(s: &Socket) -> bool {
+    let mut g = flux(s).posseder();
+    match &g.donnee().mode {
+        Mode::Connexion(t) => matches!(t.etat(), Etat::Fermee | Etat::TempsAttente),
+        _ => true,
     }
 }
 

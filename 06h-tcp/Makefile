@@ -991,9 +991,10 @@ texte: boot.bin
 # en tout avec le débit et les options de TCP, mesurées, et le double ;
 # avec AF_UNIX (unix, 2 s), 50,9 s : d'où 120, plus du double. Avec TCP
 # jusqu'au bout et SO_PEEK_OFF (tcp, 26 s au lieu de 14), 64,3 s : d'où
-# 150. verifier.sh le demande par `make duree` ; ne pas le lancer sur une
-# machine saturée.
-DUREE = 150
+# 150. Avec les options de SOL_SOCKET (options-socket, 10 s), 75,7 s :
+# d'où 180. verifier.sh le demande par `make duree` ; ne pas le lancer sur
+# une machine saturée.
+DUREE = 180
 
 duree:
 	@echo $(DUREE)
