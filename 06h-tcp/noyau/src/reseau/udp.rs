@@ -56,6 +56,7 @@ use super::ipv4;
 use super::paquet::{Contexte, Paquet};
 use super::icmp::ErreurRecue;
 use super::snmp::MIB;
+use super::zerocopie::{AuBouchon, MSG_ZEROCOPY};
 use super::socket::{self, Admission, AF_INET, AF_UNSPEC, Datagramme, ErreurEnFile, Inet, Rejet, Socket, Somme};
 use crate::aleatoire;
 use crate::attente::GardeMutex;
@@ -361,7 +362,7 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
     }
     let bouche = inet.options.udp_cork || drapeaux & MSG_MORE != 0;
     let envoye = if inet.bouchon.is_some() {
-        ajouter(s, &mut inet, longueur, bouche, drapeaux & datagramme::MSG_PROBE != 0, remplir)
+        ajouter(s, &mut inet, longueur, bouche, drapeaux & datagramme::MSG_PROBE != 0, drapeaux & MSG_ZEROCOPY != 0, remplir)
     } else {
         let (adresse, port) = match nom {
             Some(o) => {
@@ -407,13 +408,17 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
     let delai = inet.options.sndtimeo;
     let non_bloquant = drapeaux & MSG_DONTWAIT != 0;
     let copier = |segment: &mut [u8]| remplir(0, &mut segment[udp::ENTETE..]);
+    // L'avis compte l'en-tête UDP d'un datagramme neuf (la `length`
+    // d'`__ip_append_data` : mesuré, un envoi de 0 octet prend un numéro,
+    // et RLIMIT_MEMLOCK compte ses 8 octets).
+    let zerocopie = if drapeaux & MSG_ZEROCOPY != 0 { udp::ENTETE + longueur } else { 0 };
     if bouche {
-        let (paquet, assemblage) = datagramme::faire_paquet(s, &d, true, udp::ENTETE + longueur, non_bloquant, delai, copier)?;
+        let (paquet, assemblage) = datagramme::faire_paquet(s, &d, true, udp::ENTETE + longueur, non_bloquant, delai, zerocopie, copier)?;
         inet.bouchon = Some(Bouchon { paquet, assemblage, depart: d, port });
         return Ok(longueur);
     }
     drop(inet);
-    let (p, _) = datagramme::faire_paquet(s, &d, false, udp::ENTETE + longueur, non_bloquant, delai, copier)?;
+    let (p, _) = datagramme::faire_paquet(s, &d, false, udp::ENTETE + longueur, non_bloquant, delai, zerocopie, copier)?;
     emettre(&mut s.appels.verrouiller(), &d, port, p, false)?;
     Ok(longueur)
 }
@@ -442,7 +447,7 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
 /// Avec MSG_PROBE (`sonde`), rien n'est ajouté ni vérifié (`ip_append_data`
 /// rend 0 aussitôt), mais sans MSG_MORE ni UDP_CORK le bouchon part quand
 /// même, sans ces octets-là (mesuré).
-fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bool,
+fn ajouter(s: &Arc<Socket>, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bool, zerocopie: bool,
            mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const ENOMEM: i64 = 12;
     let pmtudisc = inet.options.pmtudisc;
@@ -459,25 +464,34 @@ fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bo
         let d = b.depart;
         Err(trop_gros(s, inet, &d))
     } else {
-        let mut a = b.assemblage;
-        let avant = a.nombre();
-        let permis = |x: usize| s.envois.as_ref().is_none_or(|r| r.morceau_permis(x));
-        match a.ajouter(longueur, 0, bouche, permis) {
-            Err(()) => Err(datagramme::jete(-ENOBUFS)),
-            Ok(vraie) => {
-                let nouveaux = a.nombre() > avant;
-                match b.paquet.agrandir(longueur) {
-                    None => Err(datagramme::jete(if nouveaux { -ENOBUFS } else { -ENOMEM })),
-                    Some(o) => match remplir(0, o) {
-                        Err(e) => Err(datagramme::jete(e)),
-                        Ok(()) => {
-                            b.paquet.retenir_en_plus(vraie);
-                            b.paquet.poser_assemblage(&a);
-                            b.assemblage = a;
-                            Ok(longueur)
-                        }
-                    },
-                }
+        // L'avis de MSG_ZEROCOPY, après la taille, avant la place et la copie
+        // (`__ip_append_data`) ; son ENOBUFS vide le bouchon comme les autres
+        // erreurs (`udp_flush_pending_frames`).
+        let z = if zerocopie { super::zerocopie::au_bouchon(s, &mut b.paquet, longueur) } else { Ok(AuBouchon::Rien) };
+        match z {
+            Err(e) => Err(e),
+            Ok(z) => {
+                let r = (|| {
+                    let mut a = b.assemblage;
+                    let avant = a.nombre();
+                    let permis = |x: usize| s.envois.as_ref().is_none_or(|r| r.morceau_permis(x));
+                    let Ok(vraie) = a.ajouter(longueur, 0, bouche, permis) else { return Err(datagramme::jete(-ENOBUFS)) };
+                    let nouveaux = a.nombre() > avant;
+                    match b.paquet.agrandir(longueur) {
+                        None => Err(datagramme::jete(if nouveaux { -ENOBUFS } else { -ENOMEM })),
+                        Some(o) => match remplir(0, o) {
+                            Err(e) => Err(datagramme::jete(e)),
+                            Ok(()) => {
+                                b.paquet.retenir_en_plus(vraie);
+                                b.paquet.poser_assemblage(&a);
+                                b.assemblage = a;
+                                Ok(longueur)
+                            }
+                        },
+                    }
+                })();
+                super::zerocopie::apres_le_bouchon(s, &mut b.paquet, z, r.is_ok());
+                r
             }
         }
     };
@@ -997,7 +1011,8 @@ fn copie_avec_en_tetes(p: &Paquet, debut: usize, fin: usize, k: u16) -> Option<P
 /// Ce que `p` portait à part ses octets : la demande d'horodatage va au premier segment (SND :
 /// `skb_shinfo(seg)->tskey` recopié par `__udp_gso_segment`), la retenue de SO_SNDBUF à chacun (la
 /// somme de leurs tailles vraies, `sum_truesize` ; celle du paquet entier est rendue avec lui,
-/// `p` est consommé). Comme Linux (la liste est faite avant que le pilote en prenne un), tout ou rien : None, plus de
+/// `p` est consommé), l'avis de MSG_ZEROCOPY au dernier (il vient quand le dernier est fini).
+/// Comme Linux (la liste est faite avant que le pilote en prenne un), tout ou rien : None, plus de
 /// mémoire pour un segment, le paquet est perdu.
 pub fn decouper_gso(mut p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
     let c = p.contexte();
@@ -1035,14 +1050,18 @@ pub fn decouper_gso(mut p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
         segments.ajouter_dans_la_place(s);
     }
     let mut demande = p.prendre_demande();
-    let retenue = p.retenue();
+    let retenue = p.retenue().cloned();
+    let avis = p.prendre_avis();
     for (k, s) in segments.iter_mut().enumerate() {
-        if let Some(r) = retenue {
+        if let Some(r) = &retenue {
             s.attacher(r, 0);
         }
         if let Some(d) = demande.take().filter(|_| k == 0) {
             s.poser_demande(d);
         }
+    }
+    if let (Some(a), Some(dernier)) = (avis, segments.last_mut()) {
+        dernier.poser_avis(a);
     }
     Some(segments)
 }

@@ -57,6 +57,7 @@
 use super::horodatage::{self, Entree};
 use super::interface::{self, Compteurs, Interface, Materiel};
 use super::paquet::{Contexte, Paquet};
+use super::zerocopie::Avis;
 use crate::faillible::FileFaillible;
 use crate::verrou::Verrou;
 use alloc::boxed::Box;
@@ -85,6 +86,8 @@ enum Trame {
     Copie(Paquet, &'static Interface),
     /// L'entrée d'un horodatage d'émission (horodatage.rs).
     Horodatage(Box<Entree>),
+    /// Un avis de MSG_ZEROCOPY fini (zerocopie.rs).
+    Avis(Box<Avis>),
 }
 
 /// Les trames émises, pas encore reçues.
@@ -121,9 +124,15 @@ pub fn emettre(i: &Interface, mut p: Paquet) {
     // rendue tout de suite (`skb_orphan`), et le paquet reçu ne demande
     // plus rien.
     horodatage::passer(&p, horodatage::PILOTE, i.index);
+    // L'avis de MSG_ZEROCOPY de son envoi : Linux copie les pages à l'entrée
+    // de la réception (`skb_orphan_frags_rx`), avant d'y chercher une socket,
+    // donc après SND et avant tout ce que fera la trame (zerocopie.rs).
+    if let Some(a) = p.prendre_avis() {
+        deposer_avis(a).unwrap_or_else(super::zerocopie::plus_tard);
+    }
     p.orpheliner();
     let longueur = p.longueur().saturating_sub(ethernet::ENTETE) as u64;
-    if !deposer(Trame::Emise(p)) {
+    if deposer(Trame::Emise(p)).is_err() {
         return Compteurs::compter(&i.compteurs.jetes_reception, 1);
     }
     for (paquets, octets) in [(&i.compteurs.recus, &i.compteurs.octets_recus), (&i.compteurs.emis, &i.compteurs.octets_emis)] {
@@ -143,7 +152,7 @@ pub fn rendre_la_diffusion(i: &'static Interface, mut p: Paquet) {
     p.orpheliner();
     // PACKET_LOOPBACK : ce que dit d'elle SKF_AD_PKTTYPE (paquet.rs, `Contexte`).
     p.poser_contexte(Contexte { genre: super::paquet::BOUCLE, ..p.contexte() });
-    if deposer(Trame::Copie(p, i)) {
+    if deposer(Trame::Copie(p, i)).is_ok() {
         livrer_bientot();
     } else {
         Compteurs::compter(&i.compteurs.jetes_reception, 1);
@@ -154,21 +163,31 @@ pub fn rendre_la_diffusion(i: &'static Interface, mut p: Paquet) {
 /// contexte réseau (horodatage.rs) ; la file pleine : perdue, comme quand
 /// Linux ne peut pas copier le paquet (`skb_clone` en GFP_ATOMIC).
 pub fn deposer_entree(e: Box<Entree>) {
-    deposer(Trame::Horodatage(e));
+    let _ = deposer(Trame::Horodatage(e));
+}
+
+/// Dépose l'avis de MSG_ZEROCOPY `a` dans la file (zerocopie.rs) ; la file
+/// pleine, ou sans sa place (`deposer`) : il est rendu (un avis ne se perd
+/// pas).
+pub fn deposer_avis(a: Box<Avis>) -> Result<(), Box<Avis>> {
+    if let Err(Trame::Avis(a)) = deposer(Trame::Avis(a)) {
+        return Err(a);
+    }
+    Ok(())
 }
 
 /// Dépose `t` dans la file (sa place est réservée : rien à allouer) ;
-/// false : la file est pleine, ou n'a pas eu sa place (plus de mémoire au
-/// démarrage : `ajouter` ne fait alors pas `lo`, mais une carte y dépose
-/// encore ses copies de diffusion et ses entrées d'horodatage), et `t` est
-/// jetée.
-fn deposer(t: Trame) -> bool {
+/// rendue si elle n'y entre pas : la file est pleine, ou n'a pas eu sa
+/// place (plus de mémoire au démarrage : `ajouter` ne fait alors pas `lo`,
+/// mais une carte y dépose encore ses copies de diffusion et ses entrées
+/// d'horodatage).
+fn deposer(t: Trame) -> Result<(), Trame> {
     let mut f = FILE.verrouiller();
     if f.len() >= MAX.min(f.capacity()) {
-        return false;
+        return Err(t);
     }
     f.ajouter_derriere_dans_la_place(t);
-    true
+    Ok(())
 }
 
 /// Dans le contexte réseau (une réception, un verrou court de TCP) :
@@ -215,7 +234,8 @@ fn vider_ici() {
 /// le contexte réseau (voir l'en-tête) : rend vrai s'il en reste. `lo` :
 /// l'interface ; aucune si elle n'a pas pu être faite au démarrage
 /// (`ajouter`) alors que la file l'a été : une carte y dépose encore ses
-/// copies de diffusion et ses entrées d'horodatage, livrées de même.
+/// copies de diffusion et ses entrées d'horodatage, et le contexte réseau
+/// ses avis de MSG_ZEROCOPY, livrés de même.
 fn vider(lo: Option<&'static Interface>, budget: usize) -> bool {
     crate::ordonnanceur::sans_preemption(|| super::contexte::pendant(|| vider_sans_preemption(lo, budget)))
 }
@@ -239,6 +259,7 @@ fn vider_sans_preemption(lo: Option<&'static Interface>, budget: usize) -> bool 
                 super::ipv4::recevoir_la_diffusion(carte, p)
             }
             Trame::Horodatage(e) => horodatage::livrer(e),
+            Trame::Avis(a) => super::zerocopie::livrer(a),
         }
     }
     !FILE.verrouiller().is_empty()

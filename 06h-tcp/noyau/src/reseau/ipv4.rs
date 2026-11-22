@@ -902,6 +902,14 @@ fn fragmenter(c: Chemin, e: &Envoi, options: &[u8], mut p: Paquet) {
         if let Some(d) = demande.take() {
             q.poser_demande(d);
         }
+        // L'avis de MSG_ZEROCOPY, au dernier : Linux en donne une référence à
+        // chaque morceau, il vient quand le dernier est fini (zerocopie.rs).
+        // Jusque-là, `p` le garde (fini avec lui s'il est jeté avant).
+        if longueur == reste
+            && let Some(a) = p.prendre_avis()
+        {
+            q.poser_avis(a);
+        }
         let Some(o) = q.ajouter_fin(longueur) else { return MIB.ip(Ip::FragFails) };
         o.copy_from_slice(&p.donnees()[debut..debut + longueur]);
         envoyer(c, e, if debut == 0 { options } else { suite }, q, (debut / 8) as u16, longueur < reste);
