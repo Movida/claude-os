@@ -200,6 +200,9 @@ pub struct ErreurRecue<'a> {
     pub iif: u32,
     pub entete: &'a ipv4::EnteteRecu,
     pub message: &'a [u8],
+    /// L'heure d'arrivée du message (paquet::Contexte), que garde l'erreur
+    /// en file (SO_TIMESTAMP de la lecture par MSG_ERRQUEUE).
+    pub horodatage: u64,
     /// La taille vraie du message : l'erreur en file est un clone de son
     /// `sk_buff` (`ip_icmp_error`), et compte dans SO_RCVBUF autant que lui,
     /// quoi que le programme en lise.
@@ -243,7 +246,7 @@ fn erreur_recue(i: &'static Interface, iif: u32, h: &format_ipv4::Ipv4, ip: &ipv
     };
     let e = ErreurRecue {
         genre: m.genre, code: m.code, info, interne, origine: donnees, emetteur: h.source, destination: h.destination,
-        interface: i.index, iif, entete: ip, message: p.donnees(), taille: p.taille_vraie(),
+        interface: i.index, iif, entete: ip, message: p.donnees(), horodatage: p.contexte().horodatage, taille: p.taille_vraie(),
     };
     match interne.protocole {
         format_ipv4::UDP => super::udp::erreur(&e),

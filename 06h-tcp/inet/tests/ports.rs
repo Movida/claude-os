@@ -15,13 +15,17 @@ fn lien(adresse: [u8; 4], port: u16) -> Lien {
     Lien { adresse, port, distante: TOUT, port_distant: 0, reuseaddr: false, reuseport: false, uid: 1000, plage: 0, interface: 0 }
 }
 
+fn aucun_processeur(_: &u32) -> i32 {
+    -1
+}
+
 fn hachage_nul() -> u32 {
     0
 }
 
-/// Une recherche sans programme, d'un flux de hachage nul (le premier index
-/// d'un groupe).
-const AUCUN: Choix<'static, u32> = Choix { hachage: &hachage_nul, programme: None };
+/// Une recherche sur le processeur 0, sans programme ni processeur dit, d'un
+/// flux de hachage nul (le premier index d'un groupe).
+const AUCUN: Choix<'static, u32, u32> = Choix { ici: 0, processeur: &aucun_processeur, hachage: &hachage_nul, programme: None };
 
 #[test]
 fn partage_d_un_port() {
@@ -119,8 +123,14 @@ fn liees_a_une_interface() {
     t.lier(4, r, 4, 0).unwrap();
     t.lier(5, r, 5, 0).unwrap();
     assert_eq!(t.trouver(LO, 4000, LO, 6000, IF_LO, &AUCUN), Some(5), "a egalite, la plus recente");
+    // SO_INCOMING_CPU : à note égale, celle du processeur qui cherche ; une
+    // meilleure note l'emporte quand même.
+    let quatre = |&o: &u32| if o == 4 { 0 } else { -1 };
+    let de_4 = Choix { processeur: &quatre, ..AUCUN };
+    assert_eq!(t.trouver(LO, 4000, LO, 6000, IF_LO, &de_4), Some(4), "a egalite, celle de ce processeur");
     t.changer_interface(5, IF_LO);
     assert_eq!(t.trouver(LO, 4000, LO, 6000, IF_LO, &AUCUN), Some(5), "liee : +4");
+    assert_eq!(t.trouver(LO, 4000, LO, 6000, IF_LO, &de_4), Some(5), "liee : +4, plus que le processeur");
     assert_eq!(t.trouver(ICI, 4000, ICI, 6000, IF_ETH0, &AUCUN), Some(4));
     // La liaison compte moins que l'adresse : une socket liée à 0.0.0.0 et à
     // l'interface perd contre une liée à l'adresse (la première passe).
@@ -216,7 +226,7 @@ fn programme(k: &u32) -> u32 {
     *k
 }
 
-const PROGRAMME: Choix<'static, u32> = Choix { programme: Some(&programme), ..AUCUN };
+const PROGRAMME: Choix<'static, u32, u32> = Choix { programme: Some(&programme), ..AUCUN };
 
 /// L'ordre des membres (`socks[]`) : celui des `bind` ; une qui part est
 /// remplacée par la dernière ; le programme choisit par son index, trop grand

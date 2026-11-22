@@ -197,6 +197,11 @@ fn jhash_3words(a: u32, b: u32, c: u32, cle: u32) -> u32 {
     c.wrapping_sub(b.rotate_left(24))
 }
 
+/// Le processeur que dit une socket (SO_INCOMING_CPU).
+fn processeur_de(s: &Arc<Socket>) -> i32 {
+    s.processeur.load(Ordering::Relaxed)
+}
+
 fn hasard() -> u32 {
     aleatoire::u32()
 }
@@ -726,6 +731,7 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
                 match Paquet::copie(p.donnees()) {
                     Some(mut copie) => match filtrer(s, &p, lieu.carte, arrivee.somme) {
                         Some((n, somme)) => {
+                            copie.poser_contexte(p.contexte());
                             copie.couper(n);
                             deposer(s, copie, &Arrivee { somme, ..arrivee }, 0)
                         }
@@ -777,7 +783,8 @@ fn trouver(p: &Paquet, source: [u8; 4], port_source: u16, destination: [u8; 4], 
            -> Option<Arc<Socket>> {
     let hachage = || hachage_du_flux(destination, port, source, port_source);
     let programme = |f: &Arc<Filtre>| filtre::index_ip(f, p, udp::ENTETE, lieu.carte);
-    let c = Choix { hachage: &hachage, programme: Some(&programme) };
+    // UNIPROCESSEUR : le processeur qui cherche, le seul qui tourne : le 0.
+    let c = Choix { ici: 0, processeur: &processeur_de, hachage: &hachage, programme: Some(&programme) };
     PORTS.verrouiller().as_ref().and_then(|t| t.trouver(source, port_source, destination, port, lieu.interface, &c))
 }
 
@@ -831,10 +838,16 @@ struct Arrivee {
 
 /// Le datagramme `p` dans la file de la socket `s`, IP_PKTINFO préparé si
 /// elle l'a à cet instant (`udp_queue_rcv_one_skb`, `ipv4_pktinfo_prepare` :
-/// posé plus tard, la lecture dira l'interface 0 et l'adresse 0.0.0.0). `gso` : la taille
-/// des segments d'un datagramme que lo a gardé entier pour une socket qui a UDP_GRO (0 :
-/// un datagramme ordinaire, ou un segment seul).
+/// posé plus tard, la lecture dira l'interface 0 et l'adresse 0.0.0.0). Une
+/// socket connectée note le processeur qui l'a reçu, même si sa file le
+/// refuse (`__udp_queue_rcv_skb` : SO_INCOMING_CPU) ; une qui ne l'est pas
+/// reçoit de tout le monde, et Linux ne le note pas (mesuré : -1). `gso` : la taille des
+/// segments d'un datagramme que lo a gardé entier pour une socket qui a UDP_GRO (0 : un
+/// datagramme ordinaire, ou un segment seul).
 fn deposer(s: &Socket, p: Paquet, a: &Arrivee, gso: u16) {
+    if s.connectee.load(Ordering::Relaxed) {
+        s.arrivee_ici();
+    }
     let taille = p.taille_vraie();
     // S'il se condense (socket.rs, `deposer`) : ce qu'il garde après le filtre de la
     // socket, de l'en-tête IP au bout. Coupé par ce filtre, il l'a déjà fait, même dans une
@@ -852,7 +865,7 @@ fn deposer(s: &Socket, p: Paquet, a: &Arrivee, gso: u16) {
     let pktinfo = if s.pktinfo.load(Ordering::Relaxed) { (a.lieu.interface, a.lieu.reponse) } else { (0, format_ipv4::AUCUNE) };
     let d = Datagramme {
         regarde: false, paquet: p, source: a.source, port: a.port, destination: a.destination, pktinfo,
-        entete: a.entete, port_destination: a.port_destination, somme: a.somme, taille, condensee, gso,
+        entete: a.entete, port_destination: a.port_destination, somme: a.somme, taille, condensee, gso, pertes: 0,
     };
     // `__udp_queue_rcv_skb` : la file pleine (RcvbufErrors) ou notre manque de mémoire
     // (MemErrors), avec InErrors ; la mémoire de la machine qui refuse n'en compte aucun
@@ -1080,7 +1093,8 @@ pub fn erreur(e: &ErreurRecue) {
     // n'est pas passé, le hachage choisit.
     let (locale, distante) = (i.source, i.destination);
     let hachage = || hachage_du_flux(locale, port_source, distante, port_destination);
-    let c = Choix { hachage: &hachage, programme: None };
+    // UNIPROCESSEUR : le processeur qui cherche, le seul qui tourne : le 0.
+    let c = Choix { ici: 0, processeur: &processeur_de, hachage: &hachage, programme: None };
     let Some(s) = PORTS.verrouiller().as_ref()
         .and_then(|t| t.trouver(i.destination, port_destination, i.source, port_source, e.interface, &c)) else {
         return MIB.icmp(inet::snmp::Icmp::InErrors);
@@ -1129,7 +1143,7 @@ pub fn signaler(s: &Socket, e: &ErreurRecue, errno: i32, fatale: bool, port: u16
             if s.mettre_en_file(ErreurEnFile {
                 errno, origine: socket::ORIGINE_ICMP, genre: e.genre, code: e.code, info: e.info, ee_data,
                 adresse: e.interne.destination, port, emetteur: e.emetteur, interface: e.interface,
-                arrivee: e.destination, entete: *e.entete, somme: somme_linux(e.message), donnees, taille: e.taille,
+                arrivee: e.destination, entete: *e.entete, somme: somme_linux(e.message), horodatage: e.horodatage, donnees, taille: e.taille,
             }) {
                 // En file, elle a aussi posé sk_err, sous le même verrou
                 // (`mettre_en_file` dit pourquoi) : reste le second

@@ -388,8 +388,8 @@ impl<T: Clone, P> Table<T, P> {
     /// La socket qui reçoit un datagramme de `source`:`port_source` pour
     /// `destination`:`port`, arrivé par l'interface `iif`
     /// (`__udp4_lib_lookup`, voir plus haut) ; `c` : de quoi choisir dans un
-    /// groupe.
-    pub fn trouver(&self, source: [u8; 4], port_source: u16, destination: [u8; 4], port: u16, iif: u32, c: &Choix<P>)
+    /// groupe, et le processeur qui cherche.
+    pub fn trouver(&self, source: [u8; 4], port_source: u16, destination: [u8; 4], port: u16, iif: u32, c: &Choix<T, P>)
                    -> Option<T> {
         // `compute_score`.
         let note = |e: &Entree<T>, locale: [u8; 4]| -> Option<u32> {
@@ -416,7 +416,7 @@ impl<T: Clone, P> Table<T, P> {
             if l.interface != 0 {
                 n += 4;
             }
-            Some(n)
+            Some(n + c.ici(&e.objet) as u32)
         };
         // `udp4_lib_lookup4` : une connectée à l'émetteur, exactement, dans la liste de son
         // quadruplet (celui de son premier `connect`), la plus récemment entrée.

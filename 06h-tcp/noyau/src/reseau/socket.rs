@@ -37,7 +37,7 @@
 //! tient la socket (le `fdget` de 6e) jusqu'à ce qu'un datagramme arrive.
 
 use super::ipv4::EnteteRecu;
-use super::paquet::{Paquet, Retenue};
+use super::paquet::{Contexte, Paquet, Retenue};
 use super::snmp::MIB;
 use crate::appels_fichiers::FichierTenu;
 use crate::attente::{self, FileAttente, Mutex, Sommeil};
@@ -49,7 +49,7 @@ use crate::verrou::Verrou;
 use crate::faillible::{self, FileFaillible};
 use crate::{cpu, temps};
 use alloc::collections::VecDeque;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use inet::reserve::Reserve;
 use inet::snmp::Udp;
 
@@ -205,6 +205,10 @@ pub struct ErreurEnFile {
     /// La somme de tout le message ICMP (IP_CHECKSUM : `icmp_rcv` l'a
     /// calculée en le vérifiant, CHECKSUM_COMPLETE).
     pub somme: u32,
+    /// L'heure d'arrivée du message ICMP (paquet::Contexte) ; 0 pour une
+    /// erreur locale, que Linux fait sans heure (`ip_local_error`) : la
+    /// lecture lui donne la sienne (SO_TIMESTAMP, `__sock_recv_timestamp`).
+    pub horodatage: u64,
     pub donnees: Paquet,
     /// Sa taille vraie (elle compte dans SO_RCVBUF, avec les datagrammes).
     pub taille: usize,
@@ -262,6 +266,10 @@ pub struct Datagramme {
     /// rend un seul `recvmsg`, avec cette taille en message de contrôle) ; 0 : un
     /// datagramme ordinaire, ou un seul segment.
     pub gso: u16,
+    /// Les pertes de la socket quand il est arrivé, si elle avait alors
+    /// SO_RXQ_OVFL (`dropcount` : `sock_skb_set_dropcount`, et pour UDP le
+    /// même compte avant chaque lot, `__udp_enqueue_schedule_skb`) ; 0 sinon.
+    pub pertes: u32,
 }
 
 impl ErreurEnFile {
@@ -272,7 +280,7 @@ impl ErreurEnFile {
         let donnees = Paquet::vide(0)?;
         Some(ErreurEnFile {
             errno, origine: ORIGINE_LOCALE, genre: 0, code: 0, info, ee_data: 0, adresse, port, emetteur: [0; 4], interface: 0,
-            arrivee: [0; 4], entete: EnteteRecu::AUCUN, somme: 0, taille: inet::assemblage::tete(formats::reseau::ipv4::ENTETE), donnees,
+            arrivee: [0; 4], entete: EnteteRecu::AUCUN, somme: 0, horodatage: 0, taille: inet::assemblage::tete(formats::reseau::ipv4::ENTETE), donnees,
         })
     }
 
@@ -363,6 +371,8 @@ pub struct Options {
     pub oobinline: bool,
     pub no_check: bool,
     pub priority: u32,
+    /// SO_MARK (`sk_mark`) : la marque de ses envois (paquet::Contexte).
+    pub mark: u32,
     /// SO_LINGER : en marche, et le délai en tics (`sk_lingertime`, en
     /// jiffies) : LINGER_INFINI pour un délai qui ne finit pas.
     pub linger: (bool, u64),
@@ -489,6 +499,27 @@ pub const LINGER_INFINI: u64 = i64::MAX as u64;
 pub const VERROU_SNDBUF: u8 = 1;
 pub const VERROU_RCVBUF: u8 = 2;
 
+/// Les drapeaux de réception de `Socket::drapeaux`, ceux du `sk_flags` de
+/// Linux : SO_TIMESTAMP, SO_TIMESTAMPNS et leurs formes _NEW posent
+/// RCVTSTAMP, RCVTSTAMPNS (les nanosecondes) et TSTAMP_NEW (la forme
+/// _NEW, dite par le type du message de contrôle : les deux ont 16 octets
+/// sur x86_64) ; TIMESTAMP (SOCK_TIMESTAMP) : une lecture garde l'heure de
+/// son datagramme pour SIOCGSTAMP, posé par SIOCGSTAMP lui-même et par
+/// toute forme de SO_TIMESTAMP, et jamais retiré (`sock_enable_timestamp`) ;
+/// RXQ_OVFL, RCVMARK, RCVPRIORITY : leurs options ; INQ : SO_INQ d'AF_UNIX
+/// (le `recvmsg_inq` de son `unix_sock`).
+pub const RCVTSTAMP: u16 = 1;
+pub const RCVTSTAMPNS: u16 = 2;
+pub const TSTAMP_NEW: u16 = 4;
+pub const TIMESTAMP: u16 = 8;
+pub const RXQ_OVFL: u16 = 16;
+pub const RCVMARK: u16 = 32;
+pub const RCVPRIORITY: u16 = 64;
+pub const INQ: u16 = 128;
+
+/// `sk_stamp` avant toute lecture (SK_DEFAULT_STAMP : -1 s).
+pub const HORODATAGE_AUCUN: i64 = -1_000_000_000;
+
 /// La mémoire des options d'une socket (`optmem_max`, net.core) : ce que
 /// `sock_kmalloc` lui laisse prendre en tout (son filtre, filtre.rs ; ses
 /// messages de contrôle d'un envoi le temps de les lire, appels_reseau.rs).
@@ -510,6 +541,26 @@ pub fn appelant_privilegie() -> bool {
 static COOKIES: AtomicU64 = AtomicU64::new(0);
 
 impl Socket {
+    /// Le drapeau de réception `d` est-il posé (`sock_flag`) ?
+    pub fn drapeau(&self, d: u16) -> bool {
+        self.drapeaux.load(Ordering::Relaxed) & d != 0
+    }
+
+    /// Pose ou retire les drapeaux `d` (`sock_valbool_flag`).
+    pub fn poser_drapeau(&self, d: u16, oui: bool) {
+        if oui {
+            self.drapeaux.fetch_or(d, Ordering::Relaxed);
+        } else {
+            self.drapeaux.fetch_and(!d, Ordering::Relaxed);
+        }
+    }
+
+    /// Un paquet arrive pour elle sur ce processeur (`sk_incoming_cpu_update`) :
+    /// UNIPROCESSEUR, le seul qui tourne, le 0.
+    pub fn arrivee_ici(&self) {
+        self.processeur.store(0, Ordering::Relaxed);
+    }
+
     /// SO_COOKIE (`sock_gen_cookie`) : celui de la socket, donné au premier
     /// besoin ; deux appels concurrents gardent le même (le premier
     /// `compare_exchange` gagne, comme le `atomic64_cmpxchg` de Linux).
@@ -529,7 +580,7 @@ impl Socket {
 impl Options {
     pub const DEFAUT: Options = Options {
         reuseaddr: false, reuseport: false, broadcast: false, keepalive: false, debug: false, dontroute: false,
-        oobinline: false, no_check: false, priority: 0, linger: (false, 0), verrous_tampons: 0,
+        oobinline: false, no_check: false, priority: 0, mark: 0, linger: (false, 0), verrous_tampons: 0,
         busy_poll: 0, prefer_busy_poll: false, busy_poll_budget: 0, wifi_status: false, nofcs: false,
         txtime: false, txtime_horloge: 0, txtime_drapeaux: 0, txrehash: 1, rcvlowat: 1,
         rcvtimeo: None, sndtimeo: None, tos: 0, ttl: None, pktinfo: false, unicast_if: 0, interface: 0, recverr: false, pmtudisc: 1,
@@ -595,6 +646,20 @@ pub struct Socket {
     /// écoute (`tcp_listendrop`, `tcp_drop_reason`). Un `atomic_t` chez Linux :
     /// il fait le tour.
     pub pertes: AtomicU32,
+    /// Ses drapeaux de réception (les bits du `sk_flags` de Linux qui les
+    /// tiennent, atomiques comme eux : la tâche du réseau et l'envoi
+    /// d'AF_UNIX les lisent sans le `Mutex`) : voir `RCVTSTAMP` et la suite.
+    pub drapeaux: AtomicU16,
+    /// L'heure du dernier datagramme lu (`sk_stamp`), que rend SIOCGSTAMP
+    /// (appels_reseau.rs, `heure_du_dernier` ; la lecture l'écrit :
+    /// `heure_lue`, `controle_udp`) : HORODATAGE_AUCUN tant que rien n'a été
+    /// lu ; 0 : une lecture sans heure à garder, SIOCGSTAMP prendra la sienne.
+    pub horodatage: AtomicI64,
+    /// SO_INCOMING_CPU (`sk_incoming_cpu`) : le processeur qui a reçu son
+    /// dernier paquet (une socket UDP connectée, une connexion TCP), ou
+    /// celui que le programme a posé ; -1 au départ. Une recherche de
+    /// socket préfère, à note égale, celle de ce processeur.
+    pub processeur: AtomicI32,
     /// Ce que la tâche du réseau doit savoir d'une socket quand une erreur
     /// ICMP arrive, sans prendre le `Mutex` : est-elle connectée (le
     /// `sk_state` de Linux) ? a-t-elle IP_RECVERR (un bit atomique de
@@ -699,6 +764,9 @@ impl Socket {
             rcvbuf: AtomicU32::new(TAMPON_DEFAUT),
             sndbuf: AtomicU32::new(TAMPON_DEFAUT),
             pertes: AtomicU32::new(0),
+            drapeaux: AtomicU16::new(0),
+            horodatage: AtomicI64::new(HORODATAGE_AUCUN),
+            processeur: AtomicI32::new(-1),
             connectee: AtomicBool::new(false),
             recverr: AtomicBool::new(false),
             place_manquee: AtomicBool::new(false),
@@ -787,6 +855,8 @@ impl Socket {
     /// (udp.rs).
     pub fn deposer(&self, mut d: Datagramme, admission: Admission) -> Result<(), Rejet> {
         let rcvbuf = self.rcvbuf.load(Ordering::Relaxed) as usize;
+        // Les pertes d'avant lui, si la socket veut les savoir (SO_RXQ_OVFL).
+        d.pertes = if self.drapeau(RXQ_OVFL) { self.pertes.load(Ordering::Relaxed) } else { 0 };
         {
             let mut r = self.reception.verrouiller();
             let refuse = match admission {
@@ -1054,12 +1124,21 @@ pub struct Recu {
     /// UDP_GRO (`Datagramme::gso`) : son message de contrôle SOL_UDP/UDP_GRO.
     pub gso: u16,
     pub ip: Option<ControleIp>,
+    /// Ce que disent les messages de contrôle de SOL_SOCKET : l'heure
+    /// d'arrivée, la marque et la priorité (paquet::Contexte ; une heure 0 :
+    /// aucune, la lecture prendra la sienne), les pertes d'avant lui
+    /// (`Datagramme::pertes`).
+    pub contexte: Contexte,
+    pub pertes: u32,
 }
 
 impl Recu {
     /// Rien de reçu, ou un flux : ni émetteur, ni messages de contrôle IP.
     pub fn sans_emetteur(longueur: usize, coupe: bool) -> Recu {
-        Recu { vide: true, longueur, source: [0; 4], port: 0, destination: [0; 4], pktinfo: (0, [0; 4]), coupe, gso: 0, ip: None }
+        Recu {
+            vide: true, longueur, source: [0; 4], port: 0, destination: [0; 4], pktinfo: (0, [0; 4]), coupe, gso: 0, ip: None,
+            contexte: Contexte::default(), pertes: 0,
+        }
     }
 }
 
@@ -1128,7 +1207,8 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
             }
             if let Some(k) = k {
                 let premier = &mut r.file[k];
-                let (source, port, destination, pktinfo, gso) = (premier.source, premier.port, premier.destination, premier.pktinfo, premier.gso);
+                let (source, port, destination, pktinfo) = (premier.source, premier.port, premier.destination, premier.pktinfo);
+                let (contexte, pertes, gso) = (premier.paquet.contexte(), premier.pertes, premier.gso);
                 let total = premier.paquet.longueur();
                 let dispo = total - reste;
                 // La somme que rendra IP_CHECKSUM : seulement si elle est demandée, et pas
@@ -1190,7 +1270,7 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                 } else {
                     s.peek_recule(longueur);
                 }
-                return Ok(Recu { vide: false, longueur, source, port, destination, pktinfo, coupe, gso, ip: Some(ip) });
+                return Ok(Recu { vide: false, longueur, source, port, destination, pktinfo, coupe, gso, ip: Some(ip), contexte, pertes });
             }
         }
         // Rien en file : EAGAIN sans attendre, même après l'arrêt de la

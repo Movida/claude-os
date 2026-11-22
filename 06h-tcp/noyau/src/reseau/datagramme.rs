@@ -315,6 +315,10 @@ pub struct Controle {
     /// IP_RETOPTS : les options de cet envoi, à la place de celles de la
     /// socket (IP_OPTIONS), même vides (l'`ipc.opt` de Linux, alors posé).
     pub options: Option<format_ipv4::OptionsSortantes>,
+    /// SO_MARK et SO_PRIORITY de cet envoi (le `sockc` de son `ipcm_cookie`),
+    /// à la place de ceux de la socket ; IP_TOS donne aussi la priorité.
+    pub marque: Option<u32>,
+    pub priorite: Option<u32>,
     /// UDP_SEGMENT de cet envoi (`udp_cmsg_send`, un `u16`), à la place de celui de la
     /// socket, 0 compris (« pas de segmentation »).
     pub gso: Option<u16>,
@@ -414,6 +418,11 @@ pub struct Depart {
     /// (`destination` est alors sa première étape).
     options: format_ipv4::OptionsSortantes,
     destination_finale: [u8; 4],
+    /// La marque et la priorité de ses paquets (`ipcm_init_sk`, puis ses
+    /// messages de contrôle) : celles du premier envoi d'un bouchon
+    /// (`ip_setup_cork`), qui garde son `Depart`.
+    marque: u32,
+    priorite: u32,
     /// UDP_SEGMENT (`cork->gso_size`) : celui du premier envoi d'un bouchon, qui le garde
     /// d'un envoi à l'autre (mesuré : un changement de l'option entre deux envois bouchés ne
     /// compte pas). 0 : aucun ; toujours 0 pour ping.
@@ -571,6 +580,7 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
         chemin, source, destination: premiere, mtu: ipv4::mtu_d_envoi(pmtudisc, &chemin, premiere),
         ttl: c.ttl, tos: c.tos.unwrap_or(inet.options.tos), confirmer: drapeaux & MSG_CONFIRM != 0, options,
         destination_finale: if p.route_source != 0 { destination } else { premiere },
+        marque: c.marque.unwrap_or(inet.options.mark), priorite: c.priorite.unwrap_or(inet.options.priority),
         gso: c.gso.unwrap_or(inet.options.gso_size),
     };
     if drapeaux & MSG_PROBE != 0 {
@@ -623,7 +633,7 @@ pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_blo
     let permis = |x: usize| s.envois.as_ref().is_none_or(|r| r.morceau_permis(x));
     a.ajouter(charge, 8, bouche, permis).map_err(|()| jete(-ENOBUFS))?;
     let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
-    p.poser_contexte(Contexte { hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
+    p.poser_contexte(Contexte { marque: d.marque, priorite: d.priorite, hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
     p.poser_assemblage(&a);
     attacher(s, &mut p);
     let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };

@@ -312,6 +312,31 @@ static void controle(void)
         snprintf(nom, sizeof nom, "message de SOL_UDP de type %d : EINVAL", type);
         verifier(erreur(sendmsg(e, &m, 0)) == EINVAL, nom);
     }
+    /* `udp_cmsg_send` lit SOL_UDP en premier, `ip_cmsg_send` ensuite SOL_IP et SOL_SOCKET : un
+     * SO_MARK sans CAP_NET_ADMIN (EPERM) devant un message de SOL_UDP faux donne EINVAL, devant un
+     * juste son EPERM (avec les droits, il passe). */
+    for (int faux = 0; faux < 2; faux++) {
+        char c[CMSG_SPACE(4) + CMSG_SPACE(4)] = { 0 };
+        uint8_t d[100] = { 0 };
+        struct iovec v = { d, sizeof d };
+        struct msghdr m = { .msg_name = &a, .msg_namelen = sizeof a, .msg_iov = &v, .msg_iovlen = 1, .msg_control = c,
+                            .msg_controllen = sizeof c };
+        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+        h->cmsg_level = SOL_SOCKET;
+        h->cmsg_type = SO_MARK;
+        h->cmsg_len = CMSG_LEN(4);
+        h = CMSG_NXTHDR(&m, h);
+        h->cmsg_level = SOL_UDP;
+        h->cmsg_type = UDP_SEGMENT;
+        h->cmsg_len = CMSG_LEN(faux ? 4 : 2);
+        *(uint16_t *)CMSG_DATA(h) = 1000;
+        long r1 = sendmsg(e, &m, 0);
+        int attendu_ok = !faux && geteuid() == 0;
+        char nom[120];
+        snprintf(nom, sizeof nom, "SO_MARK puis un message de SOL_UDP %s : %s", faux ? "faux" : "juste",
+                 faux ? "EINVAL, avec ou sans droits" : geteuid() == 0 ? "tout passe (les droits)" : "EPERM (sans les droits)");
+        verifier(attendu_ok ? r1 == 100 && recu_ok(r, (size_t[]){ 100 }, 1) : erreur(r1) == (faux ? EINVAL : EPERM), nom);
+    }
     /* Le message remplace l'option de la socket, 0 compris. */
     poser(e, UDP_SEGMENT, 1000);
     int ok = envoyer(e, &a, 3000, 0, 2, 0) == 3000 && recu_ok(r, (size_t[]){ 3000 }, 1);

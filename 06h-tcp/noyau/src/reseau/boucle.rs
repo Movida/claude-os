@@ -197,7 +197,12 @@ fn vider_sans_preemption(i: &'static Interface, budget: usize) -> bool {
         let Some(t) = FILE.verrouiller().pop_front() else { return false };
         match t.copie_de {
             None => super::recevoir(i, t.paquet),
-            Some(carte) => super::ipv4::recevoir_la_diffusion(carte, t.paquet),
+            Some(carte) => {
+                // La copie d'une diffusion arrive à son tour (`netif_rx`).
+                let mut p = t.paquet;
+                p.horodater(crate::temps::ns_calendrier());
+                super::ipv4::recevoir_la_diffusion(carte, p)
+            }
         }
     }
     !FILE.verrouiller().is_empty()

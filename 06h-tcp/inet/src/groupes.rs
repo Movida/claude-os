@@ -78,13 +78,25 @@ pub enum Refus {
 }
 
 /// Ce que sait une recherche de socket pour choisir dans un groupe.
-pub struct Choix<'a, P> {
+pub struct Choix<'a, T, P> {
+    /// Le processeur qui cherche (`raw_smp_processor_id`).
+    pub ici: i32,
+    /// Le processeur que dit une socket (SO_INCOMING_CPU, -1 : aucun).
+    pub processeur: &'a dyn Fn(&T) -> i32,
     /// Le hachage du flux (`udp_ehashfn`), calculé seulement s'il sert.
     pub hachage: &'a dyn Fn() -> u32,
     /// Le programme d'un groupe passé sur le paquet : l'index qu'il rend.
     /// None : la recherche n'a pas de paquet (celle d'une erreur ICMP,
     /// `__udp4_lib_err` : le hachage seul).
     pub programme: Option<&'a dyn Fn(&P) -> u32>,
+}
+
+impl<T, P> Choix<'_, T, P> {
+    /// La socket `o` dit-elle le processeur qui cherche ? Une recherche lui
+    /// donne un point de plus (`compute_score`).
+    pub fn ici(&self, o: &T) -> bool {
+        (self.processeur)(o) == self.ici
+    }
 }
 
 /// Ajoute `x` à la fin de `v`, la place réservée d'abord : plus de mémoire,
@@ -222,7 +234,7 @@ impl<P> Groupes<P> {
     /// (voir plus haut). `valide` : une membre peut-elle être choisie par le
     /// hachage (pas connectée : `TCP_ESTABLISHED`). None : `numero` n'a pas
     /// de groupe.
-    pub fn choisir(&self, numero: u64, c: &Choix<P>, valide: impl Fn(u64) -> bool) -> Option<u64> {
+    pub fn choisir<T>(&self, numero: u64, c: &Choix<T, P>, valide: impl Fn(u64) -> bool) -> Option<u64> {
         let g = &self.groupes[self.ou(numero)?];
         if let (Some(p), Some(executer)) = (&g.programme, c.programme)
             && let Some(&m) = g.membres.get(executer(p) as usize)
