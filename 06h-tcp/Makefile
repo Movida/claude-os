@@ -235,9 +235,10 @@ boot.bin: programmes.cpio FORCE
 #     F_GETLK, EDEADLK et la fin d'un processus ; sur l'hôte aussi, dans
 #     /dev/shm ;
 #   - pidfd : gcc -static, les pidfd : pidfd_open, le fichier,
-#     pidfd_send_signal, PIDFD_GET_INFO, pidfd_getfd, CLONE_PIDFD, dans un
-#     processus, puis deux (a et b, lancés ensemble) pour Yama et
-#     PR_SET_PTRACER ; sur l'hôte aussi, dans /dev/shm ;
+#     pidfd_send_signal, PIDFD_GET_INFO, pidfd_getfd, CLONE_PIDFD,
+#     SO_PASSPIDFD, SO_PEERPIDFD et SCM_PIDFD, dans un processus, puis deux
+#     (a et b, lancés ensemble) pour Yama, PR_SET_PTRACER, et le pidfd d'un
+#     pair recueilli ; sur l'hôte aussi, dans /dev/shm ;
 #   - arbre : gcc -static, liste /etc, /home et /dev ;
 #   - segments : gcc -static, ses propres segments projetés depuis son
 #     fichier (MADV_DONTNEED relit le fichier) ; sur l'hôte aussi ;
