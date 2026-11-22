@@ -141,6 +141,9 @@ const MAPS_SANS_MEMOIRE: u32 = 39;
 const PIPE_MAX_SIZE: u32 = 6;
 const PIPE_USER_PAGES_SOFT: u32 = 7;
 const PIPE_USER_PAGES_HARD: u32 = 8;
+/// /proc/sys/kernel/yama/ptrace_scope (pidfd.rs) : 1, le réglage d'Ubuntu,
+/// que suit pidfd_getfd.
+const YAMA_PTRACE_SCOPE: u32 = 43;
 
 /// Le périphérique de procfs (un numéro anonyme, après celui du tmpfs de la
 /// racine, 0:20).
@@ -167,6 +170,11 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     p.ajouter(fs, b"pipe-max-size", 0o644, (0, 0), reglage(PIPE_MAX_SIZE), maintenant)?;
     p.ajouter(fs, b"pipe-user-pages-hard", 0o644, (0, 0), reglage(PIPE_USER_PAGES_HARD), maintenant)?;
     p.ajouter(fs, b"pipe-user-pages-soft", 0o644, (0, 0), reglage(PIPE_USER_PAGES_SOFT), maintenant)?;
+    // Yama (security/yama/yama_lsm.c) : son réglage, en 0644 à root (nos
+    // programmes ne l'écrivent pas : EACCES).
+    let kernel = p.ajouter(sys, b"kernel", 0o555, (0, 0), Contenu::Dossier, maintenant)?;
+    let yama = p.ajouter(kernel, b"yama", 0o555, (0, 0), Contenu::Dossier, maintenant)?;
+    p.ajouter(yama, b"ptrace_scope", 0o644, (0, 0), reglage(YAMA_PTRACE_SCOPE), maintenant)?;
     p.ajouter(racine, b"stat", 0o444, (0, 0), Contenu::Fichier { source: STAT_NOYAU, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"uptime", 0o444, (0, 0), Contenu::Fichier { source: UPTIME, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, maintenant)?;
@@ -850,7 +858,8 @@ impl Monte for ProcVue<'_> {
 /// séquences et les valeurs de /proc, les attributs de /sys.
 pub fn lecture(source: u32) -> Lecture {
     match source {
-        OVERCOMMIT_MEMORY | MMAP_MIN_ADDR | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | PIPE_USER_PAGES_HARD => Lecture::Valeur,
+        OVERCOMMIT_MEMORY | MMAP_MIN_ADDR | PIPE_MAX_SIZE | PIPE_USER_PAGES_SOFT | PIPE_USER_PAGES_HARD
+        | YAMA_PTRACE_SCOPE => Lecture::Valeur,
         MAPS | MAPS_SANS_MEMOIRE | STATM | COMM | STAT | STAT_FIL | STATUS | FDINFO | BANNIERE | STAT_NOYAU | UPTIME | CPUINFO => Lecture::Sequence,
         // Nommées une à une, sans cas par défaut : une source que cette liste
         // ne connaît pas est une erreur du noyau, pas un attribut.
@@ -887,6 +896,17 @@ pub fn refus_de_stat(o: Objet) -> Result<(), Erreur> {
     let Objet::Monte(fichiers::montages::Systeme(s), i) = o else { return Ok(()) };
     let (genre, n, _) = decoder(i);
     if s as usize == vfs::PROC && genre == DOSSIER_FD && processus_de(n).is_none() { Err(Erreur::ENOENT) } else { Ok(()) }
+}
+
+/// Le numéro du dossier /proc/<n> qu'est l'objet `o`, s'il en est un : un
+/// processus, ou un fil (/proc/<tid>, que Linux ouvre de la même façon).
+/// Un tel dossier ouvert tient lieu de pidfd du processus pour
+/// pidfd_send_signal (le `tgid_pidfd_to_pid` de Linux) ; pas
+/// /proc/<pid>/task/<tid>.
+pub fn numero_du_dossier(o: Objet) -> Option<u32> {
+    let Objet::Monte(fichiers::montages::Systeme(s), i) = o else { return None };
+    let (genre, n, _) = decoder(i);
+    (s as usize == crate::vfs::PROC && genre == PROCESSUS).then_some(n)
 }
 
 /// Les données du fichier ouvert d'une source.
@@ -1025,6 +1045,7 @@ fn valeur(source: u32) -> Result<Vec<u8>, Erreur> {
         PIPE_MAX_SIZE => writeln!(t, "{}", crate::tube::TAILLE_MAX),
         PIPE_USER_PAGES_SOFT => writeln!(t, "{}", crate::tube::PAGES_UTILISATEUR_DOUCE),
         PIPE_USER_PAGES_HARD => writeln!(t, "{}", crate::tube::PAGES_UTILISATEUR_DURE),
+        YAMA_PTRACE_SCOPE => writeln!(t, "1"),
         // La plus petite adresse qu'un programme peut projeter.
         _ => writeln!(t, "{}", ADRESSE_MIN),
     };
@@ -1357,8 +1378,8 @@ fn status(n: u32) -> Result<Vec<u8>, Erreur> {
 ///     `ino`, celui que montre fstat ;
 ///   - ses verrous (`show_fd_locks` : verrous_de_fichiers::fdinfo) ;
 ///   - ce que sa sorte a à dire (`show_fdinfo`) : un eventfd, un epoll,
-///     un signalfd, un timerfd ; rien pour le reste (un fichier, un tube,
-///     /dev/null, /proc).
+///     un signalfd, un timerfd, un pidfd ; rien pour le reste (un fichier,
+///     un tube, /dev/null, /proc).
 fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
     const O_CLOEXEC: u32 = 0o2000000;
     let (n, fd) = ((argument >> 32) as u32, argument & 0xff_ffff);
@@ -1378,6 +1399,7 @@ fn fdinfo(argument: u64) -> Result<Vec<u8>, Erreur> {
             Prive::Epoll(x) => x.fdinfo(&mut e),
             Prive::SignalFd(x) => x.fdinfo(&mut e),
             Prive::TimerFd(x) => x.fdinfo(&mut e),
+            Prive::PidFd(x) => x.fdinfo(&mut e),
             Prive::Aucun | Prive::Tube(..) => Ok(()),
         }
     })();

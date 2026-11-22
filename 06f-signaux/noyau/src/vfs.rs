@@ -123,7 +123,8 @@ pub const SYS: usize = 1;
 /// en cours (le `path_get` de Linux) ou un fichier ouvert : un inode du
 /// tmpfs par sa référence (`Tmpfs::prendre`), un inode de /proc ou de /sys
 /// par son instance (inodes_du_noyau.rs : elle garde ses dates, même
-/// invalide) ; rien pour l'inode anonyme. Sous le verrou des fichiers.
+/// invalide) ; rien pour l'inode anonyme ni pour pidfs. Sous le verrou des
+/// fichiers.
 pub fn prendre_objet(fs: &mut Tmpfs, o: Objet) {
     match o.tmpfs() {
         Some(n) => fs.prendre(n),

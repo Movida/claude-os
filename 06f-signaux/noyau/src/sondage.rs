@@ -133,6 +133,7 @@ pub fn sonder(o: &FichierTenu, table: &mut Table) -> u32 {
         Sorte::EventFd => o.eventfd().sonder(table, o),
         Sorte::TimerFd => o.timerfd().sonder(table, o),
         Sorte::SignalFd => o.signalfd().sonder(table, o),
+        Sorte::PidFd => o.pidfd().sonder(table, o),
         // /dev/random : prêt à lire dès que son générateur l'est, et le
         // nôtre l'est dès le démarrage (`random_poll` : POLLIN | POLLRDNORM,
         // 0x41 mesuré). /dev/urandom n'a pas d'opération de sondage.

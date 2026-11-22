@@ -451,7 +451,7 @@ static void arborescence(void)
      * dans /proc/sys, par les octets (`namecmp`). */
     verifier(DANS_L_ORDRE("/proc", "sys", "stat", "uptime", "cpuinfo", "version", "self", "thread-self", moi)
              && DANS_L_ORDRE("/proc/self", "task", "fd", "fdinfo", "status", "comm", "stat", "statm", "maps", "exe")
-             && DANS_L_ORDRE("/proc/sys", "fs", "vm")
+             && DANS_L_ORDRE("/proc/sys", "fs", "kernel", "vm")
              && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
              && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory"),
              "/proc liste ses dossiers dans l'ordre de Linux");
@@ -1428,7 +1428,7 @@ static void fdinfo(void)
     fstat(f, &st);
     /* Les drapeaux : O_LARGEFILE (0100000) à l'open, pas pour pipe2, eventfd ; O_CLOEXEC d'après
      * le descripteur. Nos montages, chez nous : 21 la racine, 22 /proc, 16 pipefs, 17
-     * anon_inodefs (ceux de Linux pour ces deux-là). */
+     * anon_inodefs, 4 pidfs (ceux de Linux pour ces trois-là). */
     verifier(fdinfo_est(f, 0102002, 21, ""), "fdinfo d'un fichier O_RDWR|O_APPEND a la position 3 : pos, flags 0102002, mnt_id, ino");
     int g = open(nom, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     verifier(fdinfo_est(g, 02104000, 21, ""), "O_RDONLY|O_CLOEXEC|O_NONBLOCK : flags 02104000");
@@ -1541,7 +1541,7 @@ static void fdinfo(void)
     close(r2);
     verifier(strcmp(apres_entete(ep, t, sizeof t), le) == 0, "les deux fermes : leurs lignes s'en vont");
     (void)ancien;
-    /* signalfd, timerfd. */
+    /* signalfd, timerfd, pidfd. */
     sigset_t m;
     sigemptyset(&m);
     sigaddset(&m, SIGUSR1);
@@ -1565,6 +1565,13 @@ static void fdinfo(void)
              && fdinfo_est(tf2, 02, 17, "clockid: 0\nticks: 1\nsettime flags: 01\nit_value: (0, 0)\nit_interval: (0, 0)\n")
              && fdinfo_est(tf3, 02, 17, "clockid: 7\nticks: 0\nsettime flags: 00\nit_value: (0, 0)\nit_interval: (0, 0)\n"),
              "fdinfo d'un timerfd : clockid, ticks, settime flags, it_value, it_interval");
+    int pidfd = syscall(SYS_pidfd_open, getpid(), 0);
+    char p1[64], p2[64];
+    snprintf(p1, sizeof p1, "Pid:\t%d\n", getpid());
+    snprintf(p2, sizeof p2, "Pid:\t%d\nNSpid:\t%d\n", getpid(), getpid());
+    x = apres_entete(pidfd, t, sizeof t);
+    verifier(fdinfo_est(pidfd, 02000002, 4, NULL) && (strcmp(x, p1) == 0 || (!chez_nous && strcmp(x, p2) == 0)),
+             "fdinfo d'un pidfd : Pid (et NSpid, avec les espaces de noms des processus)");
     /* Le dossier fdinfo/ et ses fichiers ; la liste, celle de fd/, en DT_REG. */
     struct stat a1, a2;
     snprintf(t, sizeof t, "/proc/self/fdinfo/%d", f);
@@ -1604,7 +1611,7 @@ static void fdinfo(void)
         /* Chez nous, aucun processus 1 et une seule identité : rien à comparer ; sur l'hôte, en root ou
          * avec un processus 1 du même utilisateur (un conteneur). Le dire, plutôt que de passer sans rien. */
         printf("[linux] proc : fdinfo d'un processus d'un autre utilisateur : saute (aucun processus d'une autre identite)\n");
-    int fermer[] = { f, g, d, p, tube[1], nul, pr, e2, e3, ep, sf, tf, tf2, tf3 };
+    int fermer[] = { f, g, d, p, tube[1], nul, pr, e2, e3, ep, sf, tf, tf2, tf3, pidfd };
     for (size_t k = 0; k < sizeof fermer / sizeof *fermer; k++)
         close(fermer[k]);
     unlink(nom);

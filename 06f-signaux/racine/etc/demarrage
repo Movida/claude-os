@@ -34,6 +34,12 @@ LANG=C.UTF-8 HOME=/tmp /bin/pile un 'deux mots'
 /bin/verrous /tmp a &
 /bin/verrous /tmp b
 wait
+# Les pidfd (6f) : dans un processus ; puis deux, ensemble
+# (pidfd_getfd refusé par Yama, puis permis par PR_SET_PTRACER).
+/bin/pidfd /tmp
+/bin/pidfd /tmp a &
+/bin/pidfd /tmp b
+wait
 /bin/arbre
 /bin/segments
 # Les signaux (6d) : enregistrés et rendus comme Linux, puis leur file, leur

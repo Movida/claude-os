@@ -70,6 +70,7 @@ mod reprise;
 mod rusage;
 mod serie;
 mod signaux;
+mod pidfd;
 mod signalfd;
 mod sondage;
 mod statistiques;

@@ -81,6 +81,9 @@ pub enum Sorte {
     /// Des signaux lus comme un fichier (signalfd, 6f) : son masque dans
     /// `Prive::SignalFd`.
     SignalFd,
+    /// Un processus ou un fil (pidfd, 6f) : son objet dans `Prive::PidFd`,
+    /// son inode dans pidfs (`Objet::Pidfs`).
+    PidFd,
     /// Un fichier d'un système du noyau (/proc, /sys, 6d), dont le contenu
     /// est fabriqué à la lecture (`Donnees::Noyau`), d'une des trois façons
     /// de Linux.
@@ -114,7 +117,7 @@ impl Sorte {
     /// /dev/random et les terminaux acceptés.
     pub fn sait_attendre(self) -> bool {
         matches!(self, Sorte::Aleatoire { random: true } | Sorte::Console | Sorte::EventFd | Sorte::Epoll | Sorte::Tube
-                       | Sorte::TimerFd | Sorte::SignalFd | Sorte::Noyau { lecture: Lecture::Valeur | Lecture::Attribut })
+                       | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd | Sorte::Noyau { lecture: Lecture::Valeur | Lecture::Attribut })
     }
 }
 
@@ -145,6 +148,7 @@ pub enum Prive {
     Tube(Arc<crate::tube::Tube>, u32),
     TimerFd(Arc<crate::timerfd::TimerFd>),
     SignalFd(Arc<crate::signalfd::SignalFd>),
+    PidFd(Arc<crate::pidfd::PidFd>),
 }
 
 /// Ce que tient un fichier ouvert : un inode du tmpfs, avec ce qu'a rendu
@@ -257,6 +261,15 @@ impl Fichier {
     }
 }
 
+/// L'inode de pidfs que tient un fichier ouvert O_PATH (`ajouter`) ; un pidfd tient le
+/// sien par son objet (`Prive::PidFd`).
+fn inode_de_pidfs(f: &FichierOuvert) -> Option<u32> {
+    match (&f.sorte, &f.tenu) {
+        (Sorte::Chemin, Tenu::Noyau(Objet::Pidfs(n))) => Some(*n),
+        _ => None,
+    }
+}
+
 /// La table des fichiers ouverts, sous le verrou du système de fichiers
 /// (vfs.rs).
 #[derive(Default)]
@@ -268,6 +281,15 @@ impl Ouverts {
     /// Range un fichier ouvert neuf (tenu une fois). ENOMEM si la table ne
     /// peut pas grandir.
     pub fn ajouter(&mut self, f: FichierOuvert) -> Result<Fichier, FichierOuvert> {
+        // Un O_PATH d'un inode de pidfs le tient tant qu'il est ouvert (pidfd.rs,
+        // INODES) : pris ici, rendu à la dernière fermeture (`lacher_en`), le seul
+        // passage de tout fichier ouvert, d'où qu'il vienne (un chemin, /proc/<pid>/fd).
+        let inode = inode_de_pidfs(&f);
+        if let Some(n) = inode
+            && crate::pidfd::tenir_inode(n).is_err()
+        {
+            return Err(f);
+        }
         // Un fichier ouvert de /proc ou de /sys tient l'inode de son objet
         // (inodes_du_noyau.rs) : ses dates restent tant qu'il est ouvert,
         // même invalide (un descripteur fermé, un processus parti).
@@ -283,6 +305,9 @@ impl Ouverts {
             return Ok(Fichier(i as u32));
         }
         if self.cases.try_reserve(1).is_err() {
+            if let Some(n) = inode {
+                crate::pidfd::lacher_inode(n);
+            }
             return Err(f);
         }
         self.cases.push(Some(f));
@@ -348,6 +373,9 @@ impl Ouverts {
             }
             if let Tenu::Noyau(objet @ Objet::Monte(..)) = o.tenu {
                 crate::inodes_du_noyau::lacher(objet);
+            }
+            if let Some(n) = inode_de_pidfs(o) {
+                crate::pidfd::lacher_inode(n);
             }
         }
         while self.cases.last().is_some_and(Option::is_none) {

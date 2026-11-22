@@ -232,6 +232,14 @@ impl FichierTenu {
         }
     }
 
+    /// Le pidfd d'un fichier de sorte PidFd.
+    pub fn pidfd(&self) -> &crate::pidfd::PidFd {
+        match &self.prive {
+            Prive::PidFd(p) => p,
+            _ => unreachable!("un pidfd sans processus"),
+        }
+    }
+
     /// Le tube d'un bout de tube.
     pub fn tube(&self) -> &crate::tube::Tube {
         match &self.prive {
@@ -280,9 +288,10 @@ pub fn tenir(fd: u64) -> Result<FichierTenu, i64> {
 }
 
 /// Tient le fichier ouvert du descripteur `fd` du processus `pid`
-/// (/proc/<pid>/fdinfo, le `fget_task` de Linux), comme `tenir` le fait
-/// pour le processus courant, son FD_CLOEXEC compris : None s'il n'est
-/// pas ouvert, ou si le processus n'a plus de descripteurs (fini).
+/// (pidfd_getfd, le `fget_task` de Linux ; /proc/<pid>/fdinfo), comme
+/// `tenir` le fait pour le processus courant, son FD_CLOEXEC compris : None
+/// s'il n'est pas ouvert, ou si le processus n'a plus de descripteurs
+/// (fini).
 pub fn tenir_du_processus(pid: u32, fd: u64) -> Option<FichierTenu> {
     vfs::avec_systeme(|s, _| {
         let d = processus::avec_pid(pid, |p| p.descripteurs.get(fd)).flatten()?;
@@ -500,13 +509,16 @@ pub fn attributs(o: Objet) -> Attributs {
     dater(o, vfs::avec_systeme(|s, _| s.avec_vue(0, |vue| vue.attributs(o))))
 }
 
-/// Les dates de l'inode anonyme, que tient le noyau (vfs.rs), mises dans ses
-/// attributs `a` : la bibliothèque des systèmes de fichiers n'en sait rien.
-/// Celles de sa création : la naissance des systèmes de fichiers. Prend le
-/// verrou des fichiers : à appeler hors de lui.
+/// Les dates de l'inode anonyme et de ceux de pidfs, que tient le noyau,
+/// mises dans leurs attributs `a` : la bibliothèque des systèmes de fichiers
+/// n'en sait rien. Celles de leur création (la naissance des systèmes de
+/// fichiers, vfs.rs ; pidfd.rs). Prend le verrou des fichiers (l'inode
+/// anonyme) ou celui de pidfd.rs (pidfs : `INODES`, le dernier de l'ordre,
+/// qui vient après lui) : à appeler hors du verrou des fichiers.
 pub fn dater(o: Objet, mut a: Attributs) -> Attributs {
     let date = match o {
         Objet::Anonyme => vfs::avec_systeme(|s, _| s.naissance),
+        Objet::Pidfs(n) => crate::pidfd::date(n),
         _ => return a,
     };
     (a.atime, a.mtime, a.ctime) = (date, date, date);
@@ -984,7 +996,7 @@ fn lacher_par_le_processus(f: Fichier) {
 /// une fois le fichier installé (`installer`, le `fd_install`). Une garde,
 /// comme les plus récentes de Linux (`CLASS(get_unused_fd, ...)`,
 /// include/linux/file.h) : aucun chemin d'erreur ne peut l'oublier.
-struct NumeroReserve(u64);
+pub struct NumeroReserve(u64);
 
 impl NumeroReserve {
     /// Installe `fichier` (tenu une fois, pour le descripteur) au numéro
@@ -1005,7 +1017,7 @@ impl Drop for NumeroReserve {
 
 /// Réserve le plus petit numéro libre du processus en cours (EMFILE,
 /// ENOMEM).
-fn reserver() -> Result<NumeroReserve, i64> {
+pub fn reserver() -> Result<NumeroReserve, i64> {
     processus::avec(|p| p.descripteurs.reserver(0)).map(NumeroReserve).map_err(errno_table)
 }
 
@@ -1088,6 +1100,61 @@ pub fn installer_fichier_puis(f: FichierOuvert, fermer_a_l_exec: bool, range: im
         }
         Err(_) => -ENOMEM,
     }
+}
+
+/// Un fichier ouvert neuf rangé dans la table, avec un numéro réservé, mais
+/// pas encore installé : le `get_unused_fd` puis l'allocation du fichier
+/// de `pidfd_prepare` (CLONE_PIDFD), dont `copy_process` n'installe le
+/// descripteur qu'une fois le reste réussi (`fd_install`) : `installer`.
+/// Abandonné (sa garde rendue), le fichier est lâché et le numéro libéré.
+/// Le fichier est déjà dans la table : l'installer ne peut plus échouer.
+pub struct Prepare {
+    numero: Option<NumeroReserve>,
+    fichier: Fichier,
+}
+
+impl Prepare {
+    /// Le numéro qu'aura le descripteur.
+    pub fn numero(&self) -> u64 {
+        self.numero.as_ref().map_or(0, |n| n.0)
+    }
+
+    /// Installe le descripteur, avec FD_CLOEXEC si demandé : son numéro.
+    pub fn installer(mut self, fermer_a_l_exec: bool) -> u64 {
+        let numero = self.numero.take().expect("un descripteur prepare deux fois installe");
+        numero.installer(self.fichier, fermer_a_l_exec)
+    }
+}
+
+impl Drop for Prepare {
+    /// Jamais sous un verrou.
+    fn drop(&mut self) {
+        if self.numero.is_some() {
+            vfs::avec_systeme(|s, cadres| s.lacher(self.fichier, cadres));
+        }
+    }
+}
+
+/// Range le fichier ouvert neuf `f` dans la table (ENOMEM), au numéro déjà
+/// réservé (`reserver` : EMFILE), sans l'installer (`Prepare`). Le numéro
+/// est réservé AVANT que le fichier soit fait, comme dans `pidfd_prepare`
+/// (`get_unused_fd`, puis `pidfs_alloc_file`) : sans numéro ni mémoire,
+/// EMFILE. En cas d'échec, le fichier est lâché (un pidfd rend son inode de
+/// pidfs, pidfd.rs), et le numéro libéré.
+pub fn preparer_fichier(numero: NumeroReserve, f: FichierOuvert) -> Result<Prepare, i64> {
+    match vfs::avec_systeme(|s, _| s.ouverts.ajouter(f)) {
+        Ok(fichier) => Ok(Prepare { numero: Some(numero), fichier }),
+        Err(_) => Err(-ENOMEM),
+    }
+}
+
+/// Un fichier venu d'un autre processus (pidfd_getfd ; le `receive_fd` de
+/// Linux) : un descripteur de plus sur le même fichier ouvert (sa position
+/// partagée), au plus petit numéro libre (EMFILE, ENOMEM).
+pub fn recevoir_fichier(o: &FichierTenu, fermer_a_l_exec: bool) -> Result<u64, i64> {
+    let fd = reserver()?;
+    vfs::avec_systeme(|s, _| s.ouverts.prendre(o.fichier));
+    Ok(fd.installer(o.fichier, fermer_a_l_exec))
 }
 
 /// close(fd).
@@ -1189,10 +1256,11 @@ fn lire_pages(n: Numero, position: u64, tampon: u64, longueur: u64) -> Result<u6
 /// `seq_read` de Linux n'appelle pas `file_accessed`, mesuré), et ils ne se
 /// projettent pas (ENODEV) ; ce qui la pousse à leur inode, readlink et le
 /// getdents de /sys, passe par inodes_du_noyau.rs (`acceder`). Rien
-/// pour l'inode anonyme, à qui ni read d'un fichier ni mmap n'arrivent
-/// (eventfd et epoll ont leurs sortes). Rien non plus s'il est ouvert
-/// O_NOATIME (`file_accessed` le regarde d'abord, dans ses drapeaux du
-/// moment, que F_SETFL change : ceux du début de l'appel, `FichierTenu`).
+/// pour l'inode anonyme ni pour pidfs, à qui ni read d'un fichier ni mmap
+/// n'arrivent (eventfd, epoll et pidfd ont leurs sortes). Rien non plus
+/// s'il est ouvert O_NOATIME (`file_accessed` le regarde d'abord, dans ses
+/// drapeaux du moment, que F_SETFL change : ceux du début de l'appel,
+/// `FichierTenu`).
 /// Sert à read (`lire_ouvert`), que
 /// `shmem_file_read_iter` finit par lui, et à mmap (`shmem_mmap_prepare`,
 /// linux.rs).
@@ -1203,7 +1271,7 @@ pub fn marquer_lu(entree: &FichierTenu) {
     let maintenant = temps::maintenant();
     match entree.objet {
         Objet::Tmpfs(n) => vfs::avec(|fs, _| fs.acceder(n, maintenant)),
-        Objet::Monte(..) | Objet::Anonyme => {}
+        Objet::Monte(..) | Objet::Anonyme | Objet::Pidfs(_) => {}
     }
 }
 
@@ -1344,12 +1412,14 @@ fn ecrit_a_une_position(o: &FichierTenu) -> bool {
 fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u64, rwf: u64) -> Result<u64, i64> {
     // Un fichier sans position (un tube, la console, un eventfd, un epoll,
     // un timerfd, un signalfd) : pread rend ESPIPE avant tout, le tampon
-    // compris (FMODE_PREAD n'est pas mis, `ksys_pread64`) ; un epoll ne se
-    // lit pas (pas d'opération read : EINVAL, avant de regarder le tampon).
+    // compris (FMODE_PREAD n'est pas mis, `ksys_pread64`) ; un epoll et un
+    // pidfd ne se lisent pas (pas d'opération read : EINVAL, avant de
+    // regarder le tampon ; un pidfd garde FMODE_PREAD, pread y rend EINVAL
+    // aussi).
     if position.is_some() && !a_des_positions(o) {
         return Err(-ESPIPE);
     }
-    if o.sorte == Sorte::Epoll {
+    if matches!(o.sorte, Sorte::Epoll | Sorte::PidFd) {
         return Err(-EINVAL);
     }
     if !o.lecture {
@@ -1383,7 +1453,7 @@ fn lire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: u6
         Sorte::TimerFd => crate::timerfd::lire_morceaux(o, &[(tampon, longueur)], non_bloquant),
         Sorte::SignalFd => crate::signalfd::lire_morceaux(o, &[(tampon, longueur)], non_bloquant),
         Sorte::Tube => en_resultat(o.tube().lire(&[(tampon, longueur)], non_bloquant)),
-        Sorte::Epoll => Err(-EINVAL),
+        Sorte::Epoll | Sorte::PidFd => Err(-EINVAL),
         Sorte::Noyau { .. } => {
             let contenu = procfs::lire(o.fichier(), ici, longueur)?;
             let copies = copier_vers_utilisateur_partiel(tampon, &contenu) as u64;
@@ -1422,12 +1492,12 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
     // Comme pour lire : ESPIPE avant tout (FMODE_PWRITE, qui manque aussi à
     // /proc : `ecrit_a_une_position`), puis EINVAL pour un fichier sans
     // opération write (FMODE_CAN_WRITE manque : un epoll, un timerfd, un
-    // signalfd), avant le tampon (`vfs_write`) ; tous s'ouvrent en lecture et
-    // écriture, EBADF ne peut pas venir avant.
+    // signalfd, un pidfd), avant le tampon (`vfs_write`) ; tous s'ouvrent en
+    // lecture et écriture, EBADF ne peut pas venir avant.
     if position.is_some() && !ecrit_a_une_position(o) {
         return Err(-ESPIPE);
     }
-    if matches!(o.sorte, Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd) {
+    if matches!(o.sorte, Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd) {
         return Err(-EINVAL);
     }
     if !o.ecriture {
@@ -1479,7 +1549,7 @@ fn ecrire_ouvert(o: &FichierTenu, position: Option<u64>, tampon: u64, longueur: 
         Sorte::EventFd => evenements::ecrire(o.eventfd(), non_bloquant, tampon, longueur),
         Sorte::Tube => en_resultat(o.tube().ecrire(&[(tampon, longueur)], non_bloquant, o.drapeaux as u64 & O_DIRECT != 0,
                                                rwf & RWF_NOSIGNAL != 0)),
-        Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd => Err(-EINVAL),
+        Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd | Sorte::PidFd => Err(-EINVAL),
         // Un fichier du noyau qui s'écrit (procfs::ecrivable : comm) :
         // seuls ses 15 premiers octets comptent, copiés d'abord, sans rien
         // tenir ; pas de position (pwrite : ESPIPE, plus haut ; `comm_write`).
@@ -1624,14 +1694,14 @@ enum Operation {
 /// `generic_read_dir` (EISDIR), les fichiers de /proc faits par `seq_read`
 /// (ceux de /proc/<pid> : procfs::par_iter) par `read`, et /dev/full
 /// et un eventfd s'écrivent par `write` (ils se lisent par `read_iter`) ;
-/// un epoll ne se lit ni ne s'écrit, un timerfd et un signalfd ne
-/// s'écrivent pas (ils se lisent par `read_iter`) ; tous nos autres
+/// un epoll et un pidfd ne se lisent ni ne s'écrivent, un timerfd et un
+/// signalfd ne s'écrivent pas (ils se lisent par `read_iter`) ; tous nos autres
 /// fichiers, le tmpfs, un tube, /dev/null, /dev/zero, l'aléa, la console
 /// (un terminal chez Linux), /proc/sys, /proc/version et /sys, par
 /// `read_iter` et `write_iter`.
 fn operation(o: &FichierTenu, ecrire: bool) -> Operation {
     match (o.sorte, ecrire) {
-        (Sorte::Epoll, _) | (Sorte::TimerFd | Sorte::SignalFd, true) => Operation::Aucune,
+        (Sorte::Epoll | Sorte::PidFd, _) | (Sorte::TimerFd | Sorte::SignalFd, true) => Operation::Aucune,
         (Sorte::Dossier, false) | (Sorte::Plein | Sorte::EventFd, true) => Operation::Boucle,
         (Sorte::Noyau { .. }, _) if !procfs::par_iter(o.fichier()) => Operation::Boucle,
         _ => Operation::Iter,
@@ -1892,7 +1962,7 @@ pub fn lseek(fd: u64, decalage: u64, depuis: u64) -> i64 {
     let position = o.position();
     let nouvelle = match (o.sorte, depuis) {
         (Sorte::Chemin, _) => return -EBADF,
-        (Sorte::Console | Sorte::Tube, _) => return -ESPIPE,
+        (Sorte::Console | Sorte::Tube | Sorte::PidFd, _) => return -ESPIPE,
         (Sorte::Null | Sorte::Zero | Sorte::Plein | Sorte::Aleatoire { .. }, _) => return 0,
         // Ni position ni taille : `noop_llseek`, qui rend la position, nulle.
         (Sorte::EventFd | Sorte::Epoll | Sorte::TimerFd | Sorte::SignalFd, _) => return position as i64,
@@ -2531,6 +2601,7 @@ pub fn ioctl(fd: u64, requete: u64, argument: u64) -> i64 {
         },
         _ if o.sorte == Sorte::Epoll => -EINVAL,
         _ if o.sorte == Sorte::TimerFd => crate::timerfd::ioctl(&o, requete as u32 as u64, argument),
+        _ if o.sorte == Sorte::PidFd => crate::pidfd::ioctl(&o, requete as u32 as u64, argument),
         _ if matches!(o.sorte, Sorte::Aleatoire { .. }) => ioctl_aleatoire(requete as u32 as u64, argument),
         _ => -ENOTTY,
     }
@@ -3201,6 +3272,13 @@ pub fn ftruncate(fd: u64, taille: u64) -> i64 {
     };
     if o.sorte == Sorte::Chemin {
         return -EBADF;
+    }
+    // Un pidfd (ouvert en lecture et écriture) : son inode est en interne
+    // un fichier ordinaire (S_IFREG, montré sans type par
+    // `anon_inode_getattr`), qui passe le test de `do_ftruncate`, puis pidfs
+    // refuse de le changer (`anon_inode_setattr` : EOPNOTSUPP, mesuré).
+    if o.sorte == Sorte::PidFd {
+        return -EOPNOTSUPP;
     }
     if o.sorte != Sorte::Fichier || !o.ecriture {
         return -EINVAL;
