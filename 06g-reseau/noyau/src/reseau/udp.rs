@@ -24,7 +24,7 @@
 //! ou qui manque de place (SndbufErrors).
 
 use super::datagramme::{self, Controle, Depart, trop_gros};
-use super::filtre::{self, Verdict};
+use super::filtre::{self, Filtre, Verdict};
 use super::ipv4;
 use super::paquet::{Contexte, Paquet};
 use super::icmp::ErreurRecue;
@@ -34,8 +34,9 @@ use crate::aleatoire;
 use crate::attente::GardeMutex;
 use crate::verrou::Verrou;
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 use formats::reseau::{Erreur, ipv4 as format_ipv4, somme_linux, somme_linux_moins, udp};
+use inet::groupes::{Choix, Refus as RefusDeGroupe};
 use inet::ports::{Lien, Refus, Table};
 use inet::snmp::Udp as Compteur;
 
@@ -47,11 +48,49 @@ const EADDRINUSE: i64 = 98;
 const EAFNOSUPPORT: i64 = 97;
 const ENOBUFS: i64 = 105;
 
-/// La table des ports ; faite au démarrage.
-static PORTS: Verrou<Option<Table<Arc<Socket>>>> = Verrou::new(None);
+/// La table des ports ; faite au démarrage. Ses groupes SO_REUSEPORT
+/// (inet::groupes) gardent leur programme (filtre.rs).
+static PORTS: Verrou<Option<Table<Arc<Socket>, Arc<Filtre>>>> = Verrou::new(None);
+
+/// La clé secrète du hachage des flux qui choisit dans un groupe SO_REUSEPORT
+/// (`udp_ehash_secret`) : un tiers qui la connaîtrait choisirait la socket
+/// qui reçoit ses datagrammes.
+static CLE_GROUPES: AtomicU32 = AtomicU32::new(0);
 
 pub fn initialiser() {
     *PORTS.verrouiller() = Table::new();
+    CLE_GROUPES.store(aleatoire::u32(), Ordering::Relaxed);
+}
+
+/// Le hachage du flux de `distante`:`port_distant` vers `locale`:`port`
+/// (`udp_ehashfn`) : celui de Linux, `jhash_3words`, sous la clé secrète.
+/// Rapide, et assez sûr tant que la clé ne se devine pas (elle vaut ce que
+/// vaut notre aléa, aleatoire.rs) ; pas un hachage cryptographique.
+fn hachage_du_flux(locale: [u8; 4], port: u16, distante: [u8; 4], port_distant: u16) -> u32 {
+    let ports = (port as u32) << 16 | port_distant as u32;
+    jhash_3words(u32::from_ne_bytes(locale), u32::from_ne_bytes(distante), ports, CLE_GROUPES.load(Ordering::Relaxed))
+}
+
+/// `jhash_3words` (include/linux/jhash.h) : trois mots, mêlés par le mélange
+/// final du « lookup3 » de Bob Jenkins (2006, `__jhash_final`), de départ
+/// `cle`, plus JHASH_INITVAL et la longueur en octets.
+fn jhash_3words(a: u32, b: u32, c: u32, cle: u32) -> u32 {
+    let depart = cle.wrapping_add(0xdead_beef).wrapping_add(3 << 2);
+    let (mut a, mut b, mut c) = (a.wrapping_add(depart), b.wrapping_add(depart), c.wrapping_add(depart));
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(14));
+    a ^= c;
+    a = a.wrapping_sub(c.rotate_left(11));
+    b ^= a;
+    b = b.wrapping_sub(a.rotate_left(25));
+    c ^= b;
+    c = c.wrapping_sub(b.rotate_left(16));
+    a ^= c;
+    a = a.wrapping_sub(c.rotate_left(4));
+    b ^= a;
+    b = b.wrapping_sub(a.rotate_left(14));
+    c ^= b;
+    c.wrapping_sub(b.rotate_left(24))
 }
 
 fn hasard() -> u32 {
@@ -60,7 +99,9 @@ fn hasard() -> u32 {
     u32::from_le_bytes(h)
 }
 
-/// Retire la socket `s` de la table des ports (son dernier close).
+/// Retire la socket `s` de la table des ports, et de son groupe SO_REUSEPORT
+/// (`udp_lib_unhash`) : la fin d'une connexion qui rend son port éphémère. (Le
+/// dernier close : `fermer`.)
 pub fn liberer(s: &Socket) {
     if let Some(t) = PORTS.verrouiller().as_mut() {
         t.retirer(s.numero);
@@ -92,10 +133,37 @@ pub fn inscrire(s: &Arc<Socket>, inet: &mut Inet, port: u16) -> Result<(), i64> 
     }
 }
 
-/// Récrit le lien de `s` dans la table (connect, ou sa fin).
-pub fn changer(s: &Socket, inet: &Inet) {
+/// `s` s'est connectée (`connect`) : sa destination, et son adresse locale,
+/// dans la table ; elle quitte son groupe SO_REUSEPORT (inet::ports).
+pub fn connecter(s: &Socket, inet: &Inet) {
     if let Some(t) = PORTS.verrouiller().as_mut() {
-        t.changer(s.numero, inet.distante, inet.port_distant, inet.adresse);
+        t.connecter(s.numero, inet.distante, inet.port_distant, inet.adresse);
+    }
+}
+
+/// La fin de la connexion de `s`, son port gardé ; `oublier_adresse` : son
+/// adresse locale n'était pas de `bind` (inet::ports, `deconnecter`).
+pub fn deconnecter(s: &Socket, oublier_adresse: bool) {
+    if let Some(t) = PORTS.verrouiller().as_mut() {
+        t.deconnecter(s.numero, oublier_adresse);
+    }
+}
+
+/// SO_ATTACH_REUSEPORT_CBPF : le programme `f` pour le groupe de `s`
+/// (inet::groupes, `attacher_programme` : EINVAL, ENOMEM), et rend l'ancien,
+/// à rendre hors du verrou. Sous le `Mutex` de la socket.
+pub fn attacher_programme(s: &Socket, inet: &Inet, f: Arc<Filtre>) -> Result<Option<Arc<Filtre>>, RefusDeGroupe> {
+    match PORTS.verrouiller().as_mut() {
+        Some(t) => t.attacher_programme(s.numero, f, inet.options.reuseport),
+        None => Err(RefusDeGroupe::Invalide),
+    }
+}
+
+/// SO_DETACH_REUSEPORT_BPF (inet::groupes, `detacher_programme`).
+pub fn detacher_programme(s: &Socket, inet: &Inet) -> Result<Arc<Filtre>, RefusDeGroupe> {
+    match PORTS.verrouiller().as_mut() {
+        Some(t) => t.detacher_programme(s.numero, inet.options.reuseport),
+        None => Err(RefusDeGroupe::Invalide),
     }
 }
 
@@ -340,6 +408,14 @@ pub fn boucher(s: &Socket, oui: bool) {
     }
 }
 
+/// Le dernier close (`udp_destroy_sock`) : la socket quitte la table des
+/// ports, et son groupe SO_REUSEPORT même sans port (`sk_destruct`).
+pub fn fermer(s: &Socket) {
+    if let Some(t) = PORTS.verrouiller().as_mut() {
+        t.oublier(s.numero);
+    }
+}
+
 /// Un datagramme UDP (`p` : le segment, en-tête compris, sans l'en-tête
 /// d'IPv4, dont la réception a gardé `entete`) arrivé là où dit `lieu`
 /// (ce que préparera IP_PKTINFO), pour `destination`, de `source`, dans la
@@ -457,7 +533,7 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
         }
         return Ok(());
     }
-    let s = PORTS.verrouiller().as_ref().and_then(|t| t.trouver(source, u.source, destination, u.destination, lieu.interface));
+    let s = trouver(&p, source, u.source, destination, u.destination, lieu);
     match s {
         Some(s) => {
             match filtrer(&s, &p, lieu.carte, arrivee.somme) {
@@ -475,6 +551,19 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
             Err(p)
         }
     }
+}
+
+/// La socket qui reçoit le datagramme `p` (sa charge, son en-tête retiré) de
+/// `source`:`port_source` pour `destination`:`port`, arrivé là où dit `lieu`
+/// (`__udp4_lib_lookup_skb`, inet::ports) : le programme d'un groupe
+/// SO_REUSEPORT le voit (filtre.rs, `index_ip`), et le hachage du flux ne
+/// se calcule que s'il sert.
+fn trouver(p: &Paquet, source: [u8; 4], port_source: u16, destination: [u8; 4], port: u16, lieu: ipv4::Lieu)
+           -> Option<Arc<Socket>> {
+    let hachage = || hachage_du_flux(destination, port, source, port_source);
+    let programme = |f: &Arc<Filtre>| filtre::index_ip(f, p, udp::ENTETE, lieu.carte);
+    let c = Choix { hachage: &hachage, programme: Some(&programme) };
+    PORTS.verrouiller().as_ref().and_then(|t| t.trouver(source, port_source, destination, port, lieu.interface, &c))
 }
 
 /// Le filtre de la socket `s` (filtre.rs), s'il en a un, sur le datagramme `p`
@@ -587,8 +676,13 @@ pub fn erreur(e: &ErreurRecue) {
     // La socket d'une erreur : cherchée par l'interface qui l'a reçue (le
     // `skb->dev` d'`__udp4_lib_err`), pas par celle de sa route (ping prend
     // celle-là).
+    // Sans le paquet (`__udp4_lib_err` : `skb` nul) : le programme d'un groupe
+    // n'est pas passé, le hachage choisit.
+    let (locale, distante) = (i.source, i.destination);
+    let hachage = || hachage_du_flux(locale, port_source, distante, port_destination);
+    let c = Choix { hachage: &hachage, programme: None };
     let Some(s) = PORTS.verrouiller().as_ref()
-        .and_then(|t| t.trouver(i.destination, port_destination, i.source, port_source, e.interface)) else {
+        .and_then(|t| t.trouver(i.destination, port_destination, i.source, port_source, e.interface, &c)) else {
         return MIB.icmp(inet::snmp::Icmp::InErrors);
     };
     let Some((errno, fatale)) = convertir(e.genre, e.code, fragmentation_dite(&s)) else { return };

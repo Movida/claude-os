@@ -896,6 +896,9 @@ pub fn fichier_ferme(ferme: &FichierOuvert) {
     if let Prive::Socket(s) = &ferme.prive {
         // D'abord ses adhésions (`inet_release` : `ip_mc_drop_socket`).
         super::multidiffusion::fermer(s);
-        super::datagramme::table::retirer(s);
+        match s.protocole {
+            Protocole::Udp => super::udp::fermer(s),
+            Protocole::Ping => super::ping::fermer(s),
+        }
     }
 }

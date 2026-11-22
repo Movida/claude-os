@@ -34,6 +34,8 @@ use fichiers::tmpfs::Ouvert;
 use formats::reseau::ipv4 as format_ipv4;
 
 const EPERM: i64 = 1;
+const ENOENT: i64 = 2;
+const EBUSY: i64 = 16;
 const EBADF: i64 = 9;
 const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
@@ -114,6 +116,11 @@ const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 const SO_LOCK_FILTER: i32 = 44;
 const SO_BPF_EXTENSIONS: i32 = 48;
 const SO_ATTACH_BPF: i32 = 50;
+/// Les groupes SO_REUSEPORT (inet::groupes) : leur
+/// programme, de BPF classique ou d'eBPF ; aucun ne se relit (ENOPROTOOPT).
+const SO_ATTACH_REUSEPORT_CBPF: i32 = 51;
+const SO_ATTACH_REUSEPORT_EBPF: i32 = 52;
+const SO_DETACH_REUSEPORT_BPF: i32 = 68;
 const IP_TOS: i32 = 1;
 const IP_TTL: i32 = 2;
 const IP_HDRINCL: i32 = 3;
@@ -1133,6 +1140,24 @@ pub fn setsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
     })())
 }
 
+/// Pose le programme `f` sur le groupe SO_REUSEPORT de `s`, selon son
+/// protocole (inet::groupes) ; rend l'ancien. Sous le `Mutex` des appels
+/// (`inet`).
+fn attacher_au_groupe(s: &Socket, inet: &socket::Inet, f: Arc<filtre::Filtre>) -> Result<Option<Arc<filtre::Filtre>>, i64> {
+    datagramme::table::attacher_programme(s, inet, f).map_err(errno_de_groupe)
+}
+
+/// L'errno d'un refus d'un groupe SO_REUSEPORT.
+fn errno_de_groupe(r: inet::groupes::Refus) -> i64 {
+    use inet::groupes::Refus;
+    match r {
+        Refus::Memoire => -ENOMEM,
+        Refus::Occupe => -EBUSY,
+        Refus::Invalide => -EINVAL,
+        Refus::Absent => -ENOENT,
+    }
+}
+
 /// Les options de SOL_SOCKET, dans l'ordre de `sk_setsockopt` : SO_BINDTODEVICE
 /// (un nom, avant tout entier) ; puis une valeur d'au moins 4 octets (EINVAL),
 /// lue (EFAULT), et l'option.
@@ -1162,8 +1187,14 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         // 0 instruction ou plus de 4096, EINVAL ; elles, lues (EFAULT) ; refusé
         // par la vérification, EINVAL ; puis la mémoire des options (ENOMEM,
         // filtre.rs). Sous le `Mutex` des appels (le `lock_sock` de Linux), comme
-        // les trois suivantes.
-        SO_ATTACH_FILTER => {
+        // les suivantes.
+        //
+        // Le même programme pour le groupe SO_REUSEPORT de la socket
+        // (`sk_reuseport_attach_filter`) : plus grand qu'OPTMEM_MAX, ENOMEM, mais il
+        // ne compte pas dans la mémoire des options ; puis le groupe
+        // (`reuseport_attach_prog`, inet::groupes : EINVAL sans SO_REUSEPORT ou
+        // sans groupe). L'ancien est rendu hors du verrou.
+        SO_ATTACH_FILTER | SO_ATTACH_REUSEPORT_CBPF => {
             if longueur != 16 {
                 return Err(-EINVAL);
             }
@@ -1185,7 +1216,22 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
             copier_depuis_utilisateur(&mut octets, adresse).map_err(|_| -EFAULT)?;
             let f = filtre::faire(&octets)?;
             drop(octets);
-            return filtre::attacher(s, f);
+            if option == SO_ATTACH_FILTER {
+                return filtre::attacher(s, f);
+            }
+            if f.taille() > socket::OPTMEM_MAX {
+                return Err(-ENOMEM);
+            }
+            let ancien = attacher_au_groupe(s, &appels, f)?;
+            drop(appels);
+            drop(ancien);
+            return Ok(());
+        }
+        SO_DETACH_REUSEPORT_BPF => {
+            let appels = s.appels.verrouiller();
+            let ancien = datagramme::table::detacher_programme(s, &appels);
+            drop(appels);
+            return ancien.map(drop).map_err(errno_de_groupe);
         }
         SO_DETACH_FILTER => {
             let appels = s.appels.verrouiller();
@@ -1206,8 +1252,9 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
         // Un programme d'eBPF, par le descripteur que rend l'appel `bpf` : un
         // u32 exactement (EINVAL), puis (`sk_attach_bpf`) verrouillé, EPERM ; un
         // descripteur fermé, EBADF ; sinon ce n'est pas un programme
-        // (`bpf_prog_get_type`) : EINVAL, toujours ici, sans appel `bpf`.
-        SO_ATTACH_BPF => {
+        // (`bpf_prog_get_type`) : EINVAL, toujours ici, sans appel `bpf`. De même
+        // pour le groupe SO_REUSEPORT (`sk_reuseport_attach_bpf`).
+        SO_ATTACH_BPF | SO_ATTACH_REUSEPORT_EBPF => {
             if longueur != 4 {
                 return Err(-EINVAL);
             }

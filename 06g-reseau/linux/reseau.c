@@ -69,7 +69,23 @@
  *     (SKF_NET_OFF, SKF_LL_OFF) et les extensions (le protocole, le genre
  *     de la trame, la carte, la charge, le processeur, le hachage du flux :
  *     celui d'une socket UDP connectée, gardé après la déconnexion, neuf à
- *     chaque connexion, porté par un sendto à une autre).
+ *     chaque connexion, porté par un sendto à une autre) ;
+ *   - les groupes SO_REUSEPORT d'UDP et leur programme
+ *     (SO_ATTACH_REUSEPORT_CBPF et _EBPF, SO_DETACH_REUSEPORT_BPF) : les refus
+ *     (une socket sans SO_REUSEPORT, une liée sans groupe ; le verrou des
+ *     filtres) ; l'ordre des membres (celui des `bind` ; une qui part,
+ *     remplacée par la dernière), que choisit le programme par son index
+ *     (trop grand : le hachage, qui répartit les flux et garde chacun à sa
+ *     socket), ce qu'il voit (les données après l'en-tête d'UDP, les
+ *     en-têtes, la charge à la fin, le processeur) ; ce qui fait quitter un
+ *     groupe (`connect`, AF_UNSPEC qui oublie l'adresse, SO_BINDTODEVICE, le
+ *     port rendu) ; la recherche (une connectée exactement à l'émetteur
+ *     d'abord, la plus récemment connectée ; la plus récente à égalité ; un
+ *     groupe en tête rend sa membre sans voir une socket mieux notée, sauf
+ *     une membre connectée un jour) ; former un groupe (pas avec un groupe à
+ *     soi, sauf par SO_REUSEADDR, qui perd son programme ; SO_REUSEPORT posé
+ *     après `bind`) ; ping, à qui seul un programme posé avant `bind` fait un
+ *     groupe.
  * Sur l'hôte comme chez nous. Les délais sont des multiples de 4 ms (le
  * tic du noyau : HZ = 250 sous WSL, 1000 sous le Linux de référence).
  */
@@ -3699,6 +3715,349 @@ static void filtres_ping(void)
     close(p);
 }
 
+/* --- Les groupes SO_REUSEPORT (mesurés sous Linux) --- */
+
+#ifndef SO_ATTACH_REUSEPORT_CBPF
+#define SO_ATTACH_REUSEPORT_CBPF 51
+#define SO_ATTACH_REUSEPORT_EBPF 52
+#endif
+#ifndef SO_DETACH_REUSEPORT_BPF
+#define SO_DETACH_REUSEPORT_BPF 68
+#endif
+
+static int rp_attacher(int s, struct sock_filter *f, unsigned short n)
+{
+    struct sock_fprog p = { n, f };
+    return erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &p, sizeof p));
+}
+
+/* Le programme « ret k » : l'index k. */
+static int rp_index(int s, unsigned k)
+{
+    struct sock_filter f[1] = { RET_K(k) };
+    return rp_attacher(s, f, 1);
+}
+
+static int rp_detacher(int s)
+{
+    int v = 0;
+    return erreur(setsockopt(s, SOL_SOCKET, SO_DETACH_REUSEPORT_BPF, &v, sizeof v));
+}
+
+static int rp_lier(int s, uint32_t a, int port)
+{
+    struct sockaddr_in x = adresse(a, port);
+    return erreur(bind(s, (struct sockaddr *)&x, sizeof x));
+}
+
+static int rp_port(int s)
+{
+    struct sockaddr_in x;
+    socklen_t l = sizeof x;
+    getsockname(s, (struct sockaddr *)&x, &l);
+    return ntohs(x.sin_port);
+}
+
+/* Une socket UDP (SO_REUSEPORT si `rp`, SO_REUSEADDR si `ra`) liée à a:port ; -1 si
+ * refusé. */
+static int rp_udp(uint32_t a, int port, int rp, int ra)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    poser_so(s, SO_REUSEPORT, rp);
+    poser_so(s, SO_REUSEADDR, ra);
+    if (rp_lier(s, a, port)) {
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
+/* Un port libre de 127.0.0.1 (choisi ensuite : un port éphémère se rend). */
+static int rp_libre(void)
+{
+    int s = rp_udp(LO, 0, 0, 0), p = rp_port(s);
+    close(s);
+    return p;
+}
+
+/* Un datagramme d'une socket neuve (un flux neuf) vers a:port : l'index de celle de
+ * `s` qui l'a, livré par lo quand sendto revient (-1 : aucune). */
+static int rp_qui(int *s, int n, uint32_t a, int port)
+{
+    char m[20] = { 3 }, b[sizeof m];
+    struct sockaddr_in x = adresse(a, port);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0), r = -1;
+    sendto(tx, m, sizeof m, 0, (struct sockaddr *)&x, sizeof x);
+    close(tx);
+    for (int i = 0; i < n; i++)
+        if (s[i] >= 0 && recv(s[i], b, sizeof b, MSG_DONTWAIT) >= 0 && r < 0)
+            r = i;
+    return r;
+}
+
+/* `fois` flux neufs : chacune de `s` en a-t-elle eu au moins un ? Sinon, -1 ; la seule
+ * qui en a eu (si une seule), son index. */
+static int rp_repartis(int *s, int n, uint32_t a, int port, int fois)
+{
+    int vus[8] = { 0 }, nombre = 0, seule = -1;
+    for (int i = 0; i < fois; i++) {
+        int r = rp_qui(s, n, a, port);
+        if (r >= 0)
+            vus[r]++;
+    }
+    for (int i = 0; i < n; i++)
+        if (vus[i]) {
+            nombre++;
+            seule = i;
+        }
+    return nombre == n ? n : nombre == 1 ? seule : -1;
+}
+
+/* Les options : ce que refusent la pose et le retrait d'un programme, pour UDP puis
+ * ping (qui ne forme pas de groupe : seul un programme posé avant `bind` lui en fait
+ * un, à elle seule). */
+static void reuseport_options(void)
+{
+    struct sock_fprog p = { 1, NULL };
+    int s = socket(AF_INET, SOCK_DGRAM, 0), v = 0;
+    verifier(rp_index(s, 0) == EINVAL && rp_detacher(s) == EINVAL, "SO_REUSEPORT : sans lui, EINVAL pour poser et retirer un programme");
+    poser_so(s, SO_REUSEPORT, 1);
+    verifier(rp_detacher(s) == ENOENT && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &p, 8)) == EINVAL
+             && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &p, sizeof p)) == EINVAL
+             && erreur(setsockopt(s, SOL_SOCKET, SO_DETACH_REUSEPORT_BPF, &v, 2)) == EINVAL,
+             "SO_REUSEPORT : sans groupe ENOENT ; une sock_fprog de 16 octets, un programme, un entier");
+    verifier(rp_index(s, 0) == 0 && rp_index(s, 1) == 0 && rp_detacher(s) == 0 && rp_detacher(s) == ENOENT && rp_index(s, 2) == 0,
+             "SO_REUSEPORT : non liee, un groupe a elle ; poser, remplacer, retirer, ENOENT");
+    verifier(rp_lier(s, LO, 0) == 0 && rp_index(s, 0) == 0 && rp_detacher(s) == 0, "SO_REUSEPORT : son groupe garde par bind");
+    close(s);
+    s = rp_udp(LO, 0, 0, 0);
+    poser_so(s, SO_REUSEPORT, 1);
+    verifier(rp_index(s, 0) == EINVAL && rp_detacher(s) == ENOENT, "SO_REUSEPORT : liee sans groupe (pose apres bind), EINVAL");
+    verifier(poser_so(s, SO_LOCK_FILTER, 1) == 0 && rp_index(s, 0) == EPERM && rp_detacher(s) == ENOENT,
+             "SO_REUSEPORT : SO_LOCK_FILTER, EPERM pour poser (pas pour retirer)");
+    close(s);
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = 999;
+    verifier(erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_EBPF, &p, 8)) == EINVAL
+             && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_EBPF, &fd, 4)) == EBADF
+             && erreur(setsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_EBPF, &s, 4)) == EINVAL,
+             "SO_ATTACH_REUSEPORT_EBPF : EINVAL, EBADF, EINVAL");
+    socklen_t l = sizeof v;
+    verifier(erreur(getsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &v, &l)) == ENOPROTOOPT
+             && erreur(getsockopt(s, SOL_SOCKET, SO_ATTACH_REUSEPORT_EBPF, &v, &l)) == ENOPROTOOPT
+             && erreur(getsockopt(s, SOL_SOCKET, SO_DETACH_REUSEPORT_BPF, &v, &l)) == ENOPROTOOPT,
+             "SO_ATTACH_REUSEPORT : rien a relire (ENOPROTOOPT)");
+    close(s);
+    /* Ping : un programme posé avant `bind` fait un groupe, que `bind` garde ; deux
+     * sockets au même identifiant (SO_REUSEADDR, que ping pose à sa création) n'en
+     * forment pas : la seconde, liée sans groupe, EINVAL. */
+    int g = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP), h = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    poser_so(g, SO_REUSEPORT, 1);
+    poser_so(h, SO_REUSEPORT, 1);
+    verifier(rp_index(g, 0) == 0 && rp_lier(g, LO, 0) == 0 && rp_index(g, 1) == 0 && rp_lier(h, LO, rp_port(g)) == 0
+             && rp_index(h, 0) == EINVAL && rp_detacher(h) == ENOENT && rp_detacher(g) == 0 && rp_detacher(g) == ENOENT,
+             "SO_REUSEPORT ping : un programme pose avant bind, son groupe a elle ; pas de groupe par le partage");
+    close(g);
+    close(h);
+}
+
+/* Deux sockets UDP liées au même port (SO_REUSEADDR), connectées au même émetteur : la plus
+ * récemment connectée reçoit (`udp4_lib_lookup4`), dans les deux ordres ; une connectée
+ * ailleurs d'abord, reconnectée ensuite, non : son premier quadruplet reste le sien
+ * (mesuré). */
+static void recherche_des_connectees(void)
+{
+    /* Les deux `connect` vers l'émetteur, dans l'ordre, et celle qui reçoit : la seconde liée
+     * puis la première ; l'inverse ; la seconde connectée ailleurs avant tout. */
+    static const int ordre[3][2] = { { 1, 0 }, { 0, 1 }, { 0, 1 } }, recoit[3] = { 0, 1, 0 };
+    int ok = 1;
+    for (int cas = 0; cas < 3; cas++) {
+        int s[2], e = rp_udp(LO, 0, 0, 0), ailleurs = rp_udp(LO, 0, 0, 0);
+        s[0] = rp_udp(LO, 0, 0, 1);
+        s[1] = rp_udp(LO, rp_port(s[0]), 0, 1);
+        struct sockaddr_in q = adresse(LO, rp_port(e)), q2 = adresse(LO, rp_port(ailleurs)), p = adresse(LO, rp_port(s[0]));
+        if (cas == 2)
+            connect(s[1], (void *)&q2, sizeof q2);
+        connect(s[ordre[cas][0]], (void *)&q, sizeof q);
+        connect(s[ordre[cas][1]], (void *)&q, sizeof q);
+        sendto(e, "x", 1, 0, (void *)&p, sizeof p);
+        dormir_ms(20);
+        char o[4];
+        int r[2] = { recv(s[0], o, sizeof o, MSG_DONTWAIT), recv(s[1], o, sizeof o, MSG_DONTWAIT) };
+        ok &= r[recoit[cas]] == 1 && r[1 - recoit[cas]] < 0;
+        close(s[0]), close(s[1]), close(e), close(ailleurs);
+    }
+    verifier(ok, "udp : deux connectees au meme emetteur, la plus recemment connectee recoit ; une reconnectee, non");
+}
+
+static void reuseport_udp(void)
+{
+    /* L'ordre des `bind` ; le programme posé avant `bind` par la première, ou par
+     * n'importe laquelle ensuite ; trop grand, le hachage. */
+    int s[4], ok = 1;
+    s[0] = socket(AF_INET, SOCK_DGRAM, 0);
+    poser_so(s[0], SO_REUSEPORT, 1);
+    rp_index(s[0], 1);
+    rp_lier(s[0], LO, 0);
+    int port = rp_port(s[0]);
+    for (int i = 1; i < 4; i++)
+        s[i] = rp_udp(LO, port, 1, 0);
+    ok &= rp_qui(s, 4, LO, port) == 1;
+    for (int k = 0; k < 4; k++)
+        ok &= rp_index(s[3], k) == 0 && rp_qui(s, 4, LO, port) == k;
+    verifier(ok, "SO_REUSEPORT udp : l'index du programme, dans l'ordre des bind");
+    rp_index(s[0], 7);
+    verifier(rp_repartis(s, 4, LO, port, 64) == 4, "SO_REUSEPORT udp : un index trop grand, le hachage");
+    rp_detacher(s[0]);
+    char m[20] = { 3 }, b[sizeof m];
+    struct sockaddr_in x = adresse(LO, port);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0), premiere = -1;
+    ok = 1;
+    for (int i = 0; i < 8; i++) {
+        sendto(tx, m, sizeof m, 0, (struct sockaddr *)&x, sizeof x);
+        for (int k = 0; k < 4; k++)
+            if (recv(s[k], b, sizeof b, MSG_DONTWAIT) >= 0) {
+                ok &= premiere < 0 || premiere == k;
+                premiere = k;
+            }
+    }
+    close(tx);
+    verifier(ok && rp_repartis(s, 4, LO, port, 64) == 4, "SO_REUSEPORT udp : sans programme, les flux repartis, chacun a sa socket");
+    /* Ce que voit le programme : la charge après l'en-tête d'UDP, l'en-tête IP et celui
+     * de lo, la longueur, la charge à la fin plus 8. */
+    struct sock_filter premier[2] = { F(BPF_LD | BPF_B | BPF_ABS, 0), RET_A },
+                       reseau[3] = { F(BPF_LD | BPF_B | BPF_ABS, SKF_NET_OFF + 9), F(BPF_ALU | BPF_SUB | BPF_K, 15), RET_A },
+                       liaison[3] = { F(BPF_LD | BPF_H | BPF_ABS, SKF_LL_OFF + 12), F(BPF_ALU | BPF_SUB | BPF_K, 0x7fe), RET_A },
+                       longueur[3] = { F(BPF_LD | BPF_W | BPF_LEN, 0), F(BPF_ALU | BPF_SUB | BPF_K, 17), RET_A },
+                       charge[3] = { F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PAY_OFFSET), F(BPF_ALU | BPF_SUB | BPF_K, 26), RET_A },
+                       cpu[2] = { F(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_CPU), RET_A };
+    verifier(rp_attacher(s[0], premier, 2) == 0 && rp_qui(s, 4, LO, port) == 3 && rp_attacher(s[0], reseau, 3) == 0
+             && rp_qui(s, 4, LO, port) == 2 && rp_attacher(s[0], liaison, 3) == 0 && rp_qui(s, 4, LO, port) == 2
+             && rp_attacher(s[0], longueur, 3) == 0 && rp_qui(s, 4, LO, port) == 3
+             && rp_attacher(s[0], charge, 3) == 0 && rp_qui(s, 4, LO, port) == 2,
+             "SO_REUSEPORT udp : le programme voit la charge, les en-tetes, la longueur, SKF_AD_PAY_OFFSET");
+    /* Le processeur qui cherche (SKF_AD_CPU) : épinglé à chacun des quatre premiers,
+     * s'il y en a plus d'un (l'hôte ; ici, le 0 seul, et pas encore de
+     * sched_setaffinity). */
+    cpu_set_t avant, un_seul;
+    int n = sched_getaffinity(0, sizeof avant, &avant) == 0 && CPU_COUNT(&avant) > 1 ? CPU_COUNT(&avant) < 4 ? CPU_COUNT(&avant) : 4 : 1;
+    ok = rp_attacher(s[0], cpu, 2) == 0;
+    for (int c = 0; c < n; c++) {
+        if (n > 1) {
+            CPU_ZERO(&un_seul);
+            CPU_SET(c, &un_seul);
+            sched_setaffinity(0, sizeof un_seul, &un_seul);
+        }
+        ok &= rp_qui(s, 4, LO, port) == c;
+    }
+    if (n > 1)
+        sched_setaffinity(0, sizeof avant, &avant);
+    verifier(ok, "SO_REUSEPORT udp : le programme voit le processeur");
+    rp_detacher(s[0]);
+    /* La 1 part : la dernière prend sa place. Puis la 0 (liée à 127.0.0.1) se connecte :
+     * elle quitte le groupe. */
+    close(s[1]);
+    s[1] = -1;
+    verifier(rp_index(s[2], 1) == 0 && rp_qui(s, 4, LO, port) == 3 && rp_index(s[2], 2) == 0 && rp_qui(s, 4, LO, port) == 2,
+             "SO_REUSEPORT udp : une membre partie, la derniere prend sa place");
+    struct sockaddr_in ailleurs = adresse(LO, 9);
+    connect(s[0], (struct sockaddr *)&ailleurs, sizeof ailleurs);
+    verifier(rp_index(s[2], 0) == 0 && rp_qui(s, 4, LO, port) == 2 && rp_index(s[0], 0) == EINVAL,
+             "SO_REUSEPORT udp : une membre qui se connecte quitte le groupe");
+    for (int i = 0; i < 4; i++)
+        if (s[i] >= 0)
+            close(s[i]);
+    /* AF_UNSPEC d'une membre jamais connectée : port choisi, liée à 0.0.0.0, elle quitte
+     * le groupe et garde son port ; liée à 127.0.0.1, elle reste ; port éphémère, elle le
+     * rend. Et SO_BINDTODEVICE, qui la ré-hache : elle quitte. Liée à lo avant `bind`,
+     * AF_UNSPEC oublie l'interface sans la ré-hacher (`__udp_disconnect`) : elle reste. */
+    struct sockaddr_in rien = { .sin_family = AF_UNSPEC };
+    const char *cas[] = { "AF_UNSPEC, 0.0.0.0, port choisi : quitte, garde son port", "AF_UNSPEC, 127.0.0.1, port choisi : reste",
+                          "AF_UNSPEC, port ephemere : rend son port", "SO_BINDTODEVICE : quitte",
+                          "AF_UNSPEC, 127.0.0.1, port choisi, liee a lo : reste, sans interface" };
+    for (int k = 0; k < 5; k++) {
+        int d[3], reste = k == 1 || k == 4;
+        uint32_t ici = k == 0 ? 0 : LO;
+        for (int i = 0; i < 3; i++) {
+            d[i] = socket(AF_INET, SOCK_DGRAM, 0);
+            poser_so(d[i], SO_REUSEPORT, 1);
+            if (k == 4)
+                poser_nom(d[i], "lo", 3);
+            rp_lier(d[i], ici, i > 0 ? port : k == 2 ? 0 : rp_libre());
+            port = rp_port(d[0]);
+        }
+        rp_index(d[1], 0);
+        if (k == 3)
+            poser_nom(d[0], "lo", 3);
+        else
+            connect(d[0], (struct sockaddr *)&rien, sizeof rien);
+        int garde = rp_port(d[0]) == port, qui = rp_qui(d, 3, LO, port);
+        char quoi[96], nom[16];
+        socklen_t n = 0;
+        lire_nom(d[0], nom, sizeof nom, &n);
+        snprintf(quoi, sizeof quoi, "SO_REUSEPORT udp : %s", cas[k]);
+        verifier(qui == (reste ? 0 : 2) && garde == (k != 2) && rp_detacher(d[0]) == (reste ? 0 : ENOENT)
+                 && n == (k == 3 ? 3 : 0), quoi);
+        for (int i = 0; i < 3; i++)
+            close(d[i]);
+    }
+    /* La recherche : une socket liée à lo, plus ancienne que le groupe, ne reçoit rien ;
+     * une membre connectée un jour (has_conns), et elle reçoit tout. */
+    int r[3];
+    r[0] = socket(AF_INET, SOCK_DGRAM, 0);
+    poser_so(r[0], SO_REUSEPORT, 1);
+    setsockopt(r[0], SOL_SOCKET, SO_BINDTODEVICE, "lo", 3);
+    rp_lier(r[0], LO, 0);
+    port = rp_port(r[0]);
+    r[1] = rp_udp(LO, port, 1, 0);
+    r[2] = rp_udp(LO, port, 1, 0);
+    int ancienne = rp_repartis(r, 3, LO, port, 32);
+    connect(r[1], (struct sockaddr *)&ailleurs, sizeof ailleurs);
+    int apres = rp_repartis(r, 3, LO, port, 16);
+    verifier(ancienne == -1 && apres == 0, "SO_REUSEPORT udp : un groupe en tete l'emporte sur une liee a lo, sauf has_conns");
+    for (int i = 0; i < 3; i++)
+        close(r[i]);
+    /* SO_REUSEADDR seul : la plus récente. */
+    int e[2];
+    e[0] = rp_udp(LO, 0, 0, 1);
+    port = rp_port(e[0]);
+    e[1] = rp_udp(LO, port, 0, 1);
+    verifier(rp_qui(e, 2, LO, port) == 1, "SO_REUSEADDR udp : la plus recemment liee recoit");
+    close(e[0]);
+    close(e[1]);
+    /* Former un groupe : avec un groupe à elle, pas par SO_REUSEPORT (EADDRINUSE) ; par
+     * SO_REUSEADDR, si, et son programme est perdu ; SO_REUSEPORT posé après `bind`. */
+    int f[2];
+    f[0] = rp_udp(LO, 0, 1, 0);
+    port = rp_port(f[0]);
+    f[1] = socket(AF_INET, SOCK_DGRAM, 0);
+    poser_so(f[1], SO_REUSEPORT, 1);
+    rp_index(f[1], 0);
+    verifier(rp_lier(f[1], LO, port) == EADDRINUSE && rp_lier(f[1], LO, 0) == 0,
+             "SO_REUSEPORT udp : un groupe a elle, pas le port d'un autre groupe");
+    close(f[0]);
+    close(f[1]);
+    f[0] = rp_udp(LO, 0, 1, 1);
+    port = rp_port(f[0]);
+    rp_index(f[0], 0);
+    f[1] = socket(AF_INET, SOCK_DGRAM, 0);
+    poser_so(f[1], SO_REUSEPORT, 1);
+    poser_so(f[1], SO_REUSEADDR, 1);
+    rp_index(f[1], 1);
+    verifier(rp_lier(f[1], LO, port) == 0 && rp_qui(f, 2, LO, port) == 0 && rp_detacher(f[1]) == 0 && rp_detacher(f[0]) == ENOENT,
+             "SO_REUSEPORT udp : SO_REUSEADDR, le groupe de l'autre et son programme");
+    close(f[0]);
+    close(f[1]);
+    f[0] = rp_udp(LO, 0, 0, 0);
+    port = rp_port(f[0]);
+    poser_so(f[0], SO_REUSEPORT, 1);
+    f[1] = rp_udp(LO, port, 1, 0);
+    verifier(f[1] >= 0 && rp_index(f[0], 1) == 0 && rp_qui(f, 2, LO, port) == 1,
+             "SO_REUSEPORT udp : pose apres bind, un groupe fait quand une autre arrive");
+    close(f[0]);
+    close(f[1]);
+}
+
 /* Ce que l'hôte envoie à la machine, par la carte (make tests-qemu,
  * test-carte : `hostfwd` de slirp vers le port 4000) : la somme d'UDP
  * (IP_CHECKSUM) d'un datagramme venu par une carte. 1 000 octets tiennent
@@ -3847,6 +4206,9 @@ int main(int argc, char **argv)
     filtres_memoire();
     filtres_udp();
     filtres_ping();
+    reuseport_options();
+    recherche_des_connectees();
+    reuseport_udp();
     printf("[linux] reseau : %s\n", echecs ? "ECHEC" : "toutes les verifications : ok");
     return echecs != 0;
 }

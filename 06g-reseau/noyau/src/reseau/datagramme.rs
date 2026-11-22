@@ -30,11 +30,14 @@ const EADDRNOTAVAIL: i64 = 99;
 
 /// La table du protocole de la socket : y inscrire une socket à un port (0
 /// : éphémère), récrire son lien, l'en retirer, lui dire que SO_REUSEADDR
-/// ou SO_REUSEPORT a changé. Sous le `Mutex` de la socket.
+/// ou SO_REUSEPORT a changé, poser le programme de son groupe SO_REUSEPORT.
+/// Sous le `Mutex` de la socket.
 pub mod table {
+    use super::super::filtre::Filtre;
     use super::super::socket::{Inet, Protocole, Socket};
     use super::super::{ping, udp};
     use alloc::sync::Arc;
+    use inet::groupes::Refus;
 
     pub fn inscrire(s: &Arc<Socket>, inet: &mut Inet, port: u16) -> Result<(), i64> {
         match s.protocole {
@@ -43,10 +46,24 @@ pub mod table {
         }
     }
 
-    pub fn changer(s: &Socket, inet: &Inet) {
+    /// `connect` : la destination, et l'adresse locale qu'elle a pu donner.
+    pub fn connecter(s: &Socket, inet: &Inet) {
         match s.protocole {
-            Protocole::Udp => udp::changer(s, inet),
+            Protocole::Udp => udp::connecter(s, inet),
             Protocole::Ping => ping::changer(s, inet),
+        }
+    }
+
+    /// La fin de la connexion, le port gardé, sans interface ;
+    /// `oublier_adresse` : l'adresse locale n'était pas de `bind` (UDP la
+    /// ré-hache : `udp_lib_rehash`).
+    pub fn deconnecter(s: &Socket, inet: &Inet, oublier_adresse: bool) {
+        match s.protocole {
+            Protocole::Udp => udp::deconnecter(s, oublier_adresse),
+            Protocole::Ping => {
+                ping::changer(s, inet);
+                ping::interface_changee(s, inet.options.interface);
+            }
         }
     }
 
@@ -54,6 +71,22 @@ pub mod table {
         match s.protocole {
             Protocole::Udp => udp::liberer(s),
             Protocole::Ping => ping::liberer(s),
+        }
+    }
+
+    /// SO_ATTACH_REUSEPORT_CBPF (inet::groupes) : rend l'ancien programme.
+    pub fn attacher_programme(s: &Socket, inet: &Inet, f: Arc<Filtre>) -> Result<Option<Arc<Filtre>>, Refus> {
+        match s.protocole {
+            Protocole::Udp => udp::attacher_programme(s, inet, f),
+            Protocole::Ping => ping::attacher_programme(s, inet, f),
+        }
+    }
+
+    /// SO_DETACH_REUSEPORT_BPF (inet::groupes).
+    pub fn detacher_programme(s: &Socket, inet: &Inet) -> Result<Arc<Filtre>, Refus> {
+        match s.protocole {
+            Protocole::Udp => udp::detacher_programme(s, inet),
+            Protocole::Ping => ping::detacher_programme(s, inet),
         }
     }
 
@@ -196,7 +229,7 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
     let mut h = [0u8; 2];
     crate::aleatoire::remplir(&mut h);
     inet.identifiant = u16::from_le_bytes(h);
-    table::changer(s, &inet);
+    table::connecter(s, &inet);
     Ok(())
 }
 
@@ -204,7 +237,9 @@ pub fn connecter(s: &Arc<Socket>, o: &[u8]) -> Result<(), i64> {
 /// de destination, ni d'interface (SO_BINDTODEVICE oublié, mesuré : UDP et
 /// ping, que Linux déconnecte de la même façon) ; l'adresse locale
 /// oubliée si `bind` ne l'avait pas choisie, et le port rendu s'il était
-/// éphémère (mesuré : getsockname rend ensuite 0.0.0.0:0).
+/// éphémère (mesuré : getsockname rend ensuite 0.0.0.0:0). Même sans
+/// connexion : une socket UDP liée à 0.0.0.0 quitte ainsi son groupe
+/// SO_REUSEPORT (inet::ports, mesuré).
 pub fn deconnecter(s: &Arc<Socket>) {
     let mut inet = s.appels.verrouiller();
     inet.connecte = false;
@@ -222,8 +257,7 @@ pub fn deconnecter(s: &Arc<Socket>) {
         inet.lie = false;
         inet.port = 0;
     } else {
-        table::changer(s, &inet);
-        table::interface_changee(s, &inet);
+        table::deconnecter(s, &inet, !inet.adresse_choisie);
     }
 }
 

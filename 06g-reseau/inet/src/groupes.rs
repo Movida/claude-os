@@ -1,0 +1,237 @@
+//! Les groupes SO_REUSEPORT (le `sock_reuseport` de Linux,
+//! net/core/sock_reuseport.c) : des sockets qui partagent un port, et entre
+//! lesquelles le noyau répartit ce qui arrive.
+//!
+//! SO_REUSEPORT permet à plusieurs sockets du même utilisateur de prendre le
+//! même port ; le GROUPE dit ensuite laquelle reçoit chaque datagramme : un
+//! serveur ouvre une socket par fil ou par processeur, et le noyau répartit
+//! le travail sans verrou partagé côté programme. Le choix
+//! (`reuseport_select_sock`) :
+//!   - si le groupe a un programme (SO_ATTACH_REUSEPORT_CBPF), il est passé
+//!     sur le paquet (ses données commencent après l'en-tête de transport) et
+//!     rend un INDEX dans le groupe ; trop grand, on retombe sur le hachage ;
+//!   - sinon, le hachage du flux (ses deux adresses et ses deux ports, sous
+//!     une clé secrète) ramené au nombre de membres (`reciprocal_scale`)
+//!     donne un premier index ; à partir de lui, la première membre qui n'est
+//!     pas connectée.
+//!
+//! L'ORDRE des membres est celui de Linux, qu'un programme voit (son index) :
+//! chaque nouvelle à la fin ; une qui part est remplacée par la dernière
+//! (`socks[i] = socks[n - 1]`, mesuré).
+//!
+//! Comment une socket entre dans un groupe, et en sort : c'est son protocole
+//! qui le dit (ports.rs pour UDP, idents.rs pour ping), comme chez Linux, où
+//! chaque protocole appelle `reuseport_alloc`, `reuseport_add_sock` et
+//! `reuseport_detach_sock` à sa façon. Ici, les opérations elles-mêmes, et le
+//! choix.
+//!
+//! Choix de conception : les groupes de chaque protocole dans sa table (une
+//! liste de groupes, chacun la liste des NUMÉROS de ses sockets), sous le
+//! verrou de la table. Linux attache le groupe à la socket (`sk_reuseport_cb`)
+//! et le protège d'un verrou global (`reuseport_lock`), pris après celui de
+//! la table du protocole : notre verrou de table fait les deux, ce qui rend
+//! atomiques, comme chez Linux, la vérification des conflits d'un `bind` et
+//! l'entrée dans le groupe. Une socket sans port (un programme posé avant
+//! `bind`) a son groupe dans la table de son protocole, sans entrée de port.
+//! Options écartées : un pointeur vers le groupe dans chaque socket (le
+//! noyau garderait un verrou de plus à prendre dans le bon ordre, pour
+//! chaque paquet) ; un numéro de groupe dans chaque entrée de la table (une
+//! socket sans port n'en a pas). Les groupes se trouvent en parcourant la
+//! liste, comme les entrées des tables : quelques dizaines de sockets.
+//!
+//! Ce que nous n'avons pas : les programmes d'eBPF (BPF_PROG_TYPE_SK_REUSEPORT,
+//! l'appel `bpf` n'existe pas ici), ni le groupe vu par un programme
+//! (`reuseport_id`), ni la préférence pour la membre du processeur qui reçoit
+//! (SO_INCOMING_CPU : un seul processeur tourne ici). La limite de Linux,
+//! 32 768 sockets par groupe (`reuseport_grow`, des index de 16 bits), est
+//! au-delà de celle de nos tables.
+
+use alloc::vec::Vec;
+
+/// Un groupe : ses sockets, dans l'ordre de Linux, et ce qu'il garde.
+pub struct Groupe<P> {
+    membres: Vec<u64>,
+    /// SO_ATTACH_REUSEPORT_CBPF : le programme de BPF classique du groupe,
+    /// posé par l'une de ses membres, pour toutes.
+    programme: Option<P>,
+    /// Une membre s'est connectée (`has_conns`) : la recherche d'UDP ne rend
+    /// plus aussitôt la membre choisie (ports.rs). Jamais remis à faux.
+    connexions: bool,
+}
+
+/// Les groupes d'un protocole.
+pub struct Groupes<P> {
+    groupes: Vec<Groupe<P>>,
+}
+
+/// Pourquoi une opération est refusée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refus {
+    /// ENOMEM : plus de mémoire pour un groupe.
+    Memoire,
+    /// EBUSY : la socket est déjà dans un groupe d'autres.
+    Occupe,
+    /// EINVAL.
+    Invalide,
+    /// ENOENT : pas de programme à retirer.
+    Absent,
+}
+
+/// Ce que sait une recherche de socket pour choisir dans un groupe.
+pub struct Choix<'a, P> {
+    /// Le hachage du flux (`udp_ehashfn`), calculé seulement s'il sert.
+    pub hachage: &'a dyn Fn() -> u32,
+    /// Le programme d'un groupe passé sur le paquet : l'index qu'il rend.
+    /// None : la recherche n'a pas de paquet (celle d'une erreur ICMP,
+    /// `__udp4_lib_err` : le hachage seul).
+    pub programme: Option<&'a dyn Fn(&P) -> u32>,
+}
+
+/// Ajoute `x` à la fin de `v`, la place réservée d'abord : plus de mémoire,
+/// ENOMEM plutôt qu'une panique.
+fn ajouter<X>(v: &mut Vec<X>, x: X) -> Result<(), Refus> {
+    v.try_reserve(1).map_err(|_| Refus::Memoire)?;
+    v.push(x);
+    Ok(())
+}
+
+impl<P> Default for Groupes<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P> Groupes<P> {
+    /// Aucun groupe (rien n'est alloué avant le premier).
+    pub const fn new() -> Groupes<P> {
+        Groupes { groupes: Vec::new() }
+    }
+
+    fn ou(&self, numero: u64) -> Option<usize> {
+        self.groupes.iter().position(|g| g.membres.contains(&numero))
+    }
+
+    /// La socket `numero` a-t-elle un groupe (`sk_reuseport_cb`) ?
+    pub fn a_un_groupe(&self, numero: u64) -> bool {
+        self.ou(numero).is_some()
+    }
+
+    /// Le groupe de la socket `numero` a-t-il eu une membre connectée
+    /// (`reuseport_has_conns`) ?
+    pub fn connexions(&self, numero: u64) -> bool {
+        self.ou(numero).is_some_and(|i| self.groupes[i].connexions)
+    }
+
+    /// `reuseport_alloc` : un groupe pour `numero` seule ; si elle en a déjà
+    /// un, elle le garde (un programme posé avant `bind` reste au groupe que
+    /// `bind` lui fait).
+    pub fn allouer(&mut self, numero: u64) -> Result<(), Refus> {
+        if self.a_un_groupe(numero) {
+            return Ok(());
+        }
+        let mut membres = Vec::new();
+        ajouter(&mut membres, numero)?;
+        ajouter(&mut self.groupes, Groupe { membres, programme: None, connexions: false })
+    }
+
+    /// `reuseport_add_sock` : `numero` entre dans le groupe d'`autre` (fait
+    /// pour elle si elle n'en a pas : SO_REUSEPORT posé après son `bind`), à
+    /// la fin. Le groupe qu'avait `numero`, elle seule, disparaît, et son
+    /// programme avec lui (mesuré : deux sockets avec SO_REUSEADDR, la
+    /// seconde avec son programme d'avant `bind` ; c'est celui de la première
+    /// qui choisit) ; un groupe à plusieurs, EBUSY.
+    pub fn ajouter(&mut self, numero: u64, autre: u64) -> Result<(), Refus> {
+        self.allouer(autre)?;
+        let ancien = self.ou(numero);
+        if let Some(a) = ancien
+            && self.groupes[a].membres.len() != 1
+        {
+            return Err(Refus::Occupe);
+        }
+        let Some(g) = self.ou(autre) else { return Err(Refus::Memoire) };
+        if ancien == Some(g) {
+            return Ok(());
+        }
+        ajouter(&mut self.groupes[g].membres, numero)?;
+        if let Some(a) = ancien {
+            self.retirer(a);
+        }
+        Ok(())
+    }
+
+    /// Retire le groupe `i` (le dernier prend sa place). Vidée, la table rend
+    /// sa place au tas : Linux alloue chaque groupe à part (`reuseport_alloc`)
+    /// et le rend avec sa dernière membre ; un `Vec` garderait, une fois les
+    /// sockets d'un programme fermées, la place de ses groupes.
+    fn retirer(&mut self, i: usize) {
+        self.groupes.swap_remove(i);
+        if self.groupes.is_empty() {
+            self.groupes = Vec::new();
+        }
+    }
+
+    /// `reuseport_detach_sock` : `numero` quitte son groupe, et la dernière
+    /// membre prend sa place ; vide, le groupe disparaît, avec son programme.
+    pub fn detacher(&mut self, numero: u64) {
+        let Some(i) = self.ou(numero) else { return };
+        let g = &mut self.groupes[i];
+        if let Some(k) = g.membres.iter().position(|&m| m == numero) {
+            g.membres.swap_remove(k);
+        }
+        if g.membres.is_empty() {
+            self.retirer(i);
+        }
+    }
+
+    /// `reuseport_has_conns_set` : une membre du groupe de `numero` se
+    /// connecte.
+    pub fn connectee(&mut self, numero: u64) {
+        if let Some(i) = self.ou(numero) {
+            self.groupes[i].connexions = true;
+        }
+    }
+
+    /// `reuseport_attach_prog` : pose `programme` sur le groupe de `numero`,
+    /// et rend l'ancien. `hachee` : la socket est dans la table de son
+    /// protocole (le `sk_unhashed` de Linux, faux : une socket UDP ou de ping
+    /// liée) ; sinon, elle doit avoir SO_REUSEPORT (EINVAL), et un groupe lui
+    /// est fait si elle n'en a pas ; dans la table sans groupe : EINVAL.
+    pub fn attacher_programme(&mut self, numero: u64, programme: P, hachee: bool, reuseport: bool)
+                              -> Result<Option<P>, Refus> {
+        if !hachee {
+            if !reuseport {
+                return Err(Refus::Invalide);
+            }
+            self.allouer(numero)?;
+        }
+        let Some(i) = self.ou(numero) else { return Err(Refus::Invalide) };
+        Ok(self.groupes[i].programme.replace(programme))
+    }
+
+    /// `reuseport_detach_prog` : retire le programme du groupe de `numero`
+    /// et le rend. Sans groupe : ENOENT avec SO_REUSEPORT, EINVAL sans ; sans
+    /// programme, ENOENT.
+    pub fn detacher_programme(&mut self, numero: u64, reuseport: bool) -> Result<P, Refus> {
+        let Some(i) = self.ou(numero) else {
+            return Err(if reuseport { Refus::Absent } else { Refus::Invalide });
+        };
+        self.groupes[i].programme.take().ok_or(Refus::Absent)
+    }
+
+    /// `reuseport_select_sock` : la membre du groupe de `numero` qui reçoit
+    /// (voir plus haut). `valide` : une membre peut-elle être choisie par le
+    /// hachage (pas connectée : `TCP_ESTABLISHED`). None : `numero` n'a pas
+    /// de groupe.
+    pub fn choisir(&self, numero: u64, c: &Choix<P>, valide: impl Fn(u64) -> bool) -> Option<u64> {
+        let g = &self.groupes[self.ou(numero)?];
+        if let (Some(p), Some(executer)) = (&g.programme, c.programme)
+            && let Some(&m) = g.membres.get(executer(p) as usize)
+        {
+            return Some(m);
+        }
+        // `reuseport_select_sock_by_hash`.
+        let n = g.membres.len();
+        let depart = ((((c.hachage)() as u64) * n as u64) >> 32) as usize;
+        (0..n).map(|k| g.membres[(depart + k) % n]).find(|&m| valide(m))
+    }
+}
