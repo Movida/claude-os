@@ -759,6 +759,34 @@ pub fn construire_options(entete: &mut [u8], o: &OptionsSortantes, destination: 
     }
 }
 
+/// La vraie destination du paquet dont `entete` est l'en-tête (options comprises) : celle de
+/// l'en-tête, sauf avec une route source (LSRR ou SSRR), où l'en-tête dit la première étape
+/// et la route finit par la vraie, que `construire_options` y a écrite (`ip_options_build`,
+/// son dernier mot) : TCP et UDP font leur somme sur elle (`inet_daddr`), pas sur l'en-tête.
+/// Une option mal formée arrête la lecture (elles viennent de nous : jamais).
+pub fn destination_vraie(entete: &[u8]) -> [u8; 4] {
+    let mot = |k: usize| entete.get(k..k + 4).map_or([0; 4], |m| [m[0], m[1], m[2], m[3]]);
+    let fin = entete.first().map_or(0, |o| usize::from(o & 0xf) * 4).min(entete.len());
+    let mut k = ENTETE;
+    while k < fin {
+        match entete[k] {
+            option::FIN => break,
+            option::BOURRAGE => k += 1,
+            genre => {
+                let n = usize::from(entete.get(k + 1).copied().unwrap_or(0));
+                if n < 2 || k + n > fin {
+                    break;
+                }
+                if matches!(genre, option::ROUTE_SOURCE_LACHE | option::ROUTE_SOURCE_STRICTE) && n >= 7 {
+                    return mot(k + n - 4);
+                }
+                k += n;
+            }
+        }
+    }
+    mot(16)
+}
+
 /// Les options d'un fragment après le premier (`ip_options_fragment`) :
 /// celles qui ne se recopient pas dans chaque fragment (le bit « copiée »,
 /// 0x80, de leur genre est nul : la route notée, l'horodatage) deviennent

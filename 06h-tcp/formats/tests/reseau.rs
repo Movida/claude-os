@@ -443,6 +443,45 @@ fn echo_des_options() {
     assert_eq!((d.longueur, d.places.route_source), (0, 0));
 }
 
+/// La vraie destination d'un paquet (`destination_vraie`) : celle de l'en-tête, sauf avec une
+/// route source, où l'en-tête dit la première étape et la route finit par la vraie ; une autre
+/// option devant elle (route notée, bourrage) ne la cache pas. Mesuré sous Linux 6.18.33
+/// (IP_OPTIONS d'un LSRR vers 127.0.0.2 posé après le `connect` à 127.0.0.1, SO_BINDTODEVICE
+/// pour refaire la route) : l'en-tête va à 127.0.0.2, la route finit par 127.0.0.1, et la somme
+/// de TCP est celle de 127.0.0.1.
+#[test]
+fn destination_vraie_d_une_route_source() {
+    let hex = |h: &str| -> Vec<u8> { (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect() };
+    let unicast = |a: [u8; 4]| !(a[0] == 0 || a == ipv4::DIFFUSION || ipv4::multidiffusion(a));
+    let (source, premiere, vraie) = ([127, 0, 0, 1], [127, 0, 0, 2], [127, 0, 0, 1]);
+    // L'en-tête d'un paquet de `source` à `premiere` avec les options `donne`, tel qu'il part.
+    let paquet = |donne: &str| -> Vec<u8> {
+        let o = ipv4::options_a_envoyer(&hex(donne), false, &unicast).unwrap();
+        let mut e = vec![0u8; ipv4::ENTETE + o.longueur as usize];
+        e[0] = 0x40 | (e.len() / 4) as u8;
+        e[12..16].copy_from_slice(&source);
+        e[16..20].copy_from_slice(&premiere);
+        ipv4::construire_options(&mut e, &o, vraie, source, 0);
+        e
+    };
+    // Sans option : la destination de l'en-tête.
+    let mut e = vec![0u8; ipv4::ENTETE];
+    e[0] = 0x45;
+    e[16..20].copy_from_slice(&premiere);
+    assert_eq!(ipv4::destination_vraie(&e), premiere);
+    // La route source, lâche (l'option de 7 octets de la sonde, puis une étape de plus) et stricte.
+    assert_eq!(ipv4::destination_vraie(&paquet("8307047f000002")), vraie);
+    assert_eq!(ipv4::destination_vraie(&paquet("830b047f0000027f000009")), vraie);
+    assert_eq!(ipv4::destination_vraie(&paquet("8907047f000002")), vraie);
+    // Derrière une route notée : elle ne cache pas la route source.
+    assert_eq!(ipv4::destination_vraie(&paquet("070b040000000000000000830b047f0000027f000009")), vraie);
+    // Un en-tête tronqué ou aux options illisibles : l'en-tête.
+    assert_eq!(ipv4::destination_vraie(&e[..10]), [0; 4]);
+    let mut mal = paquet("8307047f000002");
+    mal[21] = 0x40;
+    assert_eq!(ipv4::destination_vraie(&mal), premiere);
+}
+
 /// Les options qu'un programme donne à ses envois (`options_a_envoyer`),
 /// relues par `getsockopt` (défaites : `defaire`), puis complétées au
 /// départ (`construire_options`, de 127.0.0.1 à 01:22:51.920, 0x04c3cc10),

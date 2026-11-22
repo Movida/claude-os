@@ -410,7 +410,9 @@ impl<P: Charge> Tcb<P> {
     /// `tcp_prune_queue` : faire de la place pour le segment au numéro `seq`. Faux :
     /// il faudra le jeter.
     fn elaguer(&mut self, seq: u32) -> bool {
-        if self.memoire_reception() == 0 {
+        // (Rien à élaguer dans les files du flux : la file d'erreurs, qui
+        // compte dans sa mémoire, n'est pas à lui.)
+        if self.memoire_du_flux() == 0 {
             return false;
         }
         if !self.peut_recevoir() {
