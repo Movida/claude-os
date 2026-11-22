@@ -8,14 +8,20 @@
 //! place, sur ses données, et compte à sa façon ce qu'il jette (mesuré) :
 //!   - UDP (udp.rs) : les données commencent à l'en-tête UDP, `cap` est sa
 //!     longueur (8), la charge commence après lui ; un datagramme jeté compte
-//!     une erreur d'UDP (InErrors) ;
+//!     une perte de la socket et une erreur d'UDP (InErrors) ;
 //!   - ping (ping.rs) : à l'en-tête ICMP, `cap` 1, la charge à 8 ; jeté sans
-//!     rien compter.
+//!     rien compter ;
+//!   - TCP (tcp.rs) : à l'en-tête TCP, `cap` sa longueur, la charge après lui ;
+//!     un segment jeté, une perte de la socket ; coupé, ses octets de trop
+//!     reviennent par une retransmission ;
+//!   - AF_UNIX en datagrammes et en paquets (unix.rs) : au message, `cap` 1 ;
+//!     jeté, l'envoi réussit quand même ; pas de filtre pour un flux AF_UNIX
+//!     (`unix_stream_sendmsg` ne l'appelle pas).
 //!
 //! Le filtre voit aussi, par des décalages négatifs, les en-têtes de réseau et
 //! de liaison d'un paquet arrivé par IPv4 (paquet.rs, `pour_filtre`), et ce que
-//! dit de lui le noyau, par les extensions : sa carte, son genre, son hachage
-//! (inet::filtre, `Vue`).
+//! dit de lui le noyau, par les extensions : sa carte, son genre, son hachage,
+//! sa marque (inet::filtre, `Vue`).
 
 use super::interface::Interface;
 use super::paquet::{self, Paquet};
@@ -24,6 +30,7 @@ use crate::partage::Arc;
 use alloc::vec::Vec;
 use inet::filtre::{self as cbpf, Carte, Instruction, Refus, Vue};
 
+const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const ENOMEM: i64 = 12;
 const EINVAL: i64 = 22;
@@ -72,34 +79,34 @@ pub fn faire(octets: &[u8]) -> Result<Arc<Filtre>, i64> {
 /// `taille` octets de plus peuvent-ils entrer dans la mémoire des options d'une
 /// socket qui en compte déjà `omem` (`sock_kmalloc`, `__sk_filter_charge`) ?
 /// Strictement sous OPTMEM_MAX.
-fn peut_compter(omem: usize, taille: usize) -> bool {
+pub fn peut_compter(omem: usize, taille: usize) -> bool {
     taille <= socket::OPTMEM_MAX && omem + taille < socket::OPTMEM_MAX
 }
 
 /// Pose le filtre `f` sur la socket `s` (`__sk_attach_prog`), à la place de
 /// l'ancien : compté dans la mémoire des options AVANT que l'ancien n'en sorte
 /// (mesuré : remplacer un filtre de 130976 octets par un de 264 : ENOMEM,
-/// l'ancien encore compté), sinon ENOMEM. Cette mémoire est ici celle du filtre
-/// seul : nos adhésions à des groupes (multidiffusion.rs) ne s'y comptent pas.
-/// Le verrou (SO_LOCK_FILTER) est vu avant, par l'appelant (`__get_filter` :
-/// EPERM avant tout le reste). Sous le `Mutex` des appels de `s` (le
-/// `lock_sock` de Linux), comme `detacher`.
+/// l'ancien encore compté), sinon ENOMEM. Le verrou (SO_LOCK_FILTER) est vu
+/// avant, par l'appelant (`__get_filter` : EPERM avant tout le reste). Sous le
+/// `Mutex` des appels de `s` (le `lock_sock` de Linux), que tiennent aussi les
+/// adhésions à des groupes (multidiffusion.rs), qui comptent dans la même
+/// mémoire : l'une ne passe pas entre le compte de l'autre et son ajout.
 pub fn attacher(s: &Socket, f: Arc<Filtre>) -> Result<(), i64> {
-    let mut pose = s.filtre.verrouiller();
-    if !peut_compter(pose.as_ref().map_or(0, |a| a.taille), f.taille) {
+    if !peut_compter(s.memoire_des_options(), f.taille) {
         return Err(-ENOMEM);
     }
-    let ancien = pose.replace(f);
-    drop(pose);
     // L'ancien est rendu hors du verrou.
+    let ancien = s.filtre.verrouiller().replace(f);
     drop(ancien);
     Ok(())
 }
 
-/// SO_DETACH_FILTER (`sk_detach_filter`) : sans filtre, ENOENT (le verrou,
-/// EPERM, est vu avant, par l'appelant). Sous le `Mutex` des appels, comme
-/// `attacher`.
+/// SO_DETACH_FILTER (`sk_detach_filter`) : verrouillé, EPERM ; sans filtre,
+/// ENOENT. Sous le `Mutex` des appels, comme `attacher`.
 pub fn detacher(s: &Socket) -> Result<(), i64> {
+    if s.drapeau(socket::FILTRE_VERROUILLE) {
+        return Err(-EPERM);
+    }
     let ancien = s.filtre.verrouiller().take();
     if ancien.is_none() {
         return Err(-ENOENT);
@@ -123,7 +130,7 @@ pub enum Verdict {
 
 /// Passe le filtre `f` sur le paquet vu par `v` (`sk_filter_trim_cap`), `cap`
 /// octets ne se coupant pas.
-fn passer(f: &Filtre, v: &Vue, cap: usize) -> Verdict {
+pub fn passer(f: &Filtre, v: &Vue, cap: usize) -> Verdict {
     match cbpf::executer(&f.programme, v, &mut crate::aleatoire::u32) {
         0 => Verdict::Jeter,
         k => Verdict::Garder(cap.max(k as usize)),
@@ -139,11 +146,11 @@ pub fn carte(i: &Interface) -> Carte {
 /// l'en-tête de transport (`recul` octets) déjà retiré de ses données : ses
 /// données commencent à cet en-tête, et sa charge `charge` octets plus loin
 /// (`skb_get_poff`, SKF_AD_PAY_OFFSET). Ce que disent ses extensions : ETH_P_IP ;
-/// son genre et son hachage (paquet.rs, `Contexte`) ; sa marque, 0 (nous n'en
-/// posons pas : SO_MARK) ; la file 1 d'une carte (`skb_record_rx_queue` de
-/// virtio_net : le numéro de la file, plus un), 0 par lo et pour la copie d'une
-/// diffusion que nous avons envoyée (`netif_rx` ne la note pas) ; le processeur
-/// qui le fait passer, 0 (le seul que nous faisons tourner).
+/// son genre, sa marque et son hachage (paquet.rs, `Contexte`) ; la file 1 d'une
+/// carte (`skb_record_rx_queue` de virtio_net : le numéro de la file, plus un),
+/// 0 par lo et pour la copie d'une diffusion que nous avons envoyée (`netif_rx`
+/// ne la note pas) ; le processeur qui le fait passer, 0 (le seul que nous
+/// faisons tourner).
 pub fn passer_ip(f: &Filtre, p: &Paquet, recul: usize, cap: usize, carte: Carte, charge: u32) -> Verdict {
     // Un paquet arrivé par IPv4 a toujours ses en-têtes notés, et son en-tête de
     // transport juste avant ses données (ipv4.rs) : sans eux, ce serait une
@@ -161,7 +168,7 @@ fn vue_ip(p: &Paquet, recul: usize, carte: Carte, charge: impl FnOnce(&[u8]) -> 
     let (octets, donnees, reseau, liaison) = p.pour_filtre(recul)?;
     let c = p.contexte();
     Some(Vue {
-        octets, donnees, reseau, liaison, protocole: ETH_P_IP, genre: c.genre, carte: Some(carte), marque: 0,
+        octets, donnees, reseau, liaison, protocole: ETH_P_IP, genre: c.genre, carte: Some(carte), marque: c.marque,
         file: (carte.genre == ARPHRD_ETHER && c.genre != paquet::BOUCLE) as u16, hachage: c.hachage,
         processeur: 0, charge: charge(&octets[donnees..]),
     })
@@ -187,4 +194,19 @@ pub fn index_ip(f: &Filtre, p: &Paquet, entete: usize, carte: Carte) -> u32 {
         Some(v) => cbpf::executer(&f.programme, &v, &mut crate::aleatoire::u32),
         None => u32::MAX,
     }
+}
+
+/// Passe le filtre `f` sur le message `octets` d'AF_UNIX : ses données sont le
+/// message, qui n'a ni en-tête de liaison (une lecture SKF_LL_OFF échoue), ni de
+/// réseau (SKF_NET_OFF lit le message : Linux ne le pose jamais, et il vaut le
+/// début des données, mesuré), ni carte (les extensions qui en lisent une
+/// rendent A tel quel), ni protocole, ni marque, ni hachage ; sa charge commence
+/// au début (SKF_AD_PAY_OFFSET : 0, mesuré) ; le processeur, 0 (le seul que nous
+/// faisons tourner). `cap` : 1.
+pub fn passer_unix(f: &Filtre, octets: &[u8]) -> Verdict {
+    let v = Vue {
+        octets, donnees: 0, reseau: 0, liaison: None, protocole: 0, genre: paquet::HOTE, carte: None, marque: 0, file: 0,
+        hachage: 0, processeur: 0, charge: 0,
+    };
+    passer(f, &v, 1)
 }

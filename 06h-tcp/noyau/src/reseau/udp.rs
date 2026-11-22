@@ -749,7 +749,7 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
                             copie.couper(n);
                             deposer(s, copie, &Arrivee { somme, ..arrivee }, 0)
                         }
-                        None => jete_par_le_filtre(),
+                        None => jete_par_le_filtre(s),
                     },
                     None => {
                         s.pertes.fetch_add(1, Ordering::Relaxed);
@@ -776,7 +776,7 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
                     p.couper(n);
                     deposer(&s, p, &Arrivee { somme, ..arrivee }, 0);
                 }
-                None => jete_par_le_filtre(),
+                None => jete_par_le_filtre(&s),
             }
             Ok(())
         }
@@ -810,8 +810,10 @@ fn trouver(p: &Paquet, source: [u8; 4], port_source: u16, destination: [u8; 4], 
 /// (`udp_lib_checksum_complete`), sur le segment entier, et la coupe ne la change
 /// pas (`pskb_trim` ne touche pas à `skb->csum`) : celle d'un datagramme qui
 /// l'aurait eue à la lecture (`Somme::ALaLecture`) est calculée ici, comme celle
-/// d'un petit datagramme. À part (`inline(never)`) : son cadre de pile, et celui
-/// de l'interprète, ne pèsent pas sur la réception d'une socket sans filtre.
+/// d'un petit datagramme. Avant de le déposer, donc avant que la socket ne note le
+/// processeur qui l'a reçu (`__udp_queue_rcv_skb`, après le filtre). À part, comme
+/// celui de TCP (tcp.rs, `filtrer`) : son cadre de pile, et celui de l'interprète,
+/// ne pèsent pas sur la réception d'une socket sans filtre.
 #[inline(never)]
 fn filtrer(s: &Socket, p: &Paquet, carte: inet::filtre::Carte, somme: Somme) -> Option<(usize, Somme)> {
     let Some(f) = filtre::de(s) else { return Some((p.longueur(), somme)) };
@@ -829,8 +831,10 @@ fn filtrer(s: &Socket, p: &Paquet, carte: inet::filtre::Carte, somme: Somme) -> 
     }
 }
 
-/// Un datagramme que le filtre de sa socket a jeté : une erreur d'UDP (mesuré).
-fn jete_par_le_filtre() {
+/// Un datagramme que le filtre de `s` a jeté : une perte pour elle, une erreur
+/// d'UDP (mesuré).
+fn jete_par_le_filtre(s: &Socket) {
+    s.pertes.fetch_add(1, Ordering::Relaxed);
     MIB.udp(Compteur::InErrors);
 }
 
@@ -934,7 +938,7 @@ fn deposer_gso(s: &Socket, p: &Paquet, a: &Arrivee, carte: inet::filtre::Carte) 
                 entier.couper(n);
                 deposer(s, entier, &Arrivee { somme, ..*a }, gso as u16);
             }
-            None => jete_par_le_filtre(),
+            None => jete_par_le_filtre(s),
         }
         return;
     }
@@ -962,7 +966,7 @@ fn deposer_gso(s: &Socket, p: &Paquet, a: &Arrivee, carte: inet::filtre::Carte) 
                 segment.couper(n);
                 deposer(s, segment, &Arrivee { somme, ..ici }, 0);
             }
-            None => jete_par_le_filtre(),
+            None => jete_par_le_filtre(s),
         }
     }
 }

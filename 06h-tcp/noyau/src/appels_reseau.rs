@@ -2150,7 +2150,7 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
             let n = u16::from_le_bytes([o[0], o[1]]) as usize;
             let adresse = u64::from_le_bytes([o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]]);
             let appels = s.appels.verrouiller();
-            if appels.options.lock_filter {
+            if s.drapeau(socket::FILTRE_VERROUILLE) {
                 return Err(-EPERM);
             }
             if adresse == 0 || n == 0 || n > inet::filtre::MAX_INSTRUCTIONS {
@@ -2179,19 +2179,16 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
             return ancien.map(drop).map_err(errno_de_groupe);
         }
         SO_DETACH_FILTER => {
-            let appels = s.appels.verrouiller();
-            if appels.options.lock_filter {
-                return Err(-EPERM);
-            }
+            let _appels = s.appels.verrouiller();
             return filtre::detacher(s);
         }
         // Le verrou ne s'ouvre plus (EPERM), mais se repose.
         SO_LOCK_FILTER => {
-            let mut appels = s.appels.verrouiller();
-            if appels.options.lock_filter && !oui {
+            let _appels = s.appels.verrouiller();
+            if s.drapeau(socket::FILTRE_VERROUILLE) && !oui {
                 return Err(-EPERM);
             }
-            appels.options.lock_filter = oui;
+            s.poser_drapeau(socket::FILTRE_VERROUILLE, oui);
             return Ok(());
         }
         // Un programme d'eBPF, par le descripteur que rend l'appel `bpf` : un
@@ -2203,7 +2200,8 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
             if longueur != 4 {
                 return Err(-EINVAL);
             }
-            if s.appels.verrouiller().options.lock_filter {
+            let _appels = s.appels.verrouiller();
+            if s.drapeau(socket::FILTRE_VERROUILLE) {
                 return Err(-EPERM);
             }
             tenir_fichier(v as u32 as u64)?;
@@ -2456,19 +2454,25 @@ fn options_socket(s: &Socket, option: i32, valeur: u64, longueur: i32) -> Result
 }
 
 /// SO_CNX_ADVICE 1 (`dst_negative_advice`) : le programme dit que sa
-/// connexion va mal. Linux change alors le hachage du flux (sans le
-/// compter), et oublie la route gardée si elle n'est pas sûre
-/// (`ipv4_negative_advice` : une route périmée, redirigée, ou qui expire,
-/// celle qui porte une MTU apprise) ; une route ordinaire reste. Nous
-/// n'avons ni hachage ni redirection : la route est oubliée quand une MTU
-/// apprise mène vers le pair. Pour UDP et ping, IP_MTU dit ENOTCONN
-/// jusqu'au prochain envoi sur la connexion ; TCP en cherche une au segment
-/// suivant.
+/// connexion va mal. Linux change alors le hachage du flux, s'il en a un
+/// (`sk_rethink_txhash` : pas sans SO_TXREHASH pour TCP ; UDP et ping ont
+/// toujours `net.core.txrehash`, 1), sans le compter ; nous aussi (mesuré :
+/// une socket UDP jamais connectée garde 0). Puis il oublie la route gardée
+/// si elle n'est pas sûre (`ipv4_negative_advice` : une route périmée,
+/// redirigée, ou qui expire, celle qui porte une MTU apprise) ; une route
+/// ordinaire reste. Nous n'avons pas de redirection : la route est oubliée
+/// quand une MTU apprise mène vers le pair. Pour UDP et ping, IP_MTU dit
+/// ENOTCONN jusqu'au prochain envoi sur la connexion ; TCP en cherche une au
+/// segment suivant.
 fn conseil_negatif(s: &Socket) {
     match s.protocole {
         Protocole::Tcp => tcp::conseil_negatif(s),
         Protocole::Udp | Protocole::Ping => {
+            // Sous le verrou de la socket, comme `connect` qui le tire (`sk_set_txhash`).
             let mut inet = s.appels.verrouiller();
+            if s.hachage.load(Ordering::Relaxed) != 0 {
+                s.hachage.store(crate::aleatoire::u32().max(1), Ordering::Relaxed);
+            }
             if inet.route_gardee.is_some() && ipv4::mtu_apprise(inet.distante) {
                 inet.route_gardee = None;
             }
@@ -3617,7 +3621,7 @@ fn lire_option_socket(s: &Socket, option: i32, place: usize) -> Result<([u8; 16]
         }
         SO_INCOMING_CPU => entier(&mut o, s.processeur.load(Ordering::Relaxed)),
         SO_MARK => entier(&mut o, op.mark as i32),
-        SO_LOCK_FILTER => entier(&mut o, op.lock_filter as i32),
+        SO_LOCK_FILTER => entier(&mut o, s.drapeau(socket::FILTRE_VERROUILLE) as i32),
         // Les extensions que connaissent les filtres (`bpf_tell_extensions` :
         // SKF_AD_MAX, inet::filtre).
         SO_BPF_EXTENSIONS => entier(&mut o, inet::filtre::EXTENSIONS as i32),

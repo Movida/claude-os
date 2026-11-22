@@ -520,6 +520,9 @@ fn recoller(i: &'static Interface, h: &ipv4::Ipv4, mut f: Fragment) -> Option<(i
 /// octets d'en-tête du premier), recopiés en un paquet neuf ; None : plus de mémoire.
 fn coller(morceaux: &mut [Fragment], longueur: usize, entete: usize, ecn: u8) -> Option<(ipv4::Ipv4, Paquet)> {
     let mut neuf = Paquet::vide(entete + longueur)?;
+    // La tête du premier morceau, son en-tête de liaison compris (`ip_frag_reasm`
+    // la réutilise) : ce que lit le filtre d'une socket (paquet.rs).
+    neuf.poser_liaison(morceaux.first()?.paquet.entete_de_liaison());
     let o = neuf.ajouter_fin(entete + longueur)?;
     let tete = morceaux.first_mut()?.paquet.ajouter_entete(entete)?;
     o[..entete].copy_from_slice(tete);

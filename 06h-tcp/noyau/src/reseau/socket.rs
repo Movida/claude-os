@@ -528,9 +528,6 @@ pub struct Options {
     /// IP_OPTIONS : les options de chaque envoi (`inet_opt`), vérifiées pour
     /// l'envoi (formats, `options_a_envoyer`).
     pub ip_options: formats::reseau::ipv4::OptionsSortantes,
-    /// SO_LOCK_FILTER (SOCK_FILTER_LOCKED) : son filtre ne se change plus, ni ne
-    /// s'enlève (filtre.rs), et le verrou ne s'ouvre plus.
-    pub lock_filter: bool,
 }
 
 /// Le HZ de Linux, la résolution des délais des sockets : 1 000 tics par
@@ -573,6 +570,9 @@ pub const CLE_HORODATAGE: u16 = 512;
 /// SO_ZEROCOPY (SOCK_ZEROCOPY) : MSG_ZEROCOPY y vaut quelque chose
 /// (zerocopie.rs) ; TCP et UDP seulement.
 pub const ZEROCOPIE: u16 = 1024;
+/// SO_LOCK_FILTER (SOCK_FILTER_LOCKED) : son filtre ne se change plus, ni ne
+/// s'enlève (filtre.rs), et le verrou ne s'ouvre plus.
+pub const FILTRE_VERROUILLE: u16 = 2048;
 
 /// Les drapeaux de SO_TIMESTAMPING que la réception regarde (`sk_tsflags`,
 /// include/uapi/linux/net_tstamp.h) : RX_SOFTWARE fait prendre l'heure
@@ -786,7 +786,7 @@ impl Options {
         udp_cork: false, gso_size: 0, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
         origdstaddr: false, checksum: false, recvfragsize: false, rfc4884: false, freebind: false, transparent: false,
         bind_no_port: false, minttl: 0, local_port_range: 0, mc_ttl: 1, mc_index: 0, rcv_tos: 0, mc_addr: [0; 4], mc_loop: true,
-        ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE, lock_filter: false,
+        ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE,
     };
 }
 
@@ -917,11 +917,12 @@ pub struct Socket {
     /// SO_SNDBUF (le `sk_wmem_alloc`, paquet.rs). TCP a la sienne, dans son flux ;
     /// AF_UNIX, ce qu'elle a envoyé que son pair n'a pas lu (unix.rs, `en_route`).
     pub envois: Option<Arc<Retenue>>,
-    /// Le hachage du flux de la socket, son `sk_txhash` : tiré à chaque `connect`
-    /// réussi (`ip4_datagram_connect` : `sk_set_txhash`), gardé après la
-    /// déconnexion, et porté par chacun de ses datagrammes, même envoyé par
+    /// Le hachage du flux d'une socket de datagrammes (UDP, ping), son `sk_txhash` :
+    /// tiré à chaque `connect` réussi (`ip4_datagram_connect` : `sk_set_txhash`), gardé
+    /// après la déconnexion, et porté par chacun de ses datagrammes, même envoyé par
     /// `sendto` à un autre (`skb_set_hash_from_sk`, paquet.rs ; tout mesuré) ; 0 :
-    /// jamais connectée, ses datagrammes n'en ont pas.
+    /// jamais connectée, ses datagrammes n'en ont pas. Une connexion TCP a le sien
+    /// (inet, `Tcb::hachage`) ; AF_UNIX n'en a jamais.
     pub hachage: AtomicU32,
     /// Son filtre (SO_ATTACH_FILTER, filtre.rs). Linux le lit sous RCU à chaque paquet ;
     /// ici, sous un verrou court, le temps d'en prendre une référence (l'`Arc`) : le
@@ -1212,11 +1213,18 @@ impl Socket {
     }
 
     /// La mémoire de ses options (`sk_omem_alloc`, SO_MEMINFO) : ses
-    /// adhésions à des groupes et leurs listes de sources, et ses avis de
-    /// MSG_ZEROCOPY.
+    /// adhésions à des groupes et leurs listes de sources, ses avis de
+    /// MSG_ZEROCOPY, et son filtre.
     pub fn memoire_des_options(&self) -> usize {
         let adhesions = if self.protocole == Protocole::Unix { 0 } else { self.adhesions.verrouiller().memoire() };
-        adhesions + self.memoire_avis.load(Ordering::Relaxed)
+        adhesions + self.memoire_hors_adhesions()
+    }
+
+    /// La mémoire de ses options, ses adhésions à part : ses avis de MSG_ZEROCOPY et son
+    /// filtre (ce qui borne les adhésions, multidiffusion.rs).
+    pub fn memoire_hors_adhesions(&self) -> usize {
+        let filtre = self.filtre.verrouiller().as_ref().map_or(0, |f| f.taille());
+        self.memoire_avis.load(Ordering::Relaxed) + filtre
     }
 
     /// La file où attendent `poll` et epoll : celle du flux pour TCP (où
