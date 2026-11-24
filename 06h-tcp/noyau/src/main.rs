@@ -374,6 +374,9 @@ extern "C" fn noyau_main(infos: u64) -> ! {
                 bilan.piles, vmalloc::TAILLE_PILE >> 10, bilan.tables >> 10);
     tester_vmalloc();
     tester_grands_blocs();
+    // La pile des softirqs (interruptions.rs), avant la première tâche :
+    // prise dans la zone des piles, elle se retranche de `max_threads`.
+    assert!(interruptions::donner_la_pile_des_softirqs(), "pas de pile pour les softirqs");
     // Le code en cours devient la tâche inactive (tache.rs) ; la file des
     // tâches prêtes, réservée pour autant de tâches que de piles.
     tache::initialiser();

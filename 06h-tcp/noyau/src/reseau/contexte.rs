@@ -12,12 +12,13 @@
 //!
 //! Linux ne le connaît pas : `loopback_xmit` met en file (`netif_rx`), et
 //! la file n'est vidée qu'à la sortie du softirq, ou au `local_bh_enable`
-//! de qui avait coupé les softirqs. Ici, pas de softirq : un compteur PAR
-//! TÂCHE (`Tache::contexte_reseau`), monté par un garde (`entrer`) autour
-//! de tout ce qui reçoit ou peut émettre sous un verrou court (le passage
-//! de la tâche du réseau, le vidage de `lo`, puis les verrous courts de
-//! TCP) ; tant qu'il n'est pas nul, `lo` ne fait que déposer ; quand il
-//! retombe à zéro, la file de `lo` est vidée (le `local_bh_enable`).
+//! de qui avait coupé les softirqs. Ici, un compteur PAR TÂCHE
+//! (`Tache::contexte_reseau`), monté par un garde (`entrer`) autour de tout
+//! ce qui reçoit ou peut émettre sous un verrou court (le passage de la
+//! tâche du réseau, le vidage de `lo`, puis les verrous courts de TCP) ;
+//! tant qu'il n'est pas nul, `lo` ne fait que déposer ; quand il retombe à
+//! zéro (le `local_bh_enable`), la file de `lo` est vidée, comme un softirq
+//! (`interruptions::comme_un_softirq`).
 //!
 //! Pourquoi par tâche, quand Linux compte par processeur : Linux ne
 //! préempte pas une tâche qui a coupé les softirqs ; la nôtre peut l'être

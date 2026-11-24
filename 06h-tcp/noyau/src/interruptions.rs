@@ -27,6 +27,7 @@ use crate::{clavier, faute_de_page, gdt, horloge, irq, linux, ordonnanceur, proc
 use crate::verrou::Verrou;
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Une entrée de l'IDT : 16 octets, l'adresse du gestionnaire éclatée en
 /// trois morceaux (encore un héritage des formats 16 puis 32 bits).
@@ -449,6 +450,132 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
         tache::verifier_au_retour(cadre);
     } else if vecteur >= 32 && cadre.rflags & 1 << 9 != 0 {
         ordonnanceur::preempter();
+    }
+}
+
+/// Les softirqs en cours sur le processeur (la part SOFTIRQ du
+/// `preempt_count` de Linux, que lit `in_softirq()`) : pour qu'un softirq
+/// commencé dans un autre (une interruption qui arrive pendant le premier)
+/// reste sur la pile où il est, au lieu de repartir du sommet de la pile
+/// des softirqs, que le premier occupe ; et pour qu'un tic sache qu'il en
+/// interrompt un (statistiques.rs). Le contexte réseau empêche déjà qu'un
+/// vidage de `lo` commence dans un autre (reseau/contexte.rs) : ce compte
+/// ne le décide pas, il dit seulement où l'on est.
+/// UNIPROCESSEUR : un compte pour le processeur ; un par processeur avec
+/// plusieurs.
+static SOFTIRQS: AtomicU32 = AtomicU32::new(0);
+
+/// Le sommet de la pile des softirqs (`donner_la_pile_des_softirqs`), 0
+/// tant qu'elle n'est pas faite.
+static PILE_DES_SOFTIRQS: AtomicU64 = AtomicU64::new(0);
+
+/// Un softirq est-il en cours sur le processeur ?
+pub fn dans_un_softirq() -> bool {
+    SOFTIRQS.load(Ordering::Relaxed) != 0
+}
+
+/// Exécute `corps` sur la pile de sommet `sommet`, puis revient sur la
+/// pile courante (le `call_on_stack` de Linux). Interruptions coupées.
+///
+/// Le passage se fait ici, en Rust, autour d'un seul appel : l'ancien RSP
+/// est gardé dans R12, que la fonction appelée préserve (l'ABI) ; le
+/// sommet est aligné sur 16 octets (une page), comme l'ABI le veut avant
+/// un `call`. Écarté : basculer dans l'assembleur de l'entrée des
+/// interruptions, qui ne sert pas ici (un softirq commence dans le code du
+/// noyau, pas dans une interruption).
+fn sur_la_pile_des_softirqs(sommet: u64, corps: &mut dyn FnMut()) {
+    extern "C" fn appeler(corps: *mut &mut dyn FnMut()) {
+        // SAFETY: `corps` désigne la référence ci-dessous, vivante pendant
+        // tout l'appel.
+        unsafe { (*corps)() }
+    }
+    let mut corps = corps;
+    // SAFETY: `sommet` est le sommet de la pile des softirqs, 16 Kio
+    // projetés pour toujours (vmalloc.rs), et inutilisée : aucun softirq
+    // n'était en cours (`comme_un_softirq`) ; RSP est rétabli avant la fin
+    // du bloc ; le noyau n'a pas de zone rouge (la cible
+    // x86_64-unknown-none), rien sous RSP n'est donc écrasé par le `call`.
+    unsafe {
+        asm!(
+            "mov r12, rsp",
+            "mov rsp, {sommet}",
+            "call {appeler}",
+            "mov rsp, r12",
+            sommet = in(reg) sommet,
+            appeler = sym appeler,
+            in("rdi") &mut corps as *mut &mut dyn FnMut(),
+            out("r12") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// Exécute `corps` comme le softirq de Linux qu'exécute `local_bh_enable`
+/// (`do_softirq_own_stack`) : sur la pile des softirqs, interruptions
+/// permises (si elles l'étaient), sans préemption ni sommeil (une section
+/// sans préemption, ordonnanceur.rs : un tic qui y tombe ne fait que lever
+/// « besoin de céder », et la tâche cède une fois revenue sur sa pile ;
+/// `ordonnancer` refuse d'y basculer). Sur la pile courante si un softirq
+/// est déjà en cours (une interruption arrivée pendant lui reste sur sa
+/// pile) ou si la pile des softirqs n'est pas encore faite. Pour le vidage
+/// de la file de `lo` (reseau/boucle.rs). Compté comme un softirq de la
+/// sorte `sorte` (/proc/stat, statistiques.rs), et le tic qui l'interrompt
+/// compte son temps comme tel.
+///
+/// Pourquoi une pile à part : sans elle, la réception de ce qu'une tâche
+/// émet par `lo`, et ce que la socket qui le reçoit émet à son tour (un
+/// ACK, des données), s'empilent sur l'appel système qui a émis : la pile
+/// de chaque tâche devrait garder la place des deux. Linux a la même :
+/// sur x86_32, une pile des softirqs par processeur (`softirq_stack_ptr`,
+/// à côté de celle des interruptions) ; sur x86_64, une seule pile par
+/// processeur pour les deux. Ici, un seul processeur, et les interruptions
+/// restent sur la pile de la tâche qu'elles interrompent : une pile, pour
+/// les softirqs seuls. Écarté : des piles de tâche plus grandes (24 Kio),
+/// qui cachent la cause et coûtent à chaque fil.
+pub fn comme_un_softirq(sorte: crate::statistiques::Softirq, corps: &mut dyn FnMut()) {
+    ordonnanceur::sans_preemption(|| {
+        let interruptions = crate::cpu::couper_interruptions();
+        let premier = SOFTIRQS.fetch_add(1, Ordering::Relaxed) == 0;
+        crate::statistiques::compter_softirq(sorte);
+        let sommet = PILE_DES_SOFTIRQS.load(Ordering::Relaxed);
+        let mut sur_la_pile = || {
+            if interruptions {
+                crate::cpu::activer_interruptions();
+            }
+            corps();
+            crate::cpu::couper_interruptions();
+        };
+        if premier && sommet != 0 {
+            sur_la_pile_des_softirqs(sommet, &mut sur_la_pile);
+        } else {
+            sur_la_pile();
+        }
+        SOFTIRQS.fetch_sub(1, Ordering::Relaxed);
+        if interruptions {
+            crate::cpu::activer_interruptions();
+        }
+    });
+}
+
+/// Fait la pile des softirqs : une pile de tâche (16 Kio sous sa garde,
+/// vmalloc.rs), marquée pour mesurer ce qu'elle a servi
+/// (`profondeur_de_la_pile_des_softirqs`), gardée pour toujours, et nommée
+/// par sa garde. Au démarrage, avant la première tâche. Faux : plus de
+/// pile.
+pub fn donner_la_pile_des_softirqs() -> bool {
+    let Some(p) = crate::vmalloc::Pile::allouer() else { return false };
+    tache::marquer_pile(&p);
+    let sommet = crate::vmalloc::garder_pour_les_softirqs(p);
+    PILE_DES_SOFTIRQS.store(sommet, Ordering::Release);
+    true
+}
+
+/// Ce que la pile des softirqs a servi au plus, en octets (0 : jamais
+/// servie, ou pas faite).
+pub fn profondeur_de_la_pile_des_softirqs() -> usize {
+    match PILE_DES_SOFTIRQS.load(Ordering::Acquire) {
+        0 => 0,
+        sommet => tache::profondeur_entre(sommet - crate::vmalloc::TAILLE_PILE, sommet),
     }
 }
 

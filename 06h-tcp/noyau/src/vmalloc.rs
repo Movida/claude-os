@@ -60,7 +60,7 @@ use crate::{cpu, pages};
 use crate::verrou::Verrou;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const PAGE: u64 = 4096;
 
@@ -82,9 +82,25 @@ static PILES: AtomicUsize = AtomicUsize::new(0);
 /// Le nombre maximal de fils, la règle de Linux (`set_max_threads`,
 /// kernel/fork.c) : que les piles noyau de tous les fils ne prennent pas
 /// plus d'un huitième de la mémoire, soit mémoire / (8 × 16 Kio) ; au
-/// moins 20 (MIN_THREADS). 1024 pour 128 Mio, 16 384 pour 2 Gio.
+/// moins 20 (MIN_THREADS). 1024 pour 128 Mio, 16 384 pour 2 Gio. Moins la
+/// pile des softirqs (`garder_pour_les_softirqs`), prise dans la même zone.
 pub fn max_threads() -> usize {
-    PILES.load(Ordering::Relaxed)
+    PILES.load(Ordering::Relaxed) - usize::from(SOFTIRQS.load(Ordering::Relaxed) != 0)
+}
+
+/// La case prise pour toujours par la pile des softirqs (interruptions.rs),
+/// plus un (0 : aucune). Pour nommer un débordement (`garde_touchee` : « la
+/// pile des softirqs », pas « la pile noyau d'une tache »), et pour la
+/// retrancher de `max_threads`.
+static SOFTIRQS: AtomicU64 = AtomicU64::new(0);
+
+/// Donne la pile `p` pour toujours aux softirqs ; rend son sommet. Jamais
+/// rendue : le noyau s'en sert jusqu'à l'arrêt.
+pub fn garder_pour_les_softirqs(p: Pile) -> u64 {
+    SOFTIRQS.store(p.case as u64 + 1, Ordering::Relaxed);
+    let haut = p.haut();
+    core::mem::forget(p);
+    haut
 }
 
 /// La zone des projections commence après celle des piles, à 1 Gio
@@ -192,11 +208,19 @@ impl Drop for Pile {
     }
 }
 
-/// Si `adresse` est dans la garde d'une pile de tâche : le message d'un
-/// débordement (voir pagination::garde_touchee).
-pub fn garde_touchee(adresse: u64) -> bool {
-    let piles = max_threads() as u64;
-    adresse >= DEBUT && adresse < DEBUT + piles * CASE && (adresse - DEBUT) % CASE < PAGE
+/// Si `adresse` est dans la garde d'une case de la zone des piles : ce
+/// qu'elle garde, la pile d'une tâche ou celle des softirqs, pour le
+/// message d'un débordement (voir pagination::garde_touchee).
+pub fn garde_touchee(adresse: u64) -> Option<&'static str> {
+    let piles = PILES.load(Ordering::Relaxed) as u64;
+    if !(adresse >= DEBUT && adresse < DEBUT + piles * CASE && (adresse - DEBUT) % CASE < PAGE) {
+        return None;
+    }
+    if (adresse - DEBUT) / CASE + 1 == SOFTIRQS.load(Ordering::Relaxed) {
+        Some("la pile des softirqs")
+    } else {
+        Some("la pile noyau d'une tache")
+    }
 }
 
 /// Comment projeter une plage de la zone des projections.

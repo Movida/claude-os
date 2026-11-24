@@ -4,14 +4,14 @@
 //! fs/proc/uptime.c, relus dans 6.18.33).
 //!
 //! Le temps du processeur, en parts (la `kernel_cpustat` de Linux) :
-//!   - en anneau 3 (user), dans le noyau (system) : comptées AU TIC, comme
-//!     le TICK_CPU_ACCOUNTING de Linux (`account_process_tick`) : chaque
-//!     tic compte sa période entière (1 ms) à la part où il trouve le
+//!   - en anneau 3 (user), dans le noyau (system), dans une interruption
+//!     (irq), dans un softirq : comptées AU TIC, comme le
+//!     TICK_CPU_ACCOUNTING de Linux (`account_process_tick`) : chaque tic
+//!     compte sa période entière (1 ms) à la part où il trouve le
 //!     processeur. C'est déjà ainsi que se comptent les temps de chaque
 //!     tâche pour getrusage (rusage.rs) : les deux restent d'accord. Dans
-//!     une interruption (irq) ou dans un softirq, aucun tic ne le trouve :
-//!     nos gestionnaires gardent les interruptions coupées, et aucun de nos
-//!     travaux ne tient la place d'un softirq ; toujours 0. nice (l'anneau
+//!     une interruption, aucun tic ne le trouve : nos gestionnaires gardent
+//!     les interruptions coupées ; irq reste à 0. nice (l'anneau
 //!     3 d'une tâche de priorité abaissée) attend setpriority, que nous
 //!     n'avons pas (ordonnanceur.rs) : toujours 0, comme iowait (aucune
 //!     tâche n'attend un disque avant virtio-blk, 6m), steal (le temps que
@@ -42,8 +42,9 @@
 //!     que /proc/interrupts détaille) : le timer de l'APIC (LOC), les NMI,
 //!     les fantômes de l'APIC (SPU) ; et les erreurs (ERR : celles de
 //!     l'APIC, les fantômes du 8259) ;
-//!   - les tâches créées (`total_forks`) ; les bascules d'une tâche à une
-//!     autre se comptent dans ordonnanceur.rs (`bascules`).
+//!   - les softirqs, par sorte (les dix de Linux) ; les tâches créées
+//!     (`total_forks`) ; les bascules d'une tâche à une autre se comptent
+//!     dans ordonnanceur.rs (`bascules`).
 //!
 //! Tout est atomique et sans verrou : compté interruptions coupées, lu par
 //! n'importe quelle tâche.
@@ -54,6 +55,8 @@ use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 /// index de `ParProcesseur::tics`).
 const USER: usize = 0;
 const SYSTEM: usize = 1;
+const IRQ: usize = 2;
+const SOFTIRQ: usize = 3;
 
 /// La durée d'un tic, en nanosecondes (le TICK_NSEC de Linux).
 const NS_PAR_TIC: u64 = 1_000_000_000 / crate::horloge::HZ as u64;
@@ -62,10 +65,32 @@ const NS_PAR_TIC: u64 = 1_000_000_000 / crate::horloge::HZ as u64;
 /// fixé pour les programmes, quel que soit le HZ du noyau).
 const NS_PAR_USER_HZ: u64 = 10_000_000;
 
-/// Le nombre de sortes de softirqs de Linux (include/linux/interrupt.h,
-/// `NR_SOFTIRQS`) : les colonnes de la ligne « softirq ». Aucun de nos
-/// travaux n'en tient la place : nos échéances se servent dans le tic, le
-/// clavier dans son interruption ; toutes à 0.
+/// Les sortes de softirqs, dans l'ordre de Linux (include/linux/interrupt.h,
+/// `NR_SOFTIRQS`) : celui des colonnes de la ligne « softirq ». Chez nous,
+/// un seul travail tient la place d'un softirq : NET_RX, ce qu'une émission
+/// vers la boucle locale reçoit aussitôt, sur la pile des softirqs
+/// (reseau/boucle.rs, `comme_un_softirq` : ce que Linux fait par le NET_RX
+/// qu'exécute le `local_bh_enable` de `__dev_queue_xmit`) ; la réception
+/// de la carte se fait dans la tâche du réseau, comme le NAPI « threaded »
+/// de Linux, qui ne passe pas non plus par un softirq. Les autres restent
+/// à 0, sans travail qui leur corresponde : nos minuteurs (les échéances,
+/// la roue de TCP) tournent dans le tic ou dans la tâche du réseau, pas
+/// dans un TIMER ; le clavier dans son interruption ; ni tasklets, ni RCU,
+/// ni disque.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub enum Softirq {
+    Hi = 0,
+    Timer,
+    NetTx,
+    NetRx,
+    Block,
+    IrqPoll,
+    Tasklet,
+    Sched,
+    Hrtimer,
+    Rcu,
+}
 const SORTES: usize = 10;
 
 /// Ce que le processeur compte d'un événement à lui (`compter`).
@@ -141,9 +166,11 @@ impl Repos {
 /// Les compteurs d'un processeur (Linux les garde pour chacun :
 /// `kernel_cpustat`, `kernel_stat`).
 struct ParProcesseur {
-    /// Les tics comptés à chaque part (USER, SYSTEM).
-    tics: [AtomicU64; 2],
+    /// Les tics comptés à chaque part (USER, SYSTEM, IRQ, SOFTIRQ).
+    tics: [AtomicU64; 4],
     repos: Repos,
+    /// Les softirqs faits, par sorte (le `kstat.softirqs` de Linux).
+    softirqs: [AtomicU64; SORTES],
     /// Les événements, dans l'ordre de `Evenement`.
     evenements: [AtomicU64; 3],
 }
@@ -151,8 +178,9 @@ struct ParProcesseur {
 impl ParProcesseur {
     const fn new() -> ParProcesseur {
         ParProcesseur {
-            tics: [const { AtomicU64::new(0) }; 2],
+            tics: [const { AtomicU64::new(0) }; 4],
             repos: Repos::new(),
+            softirqs: [const { AtomicU64::new(0) }; SORTES],
             evenements: [const { AtomicU64::new(0) }; 3],
         }
     }
@@ -179,10 +207,15 @@ static CREATIONS: AtomicU64 = AtomicU64::new(0);
 /// Le tic, interruptions coupées : sa période compte à la part où il a
 /// trouvé le processeur (`account_process_tick` sans
 /// IRQ_TIME_ACCOUNTING). `programme` : il l'a trouvé en anneau 3 ;
-/// `inactive` : sur la tâche inactive.
+/// `inactive` : sur la tâche inactive. Un softirq en cours
+/// (interruptions.rs) : il l'a trouvé dans le softirq (le vidage de `lo`
+/// rétablit les interruptions). Jamais dans une autre interruption : nos
+/// gestionnaires gardent les interruptions coupées.
 pub fn tic(programme: bool, inactive: bool) {
     let part = if programme {
         USER
+    } else if crate::interruptions::dans_un_softirq() {
+        SOFTIRQ
     } else if !inactive {
         SYSTEM
     } else {
@@ -190,6 +223,12 @@ pub fn tic(programme: bool, inactive: bool) {
         return;
     };
     PROCESSEUR.tics[part].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Compte un softirq de la sorte `sorte`, qui commence
+/// (interruptions.rs, `comme_un_softirq`).
+pub fn compter_softirq(sorte: Softirq) {
+    PROCESSEUR.softirqs[sorte as usize].fetch_add(1, Ordering::Relaxed);
 }
 
 /// La tâche inactive va arrêter le processeur par `hlt` (main.rs),
@@ -260,7 +299,7 @@ fn temps() -> [u64; 10] {
     let p = &PROCESSEUR;
     let tics = |part: usize| p.tics[part].load(Ordering::Relaxed) * NS_PAR_TIC;
     let repos = p.repos.lire() / 1000 * 1000;
-    [tics(USER), 0, tics(SYSTEM), repos, 0, 0, 0, 0, 0, 0]
+    [tics(USER), 0, tics(SYSTEM), repos, 0, tics(IRQ), tics(SOFTIRQ), 0, 0, 0]
 }
 
 /// Le nombre de numéros d'IRQ de Linux (`nr_irqs`, que la ligne « intr »
@@ -331,10 +370,11 @@ pub fn ecrire_stat(t: &mut impl Write) -> fmt::Result {
     let demarrage = crate::temps::decalage_de_la_date().div_euclid(1_000_000_000);
     write!(t, "\nctxt {}\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
            crate::ordonnanceur::bascules(), demarrage, CREATIONS.load(Ordering::Relaxed), crate::ordonnanceur::en_cours())?;
-    // softirq : le total, puis chaque sorte (`SORTES`), toutes à 0.
-    t.write_str("softirq 0")?;
-    for _ in 0..SORTES {
-        t.write_str(" 0")?;
+    // softirq : le total, puis chaque sorte (`Softirq`).
+    let softirqs = PROCESSEUR.softirqs.each_ref().map(|c| c.load(Ordering::Relaxed));
+    write!(t, "softirq {}", softirqs.iter().sum::<u64>())?;
+    for s in softirqs {
+        write!(t, " {}", s)?;
     }
     t.write_str("\n")
 }

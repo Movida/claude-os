@@ -893,28 +893,38 @@ const MOTIF_PILE: u64 = 0x5A5A_5A5A_5A5A_5A5A;
 /// La pile qui est descendue le plus bas, parmi celles des tâches finies.
 static PILE_LA_PLUS_PROFONDE: AtomicUsize = AtomicUsize::new(0);
 
-fn marquer_pile(p: &Pile) {
+pub fn marquer_pile(p: &Pile) {
     // SAFETY: la pile vient d'être allouée, projetée tout entière, et à personne d'autre.
     unsafe { core::slice::from_raw_parts_mut(p.bas() as *mut u64, ((p.haut() - p.bas()) / 8) as usize) }.fill(MOTIF_PILE);
 }
 
 /// Combien d'octets la pile `p` a servi, au plus.
 fn profondeur(p: &Pile) -> usize {
-    let mut v = p.bas();
-    // SAFETY: la pile est projetée tout entière ; sa partie basse n'est écrite que par
-    // sa tâche, finie ou qui nous exécute, et un mot lu à part n'a pas à être cohérent.
-    while v < p.haut() && unsafe { (v as *const u64).read_volatile() } == MOTIF_PILE {
-        v += 8;
-    }
-    (p.haut() - v) as usize
+    profondeur_entre(p.bas(), p.haut())
 }
 
-/// La pile la plus profonde, parmi les tâches finies et la courante. Une tâche encore en
-/// vie n'est pas lue : son chemin (la tâche du réseau) est plus court que celui d'un appel
-/// système, qui passe aussi par le réseau.
+/// Combien d'octets la pile [bas, haut[, marquée par `marquer_pile`, a
+/// servi, au plus.
+pub fn profondeur_entre(bas: u64, haut: u64) -> usize {
+    let mut v = bas;
+    // SAFETY: une pile de vmalloc, projetée tout entière (l'appelant) ; sa partie basse
+    // n'est écrite que par sa tâche, finie ou qui nous exécute, ou par les softirqs, et
+    // un mot lu à part n'a pas à être cohérent.
+    while v < haut && unsafe { (v as *const u64).read_volatile() } == MOTIF_PILE {
+        v += 8;
+    }
+    (haut - v) as usize
+}
+
+/// La pile la plus profonde, parmi les tâches finies et celles qui vivent encore (la
+/// courante, et les tâches du noyau, qui ne finissent jamais : la tâche du réseau reçoit les
+/// trames de la carte sur sa pile, et finit ce qu'un vidage de `lo` a laissé ; depuis que ce
+/// vidage se fait sur la pile des softirqs, son chemin est plus long que celui d'un appel
+/// système). Une tâche qui vit ne s'exécute pas pendant qu'on la lit : un seul processeur,
+/// et la table des tâches tenue, interruptions coupées.
 pub fn plus_grande_profondeur() -> usize {
-    let ici = courante().pile.verrouiller().as_ref().map_or(0, profondeur);
-    PILE_LA_PLUS_PROFONDE.load(Ordering::Relaxed).max(ici)
+    let vivantes = TOUTES.verrouiller().iter().map(|t| t.pile.verrouiller().as_ref().map_or(0, profondeur)).max();
+    PILE_LA_PLUS_PROFONDE.load(Ordering::Relaxed).max(vivantes.unwrap_or(0))
 }
 
 /// La fin d'une bascule, dans la tâche qui reprend (ou démarre) : si la

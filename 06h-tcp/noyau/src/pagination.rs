@@ -125,8 +125,8 @@ fn gardes() -> [(u64, &'static str); 5] {
 /// Si l'adresse est dans une page de garde : le nom de la pile qui a
 /// débordé.
 pub fn garde_touchee(adresse: u64) -> Option<&'static str> {
-    if crate::vmalloc::garde_touchee(adresse) {
-        return Some("la pile noyau d'une tache");
+    if let Some(nom) = crate::vmalloc::garde_touchee(adresse) {
+        return Some(nom);
     }
     gardes().into_iter().find(|&(g, _)| (g..g + PAGE).contains(&adresse)).map(|(_, nom)| nom)
 }

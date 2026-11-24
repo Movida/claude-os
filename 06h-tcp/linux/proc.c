@@ -2281,10 +2281,15 @@ static void comptes_du_noyau(void)
          * TSC fiable). */
         verifier(a.colonnes_intr == irqs && (a.intr > a.somme_intr || a.irq0 > 0),
                  "chez nous, intr : une colonne par IRQ de Linux ; le tic, LOC en plus ou l'IRQ 0 (le PIT)");
-        verifier(a.cpu[1] == 0 && a.cpu[4] == 0 && a.cpu[5] == 0 && a.cpu[6] == 0 && a.cpu[7] == 0 && a.cpu[8] == 0
-                 && a.cpu[9] == 0 && a.blocked == 0,
-                 "chez nous, nice, iowait, irq, softirq, steal, guest, guest_nice et procs_blocked : 0");
-        verifier(a.total_softirq == 0, "chez nous, softirq : 0 (aucun travail n'en tient la place)");
+        verifier(a.cpu[1] == 0 && a.cpu[4] == 0 && a.cpu[5] == 0 && a.cpu[7] == 0 && a.cpu[8] == 0 && a.cpu[9] == 0
+                 && a.blocked == 0,
+                 "chez nous, nice, iowait, irq, steal, guest, guest_nice et procs_blocked : 0");
+        /* Le vidage de la boucle locale tient seul la place d'un softirq
+         * (NET_RX) ; zéro fois si rien n'est encore passé par lo. */
+        int autres = 0;
+        for (int i = 0; i < 10; i++)
+            autres += i != 3 && a.softirq[i] != 0;
+        verifier(autres == 0, "chez nous, softirq : NET_RX seul (la boucle locale)");
     } else {
         verifier(a.colonnes_intr >= 16, "intr : au moins les 16 IRQ ISA");
     }

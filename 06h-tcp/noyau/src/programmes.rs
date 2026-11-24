@@ -199,6 +199,12 @@ pub fn demarrer() {
     let (profondeur, taille) = (tache::plus_grande_profondeur(), crate::vmalloc::TAILLE_PILE as usize);
     let marge = if profondeur <= taille / 4 * 3 { "ok" } else { "ECHEC" };
     afficherln!("[noyau] Piles du noyau : {} octets au plus, sur {}, il reste de la marge : {}.", profondeur, taille, marge);
+    // De même, la pile des softirqs (interruptions.rs) : le vidage de `lo`
+    // et ce qui l'interrompt. Jamais servie, ce serait que le vidage n'y
+    // passe pas (le réseau du démarrage parle par `lo`) : ECHEC aussi.
+    let profondeur = crate::interruptions::profondeur_de_la_pile_des_softirqs();
+    let marge = if profondeur > 0 && profondeur <= taille / 4 * 3 { "ok" } else { "ECHEC" };
+    afficherln!("[noyau] Pile des softirqs : {} octets au plus, sur {}, il reste de la marge : {}.", profondeur, taille, marge);
 }
 
 /// Ce que fait une ligne.

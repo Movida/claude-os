@@ -160,9 +160,21 @@ fn livrer_bientot() {
 /// fin du contexte réseau, ou d'un envoi hors de lui), `MAX` trames au
 /// plus ; s'il en reste, la tâche du réseau finira (voir l'en-tête).
 pub fn vider_en_attente() {
+    // Rien à livrer : pas de passage sur la pile des softirqs.
     if FILE.verrouiller().is_empty() {
         return;
     }
+    // Sur la pile des softirqs, comme le softirq de Linux
+    // (`do_softirq_own_stack`), jamais sur celle de la tâche qui a émis : la
+    // réception d'une trame, et ce que la socket qui la reçoit émet à son
+    // tour (un ACK, des données), s'y empilaient sur l'envoi lui-même. Sans
+    // préemption pendant le vidage (au plus `MAX` trames, la borne de la
+    // file) : Linux non plus ne préempte pas un softirq.
+    crate::interruptions::comme_un_softirq(crate::statistiques::Softirq::NetRx, &mut vider_ici);
+}
+
+/// Le vidage lui-même (`vider_en_attente`), sur la pile des softirqs.
+fn vider_ici() {
     if let Some(lo) = interface() {
         if vider(lo, MAX) {
             super::tache::signaler_interface(lo.index);
