@@ -9,7 +9,7 @@ use fichiers::tmpfs::{Limites, Numero, Tmpfs};
 use fichiers::{Erreur, Identite, S_IFDIR, Temps};
 
 fn creer(fs: &mut Tmpfs, parent: Numero, nom: &[u8]) -> Numero {
-    let fin = Fin { dossier: parent, nom: nom.to_vec(), objet: None, dernier: Dernier::Nom, barre: false };
+    let fin = Fin { dossier: parent, nom: nom.to_vec(), objet: None, dernier: Dernier::Nom, barre: false, lien: None };
     fs.creer(Identite::ROOT, &fin, S_IFDIR | 0o755, (0, 0), b"", Temps::default()).unwrap()
 }
 
@@ -42,7 +42,7 @@ fn essai(l_point: usize, l_total: usize) -> (Result<usize, Erreur>, Result<usize
     // Le même chemin, comme nom à créer dans le parent.
     let parent = vue.parent(o);
     let nom = if dernier_nom > 0 { vec![b'q'; dernier_nom] } else { vec![] };
-    let fin = Fin { dossier: parent, nom, objet: Some(o), dernier: Dernier::Nom, barre: false };
+    let fin = Fin { dossier: parent, nom, objet: Some(o), dernier: Dernier::Nom, barre: false, lien: None };
     let de = vue.chemin_de(&fin).map(|c| c.len());
     // Le même pour le tmpfs seul : un chemin de la même longueur.
     let mut fs2 = Tmpfs::new(Limites { inodes: 10000, pages: 0 }, Temps::default()).unwrap();

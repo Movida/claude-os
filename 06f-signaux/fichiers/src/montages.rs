@@ -690,13 +690,13 @@ pub fn en_tmpfs(fin: Fin<Objet>) -> Result<Fin<Numero>, Fin<Objet>> {
     };
     match (dossier, objet) {
         (Some(dossier), Some(objet)) => {
-            Ok(Fin { dossier, nom: fin.nom, objet, dernier: fin.dernier, barre: fin.barre })
+            Ok(Fin { dossier, nom: fin.nom, objet, dernier: fin.dernier, barre: fin.barre, lien: None })
         }
         // Un lien magique a mené d'un système monté à un inode du tmpfs qui
         // existe (/proc/self/fd/N, chemins::Arbre::saut) : c'est lui qu'on
         // ouvre ou modifie ; aucun nom ne sera créé, son dossier ne sert pas.
         (None, Some(Some(n))) if fin.dernier == Dernier::Nom => {
-            Ok(Fin { dossier: n, nom: fin.nom, objet: Some(n), dernier: fin.dernier, barre: fin.barre })
+            Ok(Fin { dossier: n, nom: fin.nom, objet: Some(n), dernier: fin.dernier, barre: fin.barre, lien: None })
         }
         _ => Err(fin),
     }

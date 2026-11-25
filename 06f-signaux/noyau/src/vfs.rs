@@ -116,10 +116,35 @@ pub struct Systeme {
 
 /// La place de procfs dans la table des montages (sysfs est la suivante).
 pub const PROC: usize = 0;
+/// Celle de sysfs.
+pub const SYS: usize = 1;
+
+/// L'objet `o` est tenu une fois de plus, pour un dossier courant, un appel
+/// en cours (le `path_get` de Linux) ou un fichier ouvert : un inode du
+/// tmpfs par sa référence (`Tmpfs::prendre`), un inode de /proc ou de /sys
+/// par son instance (inodes_du_noyau.rs : elle garde ses dates, même
+/// invalide) ; rien pour l'inode anonyme. Sous le verrou des fichiers.
+pub fn prendre_objet(fs: &mut Tmpfs, o: Objet) {
+    match o.tmpfs() {
+        Some(n) => fs.prendre(n),
+        None => crate::inodes_du_noyau::tenir(o),
+    }
+}
+
+/// L'objet `o` est tenu une fois de moins : un inode du tmpfs disparaît s'il
+/// n'a plus de nom ni de référence, une instance invalide de /proc ou de
+/// /sys, si plus rien ne la tient. Sous le verrou des fichiers.
+pub fn lacher_objet(fs: &mut Tmpfs, o: Objet, cadres: &mut CadresDuNoyau) {
+    match o.tmpfs() {
+        Some(n) => fs.lacher(n, cadres),
+        None => crate::inodes_du_noyau::lacher(o),
+    }
+}
 
 /// Un système monté, vu le temps d'un appel (le `Monte` de la `Vue`) : /proc,
 /// dont une partie est fabriquée d'après les processus (procfs.rs), ou un
-/// système du noyau tout fait (/sys). Option écartée : un `dyn Monte` dans
+/// système du noyau tout fait (/sys), dont chaque inode est fait à sa
+/// première recherche (`chercher`, `attributs` : inodes_du_noyau.rs). Option écartée : un `dyn Monte` dans
 /// la table des montages ; mais /proc a besoin, pour ce qu'il fabrique,
 /// d'autres morceaux du système (la table des fichiers ouverts, le
 /// tmpfs, pour fd/), qu'il emprunte le temps de l'appel.
@@ -160,14 +185,38 @@ impl Monte for Montage<'_> {
     fn attributs(&self, n: u64) -> Attributs {
         match self {
             Montage::Proc(p) => p.attributs(n),
-            Montage::Fixe(f) => f.attributs(n),
+            // Les dates de son inode (sans instance, plus de mémoire : celles
+            // du moment) ; son numéro reste celui du nœud (`kernfs_ino`).
+            Montage::Fixe(f) => {
+                let mut a = f.attributs(n);
+                let date = crate::inodes_du_noyau::inode(SYS, n)
+                    .unwrap_or_else(|| crate::inodes_du_noyau::Inode::neuf(0, 0, 0, crate::temps::maintenant()));
+                (a.atime, a.mtime, a.ctime) = (date.atime, date.mtime, date.ctime);
+                a
+            }
         }
     }
 
     fn chercher(&self, dossier: u64, nom: &[u8]) -> Option<u64> {
         match self {
             Montage::Proc(p) => p.chercher(dossier, nom),
-            Montage::Fixe(f) => f.chercher(dossier, nom),
+            // L'inode de ce qu'elle trouve : fait à la première recherche,
+            // gardé (`kernfs_get_inode` ; mesuré sous le Linux de référence :
+            // une date, de la première recherche, que la suivante garde).
+            // Une seule instance par nœud : rien ne l'invalide, son numéro
+            // est le sien (pas de génération).
+            Montage::Fixe(f) => f.chercher(dossier, nom).and_then(|b| {
+                use crate::inodes_du_noyau::{Generation, Inode, Recherche, chercher};
+                let a = f.attributs(b);
+                chercher(Recherche {
+                    systeme: SYS,
+                    base: b,
+                    generation: Generation { decalage: 0, bits: 0 },
+                    parent: dossier,
+                    inode: Inode::neuf(a.uid, a.gid, a.mode, crate::temps::maintenant()),
+                    mettre_a_jour: false,
+                })
+            }),
         }
     }
 

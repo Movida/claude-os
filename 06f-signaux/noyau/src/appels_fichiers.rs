@@ -54,7 +54,7 @@ use crate::descripteurs::{Descripteur, Fichier, FichierOuvert, Lecture, Prive, R
 use crate::processus::Processus;
 use crate::vfs::{self, CadresDuNoyau, Systeme};
 use crate::{aleatoire, console, evenements, pages, processus, procfs, signaux, tache, temps};
-use fichiers::chemins::{Arbre, Depart, Dernier, Fin, PATH_MAX, Suivre};
+use fichiers::chemins::{Arbre, Depart, Fin, PATH_MAX, Suivre};
 use fichiers::montages::{Creation, Modification, Objet, Vue, dans_le_tmpfs, en_tmpfs};
 use crate::vfs::Montage;
 use fichiers::tmpfs::{Attributs, Numero, Ouverture, limite_ecriture, suivre_pour};
@@ -355,17 +355,16 @@ fn verrous(f: &FichierTenu, a_la_position: bool, ecriture: bool) -> Verrous {
 /// Un objet de l'arborescence tenu le temps d'un appel (le `path_get` de
 /// Linux) : un inode du tmpfs, par une référence, pour qu'un `unlink` ou un
 /// `rmdir` d'une autre tâche ne le fasse pas disparaître (ni servir son
-/// numéro à un autre) pendant qu'on s'en sert. Un objet d'un système du
-/// noyau n'a rien à tenir : ses objets sont au noyau, et un processus
-/// disparu se voit à la lecture (ESRCH).
+/// numéro à un autre) pendant qu'on s'en sert ; un inode de /proc ou de
+/// /sys, par son instance, pour qu'une autre tâche ne l'évince pas
+/// (inodes_du_noyau.rs : ses dates). Un processus disparu se voit à la
+/// lecture (ESRCH).
 pub struct ObjetTenu(Objet);
 
 impl ObjetTenu {
     /// Tient `o`, sous le verrou des fichiers.
     fn tenir(s: &mut Systeme, o: Objet) -> ObjetTenu {
-        if let Some(n) = o.tmpfs() {
-            s.fs.prendre(n);
-        }
+        vfs::prendre_objet(&mut s.fs, o);
         ObjetTenu(o)
     }
 
@@ -378,8 +377,8 @@ impl Drop for ObjetTenu {
     /// La référence rendue : l'inode disparaît s'il n'a plus de nom ni
     /// d'autre référence. Jamais sous un verrou.
     fn drop(&mut self) {
-        if let Some(n) = self.0.tmpfs() {
-            vfs::avec(|fs, cadres| fs.lacher(n, cadres));
+        if matches!(self.0, Objet::Tmpfs(_) | Objet::Monte(..)) {
+            vfs::avec(|fs, cadres| vfs::lacher_objet(fs, self.0, cadres));
         }
     }
 }
@@ -465,10 +464,7 @@ fn canonique(s: &Systeme, pid: u32, fin: &Fin<Objet>) -> Vec<u8> {
         // ce qu'il désigne garde le chemin du fichier (Linux rouvre le même
         // `struct path`), même effacé ou sans nom ; jamais un chemin
         // calculé d'après l'objet, qui n'existe que pour un dossier.
-        if fin.dernier == Dernier::Nom
-            && let Some(objet) = fin.objet
-            && let Some(lien) = vue.chercher(fin.dossier, &fin.nom)
-            && vue.saut(lien) == Some(objet)
+        if let Some(lien) = fin.lien
             && let Some(chemin) = vue.chemin_du_saut(lien)
         {
             let mut v = Vec::new();
@@ -1188,10 +1184,11 @@ fn lire_pages(n: Numero, position: u64, tampon: u64, longueur: u64) -> Result<u6
 
 /// Le `file_accessed` de Linux, pour le fichier ouvert `entree`, lu : l'heure
 /// d'accès de son objet poussée à maintenant, au réglage de son montage. Un
-/// inode du tmpfs, `relatime` (`Tmpfs::acceder`). Rien encore pour /proc
-/// et /sys : leurs dates sont fabriquées à chaque stat (procfs.rs,
-/// sysfs.rs), sans inode qui garde une heure d'accès (Linux la pousse, le
-/// temps que l'inode reste en mémoire : la table des inodes de 6f). Rien
+/// inode du tmpfs, `relatime` (`Tmpfs::acceder`). Rien pour /proc et /sys,
+/// qui n'arrivent pas ici : leur read ne pousse pas l'heure d'accès (le
+/// `seq_read` de Linux n'appelle pas `file_accessed`, mesuré), et ils ne se
+/// projettent pas (ENODEV) ; ce qui la pousse à leur inode, readlink et le
+/// getdents de /sys, passe par inodes_du_noyau.rs (`acceder`). Rien
 /// pour l'inode anonyme, à qui ni read d'un fichier ni mmap n'arrivent
 /// (eventfd et epoll ont leurs sortes). Rien non plus s'il est ouvert
 /// O_NOATIME (`file_accessed` le regarde d'abord, dans ses drapeaux du
@@ -1993,6 +1990,9 @@ pub fn encoder_peripherique((majeur, mineur): (u32, u32)) -> u64 {
 const TAILLE_DE_BLOC: u64 = PAGE;
 
 fn ecrire_stat(o: Objet, adresse: u64) -> i64 {
+    if let Err(e) = crate::procfs::refus_de_stat(o) {
+        return errno(e);
+    }
     let s = stat_linux(&attributs(o), systeme_de(o));
     match copier_vers_utilisateur(adresse, &s) {
         Ok(()) => 0,
@@ -2067,6 +2067,9 @@ pub fn statx(dirfd: u64, adresse: u64, drapeaux: u64, masque: u64, statx: u64) -
         Ok(o) => o,
         Err(e) => return e,
     };
+    if let Err(e) = crate::procfs::refus_de_stat(o.objet()) {
+        return errno(e);
+    }
     let a = attributs(o.objet());
     let (dev, taille_de_bloc) = systeme_de(o.objet());
     let montage = vfs::avec_systeme(|s, _| s.avec_vue(0, |vue| vue.montage(o.objet())));
@@ -2798,10 +2801,12 @@ pub fn readlinkat(dirfd: u64, adresse: u64, tampon: u64, taille: u64) -> i64 {
     let contenu = vfs::avec_systeme(|s, _| -> Result<Vec<u8>, i64> {
         let pas_un_lien = || if vide { errno(Erreur::ENOENT) } else { errno(Erreur::EINVAL) };
         let mut copie = Vec::new();
-        s.avec_vue(pid, |vue| {
+        let mut est_un_lien = false;
+        let lu = s.avec_vue(pid, |vue| {
             if vue.mode(o) & S_IFMT != S_IFLNK {
                 return Err(pas_un_lien());
             }
+            est_un_lien = true;
             // Un lien sans texte n'est qu'un lien de /proc dont l'objet est
             // parti (le processus) ou faute de mémoire : ENOENT, l'erreur
             // de `proc_pid_readlink`, jamais 0 (un lien du tmpfs n'est
@@ -2813,10 +2818,18 @@ pub fn readlinkat(dirfd: u64, adresse: u64, tampon: u64, taille: u64) -> i64 {
             copie.try_reserve_exact(cible.len()).map_err(|_| -ENOMEM)?;
             copie.extend_from_slice(&cible);
             Ok(())
-        })?;
-        if let Some(n) = o.tmpfs() {
-            s.fs.acceder(n, temps::maintenant());
+        });
+        // L'heure d'accès du lien (`touch_atime` de `do_readlinkat`) : un
+        // lien du tmpfs, ou de /proc (exe, fd/N, self ; mesuré, relatime).
+        // `do_readlinkat` la pousse AVANT `vfs_readlink` : même quand le lien
+        // ne mène plus à rien (l'exe d'un zombie : ENOENT).
+        if est_un_lien {
+            match o.tmpfs() {
+                Some(n) => s.fs.acceder(n, temps::maintenant()),
+                None => crate::inodes_du_noyau::acceder(o, temps::maintenant()),
+            }
         }
+        lu?;
         Ok(copie)
     });
     match contenu {
@@ -2969,10 +2982,18 @@ pub fn getdents64(fd: u64, tampon: u64, taille: u64) -> i64 {
             position = suivante;
             true
         }));
-        if let Some(n) = o.objet.tmpfs()
-            && o.drapeaux as u64 & O_NOATIME == 0
-        {
-            s.fs.acceder(n, temps::maintenant());
+        // L'heure d'accès du dossier (`file_accessed` d'`iterate_dir`) : du
+        // tmpfs, ou de /sys ; pas de /proc, monté sans elle pour les
+        // dossiers (SB_NODIRATIME, mesuré sous le Linux de référence : un
+        // dossier de /sys la pousse, un de /proc non).
+        if o.drapeaux as u64 & O_NOATIME == 0 {
+            match o.objet {
+                Objet::Tmpfs(n) => s.fs.acceder(n, temps::maintenant()),
+                Objet::Monte(fichiers::montages::Systeme(m), _) if m as usize == vfs::SYS => {
+                    crate::inodes_du_noyau::acceder(o.objet, temps::maintenant())
+                }
+                _ => {}
+            }
         }
         r
     });
@@ -3039,13 +3060,9 @@ fn changer_de_dossier(o: Objet) -> i64 {
     if let Err(e) = permis_objet(o, qui, fichiers::EXECUTER) {
         return errno(e);
     }
-    if let Some(n) = o.tmpfs() {
-        vfs::avec(|fs, _| fs.prendre(n));
-    }
+    vfs::avec(|fs, _| vfs::prendre_objet(fs, o));
     let ancien = processus::avec(|p| core::mem::replace(&mut p.dossier, o));
-    if let Some(n) = ancien.tmpfs() {
-        vfs::avec(|fs, cadres| fs.lacher(n, cadres));
-    }
+    vfs::avec(|fs, cadres| vfs::lacher_objet(fs, ancien, cadres));
     0
 }
 
@@ -3319,7 +3336,18 @@ fn changer_proprietaire(o: Objet, uid: u64, gid: u64) -> i64 {
     let (qui, pid) = processus::avec(|p| (p.identite, p.pid));
     let Some(n) = o.tmpfs() else {
         let m = Modification::ChangerProprietaire(o, identifiant(uid), identifiant(gid));
-        return vfs::avec_systeme(|s, _| refus(s, pid, qui, m));
+        return vfs::avec_systeme(|s, _| {
+            let r = refus(s, pid, qui, m);
+            // Permis dans /proc ou /sys : l'inode en prend son ctime
+            // (`chown_common` pose toujours ATTR_CTIME, même pour -1 et -1 ;
+            // `proc_setattr` et `kernfs_iop_setattr` en font `setattr_copy`),
+            // sans toucher aux autres dates.
+            if r == 0 {
+                let sys = matches!(o, Objet::Monte(fichiers::montages::Systeme(montage), _) if montage as usize == vfs::SYS);
+                crate::inodes_du_noyau::changer_temps(o, None, None, temps::maintenant(), sys);
+            }
+            r
+        });
     };
     match vfs::avec(|fs, _| fs.changer_proprietaire(qui, n, identifiant(uid), identifiant(gid), temps::maintenant())) {
         Ok(()) => 0,
@@ -3366,7 +3394,8 @@ pub fn fchown(fd: u64, uid: u64, gid: u64) -> i64 {
 ///   - sinon : les drapeaux (EINVAL), puis le chemin ;
 ///   - un tv_nsec au-delà d'une seconde (ni NOW ni OMIT) : EINVAL, une fois
 ///     l'objet trouvé ;
-///   - les droits : Tmpfs::changer_temps.
+///   - les droits : Tmpfs::changer_temps ; dans /proc ou /sys, ce que dit
+///     `refus`, et les dates vont à l'inode (inodes_du_noyau.rs).
 pub fn utimensat(dirfd: u64, adresse: u64, dates: u64, drapeaux: u64) -> i64 {
     use fichiers::Temps;
     use fichiers::tmpfs::Horodatage;
@@ -3420,7 +3449,22 @@ pub fn utimensat(dirfd: u64, adresse: u64, dates: u64, drapeaux: u64) -> i64 {
     let (qui, pid) = processus::avec(|p| (p.identite, p.pid));
     let Some(n) = o.tmpfs() else {
         let maintenant = matches!((acces, modification), (Horodatage::Maintenant, Horodatage::Maintenant));
-        return vfs::avec_systeme(|s, _| refus(s, pid, qui, Modification::ChangerTemps(o, maintenant)));
+        return vfs::avec_systeme(|s, _| {
+            let r = refus(s, pid, qui, Modification::ChangerTemps(o, maintenant));
+            // Permis dans /proc ou /sys : les dates vont à l'inode
+            // (`proc_setattr`, `kernfs_setattr` : `setattr_copy`).
+            if r == 0 {
+                let heure = temps::maintenant();
+                let date = |h| match h {
+                    Horodatage::Garder => None,
+                    Horodatage::Maintenant => Some(heure),
+                    Horodatage::Valeur(t) => Some(t),
+                };
+                let sys = matches!(o, Objet::Monte(fichiers::montages::Systeme(montage), _) if montage as usize == vfs::SYS);
+                crate::inodes_du_noyau::changer_temps(o, date(acces), date(modification), heure, sys);
+            }
+            r
+        });
     };
     match vfs::avec(|fs, _| fs.changer_temps(qui, n, acces, modification, temps::maintenant())) {
         Ok(()) => 0,

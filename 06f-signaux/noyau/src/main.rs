@@ -64,6 +64,7 @@ mod pic;
 mod port;
 mod procfs;
 mod processus;
+mod inodes_du_noyau;
 mod programmes;
 mod reprise;
 mod rusage;

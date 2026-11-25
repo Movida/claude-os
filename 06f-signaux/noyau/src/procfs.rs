@@ -5,7 +5,8 @@
 //! (`/proc/sys/vm/...`).
 //!
 //! Comme chez Linux, /proc est FABRIQUÉ À LA DEMANDE (depuis 6f) : rien n'y
-//! est gardé pour un processus. Sa partie fixe est un système de fichiers
+//! est gardé pour un processus, que les inodes de ce qu'on y a cherché
+//! (inodes_du_noyau.rs). Sa partie fixe est un système de fichiers
 //! du noyau tout fait (fichiers::noyaufs, monté sur /proc au démarrage,
 //! vfs.rs) : /proc/sys/vm/overcommit_memory et mmap_min_addr,
 //! /proc/sys/fs/pipe-max-size et pipe-user-pages-*, à root ; /proc/version
@@ -40,21 +41,26 @@
 //! les suivre mène droit au fichier (l'exécutable, le fichier ouvert),
 //! même effacé ou sans nom ; leur texte n'est que son chemin, pour
 //! readlink.
-//! Le numéro d'inode d'une entrée fabriquée dit ce qu'elle est : son genre
-//! (8 bits), le numéro du processus ou du fil (32), et un fil ou un
-//! descripteur (24 : un numéro de Linux tient en 22, pid_max ; les nôtres
-//! ne sont jamais repris, et un fil créé après 2^24 tâches ne se verrait
-//! pas dans task/, une borne à nous, hors d'atteinte aujourd'hui) ; celles
-//! de la partie fixe ont un numéro de moins de 32 bits. Un numéro gardé (un
-//! dossier courant, un descripteur ouvert) dont le processus est parti :
-//! l'entrée garde son mode et ses liens, et passe à root (`pid_getattr`) ;
-//! ESRCH pour y chercher (la permission de traverser, `proc_pid_permission`,
-//! dite par `permission`) ou pour lire un fichier ouvert, ENOENT pour la
-//! lister. Une tâche sans mémoire (un zombie, un fil principal parti) n'a
-//! plus d'`exe`, et ce qui n'est pas un dossier 0555 de son /proc passe à
-//! root (`task_dump_owner`) : fd/ ne se lit plus que par les fils de son
-//! processus (`proc_fd_permission`, `permis_en_plus`), vide. Option
-//! écartée, celle de 6b à 6e :
+//! Le numéro d'une entrée fabriquée dit ce qu'elle est : son genre (8
+//! bits), le numéro du processus ou du fil (22 : pid_max de Linux, que les
+//! nôtres n'atteignent pas, processus.rs, `numero_neuf`), et un fil ou un
+//! descripteur (24) ; celles de la partie fixe ont un numéro de moins de 32
+//! bits. Les bits qui restent (46 à 55 ; 32 à 55 dans la partie fixe)
+//! disent l'INSTANCE : l'inode que Linux fait à la première recherche d'une
+//! entrée ou au readdir de son dossier, daté de cet instant, et qu'il garde
+//! tant qu'une recherche le trouve ou que quelque chose le tient
+//! (inodes_du_noyau.rs ; `chercher`, `lire_dossier`). Un objet tenu (un
+//! dossier courant, un descripteur ouvert) dont le processus est parti
+//! garde son mode, ses liens et ses dates ; le dossier du processus ou d'un
+//! fil passe à root (`pid_getattr` recalcule son propriétaire), le reste
+//! garde celui de sa dernière recherche (`generic_fillattr`) ; ESRCH pour y
+//! chercher (la permission de traverser, `proc_pid_permission`, dite par
+//! `permission`) ou pour lire un fichier ouvert, ENOENT pour la lister. Une
+//! tâche sans mémoire (un zombie, un fil principal parti) n'a plus d'`exe`,
+//! et ce qui n'est pas un dossier 0555 de son /proc passe à root à sa
+//! recherche suivante (`task_dump_owner`, par `pid_update_inode`) : fd/ ne
+//! se lit plus que par les fils de son processus (`proc_fd_permission`,
+//! `permis_en_plus`), vide. Option écartée, celle de 6b à 6e :
 //! des entrées gardées, ajoutées au lancement et à chaque fil, retirées à
 //! la fin ; la table grandissait avec les fils (une réserve de 3 Mio pour
 //! qu'elle ne grandisse pas pendant un programme), et /proc/<pid>/fd
@@ -91,7 +97,8 @@ use crate::attente::Sommeil;
 use crate::memoire::Resume;
 use alloc::sync::Arc;
 use crate::tache::Tache;
-use crate::{appels_fichiers, processus, sysfs, vfs};
+use crate::inodes_du_noyau::{self, Generation, Inode, Recherche};
+use crate::{appels_fichiers, processus, sysfs, temps, vfs};
 use fichiers::chemins::Texte;
 use fichiers::montages::{Interne, Monte, Objet};
 use fichiers::noyaufs::{Cible, Contenu, Enregistrement, Genre, NoyauFs, Proprietes, refus};
@@ -164,8 +171,17 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     p.ajouter(racine, b"uptime", 0o444, (0, 0), Contenu::Fichier { source: UPTIME, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, maintenant)?;
     p.ajouter(racine, b"version", 0o444, (0, 0), Contenu::Fichier { source: BANNIERE, argument: 0 }, maintenant)?;
-    p.ajouter(racine, b"self", 0o777, (0, 0), Contenu::Lien(Cible::Lecteur), maintenant)?;
-    p.ajouter(racine, b"thread-self", 0o777, (0, 0), Contenu::Lien(Cible::LecteurFil), maintenant)?;
+    let soi = p.ajouter(racine, b"self", 0o777, (0, 0), Contenu::Lien(Cible::Lecteur), maintenant)?;
+    let fil = p.ajouter(racine, b"thread-self", 0o777, (0, 0), Contenu::Lien(Cible::LecteurFil), maintenant)?;
+    // La racine, self et thread-self ont leur inode dès le montage
+    // (`proc_fill_super`, `proc_setup_self`, `proc_setup_thread_self`) :
+    // épinglés, datés de lui ; le reste, à sa première recherche, dans la
+    // table réservée maintenant (inodes_du_noyau.rs).
+    inodes_du_noyau::reserver().map_err(|_| Erreur::ENOMEM)?;
+    for i in [racine, soi, fil] {
+        let a = p.attributs(i);
+        inodes_du_noyau::epingler(vfs::PROC, i, Inode::neuf(a.uid, a.gid, a.mode, maintenant)).map_err(|_| Erreur::ENOMEM)?;
+    }
     Ok(p)
 }
 
@@ -222,16 +238,34 @@ fn droits_du_lien(f: &FichierOuvert) -> u32 {
     (if f.lecture { 0o500 } else { 0 }) | (if f.ecriture { 0o300 } else { 0 })
 }
 
-/// Le numéro de l'entrée de genre `genre` pour le processus (ou fil) `n`,
-/// et le fil `fil`.
+/// Le plus grand numéro de processus ou de fil, plus un : le PID_MAX_LIMIT
+/// de Linux (le plus grand pid_max). Les nôtres ne sont pas repris et ne
+/// l'atteignent pas (processus.rs, `numero_neuf`) ; un numéro plus grand
+/// n'a pas de /proc (ENOENT), comme sous Linux, où il n'existe pas.
+const PID_MAX: u32 = 1 << 22;
+
+/// Le numéro de l'entrée de genre `genre` pour le processus (ou fil) `n`
+/// (moins de PID_MAX), et le fil `fil` : sa base, sans instance.
 fn numero(genre: u64, n: u32, fil: u32) -> u64 {
     genre << 56 | (n as u64) << 24 | fil as u64
 }
 
 /// Ce que dit un numéro : son genre (0 : la partie fixe), le processus ou
-/// fil, le fil.
+/// fil, le fil ; pas son instance.
 fn decoder(i: u64) -> (u64, u32, u32) {
-    (i >> 56, (i >> 24) as u32, (i & 0xff_ffff) as u32)
+    (i >> 56, ((i >> 24) & (PID_MAX as u64 - 1)) as u32, (i & 0xff_ffff) as u32)
+}
+
+/// Où va la génération des instances d'une entrée de genre `genre` : les
+/// bits 32 à 55 d'une entrée de la partie fixe, 46 à 55 d'une entrée
+/// fabriquée (ceux que sa base laisse à zéro).
+fn generation(genre: u64) -> Generation {
+    if genre == 0 { Generation { decalage: 32, bits: 24 } } else { Generation { decalage: 46, bits: 10 } }
+}
+
+/// L'entrée que désigne le numéro `i` : sans la génération de son instance.
+fn base(i: u64) -> u64 {
+    if i >> 56 == 0 { i & 0xffff_ffff } else { i & !(0x3ff << 46) }
 }
 
 /// La position dans /proc du premier processus listé (après les entrées
@@ -314,7 +348,7 @@ impl<'a> ProcVue<'a> {
     fn proprietes(&self, i: u64) -> Proprietes {
         let (genre, n, _) = decoder(i);
         if genre == 0 {
-            return self.fixe.proprietes(i);
+            return self.fixe.proprietes(base(i));
         }
         let a = self.attributs(i);
         Proprietes {
@@ -329,6 +363,108 @@ impl<'a> ProcVue<'a> {
                 && processus_de(n).is_some_and(|p| processus_de(crate::tache::courante().tid()) == Some(p)),
         }
     }
+
+    /// Le mode, les liens et la taille de l'entrée fabriquée `i`, d'après
+    /// ce qu'elle est et sa tâche, maintenant : un dossier a deux liens et
+    /// un par sous-dossier (le dossier d'un processus : task, fd et fdinfo ;
+    /// task : un par fil) ; une taille nulle, sauf fd/ et ses liens. Le
+    /// processus parti : le même mode et les mêmes liens.
+    fn forme(&self, i: u64) -> (u32, u32, u64) {
+        let (genre, n, fil) = decoder(i);
+        let mut taille = 0;
+        let (mode, nlink) = match genre {
+            PROCESSUS => (S_IFDIR | 0o555, 5),
+            // fd/ : dr-x------, et sa taille est le nombre de descripteurs
+            // (`proc_fd_getattr`, mesuré).
+            DOSSIER_FD => {
+                taille = processus_de(n).filter(|_| crate::tache::a_sa_memoire(n)).map_or(0, processus::nombre_de_descripteurs);
+                (S_IFDIR | 0o500, 2)
+            }
+            // Un lien de fd/ : ses droits disent le mode d'ouverture, sa
+            // taille est 64 (mesuré ; `i_size` de son inode).
+            LIEN_FD => {
+                taille = 64;
+                (S_IFLNK | self.ouvert(n, fil).map_or(0, droits_du_lien), 1)
+            }
+            // fdinfo/ : dr-xr-xr-x, deux liens, taille nulle ; ses fichiers,
+            // -r--r--r-- (mesuré).
+            DOSSIER_FDINFO => (S_IFDIR | 0o555, 2),
+            FICHIER_MAPS | FICHIER_STATM | FICHIER_STATUS | FICHIER_STAT | FIL_STATUS | FIL_STAT | FICHIER_FDINFO => (S_IFREG | 0o444, 1),
+            FICHIER_COMM | FIL_COMM => (S_IFREG | 0o644, 1),
+            LIEN_EXE => (S_IFLNK | 0o777, 1),
+            DOSSIER_TASK => {
+                let mut fils = 0;
+                if let Some(p) = processus_de(n) {
+                    fils = 1;
+                    processus::pour_chaque_fil(p, |t| fils += (t != p) as u32);
+                }
+                (S_IFDIR | 0o555, 2 + fils)
+            }
+            _ => (S_IFDIR | 0o555, 2),
+        };
+        (mode, nlink, taille)
+    }
+
+    /// Le propriétaire de l'entrée fabriquée `i`, de mode `mode`, d'après sa
+    /// tâche (`task_dump_owner`) : l'utilisateur du processus ; root pour ce
+    /// qui n'est pas un dossier 0555 d'une tâche sans mémoire (un zombie, un
+    /// fil principal parti). None si l'entrée n'existe plus (sa tâche, son
+    /// descripteur).
+    fn proprietaire_vivant(&self, i: u64, mode: u32) -> Option<(u32, u32)> {
+        let (genre, n, fil) = decoder(i);
+        let identite = processus_de(n).and_then(processus::vu_de_proc).filter(|_| self.existe(i))?;
+        // La tâche de l'entrée : le fil, sous task/<tid> ; n, ailleurs.
+        let tache = if genre == FIL || est_du_fil(genre) { fil } else { n };
+        Some(if mode != S_IFDIR | 0o555 && !crate::tache::a_sa_memoire(tache) { (0, 0) } else { (identite.uid, identite.gid) })
+    }
+
+    /// L'instance de l'entrée fabriquée `b`, cherchée (`mettre_a_jour` : son
+    /// propriétaire et son mode, ceux de maintenant) ou listée dans le
+    /// dossier `dossier` : son numéro (inodes_du_noyau.rs), None faute de
+    /// place pour une instance.
+    fn instance(&self, dossier: u64, b: u64, mettre_a_jour: bool) -> Option<u64> {
+        let (mode, _, _) = self.forme(b);
+        let (uid, gid) = self.proprietaire_vivant(b, mode).unwrap_or((0, 0));
+        inodes_du_noyau::chercher(Recherche {
+            systeme: vfs::PROC,
+            base: b,
+            generation: generation(decoder(b).0),
+            parent: dossier,
+            inode: Inode::neuf(uid, gid, mode, temps::maintenant()),
+            mettre_a_jour,
+        })
+    }
+
+    /// L'instance de l'entrée `b` de la partie fixe, cherchée ou listée dans
+    /// `dossier`, gardée ; la racine, self et thread-self, épinglés au
+    /// montage (`creer`), s'y retrouvent.
+    fn instance_fixe(&self, dossier: u64, b: u64) -> Option<u64> {
+        let a = self.fixe.attributs(b);
+        inodes_du_noyau::chercher(Recherche {
+            systeme: vfs::PROC,
+            base: b,
+            generation: generation(0),
+            parent: dossier,
+            inode: Inode::neuf(a.uid, a.gid, a.mode, temps::maintenant()),
+            mettre_a_jour: false,
+        })
+    }
+
+    /// Le numéro d'une entrée que la lecture d'un dossier liste : celui de son
+    /// instance, ou la base sans instance (rien ne la tient : un `d_ino`).
+    fn numero_pour_lister(&self, dossier: u64, b: u64) -> u64 {
+        self.instance(dossier, b, false).unwrap_or(b)
+    }
+
+    /// Le numéro d'inode (st_ino, d_ino) de l'objet `i` : celui de son
+    /// instance pour une entrée fabriquée et dans /proc/sys (Linux donne à
+    /// chacun de ces inodes un numéro neuf, `get_next_ino`) ; la base pour le
+    /// reste de la partie fixe (`proc_get_inode` reprend `de->low_ino` : un
+    /// fichier de la partie fixe garde son numéro d'une recherche à l'autre).
+    fn numero_d_inode(&self, i: u64) -> u64 {
+        let b = base(i);
+        if i >> 56 != 0 || (self.fixe.proprietes(b).dans_proc_sys && self.fixe.parent(b) != self.fixe.racine()) { i } else { b }
+    }
 }
 
 impl Monte for ProcVue<'_> {
@@ -341,13 +477,10 @@ impl Monte for ProcVue<'_> {
     ///   - le dossier d'un processus parti (/proc/<n>), ou son task/ : ESRCH
     ///     (le `proc_pid_permission` de Linux, qui ne trouve plus la tâche).
     ///     task/<tid> (aucune permission) cherche, et ne trouve plus rien
-    ///     (ENOENT) ; fd/ a ses droits ordinaires (0500), puis ENOENT. Un
-    ///     écart voulu : sous Linux, l'inode de fd/ garde le propriétaire du
-    ///     processus vivant, qui passe ; nos attributs se calculent à chaque
-    ///     fois, et ceux d'un processus parti sont à root : EACCES pour son
-    ///     ancien propriétaire (garder l'identité de chaque processus
-    ///     recueilli, pour ce seul cas, coûterait plus qu'il n'apporte). Les
-    ///     lister rend toujours ENOENT (`proc_pident_readdir`) ;
+    ///     (ENOENT) ; fd/ a ses droits ordinaires (0500), avec le
+    ///     propriétaire que son inode a gardé (celui du processus, à sa
+    ///     dernière recherche : son ancien propriétaire passe), puis ENOENT.
+    ///     Les lister rend toujours ENOENT (`proc_pident_readdir`) ;
     ///   - fdinfo/ et ses fichiers (`proc_fdinfo_permission`) : ESRCH si la
     ///     tâche est partie, EACCES si `qui` ne peut pas l'observer
     ///     (`ptrace_may_access(..., PTRACE_MODE_READ_FSCREDS)` : `observable`),
@@ -359,7 +492,7 @@ impl Monte for ProcVue<'_> {
             PROCESSUS | DOSSIER_TASK if !self.existe(i) => Err(Erreur::ESRCH),
             DOSSIER_FDINFO | FICHIER_FDINFO => {
                 let pid = processus_de(n).ok_or(Erreur::ESRCH)?;
-                let (cible, _) = processus::vu_de_proc(pid).ok_or(Erreur::ESRCH)?;
+                let cible = processus::vu_de_proc(pid).ok_or(Erreur::ESRCH)?;
                 let lecteur = processus_de(crate::tache::courante().tid()).map(|p| (p, qui));
                 if observable(lecteur, pid, cible) { Ok(()) } else { Err(Erreur::EACCES) }
             }
@@ -387,102 +520,94 @@ impl Monte for ProcVue<'_> {
         self.fixe.taille_de_bloc()
     }
 
-    /// Celles d'une entrée fabriquée : à l'utilisateur du processus, datées
-    /// de son lancement, une taille nulle ; un dossier a deux liens et un
-    /// par sous-dossier (le dossier d'un processus : task, fd et fdinfo ;
-    /// task : un par fil). Le processus parti : le même mode et les mêmes liens, à
-    /// root, sans date ni taille (`pid_getattr`) ; une tâche sans mémoire
-    /// (un zombie, un fil principal parti) : ce qui n'est pas un dossier
-    /// 0555 à root (`task_dump_owner`). La racine de /proc compte aussi un
-    /// lien par processus (`proc_root_getattr`).
+    /// Celles d'une entrée fabriquée : son mode, ses liens et sa taille
+    /// d'après ce qu'elle est (`forme`), les dates de son inode (son
+    /// instance, inodes_du_noyau.rs) ; à l'utilisateur du processus. Le
+    /// dossier d'un processus ou d'un fil recalcule son propriétaire
+    /// (`pid_getattr`) : root si la tâche est partie ; le reste garde celui
+    /// de sa dernière recherche (`generic_fillattr` : `pid_update_inode` à
+    /// chaque recherche), même parti (mesuré : un /proc/<pid>/stat tenu
+    /// reste au propriétaire du processus recueilli, son dossier passe à
+    /// root), et un lien de fd/ son mode d'alors (`tid_fd_update_inode`).
+    /// Sans instance (plus de mémoire), les dates du moment et le
+    /// propriétaire vivant. La racine de /proc compte aussi un lien par
+    /// processus (`proc_root_getattr`).
     fn attributs(&self, i: u64) -> Attributs {
-        let (genre, n, fil) = decoder(i);
+        let genre = decoder(i).0;
+        let instance = inodes_du_noyau::inode(vfs::PROC, i);
+        let date = instance.unwrap_or_else(|| Inode::neuf(0, 0, 0, temps::maintenant()));
         if genre == 0 {
-            let mut a = self.fixe.attributs(i);
-            if i == self.fixe.racine() {
+            let b = base(i);
+            let mut a = self.fixe.attributs(b);
+            if b == self.fixe.racine() {
                 a.nlink += processus::nombre();
             }
+            (a.numero, a.atime, a.mtime, a.ctime) = (self.numero_d_inode(i), date.atime, date.mtime, date.ctime);
             return a;
         }
-        let vu = processus_de(n).and_then(processus::vu_de_proc).filter(|_| self.existe(i));
-        let mut taille = 0;
-        let (mode, nlink) = match genre {
-            PROCESSUS => (S_IFDIR | 0o555, 5),
-            // fd/ : dr-x------, et sa taille est le nombre de descripteurs
-            // (`proc_fd_getattr`, mesuré).
-            DOSSIER_FD => {
-                taille = processus_de(n).filter(|_| crate::tache::a_sa_memoire(n)).map_or(0, processus::nombre_de_descripteurs);
-                (S_IFDIR | 0o500, 2)
-            }
-            // Un lien de fd/ : ses droits disent le mode d'ouverture, sa
-            // taille est 64 (mesuré).
-            LIEN_FD => {
-                taille = 64;
-                (S_IFLNK | self.ouvert(n, decoder(i).2).map_or(0, droits_du_lien), 1)
-            }
-            // fdinfo/ : dr-xr-xr-x, deux liens, taille nulle ; ses fichiers,
-            // -r--r--r-- (mesuré).
-            DOSSIER_FDINFO => (S_IFDIR | 0o555, 2),
-            FICHIER_MAPS | FICHIER_STATM | FICHIER_STATUS | FICHIER_STAT | FIL_STATUS | FIL_STAT | FICHIER_FDINFO => (S_IFREG | 0o444, 1),
-            FICHIER_COMM | FIL_COMM => (S_IFREG | 0o644, 1),
-            LIEN_EXE => (S_IFLNK | 0o777, 1),
-            DOSSIER_TASK => {
-                let mut fils = 0;
-                if let Some(p) = processus_de(n) {
-                    fils = 1;
-                    processus::pour_chaque_fil(p, |t| fils += (t != p) as u32);
-                }
-                (S_IFDIR | 0o555, 2 + fils)
-            }
-            _ => (S_IFDIR | 0o555, 2),
+        let (mode, nlink, taille) = self.forme(i);
+        let vivant = self.proprietaire_vivant(i, mode).unwrap_or((0, 0));
+        let ((uid, gid), mode) = match instance {
+            _ if matches!(genre, PROCESSUS | FIL) => (vivant, mode),
+            Some(inode) => ((inode.uid, inode.gid), if genre == LIEN_FD { inode.mode } else { mode }),
+            None => (vivant, mode),
         };
-        // La tâche de l'entrée : le fil, sous task/<tid> ; n, ailleurs.
-        let tache = if genre == FIL || est_du_fil(genre) { fil } else { n };
-        let (uid, gid, date) = match vu {
-            Some((_, lance)) if mode != S_IFDIR | 0o555 && !crate::tache::a_sa_memoire(tache) => (0, 0, lance),
-            Some((identite, lance)) => (identite.uid, identite.gid, lance),
-            None => (0, 0, Temps::default()),
-        };
-        let taille = if vu.is_some() { taille } else { 0 };
-        Attributs { numero: i, mode, nlink, uid, gid, rdev: (0, 0), taille, blocs: 0, atime: date, mtime: date, ctime: date }
+        Attributs { numero: i, mode, nlink, uid, gid, rdev: (0, 0), taille, blocs: 0, atime: date.atime, mtime: date.mtime, ctime: date.ctime }
     }
 
+    /// Une recherche fait (ou retrouve) l'instance de ce qu'elle trouve :
+    /// son inode, daté de sa première recherche (inodes_du_noyau.rs). Celle
+    /// d'un descripteur qui n'est plus ouvert n'est plus valide
+    /// (`tid_fd_revalidate`) : rouvert ensuite, il aura un inode neuf
+    /// (mesuré : une autre date, un autre numéro).
     fn chercher(&self, dossier: u64, nom: &[u8]) -> Option<u64> {
         let (genre, n, fil) = decoder(dossier);
         if genre == 0 {
-            if let Some(i) = self.fixe.chercher(dossier, nom) {
-                return Some(i);
+            let d = base(dossier);
+            if let Some(b) = self.fixe.chercher(d, nom) {
+                return self.instance_fixe(dossier, b);
             }
-            if dossier != self.fixe.racine() {
+            if d != self.fixe.racine() {
                 return None;
             }
-            let n = nombre(nom)?;
-            return processus_de(n).map(|_| numero(PROCESSUS, n, 0));
+            let n = nombre(nom).filter(|&n| n < PID_MAX)?;
+            processus_de(n)?;
+            return self.instance(dossier, numero(PROCESSUS, n, 0), true);
         }
         if !self.existe(dossier) {
             return None;
         }
-        match genre {
-            PROCESSUS => ENTREES_DU_PROCESSUS.iter().find(|(e, _)| *e == nom).map(|&(_, g)| numero(g, n, 0)),
+        let b = match genre {
+            PROCESSUS => ENTREES_DU_PROCESSUS.iter().find(|(e, _)| *e == nom).map(|&(_, g)| numero(g, n, 0))?,
             DOSSIER_TASK => {
                 let tid = nombre(nom)?;
                 let p = processus_de(n)?;
-                (tid < 1 << 24 && fil_de(p, tid)).then(|| numero(FIL, n, tid))
+                (tid < 1 << 24 && fil_de(p, tid)).then(|| numero(FIL, n, tid))?
             }
-            FIL => ENTREES_DU_FIL.iter().find(|(e, _)| *e == nom).map(|&(_, g)| numero(g, n, fil)),
+            FIL => ENTREES_DU_FIL.iter().find(|(e, _)| *e == nom).map(|&(_, g)| numero(g, n, fil))?,
             DOSSIER_FD | DOSSIER_FDINFO => {
-                let fd = nombre(nom)?;
-                let g = if genre == DOSSIER_FD { LIEN_FD } else { FICHIER_FDINFO };
-                (fd < 1 << 24 && self.ouvert(n, fd).is_some()).then(|| numero(g, n, fd))
+                let fd = nombre(nom).filter(|&fd| fd < 1 << 24)?;
+                let b = numero(if genre == DOSSIER_FD { LIEN_FD } else { FICHIER_FDINFO }, n, fd);
+                if self.ouvert(n, fd).is_none() {
+                    inodes_du_noyau::invalider(vfs::PROC, b);
+                    return None;
+                }
+                b
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        self.instance(dossier, b, true)
     }
 
+    /// Le dossier de l'instance `i` : celle par laquelle on l'a trouvée ;
+    /// sans instance, celui que dit son numéro.
     fn parent(&self, i: u64) -> u64 {
+        if let Some(p) = inodes_du_noyau::parent(vfs::PROC, i) {
+            return p;
+        }
         let (genre, n, fil) = decoder(i);
         match genre {
-            0 => self.fixe.parent(i),
+            0 => self.fixe.parent(base(i)),
             PROCESSUS => self.fixe.racine(),
             FIL => numero(DOSSIER_TASK, n, 0),
             g if est_du_fil(g) => numero(FIL, n, fil),
@@ -495,7 +620,7 @@ impl Monte for ProcVue<'_> {
     fn nom(&self, i: u64) -> Texte<'_> {
         let (genre, n, fil) = decoder(i);
         match genre {
-            0 => self.fixe.nom(i),
+            0 => self.fixe.nom(base(i)),
             PROCESSUS => Texte::nombre(n as u64),
             FIL | LIEN_FD | FICHIER_FDINFO => Texte::nombre(fil as u64),
             g => Texte::Emprunte(ENTREES_DU_PROCESSUS.iter().chain(ENTREES_DU_FIL.iter()).find(|&&(_, x)| x == g)
@@ -517,7 +642,7 @@ impl Monte for ProcVue<'_> {
     /// descripteur fermé plus de lien : vide (readlink rend ENOENT).
     fn cible<'b>(&'b self, lien: u64, lecteur: &'b [u8], fil: &'b [u8]) -> Texte<'b> {
         let (chemin, efface) = match decoder(lien) {
-            (0, _, _) => return self.fixe.cible(lien, lecteur, fil),
+            (0, _, _) => return self.fixe.cible(base(lien), lecteur, fil),
             (LIEN_EXE, n, _) => match exe_de(n).and_then(|p| Some((processus::chemin_exe(p)?, processus::exe(p)?))) {
                 Some((chemin, inode)) => (Texte::Long(chemin), self.fs.attributs(inode).nlink == 0),
                 None => return Texte::Emprunte(&[]),
@@ -571,25 +696,40 @@ impl Monte for ProcVue<'_> {
     /// la position PREMIER_PROCESSUS + pid) ; le dossier d'un processus, ses
     /// neuf entrées ; task/, ses fils (à la position 3 + tid) ; fd/ et
     /// fdinfo/, ses descripteurs ; un fil, ses trois. Un dossier dont le
-    /// processus est parti : ENOENT.
+    /// processus est parti : ENOENT. Comme chez Linux, lister un dossier
+    /// fabriqué ou de /proc/sys fait l'inode de chaque entrée qu'il donne
+    /// (`proc_fill_cache`, `proc_sys_fill_cache` ; mesuré : fd/ daté du
+    /// readdir de /proc/<pid>), sans mettre à jour celles qui en ont un ; le
+    /// reste de la partie fixe donne le numéro de l'entrée (`proc_readdir_de`).
     fn lire_dossier(&self, dossier: u64, position: u64, entree: &mut dyn FnMut(&[u8], u64, u8, u64) -> bool)
         -> Result<(), Erreur> {
         let (genre, n, fil) = decoder(dossier);
         if genre == 0 {
+            let d = base(dossier);
+            let remplir = self.fixe.proprietes(d).dans_proc_sys;
             let mut encore = true;
             if position < PREMIER_PROCESSUS {
-                self.fixe.lire_dossier(dossier, position, &mut |nom, i, t, suivante| {
-                    encore = entree(nom, i, t, suivante);
+                self.fixe.lire_dossier(d, position, &mut |nom, i, t, suivante| {
+                    let numero = match nom {
+                        b"." => self.numero_d_inode(dossier),
+                        b".." => self.numero_d_inode(self.parent(dossier)),
+                        _ if remplir => self.numero_d_inode(self.instance_fixe(dossier, i).unwrap_or(i)),
+                        _ => i,
+                    };
+                    encore = entree(nom, numero, t, suivante);
                     encore
                 })?;
             }
-            if !encore || dossier != self.fixe.racine() {
+            if !encore || d != self.fixe.racine() {
                 return Ok(());
             }
             let mut depuis = position.max(PREMIER_PROCESSUS) - PREMIER_PROCESSUS;
             while let Some(pid) = processus::pid_suivant(depuis.min(u32::MAX as u64) as u32) {
+                if pid >= PID_MAX {
+                    break;
+                }
                 let nom = Texte::nombre(pid as u64);
-                if !entree(&nom, numero(PROCESSUS, pid, 0), DT_DIR, PREMIER_PROCESSUS + pid as u64 + 1) {
+                if !entree(&nom, self.numero_pour_lister(dossier, numero(PROCESSUS, pid, 0)), DT_DIR, PREMIER_PROCESSUS + pid as u64 + 1) {
                     break;
                 }
                 depuis = pid as u64 + 1;
@@ -605,7 +745,7 @@ impl Monte for ProcVue<'_> {
         if position == 0 && !entree(b".", dossier, DT_DIR, 1) {
             return Ok(());
         }
-        if position <= 1 && !entree(b"..", self.parent(dossier), DT_DIR, 2) {
+        if position <= 1 && !entree(b"..", self.numero_d_inode(self.parent(dossier)), DT_DIR, 2) {
             return Ok(());
         }
         match genre {
@@ -616,7 +756,7 @@ impl Monte for ProcVue<'_> {
                         DOSSIER_TASK | DOSSIER_FD | DOSSIER_FDINFO => DT_DIR,
                         _ => DT_REG,
                     };
-                    if !entree(nom, numero(g, n, 0), t, k as u64 + 3) {
+                    if !entree(nom, self.numero_pour_lister(dossier, numero(g, n, 0)), t, k as u64 + 3) {
                         break;
                     }
                 }
@@ -643,7 +783,7 @@ impl Monte for ProcVue<'_> {
                         break;
                     }
                     let nom = Texte::nombre(t as u64);
-                    if !entree(&nom, numero(FIL, n, t), DT_DIR, t as u64 + 3) {
+                    if !entree(&nom, self.numero_pour_lister(dossier, numero(FIL, n, t)), DT_DIR, t as u64 + 3) {
                         break;
                     }
                     depuis = t as u64 + 3;
@@ -660,7 +800,7 @@ impl Monte for ProcVue<'_> {
                         break;
                     }
                     let nom = Texte::nombre(fd);
-                    if !entree(&nom, numero(g, n, fd as u32), t, fd + 3) {
+                    if !entree(&nom, self.numero_pour_lister(dossier, numero(g, n, fd as u32)), t, fd + 3) {
                         break;
                     }
                     depuis = fd + 1;
@@ -668,7 +808,7 @@ impl Monte for ProcVue<'_> {
             }
             _ => {
                 for (k, &(nom, g)) in ENTREES_DU_FIL.iter().enumerate().skip((position.max(2) - 2) as usize) {
-                    if !entree(nom, numero(g, n, fil), DT_REG, k as u64 + 3) {
+                    if !entree(nom, self.numero_pour_lister(dossier, numero(g, n, fil)), DT_REG, k as u64 + 3) {
                         break;
                     }
                 }
@@ -685,7 +825,7 @@ impl Monte for ProcVue<'_> {
     fn contenu(&self, i: u64) -> Option<(u32, u64)> {
         let (genre, n, fil) = decoder(i);
         let (source, tache) = match genre {
-            0 => return self.fixe.contenu(i),
+            0 => return self.fixe.contenu(base(i)),
             FICHIER_MAPS if crate::tache::a_sa_memoire(n) => (MAPS, n),
             FICHIER_MAPS => (MAPS_SANS_MEMOIRE, n),
             FICHIER_STATM => (STATM, n),
@@ -717,6 +857,36 @@ pub fn lecture(source: u32) -> Lecture {
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
         _ => unreachable!("source de fichier du noyau inconnue"),
     }
+}
+
+/// La fin du processus `pid`, à son recueil : les inodes de /proc/<pid> et
+/// de ce qu'il contient ne sont plus valides (`proc_flush_pid`, de
+/// `release_task`) ; ceux que rien ne tient partent (inodes_du_noyau.rs).
+pub fn processus_parti(pid: u32) {
+    inodes_du_noyau::oublier(vfs::PROC, |b| {
+        let (genre, n, _) = decoder(b);
+        genre != 0 && n == pid
+    });
+}
+
+/// La fin du fil `tid`, qui n'est pas le principal (Linux le recueille à sa
+/// mort) : /proc/<tid>, et task/<tid> sous chaque dossier de son processus.
+pub fn fil_parti(tid: u32) {
+    inodes_du_noyau::oublier(vfs::PROC, |b| {
+        let (genre, n, fil) = decoder(b);
+        genre != 0 && (n == tid || ((genre == FIL || est_du_fil(genre)) && fil == tid))
+    });
+}
+
+/// Ce que stat (et statx) refuse avant de lire les attributs de l'objet `o`
+/// (le `getattr` d'un inode de /proc qui échoue) : fd/ d'une tâche partie,
+/// ENOENT (`proc_fd_getattr` compte ses descripteurs, `proc_readfd_count` :
+/// mesuré, un fd/ gardé ouvert ; une tâche sans descripteurs, un zombie,
+/// en a zéro).
+pub fn refus_de_stat(o: Objet) -> Result<(), Erreur> {
+    let Objet::Monte(fichiers::montages::Systeme(s), i) = o else { return Ok(()) };
+    let (genre, n, _) = decoder(i);
+    if s as usize == vfs::PROC && genre == DOSSIER_FD && processus_de(n).is_none() { Err(Erreur::ENOENT) } else { Ok(()) }
 }
 
 /// Les données du fichier ouvert d'une source.

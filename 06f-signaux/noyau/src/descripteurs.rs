@@ -268,7 +268,17 @@ impl Ouverts {
     /// Range un fichier ouvert neuf (tenu une fois). ENOMEM si la table ne
     /// peut pas grandir.
     pub fn ajouter(&mut self, f: FichierOuvert) -> Result<Fichier, FichierOuvert> {
+        // Un fichier ouvert de /proc ou de /sys tient l'inode de son objet
+        // (inodes_du_noyau.rs) : ses dates restent tant qu'il est ouvert,
+        // même invalide (un descripteur fermé, un processus parti).
+        let monte = match f.tenu {
+            Tenu::Noyau(o @ Objet::Monte(..)) => Some(o),
+            _ => None,
+        };
         if let Some(i) = self.cases.iter().position(Option::is_none) {
+            if let Some(o) = monte {
+                crate::inodes_du_noyau::tenir(o);
+            }
             self.cases[i] = Some(f);
             return Ok(Fichier(i as u32));
         }
@@ -276,6 +286,9 @@ impl Ouverts {
             return Err(f);
         }
         self.cases.push(Some(f));
+        if let Some(o) = monte {
+            crate::inodes_du_noyau::tenir(o);
+        }
         Ok(Fichier(self.cases.len() as u32 - 1))
     }
 
@@ -332,6 +345,9 @@ impl Ouverts {
                 crate::tube::fichier_ferme(o);
             } else {
                 crate::tube::fichier_jamais_ouvert(o);
+            }
+            if let Tenu::Noyau(objet @ Objet::Monte(..)) = o.tenu {
+                crate::inodes_du_noyau::lacher(objet);
             }
         }
         while self.cases.last().is_some_and(Option::is_none) {

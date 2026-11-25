@@ -216,9 +216,7 @@ impl Drop for Processus {
         }
         vfs::avec(|fs, cadres| {
             for o in [self.dossier, self.racine] {
-                if let Some(n) = o.tmpfs() {
-                    fs.lacher(n, cadres);
-                }
+                vfs::lacher_objet(fs, o, cadres);
             }
         });
     }
@@ -268,12 +266,11 @@ pub struct Entree {
     /// Ce que ses fils morts ont consommé, pour getrusage (rusage.rs).
     usage: crate::rusage::DuProcessus,
     /// Ce qu'en montre /proc sans le verrou du processus (procfs.rs) : à
-    /// qui il est (le propriétaire de /proc/<pid>, même zombie), quand il a
-    /// été lancé (les dates de ses entrées), son exécutable
-    /// (/proc/<pid>/exe) : le chemin canonique et l'inode, que le lanceur
-    /// tient jusqu'au recueil.
+    /// qui il est (le propriétaire de /proc/<pid>, même zombie), son
+    /// exécutable (/proc/<pid>/exe) : le chemin canonique et l'inode, que le
+    /// lanceur tient jusqu'au recueil. (Les dates de ses entrées de /proc :
+    /// celles de leurs inodes, inodes_du_noyau.rs.)
     identite: Identite,
-    lance: fichiers::Temps,
     exe: Verrou<(Vec<u8>, Option<Numero>)>,
     /// La tâche de son fil principal, gardée jusqu'au recueil, même morte
     /// (Linux garde le `task_struct` du leader jusqu'à `release_task`) :
@@ -384,6 +381,13 @@ impl Entree {
                 s.masque_du_principal = f.signaux.bloques();
             }
             p.fils.retain(|f| f.tid != tid);
+            // Un fil qui n'est pas le principal est recueilli à sa mort chez
+            // Linux : ses inodes de /proc partent avec lui (`proc_flush_pid`
+            // de `release_task`) : /proc/<tid>, et task/<tid> ; ceux du
+            // principal, au recueil du processus (`recueillir`).
+            if tid != self.pid {
+                crate::procfs::fil_parti(tid);
+            }
             if !p.fils.is_empty() {
                 // Les signaux du processus qui l'attendaient vont à un
                 // autre fil, s'il en avait été prévenu : ceux qu'il ne
@@ -561,7 +565,6 @@ pub fn ajouter(processus: Processus, nom: NomCourt) -> Option<Arc<Entree>> {
         nom: Verrou::new(nom),
         usage: crate::rusage::DuProcessus::new(),
         identite,
-        lance: crate::temps::maintenant(),
         exe: Verrou::new((Vec::new(), None)),
         principal: Verrou::new(None),
         souvenir: Verrou::new(Souvenir::VIDE),
@@ -578,9 +581,9 @@ pub fn poser_exe(pid: u32, chemin: Vec<u8>, inode: Numero) {
     }
 }
 
-/// Ce que /proc montre d'un processus : son identité, quand il a été lancé.
-pub fn vu_de_proc(pid: u32) -> Option<(Identite, fichiers::Temps)> {
-    TABLE.verrouiller().iter().find(|e| e.pid == pid).map(|e| (e.identite, e.lance))
+/// Ce que /proc montre d'un processus : son identité.
+pub fn vu_de_proc(pid: u32) -> Option<Identite> {
+    TABLE.verrouiller().iter().find(|e| e.pid == pid).map(|e| e.identite)
 }
 
 /// Le nombre de processus de la table, vivants et zombies (ceux que liste
@@ -640,6 +643,9 @@ pub fn recueillir(pid: u32) -> Option<i32> {
     // l'entrée).
     let principal = e.principal.verrouiller().take();
     drop(principal);
+    // Ses inodes de /proc ne sont plus valides (`proc_flush_pid`) : ceux que
+    // rien ne tient partent.
+    crate::procfs::processus_parti(pid);
     Some(e.code())
 }
 

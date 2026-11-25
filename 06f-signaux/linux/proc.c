@@ -44,8 +44,18 @@
 static int echecs;
 static int chez_nous;
 
+/* Un essai à refaire (`avec_essais`) : ses échecs ne comptent pas encore ; on les
+ * dit (sans le mot ECHEC) et `essai_rate` le retient. */
+static int essai_a_refaire;
+static int essai_rate;
+
 static void verifier(int ok, const char *quoi)
 {
+    if (essai_a_refaire && !ok) {
+        essai_rate = 1;
+        printf("[linux] proc : %s : rate, a refaire\n", quoi);
+        return;
+    }
     printf("[linux] proc : %s : %s\n", quoi, ok ? "ok" : "ECHEC");
     echecs += !ok;
 }
@@ -54,6 +64,9 @@ static int erreur(long r)
 {
     return r < 0 ? errno : 0;
 }
+
+static double en_secondes(struct timespec t);
+static int meme_date(struct timespec a, struct timespec b);
 
 /* Les noms de `liste` que contient le dossier `chemin` y viennent-ils dans
  * cet ordre (getdents) ? Les autres noms n'y comptent pas ; chez nous, tous
@@ -503,10 +516,25 @@ static void modifications(void)
     verifier(erreur(truncate("/proc/self", 0)) == EISDIR && erreur(truncate("/proc", 0)) == EISDIR, "truncate d'un dossier : EISDIR");
     verifier(erreur(rmdir("/proc/sys")) == EACCES, "rmdir de /proc/sys : EACCES");
     verifier(erreur(chmod(maps, 0400)) == EPERM, "chmod : EPERM");
+    struct stat avant_chown, apres_chown;
+    stat(maps, &avant_chown);
+    usleep(100000);
     verifier(chown(maps, getuid(), getgid()) == 0 && chown(maps, -1, -1) == 0 && erreur(chown(maps, 0, 0)) == EPERM,
              "chown : sans changement 0, vers root EPERM");
+    /* Même sans rien changer, `chown_common` pose ATTR_CTIME : l'inode prend ctime à l'heure de l'appel
+     * (`setattr_copy`), ni atime ni mtime. Un ctime qui change, pas un écart d'au moins 50 ms : l'heure
+     * de la machine peut sauter pendant les 100 ms d'attente (celle de WSL se règle par à-coups), et
+     * le ctime que pose l'appel n'en est pas moins le sien. */
+    verifier(stat(maps, &apres_chown) == 0 && !meme_date(apres_chown.st_ctim, avant_chown.st_ctim)
+             && meme_date(apres_chown.st_mtim, avant_chown.st_mtim),
+             "chown permis : son ctime suit, pas mtime");
     struct timeval tv[2] = { { 1, 0 }, { 1, 0 } };
     verifier(utimes(maps, NULL) == 0 && utimes(maps, tv) == 0, "utimes par le proprietaire : 0");
+    /* Les dates vont à son inode (`proc_setattr`, `setattr_copy`), qui les garde tant
+     * qu'il est en mémoire ; ctime, à l'heure de l'appel. */
+    struct stat apres;
+    verifier(stat(maps, &apres) == 0 && apres.st_atime == 1 && apres.st_mtime == 1 && apres.st_ctime > 1,
+             "utimes : les dates vont a son inode, qui les garde");
     /* Le dossier du processus est immuable (S_IMMUTABLE) : même vers son
      * propriétaire, chown rend EPERM, et ses dates ne changent pas. */
     verifier(erreur(chown("/proc/self/", getuid(), -1)) == EPERM && erreur(chown("/proc/self/", -1, getgid())) == EPERM
@@ -1054,6 +1082,12 @@ static int autre(void)
     int dossier_fdinfo = open(chemin, O_RDONLY | O_DIRECTORY);
     snprintf(chemin, sizeof chemin, "/proc/%d/fdinfo/1", cible);
     int fdinfo_1 = open(chemin, O_RDONLY);
+    snprintf(chemin, sizeof chemin, "/proc/%d/fd", cible);
+    int dossier_fd = open(chemin, O_RDONLY | O_DIRECTORY);
+    /* Les inodes tenus gardent leurs dates une fois le processus recueilli. */
+    struct stat avant_dossier, avant_statm;
+    fstat(dossier, &avant_dossier);
+    fstat(statm, &avant_statm);
     verifier(maps >= 0 && statm >= 0 && read(maps, tampon, sizeof tampon) > 0 && read(statm, tampon, sizeof tampon) > 0,
              "maps et statm d'un autre processus, vivant : lus");
     verifier(dossier_fdinfo >= 0 && fdinfo_1 >= 0 && read(fdinfo_1, tampon, sizeof tampon) > 0 && strncmp(tampon, "pos:\t", 5) == 0,
@@ -1086,22 +1120,221 @@ static int autre(void)
     /* Son dossier, gardé ouvert : le même mode, à root (`pid_getattr`) ; y chercher un nom,
      * ESRCH (la permission de traverser, `proc_pid_permission`) ; le lister, ENOENT. */
     struct stat d;
-    verifier(dossier >= 0 && fstat(dossier, &d) == 0 && d.st_mode == (S_IFDIR | 0555) && d.st_uid == 0,
-             "son dossier garde ouvert, une fois recueilli : le meme mode, a root");
+    verifier(dossier >= 0 && fstat(dossier, &d) == 0 && d.st_mode == (S_IFDIR | 0555) && d.st_uid == 0
+             && d.st_mtim.tv_sec == avant_dossier.st_mtim.tv_sec && d.st_mtim.tv_nsec == avant_dossier.st_mtim.tv_nsec,
+             "son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root");
+    /* statm, gardé ouvert : son inode garde le propriétaire de sa dernière recherche
+     * (`generic_fillattr`), et ses dates. */
+    verifier(fstat(statm, &d) == 0 && d.st_uid == getuid() && d.st_mtim.tv_sec == avant_statm.st_mtim.tv_sec
+             && d.st_mtim.tv_nsec == avant_statm.st_mtim.tv_nsec,
+             "statm garde ouvert, une fois recueilli : son proprietaire et ses dates");
     char liste[256];
     verifier(erreur(openat(dossier, "maps", O_RDONLY)) == ESRCH && erreur(fstatat(dossier, "statm", &d, 0)) == ESRCH
              && erreur(syscall(SYS_getdents64, dossier, liste, sizeof liste)) == ENOENT,
              "y chercher, une fois recueilli : ESRCH ; le lister : ENOENT");
     /* Seuls lui et task/ ont cette permission ; task/<tid> (aucune) cherche, et ne trouve
-     * plus la tâche : ENOENT. (fd/ a la sienne, `proc_fd_permission` : sous Linux, son
-     * inode garde le propriétaire du processus vivant, qui passe et trouve ENOENT ; nos
-     * attributs se calculent à chaque fois, et le donnent à root : EACCES, un écart écrit
-     * dans noyau/src/procfs.rs, non vérifié ici.) */
+     * plus la tâche : ENOENT. fd/ a la sienne (`proc_fd_permission`) : son inode garde le
+     * propriétaire du processus vivant, qui passe, et ne trouve plus rien (ENOENT). */
     verifier(dossier_task >= 0 && dossier_fil >= 0 && erreur(openat(dossier_task, "1", O_RDONLY)) == ESRCH
              && erreur(openat(dossier_fil, "comm", O_RDONLY)) == ENOENT,
              "dans task/, une fois recueilli : ESRCH ; dans task/<tid> : ENOENT");
+    /* Son fstat compte ses descripteurs (`proc_fd_getattr`) : la tâche partie, ENOENT. */
+    verifier(dossier_fd >= 0 && erreur(fstat(dossier_fd, &d)) == ENOENT && erreur(openat(dossier_fd, "1", O_PATH)) == ENOENT,
+             "fd/ garde ouvert, une fois recueilli : son ancien proprietaire y cherche, ENOENT ; fstat, ENOENT");
     printf("[linux] proc autre : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;
+}
+
+static double heure(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static double en_secondes(struct timespec t)
+{
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* L'heure grossière (CLOCK_REALTIME_COARSE) : celle dont Linux date ses inodes
+ * (`current_time` lit `ktime_get_coarse_real_ts64`). Elle retarde de quelques ms sur
+ * l'horloge fine (le dernier tic). */
+static double heure_grossiere(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME_COARSE, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* La date `t` d'un inode, datée pendant la fenêtre qui va de `avant` à `apres` ?
+ * `avant` se lit à l'horloge GROSSIÈRE (`heure_grossiere`) et `apres` à la fine
+ * (`heure`) : l'inode est daté de l'heure grossière du moment, qui ne recule pas, donc
+ * au moins celle lue avant ; et jamais plus tard que la fine lue après. Aucune marge à
+ * deviner : la borne basse en prenait une d'un tic (11 ms) sur l'horloge fine. Notre
+ * noyau date à l'horloge fine, jamais en dessous de la grossière : la fenêtre le tient
+ * aussi. */
+static int entre(struct timespec t, double avant, double apres)
+{
+    return en_secondes(t) >= avant && en_secondes(t) <= apres;
+}
+
+/* Les groupes de vérifications qui comparent des heures d'inode à celles que le
+ * programme lit sont troublés, sur l'hôte, par deux choses que le noyau testé n'a
+ * pas faites : un lecteur étranger de /proc/<pid>/fd (celui du serveur de VS Code, qui
+ * cherche les ports ouverts toutes les 2 s : 15 fenêtres de 100 ms sur 300) qui
+ * fait l'inode à notre place, ou pousse son heure d'accès avant nous ; et, sur WSL, le
+ * saut de l'horloge murale (la synchronisation avec Windows la recule). Un groupe est
+ * donc un « essai » : s'il échoue, il est refait, sur des descripteurs neufs, jusqu'à
+ * `ESSAIS` fois, et seul le dernier compte. Un défaut du noyau (un inode daté de
+ * l'ouverture, une heure d'accès jamais poussée) échoue à chaque fois : cinq essais
+ * ratés d'un coup par hasard (5 % de chances chacun, puis 5 % de 5 %...) ne se voient pas. */
+#define ESSAIS 5
+
+static void avec_essais(void (*groupe)(int base, const void *arg), const void *arg)
+{
+    for (int n = 1; n <= ESSAIS; n++) {
+        essai_a_refaire = n < ESSAIS;
+        essai_rate = 0;
+        groupe(300 + 10 * n, arg);
+        if (!essai_rate)
+            break;
+    }
+    essai_a_refaire = 0;
+}
+
+static int meme_date(struct timespec a, struct timespec b)
+{
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+static void un_dixieme(void)
+{
+    struct timespec t = { 0, 100000000 };
+    nanosleep(&t, NULL);
+}
+
+/* Le point de montage `point` est-il en lecture seule (/proc/self/mountinfo : ses
+ * options de montage, le sixième champ) ? Non s'il n'y est pas, ou sans mountinfo. */
+static int en_lecture_seule(const char *point)
+{
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    char ligne[1024], lieu[512], options[512];
+    int ro = 0;
+    while (f && fgets(ligne, sizeof ligne, f))
+        if (sscanf(ligne, "%*s %*s %*s %*s %511s %511s", lieu, options) == 2 && strcmp(lieu, point) == 0)
+            ro = strcmp(options, "ro") == 0 || strncmp(options, "ro,", 3) == 0;
+    if (f)
+        fclose(f);
+    return ro;
+}
+
+/* L'heure d'accès d'un dossier de /sys : getdents la pousse (kernfs n'a pas
+ * SB_NODIRATIME), au réglage relatime (si elle n'est pas déjà plus récente que ses
+ * autres dates) ; rien si le montage est en lecture seule (`mnt_get_write_access`
+ * refuse : le conteneur de développement). Ses dates restent d'une recherche à
+ * l'autre. */
+static void acces_du_noyau(int base, const void *arg)
+{
+    (void)base;
+    const char *chemin = arg;
+    struct stat avant, apres;
+    int ro = en_lecture_seule("/sys");
+    int r = stat(chemin, &avant);
+    un_dixieme();
+    int f = open(chemin, O_RDONLY);
+    char liste[4096];
+    while (syscall(SYS_getdents64, f, liste, sizeof liste) > 0) {}
+    close(f);
+    char quoi[160];
+    snprintf(quoi, sizeof quoi, "getdents de %s : dates gardees, heure d'acces %s", chemin,
+             ro ? "inchangee (lecture seule)" : "poussee");
+    verifier(r == 0 && stat(chemin, &apres) == 0 && meme_date(apres.st_mtim, avant.st_mtim)
+             && (ro ? meme_date(apres.st_atim, avant.st_atim)
+                    : en_secondes(avant.st_atim) > en_secondes(avant.st_mtim)
+                          || en_secondes(apres.st_atim) >= en_secondes(avant.st_mtim) + 0.05),
+             quoi);
+}
+
+/* Les inodes de /proc (6f), mesurés sous Linux 6.18 : faits à leur première
+ * recherche ou au readdir de leur dossier, datés de cet instant, et gardés ; fd/N
+ * fermé, la recherche qui ne le trouve plus rend son inode invalide, et le suivant
+ * est neuf (une autre date, un autre numéro) ; l'heure d'accès poussée par readlink,
+ * pas par read ni getdents. Chaque groupe est un essai
+ * (`avec_essais`) sur des descripteurs neufs, à des numéros que le groupe d'avant n'a
+ * pas cherchés : un lecteur étranger de /proc/<pid>/fd peut les trouver avant nous. */
+static void inodes_des_descripteurs(int base, const void *arg)
+{
+    (void)arg;
+    char fdinfo[64], fd[64], autre_fdinfo[64], autre_fd[64], texte[256];
+    struct stat info, lien, s1, s2;
+    int nul = open("/dev/null", O_RDONLY);
+    int x = dup2(nul, base);
+    snprintf(fdinfo, sizeof fdinfo, "/proc/self/fdinfo/%d", x);
+    snprintf(fd, sizeof fd, "/proc/self/fd/%d", x);
+    un_dixieme();
+    double t0 = heure_grossiere();
+    int r = stat(fdinfo, &info);
+    double t1 = heure();
+    un_dixieme();
+    verifier(r == 0 && entre(info.st_mtim, t0, t1) && meme_date(info.st_atim, info.st_mtim) && meme_date(info.st_ctim, info.st_mtim)
+             && stat(fdinfo, &s1) == 0 && meme_date(s1.st_mtim, info.st_mtim) && s1.st_ino == info.st_ino,
+             "fdinfo/N : date de sa premiere recherche, gardee");
+    t0 = heure_grossiere();
+    r = lstat(fd, &lien);
+    t1 = heure();
+    close(x);
+    x = dup2(nul, base);
+    un_dixieme();
+    verifier(r == 0 && entre(lien.st_mtim, t0, t1) && lstat(fd, &s1) == 0 && meme_date(s1.st_mtim, lien.st_mtim)
+             && s1.st_ino == lien.st_ino,
+             "fd/N ferme puis rouvert, sans recherche entre deux : le meme inode");
+    close(x);
+    verifier(erreur(lstat(fd, &s1)) == ENOENT, "fd/N ferme : ENOENT");
+    x = dup2(nul, base);
+    t0 = heure_grossiere();
+    r = lstat(fd, &s1);
+    t1 = heure();
+    verifier(r == 0 && entre(s1.st_mtim, t0, t1) && s1.st_ino != lien.st_ino,
+             "fd/N rouvert apres une recherche qui ne l'a pas trouve : un inode neuf (sa date, son numero)");
+    un_dixieme();
+    verifier(readlink(fd, texte, sizeof texte) > 0 && lstat(fd, &s2) == 0 && meme_date(s2.st_mtim, s1.st_mtim)
+             && en_secondes(s2.st_atim) >= en_secondes(s1.st_mtim) + 0.05,
+             "readlink de fd/N : son heure d'acces suit");
+    int w = dup2(nul, base + 1);
+    snprintf(autre_fdinfo, sizeof autre_fdinfo, "/proc/self/fdinfo/%d", w);
+    int g = open(autre_fdinfo, O_RDONLY);
+    un_dixieme();
+    verifier(g >= 0 && read(g, texte, sizeof texte) > 0 && fstat(g, &s1) == 0 && meme_date(s1.st_atim, s1.st_mtim),
+             "read de fdinfo/N : son heure d'acces ne bouge pas (seq_read)");
+    DIR *dd = opendir("/proc/self/fdinfo");
+    un_dixieme();
+    while (dd && readdir(dd)) {}
+    verifier(dd && fstat(dirfd(dd), &s1) == 0 && meme_date(s1.st_atim, s1.st_mtim),
+             "getdents de fdinfo/ : son heure d'acces ne bouge pas (SB_NODIRATIME)");
+    if (dd)
+        closedir(dd);
+    int z = dup2(nul, base + 2);
+    snprintf(autre_fd, sizeof autre_fd, "/proc/self/fd/%d", z);
+    t0 = heure_grossiere();
+    dd = opendir("/proc/self/fd");
+    while (dd && readdir(dd)) {}
+    if (dd)
+        closedir(dd);
+    t1 = heure();
+    un_dixieme();
+    verifier(lstat(autre_fd, &s1) == 0 && entre(s1.st_mtim, t0, t1), "readdir de fd/ : l'inode de chaque descripteur, date du readdir");
+    close(z);
+    close(g);
+    close(w);
+    close(x);
+    close(nul);
+}
+
+static void inodes(void)
+{
+    avec_essais(inodes_des_descripteurs, NULL);
+    avec_essais(acces_du_noyau, "/sys/devices/system/cpu");
 }
 
 /* /proc/self/fdinfo (6f), mesuré sous Linux 6.18 : pour
@@ -1716,6 +1949,21 @@ static void *apres_le_principal(void *a)
              "parti : fd/ a root, vide");
     snprintf(chemin, sizeof chemin, "/proc/%d/fd/0", pid_parti);
     verifier(erreur(readlink(chemin, t, sizeof t)) == ENOENT, "parti : fd/0, ENOENT");
+    /* exe d'un processus dont le fil principal est parti : plus de fichier, ENOENT ; mais `do_readlinkat`
+     * a poussé l'heure d'accès du lien avant (`touch_atime`, puis `vfs_readlink`). Celui de task/<tid>/,
+     * un inode que la boucle d'attente plus haut n'a pas lu. Un autre lecteur de /proc a pu pousser
+     * l'heure avant nous (relatime ne le refait pas) : alors rien à juger, et on le dit. */
+    snprintf(chemin, sizeof chemin, "/proc/%d/task/%d/exe", pid_parti, pid_parti);
+    struct stat exe_avant, exe_apres;
+    if (lstat(chemin, &exe_avant) == 0 && meme_date(exe_avant.st_atim, exe_avant.st_mtim)) {
+        usleep(100000);
+        int e = erreur(readlink(chemin, t, sizeof t));
+        verifier(e == ENOENT && lstat(chemin, &exe_apres) == 0
+                 && en_secondes(exe_apres.st_atim) >= en_secondes(exe_avant.st_mtim) + 0.05,
+                 "parti : exe, ENOENT, et l'heure d'acces du lien poussee quand meme");
+    } else {
+        printf("[linux] proc : parti : exe, heure d'acces : saute (un autre lecteur de /proc l'avait deja poussee)\n");
+    }
     /* chdir et fchdir y entrent aussi (`proc_fd_permission`, par
      * `inode_permission`). */
     int ici = open(".", O_RDONLY | O_DIRECTORY);
@@ -2046,10 +2294,11 @@ int main(int argc, char **argv)
     sys();
     stat_et_status();
     fils();
-    comptes_du_noyau();
-    cpuinfo();
     descripteurs();
     fdinfo();
+    inodes();
+    comptes_du_noyau();
+    cpuinfo();
     printf("[linux] proc : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;
 }

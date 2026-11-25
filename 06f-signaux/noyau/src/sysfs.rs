@@ -52,6 +52,10 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     let mm = dossier(&mut s, kernel, b"mm")?;
     let thp = dossier(&mut s, mm, b"transparent_hugepage")?;
     s.ajouter(thp, b"enabled", 0o644, (0, 0), attribut(THP_ENABLED), maintenant)?;
+    // La racine a son inode dès le montage (`kernfs_fill_super`) : épinglée,
+    // datée de lui ; le reste, à sa première recherche (vfs.rs, `Montage`).
+    let inode = crate::inodes_du_noyau::Inode::neuf(0, 0, fichiers::S_IFDIR | 0o555, maintenant);
+    crate::inodes_du_noyau::epingler(crate::vfs::SYS, racine, inode).map_err(|_| Erreur::ENOMEM)?;
     Ok(s)
 }
 

@@ -209,6 +209,13 @@ pub struct Fin<O> {
     /// Le chemin finit-il par une barre (ou un lien final suivi, dont le
     /// nom était suivi d'une barre) ?
     pub barre: bool,
+    /// Le lien magique que nommait le dernier composant, s'il y en avait un
+    /// (/proc/<pid>/fd/N) : `objet` est ce qu'il désigne. Gardé de la
+    /// résolution, comme Linux garde son dentry (`nd->last`), pour qui veut
+    /// savoir d'où vient l'objet (le chemin d'un fichier rouvert) sans
+    /// chercher le nom une deuxième fois : dans /proc, une recherche n'est
+    /// pas neutre (elle fait un inode, ou met à jour celui qu'elle trouve).
+    pub lien: Option<O>,
 }
 
 /// Un morceau de chemin en cours de lecture : le chemin donné, ou le
@@ -281,7 +288,7 @@ pub fn resoudre<'a, A: Arbre>(arbre: &'a A, depart: &Depart<A::Objet>, chemin: &
         let Some(haut) = pile.len().checked_sub(1) else {
             // Plus aucun composant : le chemin (ou le contenu d'un lien
             // final suivi) ne désignait que la racine.
-            return Ok(Fin { dossier: courant, nom: Vec::new(), objet: Some(courant), dernier: Dernier::Racine, barre: false });
+            return Ok(Fin { dossier: courant, nom: Vec::new(), objet: Some(courant), dernier: Dernier::Racine, barre: false, lien: None });
         };
         // Le composant suivant, et ce qui le suit.
         let m = &mut pile[haut];
@@ -313,7 +320,7 @@ pub fn resoudre<'a, A: Arbre>(arbre: &'a A, depart: &Depart<A::Objet>, chemin: &
         }
         if nom == b"." {
             if dernier {
-                return Ok(Fin { dossier: courant, nom: Vec::new(), objet: Some(courant), dernier: Dernier::Point, barre });
+                return Ok(Fin { dossier: courant, nom: Vec::new(), objet: Some(courant), dernier: Dernier::Point, barre, lien: None });
             }
             continue;
         }
@@ -323,7 +330,7 @@ pub fn resoudre<'a, A: Arbre>(arbre: &'a A, depart: &Depart<A::Objet>, chemin: &
             }
             let parent = if courant == depart.racine { courant } else { arbre.parent(courant) };
             if dernier {
-                return Ok(Fin { dossier: courant, nom: Vec::new(), objet: Some(parent), dernier: Dernier::PointPoint, barre });
+                return Ok(Fin { dossier: courant, nom: Vec::new(), objet: Some(parent), dernier: Dernier::PointPoint, barre, lien: None });
             }
             courant = parent;
             continue;
@@ -346,7 +353,7 @@ pub fn resoudre<'a, A: Arbre>(arbre: &'a A, depart: &Depart<A::Objet>, chemin: &
                     let mut copie = Vec::new();
                     copie.try_reserve_exact(nom.len()).map_err(|_| Erreur::ENOMEM)?;
                     copie.extend_from_slice(nom);
-                    return Ok(Fin { dossier: courant, nom: copie, objet: Some(cible), dernier: Dernier::Nom, barre });
+                    return Ok(Fin { dossier: courant, nom: copie, objet: Some(cible), dernier: Dernier::Nom, barre, lien: Some(lien) });
                 }
                 courant = suivre_lien(arbre, depart, lien, &mut liens, &mut pile, barre, courant)?;
                 continue;
@@ -354,7 +361,7 @@ pub fn resoudre<'a, A: Arbre>(arbre: &'a A, depart: &Depart<A::Objet>, chemin: &
             let mut copie = Vec::new();
             copie.try_reserve_exact(nom.len()).map_err(|_| Erreur::ENOMEM)?;
             copie.extend_from_slice(nom);
-            return Ok(Fin { dossier: courant, nom: copie, objet, dernier: Dernier::Nom, barre });
+            return Ok(Fin { dossier: courant, nom: copie, objet, dernier: Dernier::Nom, barre, lien: None });
         }
         let Some(objet) = objet else {
             return Err(Erreur::ENOENT);
@@ -528,6 +535,13 @@ mod tests {
         assert_eq!(trouver(&m, &d, b"/fichier-magique", true), Ok(2));
         assert_eq!(trouver(&m, &d, b"/magique", false), Ok(12));
         assert_eq!(trouver(&m, &d, b"/fichier-magique/x", true), Err(Erreur::ENOTDIR));
+        // La fin garde le lien suivi en dernier (12), sans qu'on le cherche
+        // de nouveau ; aucun pour un lien pas suivi, ni au milieu.
+        let lien = |chemin, suivre| resoudre(&m, &d, chemin, if suivre { Suivre::Toujours } else { Suivre::Jamais }).map(|f| f.lien);
+        assert_eq!(lien(b"/fichier-magique", true), trouver(&m, &d, b"/fichier-magique", false).map(Some));
+        assert_eq!(lien(b"/magique", true), Ok(Some(12)));
+        assert_eq!(lien(b"/magique", false), Ok(None));
+        assert_eq!(lien(b"/magique/..", true), Ok(None));
         // Sous le dossier de départ (WASI) : un lien magique en sortirait,
         // en dernier comme au milieu (EXDEV) ; pas suivi, il ne sort pas.
         let sous = Depart { sous: true, ..d };

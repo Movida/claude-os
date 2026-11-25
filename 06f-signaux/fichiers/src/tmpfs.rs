@@ -2344,7 +2344,7 @@ mod tests {
         // pour être résolu.)
         let mut dernier = t.trouver(b"/tmp").unwrap();
         for _ in 0..21 {
-            let f = Fin { dossier: dernier, nom: vec![b'n'; 200], objet: None, dernier: Dernier::Nom, barre: false };
+            let f = Fin { dossier: dernier, nom: vec![b'n'; 200], objet: None, dernier: Dernier::Nom, barre: false, lien: None };
             dernier = t.fs.creer(DAVID, &f, S_IFDIR | 0o755, (0, 0), &[], T0).unwrap();
         }
         assert_eq!(t.fs.chemin(t.fs.inode(dernier).dossier().parent).map(|c| c.len()), Ok(4 + 20 * 201));
@@ -2354,7 +2354,7 @@ mod tests {
         assert_eq!(t.fs.chemin(d), Err(ENOENT));
         assert_eq!(t.fs.lire_dossier(d, 0, |_, _, _, _| true), Err(ENOENT));
         // Un dossier effacé est vide pour toujours.
-        let f = Fin { dossier: d, nom: b"x".to_vec(), objet: None, dernier: Dernier::Nom, barre: false };
+        let f = Fin { dossier: d, nom: b"x".to_vec(), objet: None, dernier: Dernier::Nom, barre: false, lien: None };
         assert_eq!(t.fs.creer(DAVID, &f, S_IFREG | 0o644, (0, 0), &[], T0), Err(ENOENT));
         t.verifier();
         t.fs.lacher(d, &mut t.c);
