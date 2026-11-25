@@ -68,6 +68,10 @@ pub struct TimerFd {
     /// Son horloge (REALTIME, MONOTONIC ou BOOTTIME), pour la base d'une
     /// échéance absolue.
     horloge: u64,
+    /// Les drapeaux du dernier timerfd_settime (TFD_TIMER_ABSTIME,
+    /// TFD_TIMER_CANCEL_ON_SET : le `settime_flags` de Linux), que montre
+    /// fdinfo ; écrits sous le verrou du minuteur.
+    drapeaux: core::sync::atomic::AtomicU32,
 }
 
 /// timerfd_create(horloge, drapeaux) : TFD_NONBLOCK et TFD_CLOEXEC (les
@@ -87,7 +91,7 @@ pub fn timerfd_create(horloge: u64, drapeaux: u64) -> i64 {
         return -EPERM;
     }
     let Some(minuteur) = Minuteur::nouveau(Quoi::Fichier(FileAttente::new())) else { return -ENOMEM };
-    let t = Arc::new(TimerFd { minuteur, horloge });
+    let t = Arc::new(TimerFd { minuteur, horloge, drapeaux: core::sync::atomic::AtomicU32::new(0) });
     let mut f = FichierOuvert::new(Sorte::TimerFd, Tenu::Noyau(Objet::Anonyme), true, true,
                                    O_RDWR | (drapeaux & O_NONBLOCK) as u32, b"anon_inode:[timerfd]");
     f.chemin = crate::evenements::nom_anonyme(b"anon_inode:[timerfd]");
@@ -140,6 +144,7 @@ pub fn timerfd_settime(fd: u64, drapeaux: u64, nouvelle: u64, ancienne: u64) -> 
             m.avancer(maintenant, i);
         }
         let avant = (m.intervalle, m.restant(maintenant));
+        t.drapeaux.store(drapeaux as u32, core::sync::atomic::Ordering::Relaxed);
         m.echu = false;
         m.echus = 0;
         m.intervalle = intervalle;
@@ -201,6 +206,22 @@ fn rearmer_si_echu(m: &mut crate::minuteurs::GardeMinuteur<'_>, maintenant: u64)
 }
 
 impl TimerFd {
+    /// Ce qu'en dit /proc/<pid>/fdinfo (`timerfd_show`) : son horloge, les
+    /// échéances comptées et pas encore lues, les drapeaux de son armement
+    /// (en octal), le temps qui reste et sa période, en (secondes,
+    /// nanosecondes). Sans avancer un périodique échu (Linux ne le fait
+    /// qu'à la lecture et à timerfd_gettime) : il lui reste alors 0.
+    pub fn fdinfo(&self, e: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        let (echus, intervalle, restant) = {
+            let m = self.minuteur.verrouiller();
+            (m.echus, m.intervalle, m.restant(temps::ns_monotone()))
+        };
+        let drapeaux = self.drapeaux.load(core::sync::atomic::Ordering::Relaxed);
+        write!(e, "clockid: {}\nticks: {}\nsettime flags: 0{:o}\n", self.horloge, echus, drapeaux)?;
+        writeln!(e, "it_value: ({}, {})\nit_interval: ({}, {})", restant / 1_000_000_000, restant % 1_000_000_000,
+                 intervalle / 1_000_000_000, intervalle % 1_000_000_000)
+    }
+
     fn file(&self) -> &FileAttente {
         match self.minuteur.quoi() {
             Quoi::Fichier(f) => f,

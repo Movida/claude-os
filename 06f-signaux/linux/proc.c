@@ -19,8 +19,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/fs.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -433,7 +437,7 @@ static void arborescence(void)
      * dossier d'un processus, celui du tableau de Linux (`tgid_base_stuff`) ;
      * dans /proc/sys, par les octets (`namecmp`). */
     verifier(DANS_L_ORDRE("/proc", "sys", "stat", "uptime", "cpuinfo", "version", "self", "thread-self", moi)
-             && DANS_L_ORDRE("/proc/self", "task", "fd", "status", "comm", "stat", "statm", "maps", "exe")
+             && DANS_L_ORDRE("/proc/self", "task", "fd", "fdinfo", "status", "comm", "stat", "statm", "maps", "exe")
              && DANS_L_ORDRE("/proc/sys", "fs", "vm")
              && DANS_L_ORDRE("/proc/sys/fs", "pipe-max-size", "pipe-user-pages-hard", "pipe-user-pages-soft")
              && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory"),
@@ -463,6 +467,11 @@ static void modifications(void)
              "O_ACCMODE, a 3, demande aussi d'ecrire : EACCES, un dossier EISDIR");
     verifier(erreur(open(maps, O_RDONLY | O_DIRECT)) == EINVAL && erreur(open("/proc", O_RDONLY | O_DIRECT)) == EINVAL,
              "O_DIRECT dans /proc : EINVAL");
+    /* fd/ s'ecrit pour son processus, puis l'operation manque ; fdinfo/ suit ses droits (0555). */
+    verifier(erreur(unlink("/proc/self/fd/1")) == EPERM && erreur(rmdir("/proc/self/fd/1")) == ENOTDIR,
+             "effacer dans fd/ : EPERM, et par rmdir ENOTDIR");
+    verifier(getuid() == 0 || (erreur(unlink("/proc/self/fdinfo/1")) == EACCES && erreur(rmdir("/proc/self/fdinfo/1")) == EACCES),
+             "effacer dans fdinfo/ : EACCES");
     verifier(erreur(open("/proc/self/x/", O_RDONLY | O_CREAT, 0644)) == EISDIR, "O_CREAT et une barre finale : EISDIR");
     int fd = open("/proc/self/exe", O_PATH | O_NOFOLLOW);
     verifier(erreur(open("/proc/self/exe", O_RDONLY | O_NOFOLLOW)) == ELOOP && erreur(open("/proc/self", O_RDONLY | O_NOFOLLOW)) == ELOOP
@@ -1041,8 +1050,14 @@ static int autre(void)
     int dossier_task = open(chemin, O_RDONLY | O_DIRECTORY);
     snprintf(chemin, sizeof chemin, "/proc/%d/task/%d", cible, cible);
     int dossier_fil = open(chemin, O_RDONLY | O_DIRECTORY);
+    snprintf(chemin, sizeof chemin, "/proc/%d/fdinfo", cible);
+    int dossier_fdinfo = open(chemin, O_RDONLY | O_DIRECTORY);
+    snprintf(chemin, sizeof chemin, "/proc/%d/fdinfo/1", cible);
+    int fdinfo_1 = open(chemin, O_RDONLY);
     verifier(maps >= 0 && statm >= 0 && read(maps, tampon, sizeof tampon) > 0 && read(statm, tampon, sizeof tampon) > 0,
              "maps et statm d'un autre processus, vivant : lus");
+    verifier(dossier_fdinfo >= 0 && fdinfo_1 >= 0 && read(fdinfo_1, tampon, sizeof tampon) > 0 && strncmp(tampon, "pos:\t", 5) == 0,
+             "fdinfo/1 d'un autre processus du meme utilisateur, vivant : lu");
     /* Ses limites : baissées, elles se relisent telles quelles tant qu'il
      * est là, même zombie (recueilli entre-temps, il n'en a plus). */
     struct rlimit avant, lue;
@@ -1061,6 +1076,13 @@ static int autre(void)
     lseek(statm, 0, SEEK_SET);
     verifier(kill(cible, 0) == -1 && erreur(read(maps, tampon, sizeof tampon)) == ESRCH && erreur(read(statm, tampon, sizeof tampon)) == ESRCH,
              "ses fichiers gardes ouverts, une fois recueilli : ESRCH");
+    /* fdinfo/1, gardé ouvert, se fabrique à la lecture : la tâche partie, ENOENT (`seq_show`) ;
+     * chercher dans fdinfo/, ESRCH (`proc_fdinfo_permission`) ; access de son dossier aussi
+     * (`proc_pid_permission`, pour tout droit demandé). */
+    lseek(fdinfo_1, 0, SEEK_SET);
+    verifier(erreur(read(fdinfo_1, tampon, sizeof tampon)) == ENOENT && erreur(openat(dossier_fdinfo, "1", O_RDONLY)) == ESRCH
+             && erreur(faccessat(dossier, "", R_OK, AT_EMPTY_PATH)) == ESRCH,
+             "fdinfo, une fois recueilli : lu, ENOENT ; y chercher, ESRCH ; access de son dossier, ESRCH");
     /* Son dossier, gardé ouvert : le même mode, à root (`pid_getattr`) ; y chercher un nom,
      * ESRCH (la permission de traverser, `proc_pid_permission`) ; le lister, ENOENT. */
     struct stat d;
@@ -1080,6 +1102,279 @@ static int autre(void)
              "dans task/, une fois recueilli : ESRCH ; dans task/<tid> : ENOENT");
     printf("[linux] proc autre : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;
+}
+
+/* /proc/self/fdinfo (6f), mesuré sous Linux 6.18 : pour
+ * chaque descripteur, sa position, ses drapeaux (ceux de F_GETFL, plus
+ * O_CLOEXEC si le descripteur l'a), le numéro de son montage (celui de
+ * statx, STATX_MNT_ID), son inode ; ses verrous ; puis ce que sa sorte a à
+ * dire. Ce qui dépend de la machine (les numéros d'eventfd, l'ordre de deux
+ * fichiers dans un epoll) est lu, pas imposé ; nos numéros de montage, chez
+ * nous. */
+static int fdinfo_de(int fd, char *t, size_t n)
+{
+    char chemin[64];
+    snprintf(chemin, sizeof chemin, "/proc/self/fdinfo/%d", fd);
+    int f = open(chemin, O_RDONLY);
+    if (f < 0)
+        return -errno;
+    ssize_t r = read(f, t, n - 1);
+    int e = errno;
+    close(f);
+    if (r < 0)
+        return -e;
+    t[r] = 0;
+    return (int)r;
+}
+
+/* Les quatre premières lignes attendues, d'après lseek, fcntl, statx et
+ * fstat ; et leur longueur. */
+static size_t entete(int fd, char *t, size_t n)
+{
+    struct statx x = { 0 };
+    struct stat st = { 0 };
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    int fl = fcntl(fd, F_GETFL), d = fcntl(fd, F_GETFD);
+    statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID, &x);
+    fstat(fd, &st);
+    return (size_t)snprintf(t, n, "pos:\t%lld\nflags:\t0%o\nmnt_id:\t%llu\nino:\t%lu\n", pos < 0 ? 0LL : (long long)pos,
+                            (unsigned)(fl | (d & FD_CLOEXEC ? O_CLOEXEC : 0)), (unsigned long long)x.stx_mnt_id,
+                            (unsigned long)st.st_ino);
+}
+
+/* fdinfo de `fd` : l'en-tête attendu, des drapeaux `drapeaux` (-1 : ne pas
+ * les imposer), un montage `montage` chez nous (0 : ne pas l'imposer), puis
+ * exactement `suite`. */
+static int fdinfo_est(int fd, int drapeaux, unsigned montage, const char *suite)
+{
+    char t[4096], e[256];
+    size_t k = entete(fd, e, sizeof e);
+    if (fdinfo_de(fd, t, sizeof t) < 0 || strncmp(t, e, k) != 0)
+        return 0;
+    unsigned fl = 0, mnt = 0;
+    if (sscanf(t, "pos:\t%*d\nflags:\t%o\nmnt_id:\t%u", &fl, &mnt) != 2)
+        return 0;
+    if ((drapeaux >= 0 && fl != (unsigned)drapeaux) || (chez_nous && montage && mnt != montage))
+        return 0;
+    return suite == NULL || strcmp(t + k, suite) == 0;
+}
+
+/* Le texte de fdinfo après l'en-tête. */
+static const char *apres_entete(int fd, char *t, size_t n)
+{
+    char e[256];
+    size_t k = entete(fd, e, sizeof e);
+    if (fdinfo_de(fd, t, n) < 0 || strncmp(t, e, k) != 0)
+        return "";
+    return t + k;
+}
+
+/* Où mettre un fichier dont fdinfo écrit le périphérique (la ligne `lock:`), que
+ * ce test compare à celui de `stat` : le `s_dev` de son superbloc, que Linux écrit, et le `st_dev`
+ * de `stat` ne sont les mêmes que sur un système de fichiers simple. Sur un overlay sans `xino` dont
+ * les couches sont de systèmes de fichiers différents (la racine de la machine de référence, donc
+ * son /tmp), `stat` rend un périphérique à part pour chaque fichier (qui n'est pas un dossier) et
+ * Linux celui de l'overlay : 0:26 contre 0:19 mesurés. Un tmpfs (/dev/shm sur l'hôte, notre /tmp
+ * chez nous, où il n'y a pas de /dev/shm) les accorde. */
+static const char *dossier_simple(void)
+{
+    struct stat s;
+    return !chez_nous && stat("/dev/shm", &s) == 0 && S_ISDIR(s.st_mode) && access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
+}
+
+static void fdinfo(void)
+{
+    char nom[64], t[4096], attendu[512];
+    snprintf(nom, sizeof nom, "%s/proc-fdinfo-%d", dossier_simple(), getpid());
+    unlink(nom);
+    int f = open(nom, O_RDWR | O_CREAT | O_APPEND, 0644);
+    if (write(f, "bonjour\n", 8) != 8)
+        verifier(0, "ecrire le fichier");
+    lseek(f, 3, SEEK_SET);
+    struct stat st;
+    fstat(f, &st);
+    /* Les drapeaux : O_LARGEFILE (0100000) à l'open, pas pour pipe2, eventfd ; O_CLOEXEC d'après
+     * le descripteur. Nos montages, chez nous : 21 la racine, 22 /proc, 16 pipefs, 17
+     * anon_inodefs (ceux de Linux pour ces deux-là). */
+    verifier(fdinfo_est(f, 0102002, 21, ""), "fdinfo d'un fichier O_RDWR|O_APPEND a la position 3 : pos, flags 0102002, mnt_id, ino");
+    int g = open(nom, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    verifier(fdinfo_est(g, 02104000, 21, ""), "O_RDONLY|O_CLOEXEC|O_NONBLOCK : flags 02104000");
+    fcntl(g, F_SETFD, 0);
+    verifier(fdinfo_est(g, 0104000, 21, ""), "apres F_SETFD 0 : sans O_CLOEXEC");
+    int g2 = fcntl(g, F_DUPFD_CLOEXEC, 0);
+    fcntl(g, F_SETFD, FD_CLOEXEC);
+    verifier(fdinfo_est(g2, 02104000, 21, ""), "F_DUPFD_CLOEXEC : avec O_CLOEXEC");
+    close(g2);
+    /* Les verrous : le flock sous g, le POSIX sous f (et sous son double, la même description), pas
+     * sous g (une autre description du même fichier) ; un OFD sous g. */
+    flock(g, LOCK_SH);
+    struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 2, .l_len = 3 };
+    fcntl(f, F_SETLK, &l);
+    struct flock lo = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 10, .l_len = 10 };
+    verifier(fcntl(g, F_OFD_SETLK, &lo) == 0, "un verrou OFD sur g");
+    char ou[32];
+    snprintf(ou, sizeof ou, "%02x:%02x:%lu", major(st.st_dev), minor(st.st_dev), (unsigned long)st.st_ino);
+    snprintf(attendu, sizeof attendu, "lock:\t1: FLOCK  ADVISORY  READ %d %s 0 EOF\nlock:\t2: OFDLCK ADVISORY  READ -1 %s 10 19\n",
+             getpid(), ou, ou);
+    verifier(fdinfo_est(g, -1, 0, attendu), "fdinfo : le flock et l'OFD de sa description, pas le POSIX d'une autre");
+    snprintf(attendu, sizeof attendu, "lock:\t1: POSIX  ADVISORY  WRITE %d %s 2 4\n", getpid(), ou);
+    int h = dup(f);
+    verifier(fdinfo_est(f, -1, 0, attendu) && fdinfo_est(h, -1, 0, attendu), "fdinfo : le POSIX sous sa description (et son double)");
+    close(h); /* ce close rend le POSIX (le défaut de POSIX) */
+    verifier(fdinfo_est(f, -1, 0, ""), "le POSIX rendu par un close : plus de ligne");
+    /* La description d'un verrou POSIX fondu : celle de la demande qui remplace un verrou d'un autre
+     * genre, puis fond les verrous du même genre qui touchent (`posix_lock_inode` : la copie de la
+     * demande), et non celle du premier qui s'y fond. */
+    int da = open(nom, O_RDWR), db = open(nom, O_RDWR), dc = open(nom, O_RDWR);
+    struct flock verrou_a = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 100, .l_len = 10 };
+    struct flock verrou_b = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 110, .l_len = 10 };
+    struct flock verrou_c = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 100, .l_len = 10 };
+    verifier(fcntl(da, F_SETLK, &verrou_a) == 0 && fcntl(db, F_SETLK, &verrou_b) == 0 && fcntl(dc, F_SETLK, &verrou_c) == 0,
+             "trois verrous POSIX : lecture 100-109 (a), ecriture 110-119 (b), ecriture 100-109 (c) qui remplace a et fond b");
+    snprintf(attendu, sizeof attendu, "lock:\t1: POSIX  ADVISORY  WRITE %d %s 100 119\n", getpid(), ou);
+    verifier(fdinfo_est(dc, -1, 0, attendu) && fdinfo_est(da, -1, 0, "") && fdinfo_est(db, -1, 0, ""),
+             "le verrou fondu garde la description de la demande (c), ni celle de a ni celle de b");
+    close(da); /* rend les verrous POSIX du processus sur ce fichier */
+    close(db);
+    close(dc);
+    /* Un dossier, lu jusqu'au bout : sa position est celle de lseek ; O_PATH. */
+    int d = open("/tmp", O_RDONLY | O_DIRECTORY);
+    char liste[4096];
+    while (syscall(SYS_getdents64, d, liste, sizeof liste) > 0)
+        ;
+    verifier(fdinfo_est(d, 0300000, 21, ""), "un dossier lu jusqu'au bout : pos de lseek, flags 0300000");
+    int p = open(nom, O_PATH);
+    verifier(fdinfo_est(p, 010000000, 21, ""), "O_PATH : flags 010000000, sans verrou");
+    /* Un tube, /dev/null, /proc/self/stat : rien après l'en-tête. */
+    int tube[2];
+    if (pipe2(tube, O_NONBLOCK) != 0)
+        verifier(0, "pipe2");
+    int nul = open("/dev/null", O_WRONLY);
+    int pr = open("/proc/self/stat", O_RDONLY);
+    if (read(pr, t, 10) != 10)
+        verifier(0, "lire /proc/self/stat");
+    verifier(fdinfo_est(tube[0], 04000, 16, "") && fdinfo_est(tube[1], 04001, 16, "")
+             && fdinfo_est(nul, 0100001, 0, "") && fdinfo_est(pr, 0100000, 22, ""),
+             "un tube, /dev/null, /proc/self/stat lu de 10 : l'en-tete seul");
+    /* eventfd : le compteur sur 16 colonnes, son numéro, sémaphore ou non. */
+    int e1 = eventfd(5, EFD_SEMAPHORE | EFD_NONBLOCK), e2 = eventfd(0, 0);
+    uint64_t max = 0xfffffffffffffffeULL;
+    if (write(e2, &max, 8) != 8)
+        verifier(0, "ecrire l'eventfd");
+    int id1 = -1, id2 = -1, id3 = -1;
+    const char *x = apres_entete(e1, t, sizeof t);
+    int ok1 = sscanf(x, "eventfd-count:                5\neventfd-id: %d\neventfd-semaphore: 1\n", &id1) == 1;
+    snprintf(attendu, sizeof attendu, "eventfd-count:                5\neventfd-id: %d\neventfd-semaphore: 1\n", id1);
+    ok1 = ok1 && strcmp(x, attendu) == 0 && fdinfo_est(e1, 04002, 17, NULL);
+    x = apres_entete(e2, t, sizeof t);
+    int ok2 = sscanf(x, "eventfd-count: fffffffffffffffe\neventfd-id: %d\n", &id2) == 1 && id2 != id1;
+    snprintf(attendu, sizeof attendu, "eventfd-count: fffffffffffffffe\neventfd-id: %d\neventfd-semaphore: 0\n", id2);
+    ok2 = ok2 && strcmp(x, attendu) == 0;
+    verifier(ok1 && ok2 && fdinfo_est(e2, 02, 17, NULL), "fdinfo d'un eventfd : eventfd-count, eventfd-id, eventfd-semaphore");
+    close(e1);
+    int e3 = eventfd(0, 0);
+    sscanf(apres_entete(e3, t, sizeof t), "eventfd-count: %*x\neventfd-id: %d", &id3);
+    /* Le plus petit numéro libre (un IDA) : chez nous seulement, d'autres en prennent sur l'hôte. */
+    verifier(!chez_nous || id3 == id1, "eventfd-id : le plus petit numero libre, repris");
+    /* epoll : une ligne par élément ; deux descripteurs du même tube, dans l'ordre de leurs
+     * numéros ; ERR et HUP ajoutés, EPOLLET gardé ; le fichier fermé, les lignes restent tant
+     * que son double le tient. */
+    int r2 = dup(tube[0]);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLET, .data.u64 = 0x1122334455667788ULL };
+    epoll_ctl(ep, EPOLL_CTL_ADD, tube[0], &ev);
+    ev.events = EPOLLIN;
+    ev.data.u64 = 2;
+    epoll_ctl(ep, EPOLL_CTL_ADD, r2, &ev);
+    ev.events = EPOLLOUT;
+    ev.data.u64 = 7;
+    epoll_ctl(ep, EPOLL_CTL_ADD, e2, &ev);
+    struct stat ts, es;
+    fstat(tube[0], &ts);
+    fstat(e2, &es);
+    char lt[256], le[128];
+    snprintf(lt, sizeof lt, "tfd: %8d events: %8x data: %16llx  pos:0 ino:%lx sdev:%x\ntfd: %8d events: %8x data: %16llx  pos:0 ino:%lx sdev:%x\n",
+             tube[0], 0x80000019, 0x1122334455667788ULL, (unsigned long)ts.st_ino, major(ts.st_dev) << 20 | minor(ts.st_dev),
+             r2, 0x19, 2ULL, (unsigned long)ts.st_ino, major(ts.st_dev) << 20 | minor(ts.st_dev));
+    snprintf(le, sizeof le, "tfd: %8d events: %8x data: %16llx  pos:0 ino:%lx sdev:%x\n", e2, 0x1c, 7ULL,
+             (unsigned long)es.st_ino, major(es.st_dev) << 20 | minor(es.st_dev));
+    x = apres_entete(ep, t, sizeof t);
+    verifier(fdinfo_est(ep, 02000002, 17, NULL) && strlen(x) == strlen(lt) + strlen(le) && strstr(x, lt) && strstr(x, le),
+             "fdinfo d'un epoll : tfd, events, data, pos, ino, sdev de chaque element");
+    int ancien = tube[0];
+    close(tube[0]);
+    x = apres_entete(ep, t, sizeof t);
+    verifier(strlen(x) == strlen(lt) + strlen(le) && strstr(x, lt), "un element dont le descripteur est ferme reste, le fichier tenu par un double");
+    close(r2);
+    verifier(strcmp(apres_entete(ep, t, sizeof t), le) == 0, "les deux fermes : leurs lignes s'en vont");
+    (void)ancien;
+    /* signalfd, timerfd. */
+    sigset_t m;
+    sigemptyset(&m);
+    sigaddset(&m, SIGUSR1);
+    sigaddset(&m, SIGRTMIN + 2);
+    int sf = signalfd(-1, &m, SFD_CLOEXEC);
+    verifier(fdinfo_est(sf, 02000002, 17, "sigmask:\t0000000800000200\n"), "fdinfo d'un signalfd : sigmask");
+    int tf = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    struct itimerspec it = { .it_value = { 100, 5 }, .it_interval = { 2, 500000000 } };
+    timerfd_settime(tf, 0, &it, NULL);
+    long long ns = -1;
+    x = apres_entete(tf, t, sizeof t);
+    int okt = sscanf(x, "clockid: 1\nticks: 0\nsettime flags: 00\nit_value: (99, %lld)\nit_interval: (2, 500000000)\n", &ns) == 1;
+    snprintf(attendu, sizeof attendu, "clockid: 1\nticks: 0\nsettime flags: 00\nit_value: (99, %lld)\nit_interval: (2, 500000000)\n", ns);
+    int tf2 = timerfd_create(CLOCK_REALTIME, 0);
+    struct itimerspec it2 = { .it_value = { 1, 0 } };
+    timerfd_settime(tf2, TFD_TIMER_ABSTIME, &it2, NULL);
+    struct pollfd pf = { tf2, POLLIN, 0 };
+    poll(&pf, 1, 1000);
+    int tf3 = timerfd_create(CLOCK_BOOTTIME, 0);
+    verifier(okt && strcmp(x, attendu) == 0 && ns > 0 && fdinfo_est(tf, 04002, 17, NULL)
+             && fdinfo_est(tf2, 02, 17, "clockid: 0\nticks: 1\nsettime flags: 01\nit_value: (0, 0)\nit_interval: (0, 0)\n")
+             && fdinfo_est(tf3, 02, 17, "clockid: 7\nticks: 0\nsettime flags: 00\nit_value: (0, 0)\nit_interval: (0, 0)\n"),
+             "fdinfo d'un timerfd : clockid, ticks, settime flags, it_value, it_interval");
+    /* Le dossier fdinfo/ et ses fichiers ; la liste, celle de fd/, en DT_REG. */
+    struct stat a1, a2;
+    snprintf(t, sizeof t, "/proc/self/fdinfo/%d", f);
+    verifier(stat("/proc/self/fdinfo", &a1) == 0 && a1.st_mode == (S_IFDIR | 0555) && a1.st_nlink == 2 && a1.st_size == 0
+             && stat(t, &a2) == 0 && a2.st_mode == (S_IFREG | 0444) && a2.st_nlink == 1 && a2.st_size == 0
+             && a1.st_uid == getuid() && a2.st_uid == getuid() && erreur(access("/proc/self/fdinfo/999", F_OK)) == ENOENT,
+             "/proc/self/fdinfo : dr-xr-xr-x, deux liens ; ses fichiers -r--r--r-- ; un descripteur ferme, ENOENT");
+    char noms_fd[2048] = "", noms_fdinfo[2048] = "";
+    int types = 1;
+    for (int k = 0; k < 2; k++) {
+        DIR *dir = opendir(k ? "/proc/self/fdinfo" : "/proc/self/fd");
+        struct dirent *de;
+        while (dir && (de = readdir(dir))) {
+            if (k && strcmp(de->d_name, ".") && strcmp(de->d_name, "..") && de->d_type != DT_REG)
+                types = 0;
+            if (strlen(k ? noms_fdinfo : noms_fd) + strlen(de->d_name) + 2 < 2048)
+                strcat(strcat(k ? noms_fdinfo : noms_fd, de->d_name), " ");
+        }
+        if (dir)
+            closedir(dir);
+    }
+    verifier(types && strcmp(noms_fd, noms_fdinfo) == 0, "getdents de /proc/self/fdinfo : les descripteurs de fd/, dans l'ordre, en DT_REG");
+    /* Lu après la fermeture de son descripteur : ENOENT (`seq_show`, à la lecture). */
+    int q = open(nom, O_RDONLY);
+    snprintf(t, sizeof t, "/proc/self/fdinfo/%d", q);
+    int lecteur = open(t, O_RDONLY);
+    close(q);
+    verifier(lecteur >= 0 && erreur(read(lecteur, t, sizeof t)) == ENOENT, "ouvert, son descripteur ferme, puis lu : ENOENT");
+    close(lecteur);
+    /* Le processus 1, à un autre utilisateur : ni fdinfo/ ni ses fichiers (ptrace_may_access). */
+    struct stat un;
+    if (stat("/proc/1", &un) == 0 && un.st_uid != getuid() && getuid() != 0)
+        verifier(erreur(access("/proc/1/fdinfo", R_OK)) == EACCES && erreur(open("/proc/1/fdinfo/0", O_RDONLY)) == EACCES
+                 && access("/proc/1/fd", F_OK) == 0,
+                 "fdinfo d'un processus d'un autre utilisateur : EACCES");
+    else
+        /* Chez nous, aucun processus 1 et une seule identité : rien à comparer ; sur l'hôte, en root ou
+         * avec un processus 1 du même utilisateur (un conteneur). Le dire, plutôt que de passer sans rien. */
+        printf("[linux] proc : fdinfo d'un processus d'un autre utilisateur : saute (aucun processus d'une autre identite)\n");
+    int fermer[] = { f, g, d, p, tube[1], nul, pr, e2, e3, ep, sf, tf, tf2, tf3 };
+    for (size_t k = 0; k < sizeof fermer / sizeof *fermer; k++)
+        close(fermer[k]);
+    unlink(nom);
 }
 
 /* /proc/self/fd (6f), mesuré sous Linux 6.18 : le texte de chaque lien (le
@@ -1754,6 +2049,7 @@ int main(int argc, char **argv)
     comptes_du_noyau();
     cpuinfo();
     descripteurs();
+    fdinfo();
     printf("[linux] proc : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;
 }

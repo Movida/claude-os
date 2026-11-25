@@ -143,6 +143,13 @@ impl Monte for Montage<'_> {
         }
     }
 
+    fn montage(&self) -> u32 {
+        match self {
+            Montage::Proc(p) => p.montage(),
+            Montage::Fixe(f) => f.montage(),
+        }
+    }
+
     fn taille_de_bloc(&self) -> u64 {
         match self {
             Montage::Proc(p) => p.taille_de_bloc(),
@@ -192,10 +199,10 @@ impl Monte for Montage<'_> {
         }
     }
 
-    fn traverser(&self, dossier: u64) -> Result<(), Erreur> {
+    fn permission(&self, n: u64, masque: u32, qui: Identite) -> Result<(), Erreur> {
         match self {
-            Montage::Proc(p) => p.traverser(dossier),
-            Montage::Fixe(f) => f.traverser(dossier),
+            Montage::Proc(p) => p.permission(n, masque, qui),
+            Montage::Fixe(f) => f.permission(n, masque, qui),
         }
     }
 
@@ -221,7 +228,7 @@ impl Monte for Montage<'_> {
         }
     }
 
-    fn contenu(&self, n: u64) -> Option<(u32, u32)> {
+    fn contenu(&self, n: u64) -> Option<(u32, u64)> {
         match self {
             Montage::Proc(p) => p.contenu(n),
             Montage::Fixe(f) => f.contenu(n),

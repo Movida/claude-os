@@ -279,6 +279,19 @@ pub fn tenir(fd: u64) -> Result<FichierTenu, i64> {
     .ok_or(-EBADF)
 }
 
+/// Tient le fichier ouvert du descripteur `fd` du processus `pid`
+/// (/proc/<pid>/fdinfo, le `fget_task` de Linux), comme `tenir` le fait
+/// pour le processus courant, son FD_CLOEXEC compris : None s'il n'est
+/// pas ouvert, ou si le processus n'a plus de descripteurs (fini).
+pub fn tenir_du_processus(pid: u32, fd: u64) -> Option<FichierTenu> {
+    vfs::avec_systeme(|s, _| {
+        let d = processus::avec_pid(pid, |p| p.descripteurs.get(fd)).flatten()?;
+        let mut o = tenir_ouvert(s, d.fichier);
+        o.fermer_a_l_exec = d.fermer_a_l_exec;
+        Some(o)
+    })
+}
+
 /// Tient le fichier ouvert `f`, sous le verrou des fichiers : un élément
 /// d'epoll le désigne ainsi, sans descripteur (epoll.rs).
 pub fn tenir_ouvert(s: &mut Systeme, f: Fichier) -> FichierTenu {
@@ -504,13 +517,15 @@ pub fn dater(o: Objet, mut a: Attributs) -> Attributs {
     a
 }
 
-/// `qui` a-t-il les droits `masque` sur l'objet `o` : ceux de son mode, ou
-/// ceux que son système de fichiers accorde en plus (`inode_permission`,
-/// chemins::Arbre::permis_en_plus) ?
-fn permis_objet(o: Objet, qui: Identite, masque: u32) -> bool {
+/// `qui` a-t-il les droits `masque` sur l'objet `o` (`inode_permission`) :
+/// ce qu'en dit d'abord son système de fichiers (chemins::Arbre::permission :
+/// ESRCH pour le dossier d'un processus parti...), puis ceux de son mode, ou
+/// ceux que son système accorde en plus (`permis_en_plus`) ; EACCES sinon.
+fn permis_objet(o: Objet, qui: Identite, masque: u32) -> Result<(), Erreur> {
     vfs::avec_systeme(|s, _| s.avec_vue(0, |vue| {
+        vue.permission(o, masque, qui)?;
         let a = vue.attributs(o);
-        permis(a.mode, a.uid, a.gid, qui, masque) || vue.permis_en_plus(o, masque)
+        if permis(a.mode, a.uid, a.gid, qui, masque) || vue.permis_en_plus(o, masque) { Ok(()) } else { Err(Erreur::EACCES) }
     }))
 }
 
@@ -622,6 +637,7 @@ pub fn ouvrir_monte(vue: &Vue<Montage>, qui: Identite, objet: Objet, o: &Ouvertu
         return Err(Erreur::EISDIR);
     }
     let masque = if o.lecture || o.droits_seuls { fichiers::LIRE } else { 0 } | if ecrire { fichiers::ECRIRE } else { 0 };
+    vue.permission(objet, masque, qui)?;
     if !permis(a.mode, a.uid, a.gid, qui, masque) && !vue.permis_en_plus(objet, masque) {
         return Err(Erreur::EACCES);
     }
@@ -2029,6 +2045,12 @@ pub fn stat(adresse: u64, stat: u64, suivre: bool) -> i64 {
 /// bit réservé du masque (STATX__RESERVED) ou un drapeau inconnu : EINVAL.
 pub fn statx(dirfd: u64, adresse: u64, drapeaux: u64, masque: u64, statx: u64) -> i64 {
     const STATX_BASIC_STATS: u32 = 0x7ff;
+    // Le numéro du montage (`stx_mnt_id`, fichiers::montages :
+    // PROC_MONTAGE...), toujours donné, comme Linux
+    // (`vfs_statx_path`) ; STATX_MNT_ID_UNIQUE (les numéros de 64 bits de
+    // Linux 6.8) n'est pas tenu : demandé, il manque au masque rendu, ce
+    // que statx(2) dit d'un champ que le système ne sait pas remplir.
+    const STATX_MNT_ID: u32 = 0x1000;
     const STATX_RESERVE: u64 = 0x8000_0000;
     let drapeaux = drapeaux as u32 as u64;
     if masque & STATX_RESERVE != 0
@@ -2047,11 +2069,12 @@ pub fn statx(dirfd: u64, adresse: u64, drapeaux: u64, masque: u64, statx: u64) -
     };
     let a = attributs(o.objet());
     let (dev, taille_de_bloc) = systeme_de(o.objet());
+    let montage = vfs::avec_systeme(|s, _| s.avec_vue(0, |vue| vue.montage(o.objet())));
     let mut s = [0u8; 256];
     let mut mettre = |position: usize, valeur: u64, taille: usize| {
         s[position..position + taille].copy_from_slice(&valeur.to_le_bytes()[..taille]);
     };
-    mettre(0, STATX_BASIC_STATS as u64, 4); // stx_mask
+    mettre(0, (STATX_BASIC_STATS | STATX_MNT_ID) as u64, 4); // stx_mask
     mettre(4, taille_de_bloc, 4); // stx_blksize
     mettre(16, a.nlink as u64, 4);
     mettre(20, a.uid as u64, 4);
@@ -2070,6 +2093,7 @@ pub fn statx(dirfd: u64, adresse: u64, drapeaux: u64, masque: u64, statx: u64) -
     mettre(132, a.rdev.1 as u64, 4);
     mettre(136, dev.0 as u64, 4);
     mettre(140, dev.1 as u64, 4);
+    mettre(144, montage as u64, 8); // stx_mnt_id
     match copier_vers_utilisateur(statx, &s) {
         Ok(()) => 0,
         Err(_) => -EFAULT,
@@ -2094,7 +2118,10 @@ pub fn faccessat2(dirfd: u64, adresse: u64, droits: u64, drapeaux: u64) -> i64 {
         Err(e) => return e,
     };
     let qui = processus::avec(|p| p.identite);
-    if permis_objet(o.objet(), qui, droits as u32) { 0 } else { errno(Erreur::EACCES) }
+    match permis_objet(o.objet(), qui, droits as u32) {
+        Ok(()) => 0,
+        Err(e) => errno(e),
+    }
 }
 
 /// access(chemin, droits), faccessat(dossier, chemin, droits).
@@ -2358,7 +2385,7 @@ fn verrou_posix(fd: u64, adresse: u64, demander: bool, ofd: bool, attendre: bool
         l => ((debut + l) as u64, debut as u64 - 1),
     };
     let proprietaire = if ofd { Proprietaire::Fichier(o.fichier()) } else { Proprietaire::Processus(processus::avec(|p| p.pid)) };
-    let plage = Plage { objet: o.objet, proprietaire, ecriture: genre == F_WRLCK, debut, fin };
+    let plage = Plage { objet: o.objet, proprietaire, fichier: o.fichier(), ecriture: genre == F_WRLCK, debut, fin };
     if !demander {
         let pose = (genre != F_UNLCK).then_some(genre == F_WRLCK);
         if let Err(e) = verrous::poser(&plage, pose, attendre) {
@@ -2429,7 +2456,8 @@ pub fn flock(fd: u64, operation: u64) -> i64 {
     if o.sorte == Sorte::Chemin || genre.is_some() && !(o.lecture || o.ecriture) {
         return -EBADF;
     }
-    match crate::verrous_de_fichiers::flock(o.objet, o.fichier(), genre, operation & LOCK_NB == 0) {
+    let pid = processus::avec(|p| p.pid);
+    match crate::verrous_de_fichiers::flock(o.objet, o.fichier(), pid, genre, operation & LOCK_NB == 0) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -3008,8 +3036,8 @@ fn changer_de_dossier(o: Objet) -> i64 {
     }
     // `inode_permission`, donc fd/ d'un processus dont le fil principal est
     // parti, à root mais permis à ses fils (`proc_fd_permission`).
-    if !permis_objet(o, qui, fichiers::EXECUTER) {
-        return errno(Erreur::EACCES);
+    if let Err(e) = permis_objet(o, qui, fichiers::EXECUTER) {
+        return errno(e);
     }
     if let Some(n) = o.tmpfs() {
         vfs::avec(|fs, _| fs.prendre(n));

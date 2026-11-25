@@ -10,7 +10,8 @@
 //! ferait déborder) attend vraiment, dans la file d'attente de l'eventfd,
 //! qu'une écriture (ou une lecture) change le compteur. Depuis 6f, l'eventfd
 //! est un objet à lui (`EventFd`), avec son verrou, hors de celui des
-//! fichiers, et il se sonde (`sonder`) : poll et epoll l'attendent.
+//! fichiers, et il se sonde (`sonder`) : poll et epoll l'attendent. Il a
+//! aussi un numéro (`eventfd-id` de /proc/<pid>/fdinfo : `Numeros`).
 
 use crate::appels_fichiers::installer_fichier;
 use crate::attente::{self, FileAttente, Sommeil};
@@ -21,11 +22,14 @@ use crate::tache::Reveil;
 use crate::verrou::Verrou;
 use crate::{cpu, tache};
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::{self, Write};
 use fichiers::montages::Objet;
 
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
+const ENOMEM: i64 = 12;
 
 const O_RDWR: u32 = 2;
 const O_NONBLOCK: u64 = 0o4000;
@@ -41,6 +45,60 @@ pub struct EventFd {
     /// EFD_SEMAPHORE : une lecture n'en prend qu'un.
     semaphore: bool,
     attente: FileAttente,
+    /// Son numéro (`NUMEROS`), rendu à sa fin ; -ENOMEM si la mémoire a
+    /// manqué pour lui en trouver un, comme chez Linux, où l'eventfd naît
+    /// quand même (`ctx->id = ida_alloc(...)`, sans vérifier).
+    id: i32,
+}
+
+/// Les numéros d'eventfd (l'`eventfd_ida` de Linux, un IDA) : chacun prend
+/// le plus petit libre, rendu à la fin de son eventfd. Une carte de bits,
+/// qui rend sa mémoire quand elle se vide (comme l'IDA, dont les feuilles
+/// vides sont libérées). Option écartée : un compteur qui ne fait que
+/// croître ; Linux reprend les numéros rendus, et un programme qui crée et
+/// ferme des eventfd sans fin verrait le sien grandir sans fin.
+struct Numeros(Vec<u64>);
+
+static NUMEROS: Verrou<Numeros> = Verrou::new(Numeros(Vec::new()));
+
+impl Numeros {
+    /// Le plus petit numéro libre, pris ; None si la carte ne peut grandir.
+    fn prendre(&mut self) -> Option<i32> {
+        let i = match self.0.iter().position(|&m| m != u64::MAX) {
+            Some(i) => i,
+            None => {
+                self.0.try_reserve(1).ok()?;
+                self.0.push(0);
+                self.0.len() - 1
+            }
+        };
+        let bit = self.0[i].trailing_ones();
+        let n = i32::try_from(i * 64 + bit as usize).ok()?;
+        self.0[i] |= 1 << bit;
+        Some(n)
+    }
+
+    /// Rend le numéro `n` ; les mots vides du bout s'en vont.
+    fn rendre(&mut self, n: i32) {
+        let (i, bit) = (n as usize / 64, n as usize % 64);
+        if let Some(m) = self.0.get_mut(i) {
+            *m &= !(1 << bit);
+        }
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        if self.0.is_empty() {
+            self.0 = Vec::new();
+        }
+    }
+}
+
+impl Drop for EventFd {
+    fn drop(&mut self) {
+        if self.id >= 0 {
+            NUMEROS.verrouiller().rendre(self.id);
+        }
+    }
 }
 
 /// eventfd2(valeur initiale, drapeaux) : EFD_SEMAPHORE, EFD_NONBLOCK et
@@ -55,10 +113,12 @@ pub fn eventfd2(initiale: u64, drapeaux: u64) -> i64 {
     let mut f = FichierOuvert::new(Sorte::EventFd, Tenu::Noyau(Objet::Anonyme), true, true,
                                    O_RDWR | (drapeaux & O_NONBLOCK) as u32, b"anon_inode:[eventfd]");
     f.chemin = nom_anonyme(b"anon_inode:[eventfd]");
+    let id = NUMEROS.verrouiller().prendre().unwrap_or(-ENOMEM as i32);
     f.prive = Prive::EventFd(Arc::new(EventFd {
         compteur: Verrou::new(initiale as u32 as u64),
         semaphore: drapeaux & EFD_SEMAPHORE != 0,
         attente: FileAttente::new(),
+        id,
     }));
     installer_fichier(f, drapeaux & O_CLOEXEC != 0)
 }
@@ -79,6 +139,14 @@ pub fn eventfd(initiale: u64) -> i64 {
 }
 
 impl EventFd {
+    /// Ce qu'en dit /proc/<pid>/fdinfo (`eventfd_show_fdinfo`) : son
+    /// compteur, sur 16 chiffres hexadécimaux alignés à droite, son numéro,
+    /// et s'il est un sémaphore.
+    pub fn fdinfo(&self, e: &mut dyn Write) -> fmt::Result {
+        let compteur = *self.compteur.verrouiller();
+        write!(e, "eventfd-count: {:16x}\neventfd-id: {}\neventfd-semaphore: {}\n", compteur, self.id, self.semaphore as u8)
+    }
+
     /// Attend, si besoin, que `essayer` réussisse sur le compteur (sous son
     /// verrou) : il rend Some quand l'opération est faite, None quand elle
     /// doit attendre. Une opération faite réveille la file avec `cle` (qui

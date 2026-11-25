@@ -78,6 +78,31 @@ pub const ANONYME_PERIPHERIQUE: ((u32, u32), u64) = ((0, 16), 4096);
 /// (`Tmpfs::creer_tube`).
 pub const TUBES_PERIPHERIQUE: ((u32, u32), u64) = ((0, 15), 4096);
 
+// Les numéros de nos montages (le `mnt_id` de Linux, que montre
+// /proc/<pid>/fdinfo). Linux les donne dans l'ordre où il monte, à partir
+// de 1 (`mnt_alloc_id`) : ses montages internes au démarrage
+// (`kern_mount`), puis ceux d'init. Ceux des systèmes internes que nous
+// imitons, pris tels que les donne Linux 6.18 (mesurés : l'ordre de ses
+// initcalls, le même à chaque démarrage) ; les nôtres, d'après la règle
+// qu'y suivent ses premiers systèmes sans périphérique : chacun prend le
+// numéro anonyme suivant et son montage le numéro suivant, un de plus
+// (sockfs 0:9 et 10, pipefs 0:15 et 16, anon_inodefs 0:16 et 17) : la
+// racine (0:20) 21, /proc (0:21) 22, /sys (0:22) 23. Ils ne changent
+// jamais : un seul montage de chacun, qu'on ne démonte pas. Option
+// écartée : les numéroter de 1 dans notre ordre de montage ; un programme
+// ne peut pas s'y fier plus, mais des numéros que Linux ne donnerait
+// jamais à ces systèmes surprendraient qui compare.
+/// pipefs (mesuré : 16).
+pub const TUBES_MONTAGE: u32 = 16;
+/// anon_inodefs (mesuré : 17).
+pub const ANONYME_MONTAGE: u32 = 17;
+/// Le tmpfs de la racine.
+pub const RACINE_MONTAGE: u32 = 21;
+/// procfs, sur /proc.
+pub const PROC_MONTAGE: u32 = 22;
+/// sysfs, sur /sys.
+pub const SYS_MONTAGE: u32 = 23;
+
 impl Objet {
     /// L'inode du tmpfs, si c'en est un.
     pub fn tmpfs(self) -> Option<Numero> {
@@ -108,6 +133,9 @@ pub trait Monte {
     /// Son périphérique (majeur, mineur), le `st_dev` de ses inodes : un
     /// numéro anonyme, comme Linux en donne à procfs et sysfs.
     fn peripherique(&self) -> (u32, u32);
+    /// Le numéro de son montage (le `mnt_id` de Linux : voir
+    /// PROC_MONTAGE).
+    fn montage(&self) -> u32;
     /// La taille de bloc qu'il annonce (`st_blksize`) : 1024 pour procfs,
     /// une page pour sysfs (mesuré). stdio la prend pour ses tampons : c'est
     /// pourquoi la glibc lit /proc/self/maps par tranches de 1024 octets.
@@ -128,9 +156,9 @@ pub trait Monte {
     fn saut(&self, _lien: u64) -> Option<Objet> {
         None
     }
-    /// Ce que le système a à dire avant qu'on cherche dans `dossier`
-    /// (voir `Arbre::traverser`) ; Ok par défaut.
-    fn traverser(&self, _dossier: u64) -> Result<(), Erreur> {
+    /// Ce que le système a à dire avant les droits `masque` de `n` pour
+    /// `qui` (voir `Arbre::permission`) ; Ok par défaut.
+    fn permission(&self, _n: u64, _masque: u32, _qui: Identite) -> Result<(), Erreur> {
         Ok(())
     }
     /// Les droits qu'il accorde sur `n` en plus de son mode (voir
@@ -154,8 +182,9 @@ pub trait Monte {
         -> Result<(), Erreur>;
     /// D'où vient le contenu du fichier `n` (une source et son argument,
     /// que le noyau sait fabriquer : noyaufs.rs), None pour ce qui n'est pas
-    /// un fichier.
-    fn contenu(&self, n: u64) -> Option<(u32, u32)>;
+    /// un fichier. L'argument a 64 bits : ce que /proc fabrique désigne une
+    /// tâche et un descripteur (fdinfo/N).
+    fn contenu(&self, n: u64) -> Option<(u32, u64)>;
     /// Ce que ce système répond à une modification de son arborescence ou
     /// de ses inodes, qui y reste entièrement (ce qui en sort a déjà été
     /// refusé par la `Vue`). Rien ne s'y modifie : c'est une erreur, qui
@@ -264,9 +293,21 @@ impl<'a, M: Monte> Vue<'a, M> {
         }
     }
 
+    /// Le numéro du montage de l'objet (le `mnt_id` de Linux) : celui de
+    /// pipefs pour un tube (son inode est au tmpfs chez nous, comme son
+    /// périphérique : `peripherique`).
+    pub fn montage(&self, o: Objet) -> u32 {
+        match o {
+            Objet::Tmpfs(n) if self.fs.est_tube(n) => TUBES_MONTAGE,
+            Objet::Tmpfs(_) => RACINE_MONTAGE,
+            Objet::Monte(s, _) => self.monte(s).montage(),
+            Objet::Anonyme => ANONYME_MONTAGE,
+        }
+    }
+
     /// D'où vient le contenu de l'objet, s'il est un fichier d'un système
     /// monté (`Monte::contenu`).
-    pub fn contenu(&self, o: Objet) -> Option<(u32, u32)> {
+    pub fn contenu(&self, o: Objet) -> Option<(u32, u64)> {
         match o {
             Objet::Monte(s, n) => self.monte(s).contenu(n),
             Objet::Tmpfs(_) | Objet::Anonyme => None,
@@ -717,9 +758,9 @@ impl<M: Monte> Arbre for Vue<'_, M> {
         }
     }
 
-    fn traverser(&self, dossier: Objet) -> Result<(), Erreur> {
-        match dossier {
-            Objet::Monte(s, n) => self.monte(s).traverser(n),
+    fn permission(&self, o: Objet, masque: u32, qui: Identite) -> Result<(), Erreur> {
+        match o {
+            Objet::Monte(s, n) => self.monte(s).permission(n, masque, qui),
             Objet::Tmpfs(_) | Objet::Anonyme => Ok(()),
         }
     }
@@ -756,6 +797,9 @@ mod tests {
         }
         fn peripherique(&self) -> (u32, u32) {
             (0, 21)
+        }
+        fn montage(&self) -> u32 {
+            PROC_MONTAGE
         }
         fn taille_de_bloc(&self) -> u64 {
             1024
@@ -801,7 +845,7 @@ mod tests {
             }
             Ok(())
         }
-        fn contenu(&self, n: u64) -> Option<(u32, u32)> {
+        fn contenu(&self, n: u64) -> Option<(u32, u64)> {
             (n == 2).then_some((7, 0))
         }
         fn refuser(&self, _: Identite, m: Interne) -> Result<(), Erreur> {

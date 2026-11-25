@@ -218,6 +218,43 @@ impl Epoll {
         e
     }
 
+    /// Ce qu'en dit /proc/<pid>/fdinfo (`ep_show_fdinfo`) : une ligne par
+    /// élément, sous le Mutex, dans l'ordre de l'arbre de Linux, (fichier,
+    /// descripteur) : nos numéros de fichiers ouverts tiennent lieu de ses
+    /// adresses de `struct file`. Le descripteur de son inscription, ses
+    /// événements (EPOLLERR et EPOLLHUP compris, ses drapeaux EP_PRIVATE_BITS
+    /// aussi), sa donnée, puis la position de son fichier, l'inode et le
+    /// périphérique de celui-ci. Un élément dont le fichier vient de se
+    /// fermer (mourant) n'en est plus : Linux le retire avant de rendre son
+    /// verrou. Sous le Mutex, le verrou des fichiers se prend (l'ordre
+    /// d'`epoll_ctl`) ; l'ordre (fichier, descripteur) se range dans un
+    /// tableau d'indices (ENOMEM sans place), O(E log E) : les éléments sont
+    /// dans l'ordre où on les a ajoutés, et Linux les liste dans celui de
+    /// son arbre rouge-noir.
+    pub fn fdinfo(&self, e: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        let elements = self.verrouiller();
+        let cle = |x: &Element| (x.fichier.numero(), x.fd);
+        let mut rangees: Vec<usize> = Vec::new();
+        rangees.try_reserve_exact(elements.len()).map_err(|_| core::fmt::Error)?;
+        rangees.extend(0..elements.len());
+        rangees.sort_unstable_by_key(|&k| cle(&elements[k]));
+        for k in rangees {
+            let x = &elements[k];
+            let cible = vfs::avec_systeme(|s, _| {
+                if x.mourant.load(Relaxed) {
+                    return None;
+                }
+                let f = s.ouverts.voir(x.fichier)?;
+                let (position, objet) = (f.position, f.objet());
+                Some(s.avec_vue(0, |vue| (position, vue.attributs(objet).numero, crate::procfs::peripherique_de(vue, objet))))
+            });
+            let Some((position, ino, peripherique)) = cible else { continue };
+            writeln!(e, "tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{:x}", x.fd, x.evenements.load(Relaxed),
+                     x.donnee.load(Relaxed), position as i64, ino, crate::procfs::dev_noyau(peripherique))?;
+        }
+        Ok(())
+    }
+
     /// Des événements attendent-ils (`ep_events_available`) ?
     fn disponible(p: &Prets) -> bool {
         !p.liste.is_empty() || p.en_parcours

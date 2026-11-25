@@ -309,6 +309,14 @@ impl Monte for NoyauFs {
         self.peripherique
     }
 
+    /// Un seul montage de chacun : /proc et /sys.
+    fn montage(&self) -> u32 {
+        match self.genre {
+            Genre::Proc => crate::montages::PROC_MONTAGE,
+            Genre::Sys => crate::montages::SYS_MONTAGE,
+        }
+    }
+
     fn taille_de_bloc(&self) -> u64 {
         match self.genre {
             Genre::Proc => 1024,
@@ -407,9 +415,9 @@ impl Monte for NoyauFs {
         Ok(())
     }
 
-    fn contenu(&self, n: u64) -> Option<(u32, u32)> {
+    fn contenu(&self, n: u64) -> Option<(u32, u64)> {
         match self.trouver(entree32(n))?.contenu {
-            Contenu::Fichier { source, argument } => Some((source, argument)),
+            Contenu::Fichier { source, argument } => Some((source, argument as u64)),
             _ => None,
         }
     }

@@ -124,7 +124,7 @@ pub enum Donnees {
     Aucune,
     /// D'où vient le contenu d'un fichier d'un système du noyau (une source
     /// du noyau et son argument : procfs.rs), et où en est sa lecture.
-    Noyau { source: u32, argument: u32, sequence: Sequence },
+    Noyau { source: u32, argument: u64, sequence: Sequence },
 }
 
 /// L'objet du noyau derrière un fichier ouvert qui en a un (le

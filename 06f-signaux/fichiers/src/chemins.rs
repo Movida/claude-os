@@ -124,12 +124,16 @@ pub trait Arbre {
     fn parent(&self, dossier: Self::Objet) -> Self::Objet;
     /// Le contenu du lien symbolique `lien`.
     fn cible(&self, lien: Self::Objet) -> Texte<'_>;
-    /// Avant de chercher dans `dossier`, ce que son système de fichiers a à
-    /// dire en plus de ses droits (le `inode_operations->permission` de
-    /// Linux) : une erreur qui passe avant celle des droits. Le dossier de
-    /// /proc d'un processus parti : ESRCH (`proc_pid_permission`). Ok : les
-    /// droits seuls décident, d'après le mode.
-    fn traverser(&self, _dossier: Self::Objet) -> Result<(), Erreur> {
+    /// Avant les droits `masque` de `objet` pour `qui` (pour chercher dans
+    /// un dossier : EXECUTER), ce que son système de fichiers a à dire (le
+    /// début du `inode_operations->permission` de Linux) : une erreur qui
+    /// passe avant celle des droits. Le dossier de /proc d'un processus
+    /// parti : ESRCH (`proc_pid_permission`) ; fdinfo/ d'un processus que
+    /// `qui` ne peut pas observer : EACCES (`proc_fdinfo_permission`). Ok :
+    /// les droits décident, d'après le mode (et `permis_en_plus`). Demandé
+    /// partout où les droits le sont (chercher, ouvrir, access), comme
+    /// Linux appelle `permission` à chaque `inode_permission`.
+    fn permission(&self, _objet: Self::Objet, _masque: u32, _qui: Identite) -> Result<(), Erreur> {
         Ok(())
     }
     /// Un LIEN MAGIQUE (6f) : `lien` ne se suit pas par son texte, il mène
@@ -299,7 +303,7 @@ pub fn resoudre<'a, A: Arbre>(arbre: &'a A, depart: &Depart<A::Objet>, chemin: &
         // Le droit de traverser le dossier, avant d'y chercher quoi que ce
         // soit (même « . » et « .. », comme le may_lookup de Linux) : ce
         // qu'en dit son système de fichiers d'abord, puis son mode.
-        arbre.traverser(courant)?;
+        arbre.permission(courant, EXECUTER, depart.qui)?;
         let (uid, gid) = arbre.proprietaire(courant);
         if !permis(arbre.mode(courant), uid, gid, depart.qui, EXECUTER) && !arbre.permis_en_plus(courant, EXECUTER) {
             return Err(Erreur::EACCES);
@@ -626,7 +630,7 @@ mod tests {
         fn cible(&self, lien: usize) -> Texte<'_> {
             self.0.cible(lien)
         }
-        fn traverser(&self, dossier: usize) -> Result<(), Erreur> {
+        fn permission(&self, dossier: usize, _masque: u32, _qui: Identite) -> Result<(), Erreur> {
             if dossier == self.1 { Err(Erreur::ESRCH) } else { Ok(()) }
         }
     }

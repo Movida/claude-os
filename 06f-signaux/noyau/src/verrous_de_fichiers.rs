@@ -47,6 +47,7 @@ use crate::descripteurs::Fichier;
 use crate::tache::{self, Reveil};
 use crate::verrou::Verrou;
 use alloc::vec::Vec;
+use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 use fichiers::montages::Objet;
 
@@ -74,6 +75,11 @@ pub enum Proprietaire {
 pub struct Plage {
     pub objet: Objet,
     pub proprietaire: Proprietaire,
+    /// La description de fichier par laquelle il a été posé (le `flc_file`
+    /// de Linux) : /proc/<pid>/fdinfo ne montre un verrou POSIX que sous
+    /// elle (`fdinfo`). Elle vit tant qu'il vit : un processus perd ses
+    /// verrous POSIX sur l'objet dès qu'il en ferme un descripteur.
+    pub fichier: Fichier,
     pub ecriture: bool,
     pub debut: u64,
     pub fin: u64,
@@ -91,12 +97,14 @@ impl Plage {
     }
 }
 
-/// Un verrou de flock : tout l'objet, pour une description de fichier.
+/// Un verrou de flock : tout l'objet, pour une description de fichier, et
+/// le processus qui l'a posé (le `flc_pid`, que montre fdinfo).
 #[derive(Clone, Copy)]
 struct Flock {
     objet: Objet,
     fichier: Fichier,
     exclusif: bool,
+    pid: u32,
 }
 
 struct Table {
@@ -153,6 +161,13 @@ impl Table {
     /// coupés ; puis la plage, si ce n'est pas F_UNLCK (`genre` : None).
     /// La place d'abord : un verrou coupé en deux, et le nouveau (ENOLCK
     /// sinon, rien n'a changé). Vrai si un verrou a été rendu ou réduit.
+    /// Sa description (`fichier`), comme Linux, qui étend en place le
+    /// premier verrou qu'une demande touche : celle du premier qui s'y
+    /// fond, dans l'ordre du groupe ; mais celle de la demande, si un verrou
+    /// d'un autre genre qu'elle recouvre entièrement la précède (`posix_lock_inode`
+    /// le remplace par une COPIE de la demande, `locks_copy_lock`, et les verrous
+    /// du même genre qui touchent ensuite se fondent dans cette copie) ; celle
+    /// de la demande aussi, si rien ne s'y fond ; un morceau coupé garde la sienne.
     fn appliquer(&mut self, d: &Plage, genre: Option<bool>) -> Result<bool, i64> {
         self.plages.try_reserve(2).map_err(|_| -ENOLCK)?;
         // La place du groupe dans la table, gardée même s'il se vide le
@@ -161,6 +176,7 @@ impl Table {
         // Les retraits sont tous à cet indice ou après : il reste juste.
         let ancre = self.plages.iter().position(|q| q.objet == d.objet && q.proprietaire == d.proprietaire);
         let (mut debut, mut fin) = (d.debut, d.fin);
+        let mut fichier = None;
         let mut reduit = false;
         let mut i = 0;
         while i < self.plages.len() {
@@ -171,12 +187,18 @@ impl Table {
             }
             let touche = p.debut <= d.fin.saturating_add(1) && d.debut <= p.fin.saturating_add(1);
             if genre == Some(p.ecriture) && touche {
+                fichier.get_or_insert(p.fichier);
                 debut = debut.min(p.debut);
                 fin = fin.max(p.fin);
                 self.plages.remove(i);
                 continue;
             }
             if p.debut <= d.fin && d.debut <= p.fin {
+                // Recouvert entièrement : le verrou est remplacé par une copie
+                // de la demande, qui a sa description (voir plus haut).
+                if p.debut >= d.debut && p.fin <= d.fin {
+                    fichier.get_or_insert(d.fichier);
+                }
                 self.plages.remove(i);
                 reduit = true;
                 if p.debut < d.debut {
@@ -194,7 +216,7 @@ impl Table {
             i += 1;
         }
         if let Some(ecriture) = genre {
-            self.inserer(Plage { ecriture, debut, fin, ..*d }, ancre);
+            self.inserer(Plage { ecriture, debut, fin, fichier: fichier.unwrap_or(d.fichier), ..*d }, ancre);
         }
         Ok(reduit)
     }
@@ -321,17 +343,17 @@ pub fn poser(d: &Plage, genre: Option<bool>, attendre_le_verrou: bool) -> Result
     }
 }
 
-/// flock(2) sur l'objet `objet` par la description `fichier` : LOCK_SH
-/// (`exclusif` faux), LOCK_EX, ou LOCK_UN (`genre` : None). Une conversion
-/// rend d'abord l'ancien verrou (les autres sont réveillés), puis demande
-/// le nouveau. Un conflit : EWOULDBLOCK (EAGAIN) avec LOCK_NB, sinon
-/// l'attente. Chercher l'ancien, le rendre et poser le nouveau se font sous
-/// une seule prise de la table, à chaque tour, comme Linux
-/// (`flock_lock_inode`) : entre deux prises, un autre fil de la même
-/// description poserait le sien, et LOCK_UN n'en rendrait qu'un ; et une
-/// conversion en partage, que rien ne gêne, se verrait refusée par celui
-/// qu'elle vient de réveiller.
-pub fn flock(objet: Objet, fichier: Fichier, genre: Option<bool>, attendre_le_verrou: bool) -> Result<(), i64> {
+/// flock(2) sur l'objet `objet` par la description `fichier`, pour le
+/// processus `pid` : LOCK_SH (`exclusif` faux), LOCK_EX, ou LOCK_UN
+/// (`genre` : None). Une conversion rend d'abord l'ancien verrou (les autres
+/// sont réveillés), puis demande le nouveau, au nom de `pid`. Un conflit :
+/// EWOULDBLOCK (EAGAIN) avec LOCK_NB, sinon l'attente. Chercher l'ancien, le
+/// rendre et poser le nouveau se font sous une seule prise de la table, à
+/// chaque tour, comme Linux (`flock_lock_inode`) : entre deux prises, un
+/// autre fil de la même description poserait le sien, et LOCK_UN n'en
+/// rendrait qu'un ; et une conversion en partage, que rien ne gêne, se
+/// verrait refusée par celui qu'elle vient de réveiller.
+pub fn flock(objet: Objet, fichier: Fichier, pid: u32, genre: Option<bool>, attendre_le_verrou: bool) -> Result<(), i64> {
     loop {
         let mut t = TABLE.verrouiller();
         let ancien = t.flocks.iter().position(|f| f.objet == objet && f.fichier == fichier);
@@ -346,7 +368,7 @@ pub fn flock(objet: Objet, fichier: Fichier, genre: Option<bool>, attendre_le_ve
             // L'ancien, s'il y en avait un, a laissé sa place : un refus ne
             // le perd pas.
             t.flocks.try_reserve(1).map_err(|_| -ENOLCK)?;
-            t.flocks.push(Flock { objet, fichier, exclusif });
+            t.flocks.push(Flock { objet, fichier, exclusif, pid });
         }
         t.mettre_a_jour();
         if ancien.is_some() {
@@ -382,6 +404,42 @@ pub fn derniere_fermeture(fichier: Fichier) {
 /// objets (ses descripteurs sont fermés : chacun l'aurait fait).
 pub fn fin_du_processus(pid: u32) {
     retirer(|p| p.proprietaire == Proprietaire::Processus(pid), |_| false);
+}
+
+/// Les verrous que /proc/<pid>/fdinfo montre sous la description `fichier`
+/// de l'objet `objet`, d'un descripteur du processus `pid`
+/// (`show_fd_locks`), une ligne « lock: » chacun, numérotés de 1, au
+/// format de /proc/locks (`lock_get_status`) : son flock d'abord, puis les
+/// plages posées par elle (la liste `flc_posix`, dans son ordre), POSIX si
+/// leur processus est `pid`, OFD si elles sont à elle ; le processus de
+/// chacun (-1 pour un OFD), le périphérique et l'inode de l'objet
+/// (`peripherique`, `ino`), la plage (« EOF » jusqu'au bout).
+pub fn fdinfo(e: &mut dyn Write, objet: Objet, fichier: Fichier, pid: u32, (majeur, mineur): (u32, u32), ino: u64) -> fmt::Result {
+    if !OCCUPEE.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let t = TABLE.verrouiller();
+    let mut numero = 0;
+    for f in t.flocks.iter().filter(|f| f.objet == objet && f.fichier == fichier) {
+        numero += 1;
+        writeln!(e, "lock:\t{}: FLOCK  ADVISORY  {} {} {:02x}:{:02x}:{} 0 EOF", numero, if f.exclusif { "WRITE" } else { "READ" }, f.pid,
+                 majeur, mineur, ino)?;
+    }
+    let montrees = |p: &&Plage| {
+        p.objet == objet && p.fichier == fichier
+            && (p.proprietaire == Proprietaire::Processus(pid) || p.proprietaire == Proprietaire::Fichier(fichier))
+    };
+    for p in t.plages.iter().filter(montrees) {
+        numero += 1;
+        let (genre, qui) = match p.proprietaire {
+            Proprietaire::Processus(q) => ("POSIX ", q as i64),
+            Proprietaire::Fichier(_) => ("OFDLCK", -1),
+        };
+        write!(e, "lock:\t{}: {} ADVISORY  {} {} {:02x}:{:02x}:{} {} ", numero, genre, if p.ecriture { "WRITE" } else { "READ" }, qui,
+               majeur, mineur, ino, p.debut)?;
+        if p.fin == POSITION_MAX { writeln!(e, "EOF")? } else { writeln!(e, "{}", p.fin)? }
+    }
+    Ok(())
 }
 
 fn retirer(plage: impl Fn(&Plage) -> bool, flock: impl Fn(&Flock) -> bool) {

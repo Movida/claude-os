@@ -34,9 +34,8 @@
 //!     nouveau masque. Les drapeaux, vérifiés, ne s'appliquent qu'à la
 //!     création.
 //! Ni write (EINVAL), ni ioctl à lui (ENOTTY), ni position (lseek rend 0,
-//! pread ESPIPE). Ce que Linux montre en plus, son masque dans
-//! /proc/<pid>/fdinfo/<fd> (« sigmask: »), attend /proc/<pid>/fdinfo, que
-//! nous n'avons pour aucun fichier.
+//! pread ESPIPE). /proc/<pid>/fdinfo/<fd> montre son masque (« sigmask: » :
+//! `fdinfo`), comme Linux.
 
 use crate::appels_fichiers::{FichierTenu, installer_fichier, tenir};
 use crate::attente::{self, Sommeil};
@@ -123,6 +122,13 @@ pub fn signalfd4(fd: u64, masque: u64, taille: u64, drapeaux: u64) -> i64 {
 impl SignalFd {
     fn masque(&self) -> u64 {
         self.masque.load(Ordering::Relaxed)
+    }
+
+    /// Ce qu'en dit /proc/<pid>/fdinfo (`signalfd_show_fdinfo`) : les
+    /// signaux qu'il prend, sur 16 chiffres hexadécimaux (le bit n - 1 pour
+    /// le signal n : `render_sigset_t`), sans SIGKILL ni SIGSTOP.
+    pub fn fdinfo(&self, e: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        writeln!(e, "sigmask:\t{:016x}", self.masque())
     }
 
     /// Le sondage (`signalfd_poll`) : inscrit d'abord dans la file des
