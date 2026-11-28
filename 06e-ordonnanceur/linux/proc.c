@@ -32,6 +32,7 @@
 #include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int echecs;
@@ -352,7 +353,8 @@ static void arborescence(void)
     struct dirent *e;
     char moi[32];
     snprintf(moi, sizeof moi, "%d", getpid());
-    int vu_self = 0, vu_fil = 0, vu_moi = 0, vu_sys = 0, vu_cpuinfo = 0, autres = 0;
+    int vu_self = 0, vu_fil = 0, vu_moi = 0, vu_sys = 0, vu_stat = 0, vu_uptime = 0, vu_cpuinfo = 0;
+    int autres = 0;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, "self"))
             vu_self = e->d_type == DT_LNK;
@@ -362,21 +364,25 @@ static void arborescence(void)
             vu_moi = e->d_type == DT_DIR;
         else if (!strcmp(e->d_name, "sys"))
             vu_sys = e->d_type == DT_DIR;
+        else if (!strcmp(e->d_name, "stat"))
+            vu_stat = e->d_type == DT_REG;
+        else if (!strcmp(e->d_name, "uptime"))
+            vu_uptime = e->d_type == DT_REG;
         else if (!strcmp(e->d_name, "cpuinfo"))
             vu_cpuinfo = e->d_type == DT_REG;
         else if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
             autres++;
     }
     closedir(d);
-    verifier(vu_self && vu_fil && vu_moi && vu_sys && vu_cpuinfo,
-             "/proc contient self, thread-self, sys, cpuinfo et le dossier du processus");
+    verifier(vu_self && vu_fil && vu_moi && vu_sys && vu_stat && vu_uptime && vu_cpuinfo,
+             "/proc contient self, thread-self, sys, stat, uptime, cpuinfo et le dossier du processus");
     if (chez_nous)
         verifier(autres == 0, "chez nous, rien d'autre");
     /* L'ordre des listes : dans /proc, par la longueur du nom puis ses
      * octets (`proc_match`), self après, puis les processus ; dans le
      * dossier d'un processus, celui du tableau de Linux (`tgid_base_stuff`) ;
      * dans /proc/sys, par les octets (`namecmp`). */
-    verifier(DANS_L_ORDRE("/proc", "sys", "cpuinfo", "self", moi)
+    verifier(DANS_L_ORDRE("/proc", "sys", "stat", "uptime", "cpuinfo", "self", moi)
              && DANS_L_ORDRE("/proc/self", "task", "comm", "statm", "maps", "exe")
              && DANS_L_ORDRE("/proc/sys", "vm")
              && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory"),
@@ -968,6 +974,258 @@ static int autre(void)
     return echecs != 0;
 }
 
+/* Les nombres de `p`, chacun après une espace (`seq_put_decimal_ull`), et
+ * rien d'autre : leur nombre (-1 sinon), les `max` premiers dans `v`, leur
+ * somme dans `*somme`. */
+static int nombres(const char *p, unsigned long long *v, int max, unsigned long long *somme)
+{
+    int n = 0;
+    *somme = 0;
+    while (*p) {
+        if (p[0] != ' ' || p[1] < '0' || p[1] > '9')
+            return -1;
+        char *f;
+        unsigned long long x = strtoull(p + 1, &f, 10);
+        if (n < max)
+            v[n] = x;
+        *somme += x;
+        n++;
+        p = f;
+    }
+    return n;
+}
+
+/* /proc/stat, découpé (`show_stat`, fs/proc/stat.c). */
+struct stat_noyau {
+    int forme;                          /* toutes les lignes, dans l'ordre */
+    unsigned long long cpu[10];         /* la ligne « cpu  » (la machine) */
+    int cpus;                           /* les lignes cpuN */
+    unsigned long long somme_cpus[10];
+    int colonnes_intr;
+    unsigned long long intr, irq0, somme_intr;
+    unsigned long long ctxt, btime, processes, running, blocked;
+    unsigned long long softirq[10], total_softirq, somme_softirq;
+};
+
+static int lire_stat(struct stat_noyau *s)
+{
+    static char t[1 << 16];
+    static const char *const suite[] = { "intr ", "ctxt ", "btime ", "processes ", "procs_running ", "procs_blocked ", "softirq " };
+    memset(s, 0, sizeof *s);
+    size_t n = lire_tout("/proc/stat", t, sizeof t, 7);
+    if (n == 0 || n >= sizeof t - 1)
+        return 0;
+    int etape = 0, forme = 1;
+    long precedent = -1;
+    unsigned long long v[11], somme;
+    for (char *l = t; *l && forme;) {
+        char *fin = strchr(l, '\n');
+        if (!fin)
+            break;
+        *fin = 0;
+        if (etape == 0) {
+            forme = strncmp(l, "cpu  ", 5) == 0 && nombres(l + 4, s->cpu, 10, &somme) == 10;
+            etape = 1;
+        } else if (etape == 1 && !strncmp(l, "cpu", 3) && l[3] >= '0' && l[3] <= '9') {
+            char *f;
+            long k = strtol(l + 3, &f, 10);
+            forme = k > precedent && nombres(f, v, 10, &somme) == 10;
+            precedent = k;
+            for (int i = 0; i < 10; i++)
+                s->somme_cpus[i] += v[i];
+            s->cpus++;
+        } else {
+            etape += etape == 1;
+            int k = etape - 2, c = -1;
+            size_t lg = k < 7 ? strlen(suite[k]) : 0;
+            if (k < 7 && !strncmp(l, suite[k], lg))
+                c = nombres(l + lg - 1, v, k == 6 ? 11 : k == 0 ? 2 : 1, &somme);
+            switch (k) {
+            case 0:
+                s->colonnes_intr = c - 1;
+                s->intr = v[0];
+                s->irq0 = c >= 2 ? v[1] : 0;
+                s->somme_intr = somme - v[0];
+                forme = c >= 1;
+                break;
+            case 1: s->ctxt = v[0]; break;
+            case 2: s->btime = v[0]; break;
+            case 3: s->processes = v[0]; break;
+            case 4: s->running = v[0]; break;
+            case 5: s->blocked = v[0]; break;
+            case 6:
+                s->total_softirq = v[0];
+                s->somme_softirq = somme - v[0];
+                memcpy(s->softirq, v + 1, sizeof s->softirq);
+                forme = c == 11;
+                break;
+            default: forme = 0;
+            }
+            forme &= k == 0 || k == 6 || c == 1;
+            etape++;
+        }
+        l = fin + 1;
+    }
+    s->forme = forme && etape == 9;
+    return 1;
+}
+
+/* Le nombre de processeurs possibles (/sys/devices/system/cpu/possible :
+ * « 0-3 » ou « 0 »). */
+static int possibles(void)
+{
+    char t[64];
+    lire_tout("/sys/devices/system/cpu/possible", t, sizeof t, sizeof t);
+    char *tiret = strchr(t, '-');
+    return atoi(tiret ? tiret + 1 : t) + 1;
+}
+
+static double temps_de(int horloge)
+{
+    struct timespec t;
+    clock_gettime(horloge, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* Le temps de calcul du programme, en secondes : l'anneau 3 et le noyau
+ * ensemble (CLOCK_PROCESS_CPUTIME_ID) ; une boucle le passe presque tout
+ * en anneau 3, des lectures de /dev/zero presque tout dans le noyau. */
+static double calcul(void)
+{
+    return temps_de(CLOCK_PROCESS_CPUTIME_ID);
+}
+
+static void *fil_vide(void *a)
+{
+    return a;
+}
+
+/* /proc/uptime : « S.CC S.CC\n » (`uptime_proc_show`). */
+static int lire_uptime(double *depuis, double *repos)
+{
+    char t[128];
+    lire_tout("/proc/uptime", t, sizeof t, 1);
+    const char *p = t;
+    double d[2];
+    for (int i = 0; i < 2; i++) {
+        char *f;
+        unsigned long long e = strtoull(p, &f, 10);
+        if (f == p || f[0] != '.' || f[1] < '0' || f[1] > '9' || f[2] < '0' || f[2] > '9' || f[3] != (i ? '\n' : ' '))
+            return 0;
+        d[i] = e + ((f[1] - '0') * 10 + f[2] - '0') / 100.0;
+        p = f + 4;
+    }
+    *depuis = d[0];
+    *repos = d[1];
+    return *p == 0;
+}
+
+/* /proc/stat et /proc/uptime : ce qu'en lisent top, uptime ou Bun
+ * (`os.cpus()`, `os.uptime()`). Les valeurs bougent avec toute la
+ * machine : on vérifie leur forme, et qu'elles avancent avec ce que fait
+ * le programme ; leur valeur exacte, chez nous seulement. */
+static void comptes_du_noyau(void)
+{
+    struct stat p;
+    verifier(stat("/proc/stat", &p) == 0 && p.st_mode == (S_IFREG | 0444) && p.st_size == 0 && p.st_uid == 0
+             && stat("/proc/uptime", &p) == 0 && p.st_mode == (S_IFREG | 0444) && p.st_size == 0,
+             "/proc/stat et /proc/uptime : fichiers 0444 de root, taille 0");
+    struct stat_noyau a, b;
+    int n = possibles();
+    long en_service = sysconf(_SC_NPROCESSORS_ONLN);
+    verifier(lire_stat(&a) && a.forme && a.cpus == en_service,
+             "/proc/stat : cpu, une ligne par processeur en service, intr, ctxt, btime, processes, procs_running, "
+             "procs_blocked, softirq");
+    int sommes = 1;
+    for (int i = 0; i < 10; i++)
+        sommes &= a.somme_cpus[i] + a.cpus >= a.cpu[i];
+    verifier(sommes && a.intr >= a.somme_intr && a.total_softirq == a.somme_softirq && a.running >= 1,
+             "/proc/stat : cpu au plus la somme des cpuN (plus un par processeur), intr au moins ses IRQ, "
+             "softirq la somme des sortes, procs_running >= 1");
+    double rt = temps_de(CLOCK_REALTIME), bt = temps_de(CLOCK_BOOTTIME);
+    verifier((double)a.btime > rt - bt - 1.5 && (double)a.btime < rt - bt + 1.5, "/proc/stat : btime, la date du demarrage");
+    if (chez_nous) {
+        /* nr_irqs (`arch_probe_nr_irqs`) : 24 broches d'IO-APIC sous QEMU. */
+        int irqs = 24 + 16 + 8 * n + 24 * 16;
+        if (irqs > 256 * n)
+            irqs = 256 * n;
+        /* Le tic : LOC (le timer de l'APIC, en plus des IRQ), ou l'IRQ 0
+         * (le PIT, quand le timer de l'APIC n'a pas pu être étalonné : sans
+         * TSC fiable). */
+        verifier(a.colonnes_intr == irqs && (a.intr > a.somme_intr || a.irq0 > 0),
+                 "chez nous, intr : une colonne par IRQ de Linux ; le tic, LOC en plus ou l'IRQ 0 (le PIT)");
+        verifier(a.cpu[1] == 0 && a.cpu[4] == 0 && a.cpu[5] == 0 && a.cpu[6] == 0 && a.cpu[7] == 0 && a.cpu[8] == 0
+                 && a.cpu[9] == 0 && a.blocked == 0,
+                 "chez nous, nice, iowait, irq, softirq, steal, guest, guest_nice et procs_blocked : 0");
+        verifier(a.total_softirq == 0, "chez nous, softirq : 0 (aucun travail n'en tient la place)");
+    } else {
+        verifier(a.colonnes_intr >= 16, "intr : au moins les 16 IRQ ISA");
+    }
+
+    /* Une tâche créée, un processus puis un fil (`total_forks`) ; chez
+     * nous, fork attend 6k. */
+    pid_t f = fork();
+    if (f == 0)
+        _exit(0);
+    if (f > 0)
+        waitpid(f, NULL, 0);
+    lire_stat(&b);
+    int processus = f > 0 ? b.processes >= a.processes + 1 : chez_nous;
+    pthread_t fil;
+    pthread_create(&fil, NULL, fil_vide, NULL);
+    pthread_join(fil, NULL);
+    lire_stat(&a);
+    verifier(processus && a.processes >= b.processes + 1, "/proc/stat : processes compte chaque fork et chaque fil");
+
+    /* Du calcul en anneau 3, puis dans le noyau (lire /dev/zero) : la
+     * machine en compte au moins la moitié (les tics). */
+    static volatile unsigned long x;
+    double u = calcul();
+    while (calcul() - u < 0.3)
+        for (int i = 0; i < 1000000; i++)
+            x += i;
+    u = calcul() - u;
+    lire_stat(&b);
+    static char zeros[1 << 20];
+    int z = open("/dev/zero", O_RDONLY);
+    double s = calcul();
+    while (calcul() - s < 0.3 && read(z, zeros, sizeof zeros) > 0)
+        ;
+    close(z);
+    s = calcul() - s;
+    struct stat_noyau c;
+    lire_stat(&c);
+    verifier(b.cpu[0] - a.cpu[0] >= u * 50 && c.cpu[2] - b.cpu[2] >= s * 50,
+             "/proc/stat : user et system avancent avec le calcul du programme");
+
+    /* Un sommeil : du repos (idle), des bascules, et /proc/uptime. */
+    double avant = temps_de(CLOCK_BOOTTIME);
+    double depuis, repos;
+    int uptime = lire_uptime(&depuis, &repos);
+    double apres = temps_de(CLOCK_BOOTTIME);
+    verifier(uptime && depuis >= avant - 0.01 && depuis <= apres && repos <= depuis * n + 0.01 * n,
+             "/proc/uptime : S.CC S.CC, le temps depuis le demarrage (CLOCK_BOOTTIME), le repos au plus autant par processeur");
+    /* Un seul sommeil chez nous, où personne d'autre ne calcule. Sur l'hôte,
+     * une compilation peut occuper tous les processeurs pendant 200 ms (0
+     * centième de repos, mesuré sur douze) : cinquante, au plus. */
+    struct timespec deux_dixiemes = { 0, 200000000 };
+    int repose = 0;
+    for (int i = 0; i < (chez_nous ? 1 : 50) && !repose; i++) {
+        if (i > 0)
+            lire_stat(&c);
+        nanosleep(&deux_dixiemes, NULL);
+        lire_stat(&a);
+        repose = a.cpu[3] >= c.cpu[3] + 10 && a.ctxt >= c.ctxt + 2;
+    }
+    verifier(repose, "/proc/stat : un sommeil fait du repos et des bascules");
+    /* Le repos de /proc/uptime est celui de /proc/stat (`get_idle_time`),
+     * lu entre deux lectures de /proc/stat : entre les deux. */
+    lire_uptime(&depuis, &repos);
+    lire_stat(&b);
+    unsigned long long centiemes = (unsigned long long)(repos * 100 + 0.5);
+    verifier(a.cpu[3] <= centiemes && centiemes <= b.cpu[3], "/proc/uptime : le repos de /proc/stat");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "cible") == 0) {
@@ -993,6 +1251,7 @@ int main(int argc, char **argv)
     modifications();
     sys();
     fils();
+    comptes_du_noyau();
     cpuinfo();
     printf("[linux] proc : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;

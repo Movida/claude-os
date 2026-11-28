@@ -724,9 +724,12 @@ pub fn dormir_tant_que(encore: impl Fn() -> bool) {
 const RFLAGS_INITIAL: u64 = 1 << 9 | 1 << 1;
 
 /// Range la tâche `t` dans la table des tâches, et la rend prête.
+/// Une tâche démarrée ne peut plus échouer : c'est là que Linux la compte
+/// (`total_forks`, à la fin de `copy_process`).
 fn demarrer(t: &Arc<Tache>) {
     // La place est réservée : il n'y a jamais plus de tâches que de piles.
     TOUTES.verrouiller().push(t.clone());
+    crate::statistiques::compter_creation();
     ordonnanceur::rendre_prete(t.clone(), true);
 }
 
@@ -1123,11 +1126,15 @@ pub fn renommer_fil(tid: u32, nom: NomCourt) -> Result<(), RefusNom> {
     Ok(())
 }
 
-/// Appelée à chaque tic d'horloge, interruptions coupées : l'ordonnanceur
-/// compte le temps de calcul de la tâche courante, et lui fait céder le
+/// Appelée à chaque tic d'horloge, interruptions coupées, avec l'endroit où
+/// il a trouvé la tâche courante (`programme` : en anneau 3, sinon dans le
+/// noyau) : l'ordonnanceur compte son temps de calcul, et lui fait céder le
 /// processeur si elle a fini sa tranche ; les échéances passées réveillent
-/// leurs tâches.
-pub fn tic() {
+/// leurs tâches. Le temps du processeur se compte aussi, pour /proc/stat
+/// (statistiques.rs), quelle que soit la tâche.
+pub fn tic(programme: bool) {
+    let t = courante();
+    crate::statistiques::tic(programme, core::ptr::eq(t, inactive()));
     ordonnanceur::tic();
     crate::attente::tic();
 }

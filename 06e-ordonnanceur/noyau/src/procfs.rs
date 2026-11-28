@@ -65,6 +65,9 @@ const MMAP_MIN_ADDR: u32 = 4;
 const COMM: u32 = 5;
 /// /proc/cpuinfo : la fiche de chaque processeur (identification.rs).
 const CPUINFO: u32 = 47;
+/// /proc/stat et /proc/uptime : les comptes du noyau (statistiques.rs).
+const STAT_NOYAU: u32 = 45;
+const UPTIME: u32 = 46;
 
 /// Le périphérique de procfs (un numéro anonyme, après celui du tmpfs de la
 /// racine, 0:20).
@@ -87,6 +90,8 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     let racine = p.racine();
     p.reserver(16 * 8 + 2 * crate::vmalloc::max_threads())?;
     p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, false, maintenant)?;
+    p.ajouter(racine, b"stat", 0o444, (0, 0), Contenu::Fichier { source: STAT_NOYAU, argument: 0 }, false, maintenant)?;
+    p.ajouter(racine, b"uptime", 0o444, (0, 0), Contenu::Fichier { source: UPTIME, argument: 0 }, false, maintenant)?;
     p.ajouter(racine, b"self", 0o777, (0, 0), Contenu::Lien(Cible::Lecteur), false, maintenant)?;
     p.ajouter(racine, b"thread-self", 0o777, (0, 0), Contenu::Lien(Cible::LecteurFil), false, maintenant)?;
     let sys = p.ajouter(racine, b"sys", 0o555, (0, 0), Contenu::Dossier, false, maintenant)?;
@@ -193,7 +198,7 @@ pub fn retirer_processus(pid: u32) {
 pub fn lecture(source: u32) -> Lecture {
     match source {
         OVERCOMMIT_MEMORY | MMAP_MIN_ADDR => Lecture::Valeur,
-        MAPS | STATM | COMM | CPUINFO => Lecture::Sequence,
+        MAPS | STATM | COMM | CPUINFO | STAT_NOYAU | UPTIME => Lecture::Sequence,
         // Nommées une à une, sans cas par défaut : une source que cette liste
         // ne connaît pas est une erreur du noyau, pas un attribut.
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
@@ -341,6 +346,16 @@ fn produire(source: u32, argument: u32, curseur: u64) -> Result<Enregistrement, 
             }
             None => Ok(None),
         };
+    }
+    if source == STAT_NOYAU || source == UPTIME {
+        // Écrits d'une traite, à la première lecture (`single_open`).
+        if curseur > 0 {
+            return Ok(None);
+        }
+        let mut t = Texte(Vec::new());
+        let r = if source == STAT_NOYAU { crate::statistiques::ecrire_stat(&mut t) } else { crate::statistiques::ecrire_uptime(&mut t) };
+        r.map_err(|_| Erreur::ENOMEM)?;
+        return Ok(Some((t.0, u64::MAX)));
     }
     // Le processus `argument`. Un zombie (sa tâche est morte, il attend
     // d'être recueilli) n'a plus de mémoire : maps vide, statm à zéro,

@@ -257,6 +257,13 @@ pub fn maintenant() -> Temps {
     date(ns_monotone())
 }
 
+/// L'écart fixe entre la date (CLOCK_REALTIME, CLOCK_TAI) et le temps
+/// monotone, en nanosecondes : la date vaut le temps monotone plus lui. Il
+/// ne change pas tant que la date ne se règle pas (pas de clock_settime).
+pub fn decalage_de_la_date() -> i64 {
+    DATE_LUE.load(Ordering::Relaxed).saturating_mul(1_000_000_000).saturating_sub(INSTANT_DE_LECTURE.load(Ordering::Relaxed) as i64)
+}
+
 /// La date à l'instant `ns` du temps monotone.
 fn date(ns: u64) -> Temps {
     let ecoule = depuis_nanosecondes(ns.saturating_sub(INSTANT_DE_LECTURE.load(Ordering::Relaxed)));

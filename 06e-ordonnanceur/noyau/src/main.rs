@@ -62,6 +62,7 @@ mod processus;
 mod programmes;
 mod serie;
 mod signaux;
+mod statistiques;
 mod sysfs;
 mod sse;
 mod tache;
@@ -427,6 +428,9 @@ extern "C" fn noyau_main(infos: u64) -> ! {
             cpu::activer_interruptions();
             ordonnanceur::ordonnancer();
         } else {
+            // Le repos se mesure d'ici à l'interruption qui sort de `hlt`
+            // (elle le finit à son entrée, interruptions.rs).
+            statistiques::entrer_au_repos();
             cpu::attendre_interruption();
         }
     }

@@ -16,6 +16,7 @@
 //! demande chaque contrôleur (les fantômes du 8259, l'EOI de l'APIC).
 
 use crate::{apic, ioapic, pic};
+use crate::statistiques;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// L'APIC est-il en service ?
@@ -102,14 +103,18 @@ pub fn gerer(vecteur: u8, traiter: impl FnOnce(Source)) {
             // Un fantôme du 8259 (même masqué, il peut en livrer) : pas
             // d'EOI, sauf la cascade (pic.rs).
             if pic::est_fantome(irq) {
+                // Linux le compte parmi les erreurs (ERR, `irq_err_count`).
+                statistiques::compter_erreur();
                 return;
             }
             if !APIC.load(Ordering::Relaxed) {
+                statistiques::compter_isa(irq);
                 traiter(Source::Isa(irq));
             }
             pic::fin_interruption(irq);
         }
         v if APIC.load(Ordering::Relaxed) && (ioapic::VECTEUR_ISA..ioapic::VECTEUR_ISA + ioapic::NB_ISA).contains(&v) => {
+            statistiques::compter_isa(v - ioapic::VECTEUR_ISA);
             traiter(Source::Isa(v - ioapic::VECTEUR_ISA));
             apic::fin_interruption();
         }
@@ -119,8 +124,11 @@ pub fn gerer(vecteur: u8, traiter: impl FnOnce(Source)) {
         }
         // Un fantôme de l'APIC : il n'est pas « en service », pas d'EOI
         // (manuel d'Intel, vol. 3A, 11.9).
-        apic::VECTEUR_FANTOME if APIC.load(Ordering::Relaxed) => {}
-        apic::VECTEUR_ERREUR if APIC.load(Ordering::Relaxed) => apic::erreur(),
+        apic::VECTEUR_FANTOME if APIC.load(Ordering::Relaxed) => statistiques::compter(statistiques::Evenement::Fantome),
+        apic::VECTEUR_ERREUR if APIC.load(Ordering::Relaxed) => {
+            statistiques::compter_erreur();
+            apic::erreur();
+        }
         v => {
             // Un vecteur que personne n'a demandé : on le dit, et on
             // l'acquitte s'il vient de l'APIC (Linux : « spurious or

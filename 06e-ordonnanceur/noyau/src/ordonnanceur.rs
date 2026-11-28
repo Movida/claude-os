@@ -89,7 +89,9 @@ static FILE: Verrou<File> = Verrou::new(File { entites: Vec::new(), depuis: 0, z
 /// La tâche courante a fini sa tranche, ou une tâche réveillée devrait
 /// passer avant elle (le TIF_NEED_RESCHED de Linux).
 static BESOIN_DE_CEDER: AtomicBool = AtomicBool::new(false);
-/// Le nombre de bascules, pour les tests.
+/// Le nombre de bascules d'une tâche à une autre (le `nr_switches` de
+/// Linux) : pour les tests, et la ligne « ctxt » de /proc/stat
+/// (statistiques.rs).
 static BASCULES: AtomicU64 = AtomicU64::new(0);
 
 /// La tranche en temps virtuel, pour le poids `poids`.
@@ -233,6 +235,12 @@ pub fn tic() {
     if f.position(tache::courante()).is_none() && !f.entites.is_empty() {
         BESOIN_DE_CEDER.store(true, Ordering::Relaxed);
     }
+}
+
+/// Le nombre de tâches prêtes ou en cours d'exécution (le `nr_running` de
+/// Linux : la courante comprise, pas l'inactive) : les tâches de la file.
+pub fn en_cours() -> u64 {
+    FILE.verrouiller().entites.len() as u64
 }
 
 /// Une autre tâche que la courante est-elle prête ?

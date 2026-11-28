@@ -151,6 +151,13 @@ pub fn demasquer(irq: u8) -> bool {
     true
 }
 
+/// Le premier GSI après les broches de tous les IO-APIC (le `gsi_top` de
+/// Linux) ; 0 sans IO-APIC. Le nombre d'IRQ de Linux en dépend (/proc/stat,
+/// statistiques.rs).
+pub fn fin_des_gsi() -> u32 {
+    ETAT.verrouiller().ioapics.iter().map(|i| i.gsi_base + i.entrees).max().unwrap_or(0)
+}
+
 /// Le GSI sur lequel arrive l'IRQ ISA `irq`, pour l'afficher.
 pub fn gsi(irq: u8) -> Option<u32> {
     let etat = ETAT.verrouiller();

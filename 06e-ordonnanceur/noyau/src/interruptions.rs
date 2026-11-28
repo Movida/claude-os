@@ -309,15 +309,30 @@ pub fn initialiser() {
 extern "C" fn gerer_interruption(cadre: &mut Cadre) {
     let vecteur = cadre.vecteur as usize;
     let depuis_programme = cadre.cs & 3 == 3;
+    // Le NMI se compte (/proc/stat, le `__nmi_count` de Linux), même s'il
+    // arrête le noyau.
+    if vecteur == 2 {
+        crate::statistiques::compter(crate::statistiques::Evenement::Nmi);
+    }
     match vecteur {
-        32.. => irq::gerer(vecteur as u8, |source| match source {
-            irq::Source::TimerApic | irq::Source::Isa(horloge::IRQ) => {
-                horloge::tic();
-                tache::tic();
-            }
-            irq::Source::Isa(clavier::IRQ) => clavier::interruption(),
-            irq::Source::Isa(_) => {}
-        }),
+        32.. => {
+            // Une interruption qui sort le processeur de `hlt` finit son
+            // repos (statistiques.rs ; le `tick_nohz_irq_enter` de Linux).
+            crate::statistiques::sortir_du_repos();
+            irq::gerer(vecteur as u8, |source| match source {
+                irq::Source::TimerApic | irq::Source::Isa(horloge::IRQ) => {
+                    horloge::tic();
+                    // LOC : le timer de l'APIC (celui du PIT, sans APIC,
+                    // compte comme l'IRQ 0, irq.rs).
+                    if source == irq::Source::TimerApic {
+                        crate::statistiques::compter(crate::statistiques::Evenement::Timer);
+                    }
+                    tache::tic(depuis_programme);
+                }
+                irq::Source::Isa(clavier::IRQ) => clavier::interruption(),
+                irq::Source::Isa(_) => {}
+            })
+        }
         2 | 8 | 18 => exception_fatale(cadre),
         // La faute de page, d'où qu'elle vienne : le plus souvent servie
         // (la pagination à la demande), sinon le programme sera arrêté, ou
