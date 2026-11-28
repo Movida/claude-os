@@ -43,6 +43,8 @@ const MAPS: u32 = 1;
 const STATM: u32 = 2;
 const OVERCOMMIT_MEMORY: u32 = 3;
 const MMAP_MIN_ADDR: u32 = 4;
+/// /proc/cpuinfo : la fiche de chaque processeur (identification.rs).
+const CPUINFO: u32 = 47;
 
 /// Le périphérique de procfs (un numéro anonyme, après celui du tmpfs de la
 /// racine, 0:20).
@@ -59,6 +61,7 @@ pub fn creer(maintenant: Temps) -> Result<NoyauFs, Erreur> {
     let mut p = NoyauFs::new(Genre::Proc, PERIPHERIQUE, 0o555, maintenant)?;
     let racine = p.racine();
     p.reserver(16)?;
+    p.ajouter(racine, b"cpuinfo", 0o444, (0, 0), Contenu::Fichier { source: CPUINFO, argument: 0 }, false, maintenant)?;
     p.ajouter(racine, b"self", 0o777, (0, 0), Contenu::Lien(Cible::Lecteur), false, maintenant)?;
     let sys = p.ajouter(racine, b"sys", 0o555, (0, 0), Contenu::Dossier, false, maintenant)?;
     let vm = p.ajouter(sys, b"vm", 0o555, (0, 0), Contenu::Dossier, false, maintenant)?;
@@ -115,7 +118,7 @@ pub fn retirer_processus(pid: u32) {
 pub fn lecture(source: u32) -> Lecture {
     match source {
         OVERCOMMIT_MEMORY | MMAP_MIN_ADDR => Lecture::Valeur,
-        MAPS | STATM => Lecture::Sequence,
+        MAPS | STATM | CPUINFO => Lecture::Sequence,
         // Nommées une à une, sans cas par défaut : une source que cette liste
         // ne connaît pas est une erreur du noyau, pas un attribut.
         sysfs::CPU_ONLINE | sysfs::CPU_POSSIBLE | sysfs::CPU_PRESENT | sysfs::THP_ENABLED => Lecture::Attribut,
@@ -227,6 +230,18 @@ fn produire(source: u32, argument: u32, curseur: u64) -> Result<Enregistrement, 
         v.try_reserve_exact(valeur.len()).map_err(|_| Erreur::ENOMEM)?;
         v.extend_from_slice(valeur);
         return Ok(Some((v, 1)));
+    }
+    if source == CPUINFO {
+        // Un bloc par processeur en service (`c_start`, `c_next`) : le
+        // curseur est le numéro du prochain à montrer (un seul en 6d).
+        let mut t = Texte(Vec::new());
+        return match crate::identification::ecrire_cpuinfo(&mut t, curseur as usize) {
+            Some(r) => {
+                r.map_err(|_| Erreur::ENOMEM)?;
+                Ok(Some((t.0, curseur + 1)))
+            }
+            None => Ok(None),
+        };
     }
     // Le dossier d'un processus terminé a été retiré avec ses fichiers ;
     // avec un seul processus à la fois, celui qu'on lit est le processus en

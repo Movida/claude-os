@@ -180,7 +180,8 @@ pub fn copier_vers_utilisateur_partiel(destination: u64, source: &[u8]) -> usize
 
 /// L'adresse de reprise prévue pour une faute du noyau à l'adresse `rip`,
 /// s'il y en a une (search_exception_tables de Linux). La table est petite
-/// (une entrée par instruction qui touche la mémoire des programmes) : on
+/// (une entrée par instruction qui touche la mémoire des programmes, plus les
+/// deux de la lecture et de l'écriture d'un MSR qui peut manquer, cpu.rs) : on
 /// la parcourt ; Linux, qui en a des milliers, la trie et cherche par
 /// dichotomie.
 pub fn reprise(rip: u64) -> Option<u64> {

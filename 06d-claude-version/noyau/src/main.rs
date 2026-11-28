@@ -31,14 +31,17 @@ mod clavier;
 mod cpu;
 mod demarrage;
 mod descripteurs;
+mod drapeaux_du_processeur;
 mod espace;
 mod espace_utilisateur;
 mod evenements;
 mod faute_de_page;
+mod failles_du_processeur;
 mod futex;
 mod gdt;
 mod horloge;
 mod interruptions;
+mod identification;
 mod linux;
 mod memoire;
 mod pagination;
@@ -221,6 +224,10 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     afficherln!("[noyau] Alea des programmes (AT_RANDOM) : {}.", aleatoire::source());
     sse::initialiser();
     afficherln!("[noyau] SSE pour les programmes : FXSR, sans XSAVE (pas d'AVX).");
+    // L'identification du processeur (identification.rs, /proc/cpuinfo) :
+    // après sse.rs, dont elle reprend l'état (sans XSAVE). Pas d'APIC local
+    // en service (6e) : le numéro d'APIC est celui que dit CPUID.
+    identification::identifier_le_premier(None);
 
     // L'allocateur de démarrage cède la mémoire à l'allocateur de pages.
     let bilan = pages::initialiser();

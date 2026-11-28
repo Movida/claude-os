@@ -304,6 +304,15 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
             let (signal, raison) = linux::signal_de_l_exception(vecteur, cadre, 0, None, zone);
             tache::arreter_par_faute(signal, raison);
         }
+        // Une faute de protection générale du noyau sur une instruction de
+        // la table d'exceptions (copie_utilisateur.rs) : un RDMSR ou WRMSR
+        // sur un MSR que le processeur n'a pas (cpu.rs : à chaque démarrage,
+        // des MSR propres à d'autres modèles). On reprend à son adresse de
+        // reprise, qui rend une erreur (le `fixup_exception` de
+        // `do_general_protection`).
+        13 if crate::copie_utilisateur::reprise(cadre.rip).is_some() => {
+            cadre.rip = crate::copie_utilisateur::reprise(cadre.rip).unwrap_or(cadre.rip);
+        }
         // int3 n'est pas une erreur : un débogueur s'en sert pour poser des
         // points d'arrêt. RIP désigne déjà l'instruction suivante : on
         // revient simplement.

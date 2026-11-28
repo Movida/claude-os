@@ -9,6 +9,7 @@
  * ni sous /sys (montés en lecture seule dans un conteneur).
  */
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -348,7 +349,7 @@ static void arborescence(void)
     struct dirent *e;
     char moi[32];
     snprintf(moi, sizeof moi, "%d", getpid());
-    int vu_self = 0, vu_moi = 0, vu_sys = 0, autres = 0;
+    int vu_self = 0, vu_moi = 0, vu_sys = 0, vu_cpuinfo = 0, autres = 0;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, "self"))
             vu_self = e->d_type == DT_LNK;
@@ -356,18 +357,20 @@ static void arborescence(void)
             vu_moi = e->d_type == DT_DIR;
         else if (!strcmp(e->d_name, "sys"))
             vu_sys = e->d_type == DT_DIR;
+        else if (!strcmp(e->d_name, "cpuinfo"))
+            vu_cpuinfo = e->d_type == DT_REG;
         else if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
             autres++;
     }
     closedir(d);
-    verifier(vu_self && vu_moi && vu_sys, "/proc contient self, sys et le dossier du processus");
+    verifier(vu_self && vu_moi && vu_sys && vu_cpuinfo, "/proc contient self, sys, cpuinfo et le dossier du processus");
     if (chez_nous)
         verifier(autres == 0, "chez nous, rien d'autre");
     /* L'ordre des listes : dans /proc, par la longueur du nom puis ses
      * octets (`proc_match`), self après, puis les processus ; dans le
      * dossier d'un processus, celui du tableau de Linux (`tgid_base_stuff`) ;
      * dans /proc/sys, par les octets (`namecmp`). */
-    verifier(DANS_L_ORDRE("/proc", "sys", "self", moi)
+    verifier(DANS_L_ORDRE("/proc", "sys", "cpuinfo", "self", moi)
              && DANS_L_ORDRE("/proc/self", "statm", "maps", "exe")
              && DANS_L_ORDRE("/proc/sys", "vm")
              && DANS_L_ORDRE("/proc/sys/vm", "mmap_min_addr", "overcommit_memory"),
@@ -527,6 +530,301 @@ static void sys(void)
                  && erreur(mkdir("/sys/x", 0755)) == EACCES, "chez nous : pas de NUMA, rien a ecrire (EACCES)");
 }
 
+/* /proc/cpuinfo : Bun le lit pour os.cpus() (« model name », « cpu MHz »).
+ * Chaque bloc est confronté à CPUID, que le programme exécute lui-même sur
+ * le processeur du bloc (sched_setaffinity ; chez nous, un seul processeur
+ * et pas encore sched_setaffinity : CPUID est le sien) ; sous les
+ * processeurs que QEMU imite pour nos machines, aux lignes mesurées sous
+ * Linux 6.18.33 (le Linux de référence en -cpu Nehalem, EPYC et max, quatre
+ * processeurs) ; chez nous sans ce qui dit ce que fait Linux et pas notre
+ * noyau : pti (la séparation des tables du noyau, 6m), ospke (PKE n'est pas
+ * dans CR4), et XSAVE avec ce qui en dépend (sse.rs ne sauve que l'état SSE,
+ * par FXSAVE : XSAVE vient en 6e). « ht » et « cmp_legacy » suivent CPUID
+ * (QEMU ne les met qu'avec plusieurs processeurs). */
+static const struct modele_qemu {
+    const char *nom, *drapeaux, *defauts;
+    unsigned cache, tlb, microcode, niveau;
+} modeles_qemu[] = {
+    { "Intel Core i7 9xx (Nehalem Class Core i7)",
+      "fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm "
+      "constant_tsc rep_good nopl xtopology cpuid pni ssse3 cx16 sse4_1 sse4_2 popcnt hypervisor lahf_lm pti",
+      "cpu_meltdown spectre_v1 spectre_v2 spec_store_bypass l1tf mds swapgs itlb_multihit bhi spectre_v2_user its",
+      16384, 0, 0x1, 11 },
+    { "AMD EPYC Processor",
+      "fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext "
+      "pdpe1gb rdtscp lm rep_good nopl xtopology cpuid extd_apicid pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 "
+      "movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a 3dnowprefetch ssbd "
+      "vmmcall fsgsbase bmi1 avx2 smep bmi2 rdseed adx smap clflushopt sha_ni xsaveopt xgetbv1 arat npt",
+      "fxsave_leak sysret_ss_attrs null_seg spectre_v1 spectre_v2 spec_store_bypass retbleed smt_rsb srso div0 "
+      "spectre_v2_user",
+      512, 1024, 0x1000065, 13 },
+    { "QEMU TCG CPU version 2.5+",
+      "fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush acpi mmx fxsr sse sse2 ss ht syscall "
+      "nx mmxext pdpe1gb rdtscp lm 3dnowext 3dnow nopl xtopology cpuid pni pclmulqdq monitor ssse3 fma cx16 sse4_1 "
+      "sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a "
+      "3dnowprefetch vmmcall fsgsbase bmi1 avx2 smep bmi2 erms mpx rdseed adx smap clflushopt clwb sha_ni xsaveopt "
+      "xgetbv1 xsaveerptr wbnoinvd arat npt vgif umip pku ospke vaes rdpid fsrm",
+      "sysret_ss_attrs null_seg spectre_v1 spectre_v2 spec_store_bypass spectre_v2_user",
+      512, 1024, 0x1000065, 13 },
+};
+
+/* Les clés d'un bloc, dans l'ordre et la mise en page de `show_cpuinfo`
+ * (arch/x86/kernel/cpu/proc.c), et celles qui peuvent manquer. */
+static const char *const cles_cpuinfo[] = {
+    "processor\t: ", "vendor_id\t: ", "cpu family\t: ", "model\t\t: ", "model name\t: ", "stepping\t: ",
+    "microcode\t: ", "cpu MHz\t\t: ", "cache size\t: ", "physical id\t: ", "siblings\t: ", "core id\t\t: ",
+    "cpu cores\t: ", "apicid\t\t: ", "initial apicid\t: ", "fpu\t\t: ", "fpu_exception\t: ", "cpuid level\t: ",
+    "wp\t\t: ", "flags\t\t:", "vmx flags\t:", "bugs\t\t:", "bogomips\t: ", "TLB size\t: ", "clflush size\t: ",
+    "cache_alignment\t: ", "address sizes\t: ", "power management:",
+};
+enum { PROCESSOR, VENDOR, FAMILLE, MODELE, NOM, PAS, MICROCODE, MHZ, CACHE, PAQUET, FRERES, COEUR, COEURS, APIC,
+       APIC_INITIAL, FPU, FPU_EXCEPTION, NIVEAU, WP, DRAPEAUX, VMX, DEFAUTS, BOGOMIPS, TLB, CLFLUSH, ALIGNEMENT,
+       ADRESSES, PUISSANCE, CLES };
+static const char optionnelle[CLES] = { [MICROCODE] = 1, [MHZ] = 1, [CACHE] = 1, [VMX] = 1, [TLB] = 1 };
+
+/* Découpe un bloc (ses lignes, terminées par des zéros) : chaque ligne doit
+ * commencer par la clé suivante dans l'ordre (les facultatives sautées) ;
+ * `valeur[k]` pointe après la clé, NULL si elle manque. */
+static int decouper_bloc(char *b, const char *valeur[CLES])
+{
+    memset(valeur, 0, CLES * sizeof *valeur);
+    size_t k = 0;
+    for (char *l = b; l != NULL && *l != 0;) {
+        char *fin = strchr(l, '\n');
+        if (fin != NULL)
+            *fin = 0;
+        while (k < CLES && strncmp(l, cles_cpuinfo[k], strlen(cles_cpuinfo[k])) != 0) {
+            if (!optionnelle[k])
+                return 0;
+            k++;
+        }
+        if (k == CLES)
+            return 0;
+        valeur[k] = l + strlen(cles_cpuinfo[k]);
+        k++;
+        l = fin != NULL ? fin + 1 : NULL;
+    }
+    for (; k < CLES; k++)
+        if (!optionnelle[k])
+            return 0;
+    return 1;
+}
+
+/* Une liste de noms (« flags », « bugs ») contient-elle `nom` ? */
+static int dans_la_liste(const char *liste, const char *nom)
+{
+    size_t n = strlen(nom);
+    for (const char *p = liste; (p = strstr(p, nom)) != NULL; p += n)
+        if ((p == liste || p[-1] == ' ') && (p[n] == 0 || p[n] == ' '))
+            return 1;
+    return 0;
+}
+
+/* `attendu` sans les noms de `otes` (séparés par des blancs), comparé à
+ * `vu` (qui commence par un blanc, comme la ligne de Linux). */
+static int meme_liste(const char *vu, const char *attendu, const char *otes)
+{
+    char t[1024] = "", nom[64];
+    for (const char *p = attendu; sscanf(p, "%63s", nom) == 1; p = strchr(p, ' ') ? strchr(p, ' ') + 1 : p + strlen(p)) {
+        if (!dans_la_liste(otes, nom)) {
+            strcat(t, " ");
+            strcat(t, nom);
+        }
+        if (strchr(p, ' ') == NULL)
+            break;
+    }
+    return strcmp(vu, t) == 0;
+}
+
+static void cpuid_de(unsigned feuille, unsigned sous, unsigned r[4])
+{
+    __cpuid_count(feuille, sous, r[0], r[1], r[2], r[3]);
+}
+
+/* Les drapeaux de base, que Linux montre tels que CPUID les dit (aucune
+ * règle de Linux ne les touche sur un processeur de 64 bits récent). */
+static const struct { const char *nom; unsigned feuille, registre, bit; } drapeaux_de_base[] = {
+    { "fpu", 1, 3, 0 }, { "tsc", 1, 3, 4 }, { "msr", 1, 3, 5 }, { "pae", 1, 3, 6 }, { "cx8", 1, 3, 8 },
+    { "cmov", 1, 3, 15 }, { "mmx", 1, 3, 23 }, { "fxsr", 1, 3, 24 }, { "sse", 1, 3, 25 }, { "sse2", 1, 3, 26 },
+    { "ht", 1, 3, 28 }, { "pni", 1, 2, 0 }, { "ssse3", 1, 2, 9 }, { "cx16", 1, 2, 13 }, { "sse4_1", 1, 2, 19 },
+    { "sse4_2", 1, 2, 20 }, { "popcnt", 1, 2, 23 }, { "hypervisor", 1, 2, 31 }, { "syscall", 0x80000001, 3, 11 },
+    { "nx", 0x80000001, 3, 20 }, { "lm", 0x80000001, 3, 29 },
+};
+
+static char cpuinfo_entier[65536], cpuinfo_morceaux[65536];
+
+static void cpuinfo(void)
+{
+    struct stat p;
+    verifier(stat("/proc/cpuinfo", &p) == 0 && p.st_mode == (S_IFREG | 0444) && p.st_size == 0 && p.st_uid == 0,
+             "/proc/cpuinfo : fichier 0444 de root, taille 0");
+    size_t n = lire_tout("/proc/cpuinfo", cpuinfo_entier, sizeof cpuinfo_entier, sizeof cpuinfo_entier);
+    size_t m = lire_tout("/proc/cpuinfo", cpuinfo_morceaux, sizeof cpuinfo_morceaux, 100);
+    verifier(n > 0 && n < sizeof cpuinfo_entier - 1 && m == n && memcmp(cpuinfo_entier, cpuinfo_morceaux, n) == 0,
+             "/proc/cpuinfo : lu en entier ou par morceaux de 100 octets, le meme texte");
+    cpuinfo_entier[n] = 0;
+    long en_ligne = sysconf(_SC_NPROCESSORS_ONLN);
+    cpu_set_t avant;
+    sched_getaffinity(0, sizeof avant, &avant);
+    /* Les blocs, séparés par une ligne vide. */
+    char *blocs[256];
+    int nb = 0, forme = 1, cpuid_ok = 1, base_ok = 1, nombres_ok = 1, modele_ok = 1, vu_modele = 0;
+    for (char *b = cpuinfo_entier; *b != 0 && nb < 256;) {
+        char *fin = strstr(b, "\n\n");
+        if (fin == NULL) {
+            forme = 0;
+            break;
+        }
+        fin[1] = 0;
+        blocs[nb++] = b;
+        b = fin + 2;
+    }
+    static const char *valeurs[256][CLES];
+    for (int i = 0; i < nb; i++) {
+        if (!decouper_bloc(blocs[i], valeurs[i]) || atoi(valeurs[i][PROCESSOR]) != i) {
+            forme = 0;
+            printf("[linux] proc : /proc/cpuinfo, bloc %d mal forme : %.200s\n", i, blocs[i]);
+            break;
+        }
+        const char **v = valeurs[i];
+        unsigned mhz, mhz_f, bogo, bogo_f;
+        int f1 = sscanf(v[BOGOMIPS], "%u.%2u", &bogo, &bogo_f) == 2 && strlen(strchr(v[BOGOMIPS], '.')) == 3;
+        int f2 = v[MHZ] == NULL || (sscanf(v[MHZ], "%u.%3u", &mhz, &mhz_f) == 2 && strlen(strchr(v[MHZ], '.')) == 4);
+        if (!f1 || !f2 || strcmp(v[FPU], "yes") || strcmp(v[FPU_EXCEPTION], "yes") || strcmp(v[WP], "yes")
+            || (v[DRAPEAUX][0] != 0 && v[DRAPEAUX][0] != ' ') || (v[DEFAUTS][0] != 0 && v[DEFAUTS][0] != ' '))
+            forme = 0;
+        /* Chez nous, la même mesure du TSC pour les deux (khz / 1000 et
+         * khz / 500 ; 0 en 6d, sans TSC étalonné). */
+        if (chez_nous && f1 && f2 && v[MHZ] != NULL) {
+            long long a = (long long)bogo * 100 + bogo_f, b = (long long)mhz * 1000 + mhz_f;
+            if (a * 5 < b - 5 || a * 5 > b + 5)
+                nombres_ok = 0;
+        }
+        /* CPUID, sur le processeur du bloc. */
+        cpu_set_t un;
+        CPU_ZERO(&un);
+        CPU_SET(i, &un);
+        if (sched_setaffinity(0, sizeof un, &un) != 0 && !(chez_nous && errno == ENOSYS && en_ligne == 1)) {
+            cpuid_ok = 0;
+            continue;
+        }
+        unsigned r[4], r1[4], e[4];
+        cpuid_de(0, 0, r);
+        char fabricant[13];
+        memcpy(fabricant, &r[1], 4);
+        memcpy(fabricant + 4, &r[3], 4);
+        memcpy(fabricant + 8, &r[2], 4);
+        fabricant[12] = 0;
+        unsigned niveau = r[0];
+        cpuid_de(1, 0, r1);
+        unsigned base = r1[0] >> 8 & 0xF, famille = base + (base == 0xF ? r1[0] >> 20 & 0xFF : 0);
+        unsigned modele = (r1[0] >> 4 & 0xF) + (famille >= 6 ? (r1[0] >> 16 & 0xF) << 4 : 0);
+        cpuid_de(0x80000000, 0, e);
+        unsigned etendu = (e[0] & 0xFFFF0000) == 0x80000000 ? e[0] : 0;
+        char nom[49] = "";
+        if (etendu >= 0x80000004) {
+            for (unsigned f = 0; f < 3; f++)
+                cpuid_de(0x80000002 + f, 0, (unsigned *)(nom + 16 * f));
+            nom[48] = 0;
+            char *d = nom;
+            while (*d == ' ')
+                d++;
+            memmove(nom, d, strlen(d) + 1);
+            for (size_t k = strlen(nom); k > 0 && (nom[k - 1] == ' ' || nom[k - 1] == '\t'); k--)
+                nom[k - 1] = 0;
+        }
+        unsigned clflush = (r1[1] >> 8 & 0xFF) * 8, physiques = 36, virtuels = 48;
+        if (etendu >= 0x80000008) {
+            cpuid_de(0x80000008, 0, e);
+            physiques = e[0] & 0xFF;
+            virtuels = e[0] >> 8 & 0xFF;
+        }
+        unsigned ap[3] = { r1[1] >> 24, r1[1] >> 24, r1[1] >> 24 };
+        if (niveau >= 0xB) {
+            cpuid_de(0xB, 0, e);
+            if (e[1] & 0xFFFF)
+                ap[1] = e[3];
+        }
+        if (etendu >= 0x8000001E) {
+            cpuid_de(0x8000001E, 0, e);
+            ap[2] = e[0];
+        }
+        unsigned vu_phys, vu_virt, vu_apic = atoi(v[APIC_INITIAL]);
+        int adresses = sscanf(v[ADRESSES], "%u bits physical, %u bits virtual", &vu_phys, &vu_virt) == 2;
+        if (strcmp(v[VENDOR], fabricant) || (unsigned)atoi(v[FAMILLE]) != famille || (unsigned)atoi(v[MODELE]) != modele
+            || (unsigned)atoi(v[PAS]) != (r1[0] & 0xF) || (nom[0] && strcmp(v[NOM], nom))
+            || (unsigned)atoi(v[NIVEAU]) != niveau || !adresses || vu_virt != virtuels || vu_phys > physiques
+            || (r1[3] & 1 << 19 && clflush && (unsigned)atoi(v[CLFLUSH]) != clflush)
+            || (atoi(v[ALIGNEMENT]) != atoi(v[CLFLUSH]) && atoi(v[ALIGNEMENT]) != 2 * atoi(v[CLFLUSH]))
+            || (vu_apic != ap[0] && vu_apic != ap[1] && vu_apic != ap[2]) || atoi(v[APIC]) != (int)vu_apic) {
+            cpuid_ok = 0;
+            printf("[linux] proc : /proc/cpuinfo, bloc %d : %s %u %u %u \"%s\" niveau %u, adresses %u/%u, apic %u\n", i,
+                   fabricant, famille, modele, r1[0] & 0xF, nom, niveau, physiques, virtuels, ap[0]);
+        }
+        for (size_t k = 0; k < sizeof drapeaux_de_base / sizeof *drapeaux_de_base; k++) {
+            cpuid_de(drapeaux_de_base[k].feuille, 0, e);
+            int a = (e[drapeaux_de_base[k].registre] >> drapeaux_de_base[k].bit & 1) != 0;
+            if (dans_la_liste(v[DRAPEAUX], drapeaux_de_base[k].nom) != a) {
+                base_ok = 0;
+                printf("[linux] proc : /proc/cpuinfo, bloc %d : %s\n", i, drapeaux_de_base[k].nom);
+            }
+        }
+        /* Un processeur de QEMU que nous connaissons. */
+        for (size_t k = 0; k < sizeof modeles_qemu / sizeof *modeles_qemu; k++) {
+            const struct modele_qemu *q = &modeles_qemu[k];
+            if (strcmp(v[NOM], q->nom) != 0)
+                continue;
+            vu_modele = 1;
+            char otes[128] = "";
+            if (chez_nous)
+                strcpy(otes, "pti ospke xsave avx avx2 fma xsaveopt xgetbv1 mpx pku vaes");
+            if (!(r1[3] & 1 << 28))
+                strcat(otes, " ht");
+            cpuid_de(0x80000001, 0, e);
+            if (!(e[2] & 1 << 1))
+                strcat(otes, " cmp_legacy");
+            char cache[32], tlb[32];
+            snprintf(cache, sizeof cache, "%u KB", q->cache);
+            snprintf(tlb, sizeof tlb, "%u 4K pages", q->tlb);
+            if (!meme_liste(v[DRAPEAUX], q->drapeaux, otes) || !meme_liste(v[DEFAUTS], q->defauts, "")
+                || v[CACHE] == NULL || strcmp(v[CACHE], cache) || (q->tlb ? v[TLB] == NULL || strcmp(v[TLB], tlb) : v[TLB] != NULL)
+                || v[MICROCODE] == NULL || strtoul(v[MICROCODE], NULL, 16) != q->microcode
+                || (unsigned)atoi(v[NIVEAU]) != q->niveau || strcmp(v[PUISSANCE], "") || v[VMX] != NULL) {
+                modele_ok = 0;
+                printf("[linux] proc : /proc/cpuinfo, bloc %d (%s) :\n  flags :%s\n  bugs :%s\n", i, q->nom, v[DRAPEAUX],
+                       v[DEFAUTS]);
+            }
+        }
+    }
+    sched_setaffinity(0, sizeof avant, &avant);
+    verifier(forme && nb == en_ligne,
+             "/proc/cpuinfo : un bloc par processeur en service, numerote dans l'ordre, les cles de show_cpuinfo "
+             "dans son ordre et sa mise en page");
+    verifier(cpuid_ok, "/proc/cpuinfo : fabricant, famille, modele, pas, nom, niveau de CPUID, adresses, clflush, "
+                       "APIC : ce que dit CPUID sur chaque processeur");
+    verifier(base_ok, "/proc/cpuinfo : les drapeaux de base, ceux de CPUID");
+    verifier(nombres_ok, "/proc/cpuinfo : cpu MHz en %u.%03u, bogomips en %lu.%02lu (chez nous : le double)");
+    /* Les frères (même paquet) et les cœurs de chaque paquet. */
+    int topologie = 1;
+    for (int i = 0; i < nb && forme; i++) {
+        int freres = 0, coeurs = 0;
+        for (int j = 0; j < nb; j++) {
+            if (strcmp(valeurs[j][PAQUET], valeurs[i][PAQUET]) != 0)
+                continue;
+            freres++;
+            int deja = 0;
+            for (int k = 0; k < j; k++)
+                deja |= !strcmp(valeurs[k][PAQUET], valeurs[i][PAQUET]) && !strcmp(valeurs[k][COEUR], valeurs[j][COEUR]);
+            coeurs += !deja;
+        }
+        topologie &= atoi(valeurs[i][FRERES]) == freres && atoi(valeurs[i][COEURS]) == coeurs;
+    }
+    verifier(topologie, "/proc/cpuinfo : siblings, les processeurs du paquet ; cpu cores, ses coeurs");
+    if (vu_modele || chez_nous)
+        verifier(vu_modele && modele_ok, "/proc/cpuinfo : sous un processeur de QEMU, flags, bugs, cache, TLB, microcode "
+                                         "et niveau de CPUID mesures sous Linux 6.18.33");
+}
+
 int main(void)
 {
     chez_nous = access("/etc/bonjour.txt", F_OK) == 0;
@@ -537,6 +835,7 @@ int main(void)
     arborescence();
     modifications();
     sys();
+    cpuinfo();
     printf("[linux] proc : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");
     return echecs != 0;
 }
