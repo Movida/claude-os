@@ -1542,14 +1542,15 @@ impl Ip {
 /// premier, les drapeaux PSH et FIN du dernier (ceux du `sk_buff`), un
 /// identifiant IP par segment, OutSegs pour chacun ; au-delà de ce que lo
 /// prend d'un coup (64 Kio, `tient_dans_lo`), et par une carte, chacun le
-/// sien (ce que fait GSO). Un segment qui porte la demande d'horodatage de sa
-/// tranche (son `Timbre`) la donne à son paquet, pour la socket `horodatee`
-/// (une connexion de socket ; pas une fille : `demande_du_timbre`), à chaque
-/// envoi : Linux la garde sur le `skb_shared_info` qu'il partage avec chaque
-/// copie qu'il émet (`skb_clone`). Sauf quand la copie d'avant est encore
-/// tenue (dans une file de la carte : `pskb_copy`, qui ne recopie pas la
-/// demande), un hasard de sa mémoire, que rien ne fixe ici : chaque renvoi la
-/// porte. Rend vrai si un de ses segments (pas une réponse) a trouvé sa route.
+/// sien (ce que fait GSO, après IP, qui compte le `sk_buff` une fois). Un
+/// segment qui porte la demande d'horodatage de sa tranche (son `Timbre`) la
+/// donne à son paquet, pour la socket `horodatee` (une connexion de socket ;
+/// pas une fille : `demande_du_timbre`), à chaque envoi : Linux la garde sur le
+/// `skb_shared_info` qu'il partage avec chaque copie qu'il émet (`skb_clone`).
+/// Sauf quand la copie d'avant est encore tenue (dans une file de la carte :
+/// `pskb_copy`, qui ne recopie pas la demande), un hasard de sa mémoire, que
+/// rien ne fixe ici : chaque renvoi la porte. Rend vrai si un de ses segments
+/// (pas une réponse) a trouvé sa route.
 #[allow(clippy::too_many_arguments)]
 fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
                retenue: Option<&Arc<Retenue>>, horodatee: Option<&Weak<Socket>>, hachage_rst: Option<u32>) -> bool {
@@ -1642,11 +1643,14 @@ fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], i
         let mut entete = s.entete;
         entete.drapeaux |= dernier.entete.drapeaux & (ftcp::PSH | ftcp::FIN);
         let longueur = lot.iter().map(|x| x.longueur).sum();
-        let gso = match (par_lo, entier) {
+        let mut gso = match (par_lo, entier) {
             (true, true) => Gso::du_morceau(t, &a_envoyer, k, paquet, morceau.0),
             (true, false) => Gso::du_segment(t, &s),
             (false, _) => Gso::default(),
         };
+        // Un segment qui suit le premier de son morceau, parti seul : GSO a découpé le
+        // `sk_buff` après IP, qui l'a compté une fois.
+        gso.suite = k > morceau.0 && k < morceau.1;
         let routee = envoyer_segment(&entete, s.compte, source, distante, identifiant, ip, sa_route, longueur, gso, suivi, demande, hachage, |o| {
             t.copier_envoi(s.debut, o)
         });
@@ -1674,6 +1678,9 @@ struct Gso {
     taille_vraie: u32,
     fragments: u8,
     partage: Option<alloc::sync::Arc<()>>,
+    /// Il suit le premier segment de son `sk_buff`, découpé après IP (par une carte, ou
+    /// par lo au-delà de 64 Kio) : `ipv4::Envoi::suite_gso`.
+    suite: bool,
 }
 
 impl Gso {
@@ -1691,7 +1698,7 @@ impl Gso {
                 let bout = dernier.entete.seq.wrapping_add(dernier.longueur as u32);
                 let taille_vraie = m.taille_vraie.saturating_sub(m.fin.wrapping_sub(bout));
                 let (partage, fragments) = t.pour_lo(s.entete.seq, bout.wrapping_sub(s.entete.seq));
-                Gso { segments, taille, taille_vraie, fragments, partage }
+                Gso { segments, taille, taille_vraie, fragments, partage, suite: false }
             }
             // Le FIN seul d'une connexion : un `sk_buff` sans octets (`tcp_send_fin`), sa tête.
             _ if s.longueur == 0 && s.entete.drapeaux & ftcp::FIN != 0 && matches!(s.compte, Compte::Neuf | Compte::Renvoi) => {
@@ -1708,7 +1715,7 @@ impl Gso {
     /// les pages du morceau, dont il tient les fragments (`__skb_frag_ref`).
     fn du_segment(t: &Tcb<Paquet>, s: &itcp::Sortant) -> Gso {
         let fragments = t.fragments_de(s.entete.seq, s.longueur as u32);
-        Gso { segments: 1, taille: 0, taille_vraie: (paquet::TAILLE_VIDE + s.longueur) as u32, fragments, partage: None }
+        Gso { segments: 1, taille: 0, taille_vraie: (paquet::TAILLE_VIDE + s.longueur) as u32, fragments, partage: None, suite: false }
     }
 }
 
@@ -2022,6 +2029,7 @@ fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], 
     let n = ftcp::longueur_entete(&h.options);
     let paquet = Paquet::vide(n + longueur);
     let routee = route.is_some();
+    let suite_gso = gso.suite;
     // Chacun de ses segments compte (`TCP_ADD_STATS(OUTSEGS, tcp_skb_pcount)`) ; IP, le
     // paquet une fois.
     let segments = u32::from(gso.segments).max(1);
@@ -2065,7 +2073,7 @@ fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], 
         ne_pas_fragmenter: ipv4::ne_pas_fragmenter(ip.pmtudisc, destination), mtu: ipv4::mtu_d_envoi(ip.pmtudisc, &chemin, destination), confirmer: false,
         // TCP ne parle jamais à un groupe (`connect` le refuse, un SYN pour
         // un groupe est jeté) : IP_MULTICAST_LOOP n'a rien à régler.
-        options: ip.options, destination_finale: finale, boucle_mc: true,
+        options: ip.options, destination_finale: finale, boucle_mc: true, suite_gso,
     };
     ipv4::emettre(chemin, &envoi, p);
     true

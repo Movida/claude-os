@@ -580,6 +580,12 @@ pub struct Envoi {
     /// IP_MULTICAST_LOOP (`sk_mc_loop` ; vrai pour un paquet du noyau) :
     /// vers un groupe de la carte, une copie revient à la machine.
     pub boucle_mc: bool,
+    /// Un segment de TCP qui suit le premier de son `sk_buff`, que GSO découpe
+    /// après IP (par une carte, ou par lo au-delà de 64 Kio : tcp.rs,
+    /// `emettre_tcb`) : IP a compté le `sk_buff` une fois, avec son premier
+    /// segment (OutRequests à `__ip_local_out`, OutTransmits à
+    /// `ip_finish_output2`, avant la carte).
+    pub suite_gso: bool,
 }
 
 /// Le chemin vers `destination` d'un envoi qui ne demande pas de source
@@ -808,7 +814,9 @@ pub fn options_d_un_envoi(p: &mut Paquet) -> Option<ipv4::Options> {
 /// `ip_output`, comme l'unicast : ni copie, ni regard sur le TTL (mesuré :
 /// un TTL 0 sort).
 pub fn emettre(c: Chemin, e: &Envoi, p: Paquet) {
-    MIB.ip(Ip::OutRequests);
+    if !e.suite_gso {
+        MIB.ip(Ip::OutRequests);
+    }
     let mut entete = [0u8; ipv4::ENTETE + ipv4::OPTIONS_MAX];
     let n = ipv4::ENTETE + e.options.longueur as usize;
     let heure = if e.options.places.horodatage_heure { super::icmp::horodatage() } else { 0 };
@@ -977,7 +985,9 @@ fn envoyer(c: Chemin, e: &Envoi, options: &[u8], mut p: Paquet, decalage: u16, s
     entete[ipv4::ENTETE..].copy_from_slice(options);
     ipv4::ecrire(entete, &en_tete(e, longueur, decalage, suite));
     let Some(i) = interface_de(&c) else { return };
-    MIB.ip(Ip::OutTransmits);
+    if !e.suite_gso {
+        MIB.ip(Ip::OutTransmits);
+    }
     // Par lo (une de nos adresses, ou un envoi forcé par lo) : pas de voisin
     // (IFF_NOARP), une adresse matérielle nulle ; et le paquet garde sa route
     // (voir l'en-tête) : il sera vu arrivé par l'interface de l'entrée locale

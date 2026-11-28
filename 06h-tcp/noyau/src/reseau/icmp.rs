@@ -286,7 +286,7 @@ fn repondre(h: &format_ipv4::Ipv4, entete: &ipv4::EnteteRecu, reponse: &Icmp, mo
     let envoi = Envoi {
         source: h.destination, destination, protocole: format_ipv4::ICMP, ttl: ipv4::TTL_DEFAUT, tos: h.tos,
         identifiant: ipv4::identifiant(destination, h.destination, format_ipv4::ICMP), ne_pas_fragmenter: false, mtu: ipv4::mtu_vers(&chemin, destination), confirmer: false,
-        options, destination_finale: h.source, boucle_mc: true,
+        options, destination_finale: h.source, boucle_mc: true, suite_gso: false,
     };
     // Ses `sk_buff` chez Linux (`icmp_push_reply`, par `ip_append_data`) : leur taille
     // vraie, que voit SO_RCVBUF du ping qui la reçoit par lo.
@@ -376,7 +376,7 @@ pub fn envoyer_erreur(genre: u8, code: u8, info: u32, origine: &[u8], options: &
     let envoi = Envoi {
         source, destination, protocole: format_ipv4::ICMP, ttl: ipv4::TTL_DEFAUT, tos: (h.tos & 0x1E) | 0xC0,
         identifiant: ipv4::identifiant(destination, source, format_ipv4::ICMP), ne_pas_fragmenter: false, mtu: ipv4::mtu_vers(&chemin, destination), confirmer: false,
-        options: echo, destination_finale: h.source, boucle_mc: true,
+        options: echo, destination_finale: h.source, boucle_mc: true, suite_gso: false,
     };
     p.poser_assemblage(&assemblage(&envoi, icmp::ENTETE + n, ipv4::par_lo(&chemin)));
     MIB.icmp_sortie(genre);

@@ -141,6 +141,7 @@ fn emettre(e: Envoi) {
         options,
         destination_finale: e.destination,
         boucle_mc: true,
+        suite_gso: false,
     };
     ipv4::emettre(chemin, &envoi, p);
 }

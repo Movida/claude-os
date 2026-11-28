@@ -489,7 +489,7 @@ impl Depart {
                 .unwrap_or(ipv4::TTL_DEFAUT),
             tos: self.tos,
             identifiant, ne_pas_fragmenter: self.ne_pas_fragmenter(pmtudisc, charge), mtu: self.mtu, confirmer: self.confirmer,
-            options: self.options, destination_finale: self.destination_finale, boucle_mc: inet.options.mc_loop,
+            options: self.options, destination_finale: self.destination_finale, boucle_mc: inet.options.mc_loop, suite_gso: false,
         }
     }
 

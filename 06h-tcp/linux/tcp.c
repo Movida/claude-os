@@ -3848,6 +3848,29 @@ static void tso_de_lo(void)
  * (mesuré sous 6.18.33 : 2,6 Mo écrits jusqu'à EAGAIN, lus par 64 Kio sans jamais attendre).
  * Sans le découpage, la longueur de l'en-tête IP (16 bits) débordait : le récepteur perdait
  * 64 Kio, et attendait un renvoi (le RTO). */
+static long long compteur_ip(const char *nom)
+{
+    static char t[8192];
+    FILE *f = fopen("/proc/net/snmp", "r");
+    size_t n = f ? fread(t, 1, sizeof t - 1, f) : 0;
+    if (f)
+        fclose(f);
+    t[n] = 0;
+    /* La ligne des noms d'Ip, puis celle des valeurs, colonne pour colonne. */
+    char *noms = strstr(t, "Ip: "), *valeurs = noms ? strstr(noms + 1, "Ip: ") : NULL;
+    if (!valeurs)
+        return -1;
+    for (char *x = noms + 4, *v = valeurs + 4; *x != '\n' && *v;) {
+        size_t l = strcspn(x, " \n");
+        if (l == strlen(nom) && strncmp(x, nom, l) == 0)
+            return atoll(v);
+        x += l + (x[l] == ' ');
+        v += strcspn(v, " \n");
+        v += *v == ' ';
+    }
+    return -1;
+}
+
 static void gso_avant_lo(void)
 {
     static char b[65536];
@@ -3855,11 +3878,17 @@ static void gso_avant_lo(void)
     paire(&c, &a);
     fcntl(c, F_SETFL, O_NONBLOCK);
     long r, ecrit = 0, lu = 0;
+    long long entres = compteur_ip("InReceives"), sortis = compteur_ip("OutRequests");
     while ((r = send(c, b, sizeof b, 0)) > 0)
         ecrit += r;
     while (lu < ecrit && (r = recv(a, b, sizeof b, MSG_DONTWAIT)) > 0)
         lu += r;
+    entres = compteur_ip("InReceives") - entres, sortis = compteur_ip("OutRequests") - sortis;
     verifier(ecrit > 1000000 && lu == ecrit, "GSO avant lo : un sk_buff de plus de 64 Kio arrive en ses segments, une file pleine se lit sans attendre");
+    /* IP compte le sk_buff une fois, avant GSO (OutRequests, à __ip_local_out) ; chacun de ses
+     * segments à l'arrivée (InReceives). Sur une machine où d'autres programmes parlent, leur
+     * trafic s'ajoute aux deux : la vingtaine de sk_buff découpés reste au-dessus du bruit. */
+    verifier(sortis > 0 && entres > sortis, "GSO avant lo : IP compte le sk_buff une fois a l'envoi, ses segments a l'arrivee");
     close(c), close(a);
 }
 
