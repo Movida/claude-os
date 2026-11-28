@@ -71,8 +71,9 @@ const MAX: usize = 1000;
 pub const MTU: u32 = 65_536;
 /// La plus grande trame d'IPv4 que `lo` prend d'un coup, en-tête Ethernet compris (son
 /// `gso_ipv4_max_size`, `GSO_LEGACY_MAX_SIZE` : celle de toute interface que rien ne
-/// règle ; `loopback_setup` ne relève que `tso_max_size`) : un datagramme d'UDP de
-/// plusieurs segments, à partir de là, part en ses segments (interface.rs, `emettre`).
+/// règle ; `loopback_setup` ne relève que `tso_max_size`) : un datagramme d'UDP ou un
+/// paquet de TCP de plusieurs segments, à partir de là, part en ses segments (interface.rs,
+/// `emettre` ; tcp.rs, `tient_dans_lo`).
 pub const GSO_MAX: usize = 65_536;
 /// Son adresse et son réseau.
 pub const ADRESSE: [u8; 4] = [127, 0, 0, 1];

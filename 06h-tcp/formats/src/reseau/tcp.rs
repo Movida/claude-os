@@ -75,14 +75,18 @@ pub struct Tcp {
     pub options: Options,
 }
 
-/// La somme du pseudo-en-tête d'IPv4.
-fn pseudo(source: [u8; 4], destination: [u8; 4], longueur: u16) -> u32 {
+/// La somme du pseudo-en-tête d'IPv4. La longueur est sur 32 bits comme
+/// celle de `tcp_v4_check` (`csum_tcpudp_nofold`) : un segment que GSO
+/// découpera plus tard peut dépasser 65 535 octets, et sa somme partielle
+/// compte alors ses deux mots (l'ajouter à `depart` : la RFC 1071, 2.A, la
+/// somme des mots ne dépend pas de leur ordre).
+fn pseudo(source: [u8; 4], destination: [u8; 4], longueur: u32) -> u32 {
     let mut p = [0u8; 12];
     p[..4].copy_from_slice(&source);
     p[4..8].copy_from_slice(&destination);
     p[9] = super::ipv4::TCP;
-    p[10..].copy_from_slice(&longueur.to_be_bytes());
-    somme(&p, 0)
+    p[10..].copy_from_slice(&(longueur as u16).to_be_bytes());
+    somme(&p, longueur >> 16)
 }
 
 /// Lit les options de `o` (ce qui suit les 20 octets de l'en-tête).
@@ -126,7 +130,7 @@ fn options(mut o: &[u8], syn: bool) -> Options {
 /// La somme du segment `o` (en-tête compris), de `source` vers `destination`,
 /// est-elle juste ? (Plus de 65 535 octets : jamais.)
 pub fn somme_juste(o: &[u8], source: [u8; 4], destination: [u8; 4]) -> bool {
-    o.len() <= u16::MAX as usize && plier(somme(o, pseudo(source, destination, o.len() as u16))) == 0
+    o.len() <= u16::MAX as usize && plier(somme(o, pseudo(source, destination, o.len() as u32))) == 0
 }
 
 /// Lit le segment `o` (la charge d'un paquet IPv4 de `source` vers
@@ -179,8 +183,10 @@ pub fn longueur_entete(o: &Options) -> usize {
 /// pseudo-en-tête, pliée, sans complément (CHECKSUM_PARTIAL :
 /// `__tcp_v4_send_check` y met `~tcp_v4_check(len, saddr, daddr, 0)`, que la
 /// carte, ou GSO, achève en y ajoutant le segment). Mesuré par lo, Linux 6.18 :
-/// 0xFE32 pour 42 octets de 127.0.0.1 à lui-même, 0x09E1 pour 3032.
-pub fn somme_partielle(source: [u8; 4], destination: [u8; 4], longueur: u16) -> u16 {
+/// 0xFE32 pour 42 octets de 127.0.0.1 à lui-même, 0x09E1 pour 3032, et 0x722A
+/// pour 95 264 : un `sk_buff` de plus de 64 Kio, que GSO découpe avant lo,
+/// garde la longueur entière dans sa somme (sur 32 bits : `pseudo`).
+pub fn somme_partielle(source: [u8; 4], destination: [u8; 4], longueur: u32) -> u16 {
     !plier(pseudo(source, destination, longueur))
 }
 
@@ -232,9 +238,9 @@ pub fn ecrire(o: &mut [u8], t: &Tcp, source: [u8; 4], destination: [u8; 4], comp
         }
     }
     let s = if complete {
-        plier(somme(o, pseudo(source, destination, o.len() as u16)))
+        plier(somme(o, pseudo(source, destination, o.len() as u32)))
     } else {
-        somme_partielle(source, destination, o.len() as u16)
+        somme_partielle(source, destination, o.len() as u32)
     };
     o[16..18].copy_from_slice(&s.to_be_bytes());
 }

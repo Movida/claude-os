@@ -2151,21 +2151,42 @@ static int horodatage_ok(const struct entree *e, int r, unsigned info, unsigned 
         && e->ee_info == info && e->ee_data == data;
 }
 
-/* La somme d'UDP ou de TCP de la trame `o` (l'en-tête Ethernet devant) est-elle la
- * partielle que Linux laisse par lo (CHECKSUM_PARTIAL : le pseudo-en-tête seul, plié,
- * sans complément), ou, sans `partielle`, l'entière ? */
-static int somme_ok(const unsigned char *o, int partielle)
+/* La somme de contrôle de `n` octets (RFC 1071, `n` pair) : 0 pour un en-tête d'IP juste. */
+static unsigned somme16(const unsigned char *p, int n)
+{
+    unsigned s = 0;
+    for (int i = 0; i < n; i += 2)
+        s += p[i] << 8 | p[i + 1];
+    while (s >> 16)
+        s = (s & 0xffff) + (s >> 16);
+    return ~s & 0xffff;
+}
+
+/* La somme d'UDP ou de TCP de la trame `o` (l'en-tête Ethernet devant, `octets` en tout) est-elle
+ * la partielle que Linux laisse par lo (CHECKSUM_PARTIAL : le pseudo-en-tête seul, plié, sans
+ * complément), ou, sans `partielle`, l'entière ? Quand l'en-tête d'IP dit 0 pour sa longueur
+ * (un sk_buff de plus de 65 535 octets, `iph_set_totlen`), celle de la trame, et sa somme la
+ * compte sur 32 bits (`csum_tcpudp_nofold`). */
+static int somme_ok_de(const unsigned char *o, int partielle, long octets)
 {
     const unsigned char *ip = o + 14;
-    int ihl = (ip[0] & 15) * 4, total = ip[2] << 8 | ip[3], place = ip[9] == IPPROTO_TCP ? 16 : 6;
-    unsigned s = ip[9] + (total - ihl);
+    int ihl = (ip[0] & 15) * 4, place = ip[9] == IPPROTO_TCP ? 16 : 6;
+    long total = ip[2] << 8 | ip[3];
+    if (total == 0)
+        total = octets - 14;
+    unsigned long longueur = total - ihl, s = ip[9] + (longueur >> 16) + (longueur & 0xffff);
     for (int i = 12; i < 20; i += 2)
         s += ip[i] << 8 | ip[i + 1];
-    for (int i = ihl; !partielle && i < total; i += 2)
+    for (long i = ihl; !partielle && i < total; i += 2)
         s += ip[i] << 8 | (i + 1 < total ? ip[i + 1] : 0);
     while (s >> 16)
         s = (s & 0xffff) + (s >> 16);
-    return partielle ? (unsigned)(ip[ihl + place] << 8 | ip[ihl + place + 1]) == s : s == 0xffff;
+    return partielle ? (unsigned long)(ip[ihl + place] << 8 | ip[ihl + place + 1]) == s : s == 0xffff;
+}
+
+static int somme_ok(const unsigned char *o, int partielle)
+{
+    return somme_ok_de(o, partielle, 0);
 }
 
 /* La trame de lo d'un datagramme UDP de données `d` (n octets) : 12 octets nuls, le
@@ -2660,6 +2681,8 @@ static void horodatages_memoire_tcp(void)
 }
 
 static int envoyer_horodate(int s, int v, int drapeaux);
+static void horodatages_d_un_sk_buff_entier(void);
+static void horodatage_de_plus_de_64_kio(void);
 static void horodatage_route_source(void);
 
 static void horodatages_emission_tcp(void)
@@ -2791,8 +2814,118 @@ static void horodatages_emission_tcp(void)
     verifier(ok, "SO_TIMESTAMPING TCP : un envoi partiel, non bloquant : une entree ACK, la cle du dernier octet copie");
     close(c);
     close(d);
+    horodatages_d_un_sk_buff_entier();
+    horodatage_de_plus_de_64_kio();
     horodatage_route_source();
     horodatages_memoire_tcp();
+}
+
+/* Un sk_buff de plusieurs segments (TCP_MAXSEG 1000 : 988 octets par segment), 3000
+ * octets d'un envoi : lo le fait passer entier (sa TSO). SCHED et SND voient sa trame
+ * (3066 octets : Ethernet, IP, TCP et ses options, les données) ; l'ACK unique qui le
+ * rend fait l'entrée ACK, qui copie ses 3000 octets. Découpé en segments par lo, les ACK
+ * de chacun l'auraient rogné d'abord (`tcp_trim_head`) : l'entrée n'en aurait copié que
+ * le reste. */
+static void horodatages_d_un_sk_buff_entier(void)
+{
+    static char b[3000], o[8192];
+    int c, d, un = 1, mss = 1000;
+    struct sockaddr_in t;
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(l, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof mss);
+    lier_tcp(l, &t), listen(l, 1);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(c, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof mss);
+    connect(c, (void *)&t, sizeof t);
+    d = accept(l, NULL, NULL);
+    close(l);
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
+    int ok = poser(c, TSG_OLD, TSF_TX_SOFTWARE | TSF_TX_SCHED | TSF_TX_ACK | TSF_SOFTWARE | TSF_OPT_ID) == 0;
+    ok &= send(c, b, sizeof b, 0) == (long)sizeof b;
+    attendre_ms(50);
+    /* Les entrées, dans l'ordre : SCHED (1), SND (0), ACK (2), la clé au dernier octet. */
+    static const unsigned sortes[3] = {1, 0, 2};
+    static const long longueurs[3] = {3066, 3066, 3000};
+    for (int i = 0; i < 4; i++) {
+        char ctl[512];
+        struct iovec io = {o, sizeof o};
+        struct msghdr m = {NULL, 0, &io, 1, ctl, sizeof ctl, 0};
+        long r = recvmsg(c, &m, MSG_ERRQUEUE | MSG_DONTWAIT);
+        if (i == 3) {
+            ok &= r < 0 && errno == EAGAIN;
+            break;
+        }
+        /* La sock_extended_err : ee_origin à l'octet 4, ee_info et ee_data aux mots 2 et 3. */
+        unsigned char ee[16] = {0};
+        uint32_t w[4] = {0};
+        for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+            if (h->cmsg_level == SOL_IP && h->cmsg_type == IP_RECVERR)
+                memcpy(ee, CMSG_DATA(h), sizeof ee), memcpy(w, ee, sizeof w);
+        ok &= r == longueurs[i] && m.msg_flags == MSG_ERRQUEUE && ee[4] == 4 && w[2] == sortes[i] && w[3] == 2999;
+    }
+    verifier(ok, "SO_TIMESTAMPING TCP : un sk_buff de quatre segments passe lo entier : SCHED et SND sa trame (3066), l'ACK ses 3000 octets");
+    close(c);
+    while (recv(d, b, sizeof b, MSG_DONTWAIT) > 0)
+        ;
+    close(d);
+}
+
+/* Un sk_buff de TCP de plus de 64 Kio : tcp_grow_skb y absorbe, avant l'envoi, le sk_buff suivant
+ * (jusqu'à deux segments, le minimum de tcp_tso_segs), au-delà de sk_gso_max_size. Il dépasse ce
+ * que lo prend d'un coup : GSO le découpe en ses segments avant lo. SCHED, lui, est pris dans
+ * __dev_queue_xmit, avant la découpe : il voit le sk_buff ENTIER. Sa trame dépasse ce que les 16
+ * bits de l'en-tête d'IP disent : la longueur y est 0 (iph_set_totlen), et la somme de TCP, la
+ * partielle, garde la longueur entière sur 32 bits (csum_tcpudp_nofold). Mesuré sous 6.18.33 :
+ * 64 Kio écrits par envoi jusqu'à EAGAIN, l'autre bout lisant, la troisième entrée de la file
+ * d'erreurs fait 95 298 octets (95 232 de données), longueur d'IP 0, somme 0x722A (5 passages sur
+ * 5) ; les autres, des segments seuls, ont la longueur d'IP de leur trame. Ce qu'on exige : qu'il
+ * y en ait au moins une, que chaque entrée soit juste, et que l'autre bout ait tout reçu.
+ *
+ * Chaque tour lit sans attendre : lo livre dans l'appel même, et une lecture qui rouvre la
+ * fenêtre fait partir la suite tout de suite ; une lecture qui finit avant tout ce qui a été
+ * écrit dit qu'un paquet s'est perdu en route, et ne reviendra qu'à un renvoi : par exemple
+ * un paquet entier de lo, de 64 Kio et plus, jeté faute de place dans SO_RCVBUF, quand Linux
+ * le prend tant que la file ne dépasse pas déjà la limite (`tcp_can_ingest`). Les deux
+ * exigences ont chacune leur ligne : un échec dit laquelle tombe. */
+static void horodatage_de_plus_de_64_kio(void)
+{
+    static char b[1 << 16];
+    static unsigned char o[1 << 18];
+    int c, d;
+    tcp_connectee(&c, &d);
+    int ok = poser(c, TSG_OLD, TSF_TX_SCHED | TSF_SOFTWARE) == 0;
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    long ecrit = 0, lu = 0, entrees = 0, grosses = 0, plus_grande = 0;
+    for (int tour = 0; tour < 12; tour++) {
+        long r;
+        while ((r = send(c, b, sizeof b, 0)) > 0)
+            ecrit += r;
+        while (lu < ecrit && (r = recv(d, b, sizeof b, MSG_DONTWAIT)) > 0)
+            lu += r;
+        for (;;) {
+            struct iovec io = {o, sizeof o};
+            char ctl[512];
+            struct msghdr m = {NULL, 0, &io, 1, ctl, sizeof ctl, 0};
+            if ((r = recvmsg(c, &m, MSG_ERRQUEUE | MSG_DONTWAIT)) < 0)
+                break;
+            entrees++;
+            long total = o[16] << 8 | o[17];
+            int grosse = r > 14 + 65535;
+            /* La longueur d'IP : celle de la trame, ou 0 au-delà de 65 535 ; l'en-tête d'IP et
+             * la somme de TCP justes pour elle. */
+            ok &= r >= 14 + 20 + 32 && o[14] == 0x45 && o[23] == IPPROTO_TCP && total == (grosse ? 0 : r - 14)
+                && somme_ok_de(o, 1, r) && !somme16(o + 14, 20);
+            grosses += grosse;
+            plus_grande = r > plus_grande ? r : plus_grande;
+        }
+    }
+    printf("[linux] options-socket : SCHED de TCP, %ld entrees dont %ld de plus de 64 Kio (la plus grande : %ld octets), %ld octets ecrits, %ld lus\n",
+           entrees, grosses, plus_grande, ecrit, lu);
+    verifier(ok && grosses >= 1,
+             "SO_TIMESTAMPING TCP : un sk_buff de plus de 64 Kio (GSO le decoupe avant lo) : SCHED voit sa trame entiere, longueur d'IP 0, somme de TCP sur 32 bits");
+    verifier(lu == ecrit, "SO_TIMESTAMPING TCP, un sk_buff de plus de 64 Kio : l'autre bout a tout recu, sans attendre");
+    close(c);
+    close(d);
 }
 
 /* Une route source (IP_OPTIONS, LSRR) : l'en-tête d'IP va à sa première étape, et la route finit

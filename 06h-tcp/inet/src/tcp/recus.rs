@@ -166,13 +166,14 @@ impl<P: Charge> Recu<P> {
         }
     }
 
-    /// Les segments qu'il porte (`gso_segs`, un au moins) : plusieurs après une fusion
-    /// dans la file `backlog` ou la file hors d'ordre ; ce que compte chaque segment
-    /// reçu (`tcp_segs_in`) et chaque perte (`sk_drops_skbadd`).
+    /// Les segments qu'il porte (`gso_segs`, un au moins) : plusieurs venu entier par lo
+    /// (`Charge::segments`), ou après une fusion dans la file `backlog` ou la file hors
+    /// d'ordre ; ce que compte chaque segment reçu (`tcp_segs_in`) et chaque perte
+    /// (`sk_drops_skbadd`).
     pub fn segments(&self) -> u32 {
         match &self.fondu {
             Some(f) => f.segments,
-            None => 1,
+            None => self.tete.segments().max(1),
         }
     }
 
@@ -180,7 +181,8 @@ impl<P: Charge> Recu<P> {
     pub fn segments_de_donnees(&self) -> u32 {
         match &self.fondu {
             Some(f) => f.segments_de_donnees,
-            None => u32::from(!self.tete.octets().is_empty()),
+            None if self.tete.octets().is_empty() => 0,
+            None => self.tete.segments().max(1),
         }
     }
 
@@ -200,7 +202,11 @@ impl<P: Charge> Recu<P> {
     pub fn taille_des_segments(&self) -> u32 {
         match &self.fondu {
             Some(f) if f.segments > 1 => f.taille_segments,
-            _ => self.longueur() as u32,
+            Some(_) => self.longueur() as u32,
+            None => match self.tete.taille_des_segments() {
+                0 => self.longueur() as u32,
+                t => t,
+            },
         }
     }
 
@@ -278,7 +284,10 @@ impl<P: Charge> Recu<P> {
                 self.tete.completer(o);
             }
         } else {
-            let Recu { tete, fondu } = autre;
+            let Recu { mut tete, fondu } = autre;
+            if !tete.lineaire() {
+                tete.tete_rendue();
+            }
             if !tete.octets().is_empty() {
                 f.suite.push_back(tete);
             }

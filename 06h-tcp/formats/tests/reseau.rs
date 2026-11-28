@@ -212,12 +212,15 @@ fn udp_abime() {
 
 /// La somme partielle de TCP (CHECKSUM_PARTIAL), mesurée par lo sous Linux 6.18 :
 /// 0xFE32 pour un segment de 42 octets (l'en-tête de 32 et 10 de données), 0x09E1
-/// pour 3032 (la retenue repliée), quels que soient ses ports et ses octets.
+/// pour 3032 (la retenue repliée), quels que soient ses ports et ses octets ; et 0x722A pour
+/// les 95 264 octets d'un `sk_buff` de plus de 64 Kio (GSO le découpe avant lo : sa longueur,
+/// sur 32 bits, est entière dans la somme).
 #[test]
 fn tcp_somme_partielle() {
     let lo = [127, 0, 0, 1];
     assert_eq!(tcp::somme_partielle(lo, lo, 42), 0xfe32);
     assert_eq!(tcp::somme_partielle(lo, lo, 3032), 0x09e1);
+    assert_eq!(tcp::somme_partielle(lo, lo, 95264), 0x722a);
     let t = tcp::Tcp { source: 0xeb5e, destination: 0x9f57, seq: 7, drapeaux: tcp::ACK, ..tcp::Tcp::default() };
     let mut o = vec![0u8; 30];
     tcp::ecrire(&mut o, &t, lo, lo, false);
@@ -801,7 +804,7 @@ fn tcp_ecrit_puis_relu() {
     assert!(tcp::lire(&o, s, d, true).is_ok());
     // La somme partielle (lo) : relu sans la vérifier.
     let o = segment(&t, b"abc", s, d, false);
-    assert_eq!(&o[16..18], &tcp::somme_partielle(s, d, o.len() as u16).to_be_bytes());
+    assert_eq!(&o[16..18], &tcp::somme_partielle(s, d, o.len() as u32).to_be_bytes());
     assert_eq!(tcp::lire(&o, s, d, true), Err(Erreur::Somme));
     assert!(tcp::lire(&o, s, d, false).is_ok());
 }

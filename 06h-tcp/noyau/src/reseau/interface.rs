@@ -209,7 +209,7 @@ pub fn decrire(i: &Interface) -> impl core::fmt::Display + '_ {
 }
 
 /// La trame `p` (de la liaison au bout) est-elle d'UDP ? Seuls les datagrammes d'UDP font de
-/// plusieurs segments un `sk_buff` que l'interface découpe.
+/// plusieurs segments un `sk_buff` que l'interface découpe (TCP fait les siens avant : tcp.rs).
 fn est_udp(p: &Paquet) -> bool {
     p.donnees().get(formats::reseau::ethernet::ENTETE + 9) == Some(&formats::reseau::ipv4::UDP)
 }

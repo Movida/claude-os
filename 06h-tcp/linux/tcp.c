@@ -62,7 +62,9 @@
  *     960 octets, la queue qui grandit jusqu'à sa taille visée sans regarder SO_SNDBUF, MSG_EOR
  *     et MSG_OOB, le SYN, POLLOUT, les pages épinglées de MSG_ZEROCOPY ;
  *   - la file de lecture aussi : les paquets qui se fondent à l'arrivée, la mémoire rendue à la
- *     fin d'un `sk_buff`, le FIN seul ou fondu.
+ *     fin d'un `sk_buff`, le FIN seul ou fondu ;
+ *   - la TSO de lo : un `sk_buff` de plusieurs segments y passe entier, compté en segments et
+ *     acquitté d'un ACK.
  * Les valeurs comparées sont celles d'un Linux 6.18 à sa configuration par défaut, sur l'hôte (le
  * Linux de référence) comme chez nous. Les délais sont des multiples de 4 ms (le tic du noyau :
  * HZ = 250 sous WSL, 1000 sous le Linux de référence).
@@ -1606,9 +1608,16 @@ static uint32_t champ(int s, int decalage)
 }
 
 #define TCPI_RCV_SSTHRESH 64
+#define TCPI_RTT 68
+#define TCPI_TOTAL_RETRANS 100
 #define TCPI_RCV_SPACE 96
 #define TCPI_SND_WND 228
 #define TCPI_RCV_WND 232
+#define TCPI_RCV_MSS 20
+#define TCPI_SEGS_OUT 136
+#define TCPI_SEGS_IN 140
+#define TCPI_DATA_SEGS_IN 152
+#define TCPI_DATA_SEGS_OUT 156
 
 static void *lire_tout(void *p)
 {
@@ -3787,6 +3796,73 @@ static unsigned remplir_par_8_kio(char *p, int zc)
     return (q32 - q16) / 16;
 }
 
+/* La TSO de lo : un sk_buff de plusieurs segments (TCP_MAXSEG 1000 : des segments de 988
+ * octets) y passe entier, en un paquet. Le récepteur compte ses segments (tcpi_segs_in,
+ * tcpi_data_segs_in : 4), mesure leur taille (tcpi_rcv_mss 988, pas 3000), l'acquitte d'un
+ * seul ACK (tcpi_segs_out + 1 ; l'émetteur, tcpi_segs_in + 1) et le garde à la taille vraie
+ * qu'il avait chez l'émetteur : sa tête et ses octets, 3960 (SO_MEMINFO). Découpé en quatre
+ * paquets, il en aurait coûté quatre têtes, et trois ACK de plus (le mode « quickack »).
+ *
+ * Deux choses y dépendent de l'instant, sous Linux aussi. Un sk_buff ne porte que ce que le
+ * débit estimé envoie en une milliseconde (`tcp_tso_autosize`) : après une poignée de main de
+ * plus de 5 ms (une machine chargée), 3000 octets en font deux (mesuré : deux fois sur cent
+ * chez nous, quatorze calculs à côté de QEMU). Et la sonde de fin de rafale renvoie le dernier
+ * segment si l'ACK tarde de quelques millisecondes. On recommence alors, cent fois au plus. */
+static void tso_de_lo(void)
+{
+    static char b[3000];
+    int ok = 0, mesure = 0;
+    for (int essai = 0; essai < 100 && !mesure; essai++) {
+        int port, l = ecoute(&port, 1), un = 1, mss = 1000;
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(c, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof mss);
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
+        struct sockaddr_in x = lo(port);
+        connect(c, (void *)&x, sizeof x);
+        int a = accept(l, NULL, NULL);
+        close(l);
+        if (champ(c, TCPI_RTT) < 2000) {
+            attendre_ms(20);
+            uint32_t in0 = champ(a, TCPI_SEGS_IN), din0 = champ(a, TCPI_DATA_SEGS_IN), out0 = champ(a, TCPI_SEGS_OUT);
+            uint32_t cin0 = champ(c, TCPI_SEGS_IN), cdout0 = champ(c, TCPI_DATA_SEGS_OUT);
+            ok = send(c, b, sizeof b, 0) == (long)sizeof b;
+            attendre_ms(50);
+            unsigned m[9] = {0};
+            socklen_t lm = sizeof m;
+            getsockopt(a, SOL_SOCKET, SO_MEMINFO, m, &lm);
+            ok &= champ(a, TCPI_SEGS_IN) - in0 == 4 && champ(a, TCPI_DATA_SEGS_IN) - din0 == 4 && champ(a, TCPI_RCV_MSS) == 988
+                && champ(a, TCPI_SEGS_OUT) - out0 == 1 && champ(c, TCPI_SEGS_IN) - cin0 == 1
+                && champ(c, TCPI_DATA_SEGS_OUT) - cdout0 == 4 && m[0] == 960 + 3000;
+            mesure = champ(c, TCPI_TOTAL_RETRANS) == 0;
+        }
+        close(c), close(a);
+    }
+    verifier(mesure && ok, "TSO de lo : 3000 octets en segments de 988, un paquet : 4 segments recus, rcv_mss 988, un ACK, 3960 octets");
+}
+
+/* Un sk_buff de TCP de plus de 64 Kio par lo : deux segments de plus de 32 Kio (le minimum de
+ * tcp_tso_segs, quand tcp_grow_skb y absorbe le suivant), dont la trame dépasse ce que lo
+ * prend d'un coup (gso_ipv4_max_size). GSO le découpe en ses segments avant lo
+ * (gso_features_check), et le récepteur reçoit tout aussitôt : chaque lecture d'une file
+ * pleine rouvre la fenêtre, et ce qu'y envoie l'émetteur est arrivé quand elle revient
+ * (mesuré sous 6.18.33 : 2,6 Mo écrits jusqu'à EAGAIN, lus par 64 Kio sans jamais attendre).
+ * Sans le découpage, la longueur de l'en-tête IP (16 bits) débordait : le récepteur perdait
+ * 64 Kio, et attendait un renvoi (le RTO). */
+static void gso_avant_lo(void)
+{
+    static char b[65536];
+    int c, a;
+    paire(&c, &a);
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    long r, ecrit = 0, lu = 0;
+    while ((r = send(c, b, sizeof b, 0)) > 0)
+        ecrit += r;
+    while (lu < ecrit && (r = recv(a, b, sizeof b, MSG_DONTWAIT)) > 0)
+        lu += r;
+    verifier(ecrit > 1000000 && lu == ecrit, "GSO avant lo : un sk_buff de plus de 64 Kio arrive en ses segments, une file pleine se lit sans attendre");
+    close(c), close(a);
+}
+
 /* La file d'envoi comptée comme Linux (mesuré sous 6.18.33 ; notre
  * inet/src/tcp/tranches.rs) : un `sk_buff` coûte une tête de 960 octets et ses données ; la
  * queue, tant qu'elle n'est pas partie, grandit jusqu'à sa taille visée (la moitié de la plus
@@ -3947,14 +4023,13 @@ static void file_de_lecture(void)
         attendre_ms(8);
         r[i] = file_lecture(a);
     }
-    verifier(r[1] - r[0] < r[0] && r[2] - r[1] == r[1] - r[0] && r[3] - r[2] == r[1] - r[0],
-             "file de lecture : ce qui suit se fond, sa tete rendue");
+    verifier(r[0] == 1960 && r[1] == 2960 && r[2] == 3960 && r[3] == 4960, "file de lecture : ce qui suit se fond, sa tete rendue (1960, puis 1000 de plus)");
     verifier(recv(a, b, 500, 0) == 500 && file_lecture(a) == r[3], "file de lecture : lue en partie, rien ne revient");
     verifier(recv(a, b, 3500, 0) == 3500 && file_lecture(a) == 0, "file de lecture : lue en entier, tout revient");
     shutdown(c, SHUT_WR);
     attendre_ms(8);
     unsigned f = file_lecture(a);
-    verifier(f > 0 && recv(a, b, 10, 0) == 0 && file_lecture(a) == 0, "file de lecture : un FIN seul compte, jusqu'a la lecture de 0");
+    verifier(f == 960 && recv(a, b, 10, 0) == 0 && file_lecture(a) == 0, "file de lecture : un FIN seul compte (960), jusqu'a la lecture de 0");
     close(c), close(a);
     paire(&c, &a);
     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
@@ -4025,6 +4100,8 @@ int main(void)
     morte_mais_tenue();
     file_d_envoi();
     file_de_lecture();
+    tso_de_lo();
+    gso_avant_lo();
     herites();
     peek_avec_decalage();
     printf("[linux] tcp : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");

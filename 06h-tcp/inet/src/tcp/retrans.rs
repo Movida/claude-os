@@ -35,7 +35,7 @@ use super::congestion::{Phase, TCP_REORDERING};
 use super::debit::{Chrono, TxDebit};
 use super::rtt::RTO_MAX;
 use super::sack::{JIFFY, MIN_RTT_FENETRE, en_jiffies};
-use super::{Charge, Compte, Effets, Etat, Sortant, Tcb, apres, avant, reculer};
+use super::{Charge, Compte, Effets, Etat, Morceau, Sortant, Tcb, apres, avant, reculer};
 use formats::reseau::tcp;
 
 // Les drapeaux d'un ACK (les FLAG_ de net/ipv4/tcp_input.c).
@@ -959,7 +959,9 @@ impl<P: Charge> Tcb<P> {
             }
             let (e, n) = (self.file[i], self.tranches.len());
             match (self.tranche_entiere(e.seq, e.fin_seq), self.tranche_entiere(s.seq, s.fin_seq)) {
-                (Some(j), Some(k)) if k == j + 1 && self.fondre_tranches(j) => {}
+                // `tcp_can_collapse` : pas une tranche dont lo a livré un clone que le récepteur
+                // tient encore (`skb_cloned`) ; le renvoi s'arrête là, sans la suivante.
+                (Some(j), Some(k)) if k == j + 1 && !self.tranche_clonee(k) && self.fondre_tranches(j) => {}
                 // Hors des tranches (les essais qui posent la file à la main) : rien à fondre.
                 _ if n == 0 => {}
                 _ => break,
@@ -1030,8 +1032,16 @@ impl<P: Charge> Tcb<P> {
             if !self.couper(i, n as u32) {
                 return false;
             }
-        } else if (e.longueur() as i64) < place.min(mss) {
-            self.accoler(i, place.min(mss));
+        } else {
+            // `skb_unclone_keeptruesize` : le `sk_buff` se décroche toujours avant de repartir
+            // (`tcp_fragment` le fait pour la coupe, la branche sans coupe ici). Le clone que lo
+            // a livré au récepteur n'est plus partagé : il peut de nouveau y fondre ce qui arrive
+            // (`skb_try_coalesce` refuse le `to` cloné), et le renvoi part en clone du nouvel
+            // original.
+            self.decrocher_clone(e.seq);
+            if (e.longueur() as i64) < place.min(mss) {
+                self.accoler(i, place.min(mss));
+            }
         }
         let e = self.file[i];
         self.total_retrans += 1;
@@ -1041,7 +1051,9 @@ impl<P: Charge> Tcb<P> {
         let numero = self.compter_envoi(e.longueur() as usize);
         let prevu = self.compter_sortie(e.longueur() as usize);
         let timbre = self.timbre_du_renvoi(e.seq, e.longueur(), maintenant);
-        sortir(Sortant { entete: h, debut, longueur: e.longueur() as usize, numero, compte: Compte::Renvoi, timbre });
+        // Un morceau à lui seul (nous renvoyons segment par segment).
+        let morceau = (e.longueur() > 0).then(|| Morceau { fin: e.seq.wrapping_add(e.longueur()), taille_vraie: self.taille_vraie_du_renvoi(e.seq, e.longueur()) });
+        sortir(Sortant { entete: h, debut, longueur: e.longueur() as usize, numero, compte: Compte::Renvoi, timbre, morceau });
         self.file[i].numero = numero;
         self.file[i].envoi = maintenant;
         self.file[i].marques = (self.file[i].marques | DEJA_RENVOYE) & !COMPTE;

@@ -838,10 +838,22 @@ pub fn emettre(c: Chemin, e: &Envoi, p: Paquet) {
     if e.protocole == ipv4::UDP && p.contexte().segments > 1 {
         return envoyer(c, e, options, p, 0, false);
     }
-    if p.longueur() + n > e.mtu as usize {
+    if p.longueur() + n > e.mtu as usize && !segments_passent(&p, n, e.mtu) {
         return fragmenter(c, e, options, p);
     }
     envoyer(c, e, options, p, 0, false);
+}
+
+/// Un paquet de TCP de plusieurs segments (un `sk_buff` que TCP fait passer entier par lo,
+/// sa TSO : paquet.rs, `Contexte`) passe la MTU si chacun de ses segments la passe, son
+/// en-tête IP (`n` octets) et celui de TCP compris (`ip_finish_output_gso`,
+/// `skb_gso_validate_network_len`). Sinon, Linux le découpe puis fragmente chaque segment
+/// (sa « slowpath ») ; chez nous, TCP vient de vérifier la MTU sous le même verrou
+/// (`Tcb::verifier_mtu`), et le paquet entier irait à `fragmenter`.
+fn segments_passent(p: &Paquet, n: usize, mtu: u32) -> bool {
+    let c = p.contexte();
+    let entete_tcp = p.donnees().get(12).map_or(usize::MAX / 2, |d| usize::from(d >> 4) * 4);
+    c.segments > 1 && n + entete_tcp + usize::from(c.taille_segments) <= mtu as usize
 }
 
 /// `ip_fragment`, `ip_do_fragment` : un paquet trop grand. Avec DF, il ne passera pas :

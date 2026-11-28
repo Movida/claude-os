@@ -29,11 +29,13 @@
 //! tranches.rs, `Horodatage` : une demande neuve sur le même remplace
 //! l'ancienne, une coupe ou une fusion la déplace comme chez Linux). Le
 //! morceau qui part de ce `sk_buff` la donne à son premier segment, dont
-//! SCHED voit le morceau entier (la trame d'un `sk_buff` de plusieurs
-//! segments : `Demande::suite`), et le pilote de lo aussi (sa TSO le garde
-//! entier) ; par une carte, qui ne découpe pas, le pilote ne voit que le
-//! segment de la clé (GSO : `tcp_gso_tstamp`). Mesuré, MSS de 1000 par lo :
-//! 3000 octets font une entrée SCHED et une SND de 3066 octets. L'ACK qui
+//! SCHED voit le morceau entier. Par lo, le morceau part en un paquet (sa
+//! TSO, tcp.rs) : SCHED et le pilote le voient tel quel. Par une carte, nos
+//! segments partent un à un (ce que ferait GSO), et le premier porte la
+//! suite du morceau pour SCHED (`Demande::suite`) ; le pilote, qui ne
+//! découpe pas, ne voit que le segment de la clé (`tcp_gso_tstamp`). Mesuré,
+//! MSS de 1000 par lo : 3000 octets font une entrée SCHED et une SND de 3066
+//! octets. L'ACK qui
 //! rend le `sk_buff` (ou le rogne : plusieurs segments) et passe la clé fait
 //! l'entrée ACK (`acquitte`), une seule fois, avec ses octets. Avec
 //! OPT_TSONLY et OPT_STATS, l'entrée porte à la place des octets les
@@ -106,15 +108,14 @@ pub struct Demande {
     suite: Option<SuiteDuMorceau>,
 }
 
-/// Le reste d'un morceau de TCP (un `sk_buff` de plusieurs segments, que lo
-/// ou GSO découpe ; tcp.rs, `demande_du_timbre`) que son premier segment
-/// ajoute à sa trame pour en faire celle du `sk_buff` (`trame_du_morceau`) :
-/// les octets des segments qui suivent, les drapeaux de son dernier (PSH,
-/// FIN), et si le pilote le voit aussi (lo), ou seulement SCHED.
+/// Le reste d'un morceau de TCP (un `sk_buff` de plusieurs segments, que GSO
+/// découpe pour la carte ; tcp.rs, `demande_du_timbre`) que son premier
+/// segment ajoute à sa trame pour en faire celle du `sk_buff` que voit SCHED
+/// (`trame_du_morceau`) : les octets des segments qui suivent, et les drapeaux
+/// de son dernier (PSH, FIN).
 struct SuiteDuMorceau {
     octets: Paquet,
     drapeaux: u8,
-    au_pilote: bool,
 }
 
 impl Demande {
@@ -130,11 +131,11 @@ impl Demande {
         self
     }
 
-    /// La même, pour le premier segment d'un morceau de TCP : la suite du
-    /// morceau, ses `octets` et les `drapeaux` de son dernier segment, que voit
-    /// SCHED, et le pilote si `au_pilote`.
-    pub fn avec_suite(mut self: Box<Self>, octets: Paquet, drapeaux: u8, au_pilote: bool) -> Box<Demande> {
-        self.suite = Some(SuiteDuMorceau { octets, drapeaux, au_pilote });
+    /// La même, pour le premier segment d'un morceau de TCP qui part par une
+    /// carte : la suite du morceau, ses `octets` et les `drapeaux` de son
+    /// dernier segment, que voit SCHED.
+    pub fn avec_suite(mut self: Box<Self>, octets: Paquet, drapeaux: u8) -> Box<Demande> {
+        self.suite = Some(SuiteDuMorceau { octets, drapeaux });
         self
     }
 }
@@ -277,7 +278,7 @@ pub fn passer(p: &Paquet, point: u8, interface: u32) {
     }
     let Some(s) = d.socket.upgrade() else { return };
     let info = if point == SCHED { SCM_TSTAMP_SCHED } else { SCM_TSTAMP_SND };
-    let erreur = match d.suite.as_ref().filter(|x| point == SCHED || x.au_pilote) {
+    let erreur = match d.suite.as_ref().filter(|_| point == SCHED) {
         None => entree(&s, p.donnees(), p.taille_vraie(), info, d.cle, interface, d.stats.as_deref()),
         Some(x) => trame_du_morceau(p.donnees(), x).and_then(|t| entree(&s, t.donnees(), t.taille_vraie(), info, d.cle, interface, d.stats.as_deref())),
     };
@@ -290,8 +291,15 @@ pub fn passer(p: &Paquet, point: u8, interface: u32) {
 /// et `suite` le reste : ses octets ajoutés, la longueur d'IPv4 et sa somme
 /// refaites, les drapeaux de TCP du dernier segment (PSH, FIN) ajoutés, la
 /// somme de TCP partielle (celle que porte un `sk_buff` que la carte ou GSO
-/// découpera : mesuré par lo, Linux 6.18). None : plus de mémoire (rien ne
-/// sera dit de ce passage, comme le `skb_clone` qui échoue).
+/// découpera : mesuré par lo, Linux 6.18). Au-delà de 65 535 octets d'IP (un
+/// `sk_buff` de deux segments de plus de 32 Kio, que GSO découpe avant lo :
+/// `tcp_grow_skb` l'a fait grandir au-delà de `sk_gso_max_size`), la
+/// longueur de l'en-tête est 0 (`iph_set_totlen`) et la somme de TCP garde
+/// la longueur entière : SCHED, dans `__dev_queue_xmit`, voit le `sk_buff`
+/// entier, avant `validate_xmit_skb` (mesuré sous 6.18.33 : une entrée de
+/// 95 298 octets pour 95 232 de données, longueur d'IP 0, somme 0x722A).
+/// None : plus de mémoire (rien ne sera dit de ce passage, comme le
+/// `skb_clone` qui échoue).
 #[inline(never)]
 fn trame_du_morceau(trame: &[u8], suite: &SuiteDuMorceau) -> Option<Paquet> {
     let ajout = suite.octets.donnees();
@@ -301,10 +309,11 @@ fn trame_du_morceau(trame: &[u8], suite: &SuiteDuMorceau) -> Option<Paquet> {
     o[trame.len()..].copy_from_slice(ajout);
     let ip = o.get_mut(ethernet::ENTETE..)?;
     let ihl = usize::from(ip.first()? & 0xf) * 4;
-    if ihl < 20 || ip.len() < ihl + 20 || ip.len() > usize::from(u16::MAX) {
+    if ihl < 20 || ip.len() < ihl + 20 {
         return None;
     }
-    let total = ip.len() as u16;
+    // `iph_set_totlen` : 0 quand la longueur dépasse ce que 16 bits disent.
+    let total = u16::try_from(ip.len()).unwrap_or(0);
     ip[2..4].copy_from_slice(&total.to_be_bytes());
     ip[10..12].fill(0);
     let somme = formats::reseau::plier(formats::reseau::somme(&ip[..ihl], 0));
@@ -402,19 +411,23 @@ pub fn entree(s: &Socket, trame: &[u8], taille: usize, info: u32, cle: u32, inte
 
 /// Dans la `trame` d'un segment de TCP (l'en-tête Ethernet devant), la somme
 /// de TCP devient la partielle (formats, `somme_partielle`) : celle du
-/// pseudo-en-tête, de la longueur que dit l'en-tête d'IPv4 et de la VRAIE
-/// destination, pas celle de l'en-tête quand une route source y met sa
-/// première étape (`__tcp_v4_send_check` : `inet_daddr`, formats,
-/// `destination_vraie` ; mesuré sous 6.18.33).
+/// pseudo-en-tête, de la longueur que dit l'en-tête d'IPv4 (0 : plus de
+/// 65 535 octets, la longueur de la trame) et de la VRAIE destination, pas
+/// celle de l'en-tête quand une route source y met sa première étape
+/// (`__tcp_v4_send_check` : `inet_daddr`, formats, `destination_vraie` ;
+/// mesuré sous 6.18.33).
 fn somme_partielle(trame: &mut [u8]) {
     let Some(ip) = trame.get_mut(ethernet::ENTETE..) else { return };
     let ihl = ip.first().map_or(0, |o| usize::from(o & 0xf) * 4);
-    let total = ip.get(2..4).map_or(0, |o| usize::from(u16::from_be_bytes([o[0], o[1]])));
+    let total = match ip.get(2..4).map_or(0, |o| usize::from(u16::from_be_bytes([o[0], o[1]]))) {
+        0 => ip.len(),
+        t => t,
+    };
     if ihl < 20 || total < ihl + 20 || ip.len() < ihl + 18 {
         return;
     }
     let source = [ip[12], ip[13], ip[14], ip[15]];
-    let somme = ftcp::somme_partielle(source, fipv4::destination_vraie(ip), (total - ihl) as u16);
+    let somme = ftcp::somme_partielle(source, fipv4::destination_vraie(ip), (total - ihl) as u32);
     ip[ihl + 16..ihl + 18].copy_from_slice(&somme.to_be_bytes());
 }
 

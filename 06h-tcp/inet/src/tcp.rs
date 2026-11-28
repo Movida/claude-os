@@ -447,6 +447,17 @@ pub trait Charge {
     /// Ajoute ces octets à sa fin : la place a été prise par `neuve`, ou c'est sa place
     /// libre (`place_au_bout`).
     fn completer(&mut self, o: &[u8]);
+    /// Les segments qu'elle porte (`gso_segs`, un au moins), et leur taille (`gso_size` ;
+    /// 0 : un seul segment). Un `sk_buff` de plusieurs segments arrive entier par lo, qui
+    /// ne le découpe pas (sa TSO) : `tcp_segs_in` et les pertes comptent ses segments,
+    /// `tcp_measure_rcv_mss` mesure leur taille, pas la sienne. Ce que la carte livre,
+    /// ou ce qu'un essai fabrique : un segment.
+    fn segments(&self) -> u32 {
+        1
+    }
+    fn taille_des_segments(&self) -> u32 {
+        0
+    }
     /// Ce que regarde la fusion d'un paquet reçu à la suite d'un autre (tcp/recus.rs,
     /// `skb_try_coalesce`) : s'il partage sa tête avec l'émetteur (`skb_cloned`) ; si ses
     /// octets sont dans sa tête (linéaire : ce que livre une carte, et nos paquets), ou
@@ -468,6 +479,9 @@ pub trait Charge {
     fn place_au_bout(&self) -> usize {
         0
     }
+    /// Sa tête est rendue (la fusion l'a prise : ses octets passent à un autre
+    /// `sk_buff`) : ce qu'elle partageait avec l'émetteur ne l'est plus.
+    fn tete_rendue(&mut self) {}
 }
 
 /// Où est le FIN reçu dans la file de lecture, tant qu'aucune lecture ne l'a passé :
@@ -498,6 +512,35 @@ pub struct Sortant {
     pub compte: Compte,
     /// La demande d'horodatage de sa tranche qu'il porte (tranches.rs, `Timbre`).
     pub timbre: Option<Timbre>,
+    /// Le premier segment d'un morceau qui part (un `sk_buff` de Linux, d'un ou de
+    /// plusieurs segments, que `__tcp_transmit_skb` donne entier à IP) : jusqu'où va ce
+    /// morceau, et ce qu'il pèse. Ses autres segments suivent dans le même lot, à la
+    /// suite (le noyau les recolle pour lo, `Morceau`). None : un segment qui ne
+    /// commence pas de morceau, ou sans données (un ACK, un RST, un SYN).
+    pub morceau: Option<Morceau>,
+}
+
+/// Le `sk_buff` qu'un segment commence (`Sortant::morceau`). Nous découpons chaque
+/// morceau en segments d'un MSS (ce que ferait de lui la carte, ou GSO) ; une carte qui
+/// sait le découper elle-même le recevrait entier (sa TSO), et lo ne le découpe jamais :
+/// il passe en UN paquet, que l'autre bout reçoit comme tel (un ACK, ses segments
+/// comptés par son `gso_segs`, `tcp_measure_rcv_mss` par son `gso_size`), et que sa
+/// socket compte à la taille vraie de l'émetteur (le même `sk_buff`, `skb_orphan` puis
+/// `skb_set_owner_r` : mesuré, 3000 octets par lo, 3960 dans SO_MEMINFO). Le noyau
+/// recolle donc, pour lo, les segments d'un morceau. Écarté : des `Sortant` d'un
+/// morceau entier, que le noyau découperait pour la carte (le GSO de Linux,
+/// `tcp_gso_segment`, après le SCHED des horodatages) ; c'est la forme de Linux, mais
+/// notre file des segments en vol (retrans.rs) en a un par entrée, que chaque `Sortant`
+/// suit (son numéro d'envoi, sa somme, son identifiant IP), et la carte, notre seul
+/// autre chemin, n'en verrait aucune différence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Morceau {
+    /// Le numéro qui suit son dernier octet de données.
+    pub fin: u32,
+    /// Sa taille vraie (`truesize` : sa tête et ses pages, tranches.rs), entier ; un
+    /// morceau qui ne part qu'en partie (la mémoire a manqué en route) garde la tête
+    /// dans sa première part (`tcp_fragment` : la suite emporte ses octets).
+    pub taille_vraie: u32,
 }
 
 /// Ce qu'un segment qui part ajoute aux compteurs de TCP (et d'IP) de
@@ -1359,6 +1402,8 @@ pub struct Tcb<P: Charge> {
     /// Les segments jetés depuis que le noyau les a pris (`prendre_pertes`) : le
     /// `sk_drops` de Linux, que compte `tcp_drop_reason` (hors de la fenêtre, refusés par
     /// PAWS, déjà reçus, sans mémoire...), et que le noyau ajoute à ceux de la socket.
+    /// Chaque paquet jeté compte ses segments (`sk_drops_skbadd`) : ceux du paquet en
+    /// cours de réception, `segments_recus`.
     pertes: u32,
     /// L'heure du dernier envoi de données (`lsndtime`), et du dernier
     /// ACK reçu (`rcv_tstamp`).
@@ -2771,7 +2816,8 @@ impl<P: Charge> Tcb<P> {
 
     /// Le `sk_buff` reçu est jeté (`tcp_drop_reason`, `sk_drops_skbadd`) : une perte
     /// pour la socket par segment qu'il portait (`gso_segs`, `segments_recus` : plusieurs
-    /// quand la file `backlog` en a fondu, tcp/recus.rs ; ce que `fondre` recopie compte
+    /// pour un `sk_buff` venu entier par lo, ou que la file `backlog` a fondu,
+    /// tcp/recus.rs ; ce que `fondre` recopie compte
     /// pour un, comme les paquets de `tcp_collapse`, qui ne reportent pas `gso_segs`).
     /// Pour une fille en SYN_RECEIVED, c'est une perte de l'écoute (`tcp_v4_rcv` :
     /// `discard_and_relse` sur elle) : le noyau la lui donne.
@@ -2779,7 +2825,9 @@ impl<P: Charge> Tcb<P> {
         self.compter_pertes(self.segments_recus);
     }
 
-    /// `n` segments perdus.
+    /// `n` segments jetés : une charge de la file hors d'ordre qui n'entre pas dans la
+    /// file de lecture (les siens), ou, pour le noyau, un paquet jeté avant la connexion
+    /// (un filtre, IP_MINTTL : `compter_perte` compterait ceux du dernier qu'elle a reçu).
     pub fn compter_pertes(&mut self, n: u32) {
         self.pertes = self.pertes.wrapping_add(n);
     }
@@ -4461,7 +4509,8 @@ impl<P: Charge> Tcb<P> {
     /// (`emettre_route`).
     /// `rythme` faux : le segment fait partie d'une tranche, dont le départ suivant se
     /// compte une fois, pour toute la tranche (`envoyer_tranche`).
-    fn envoyer_donnees(&mut self, n: usize, plus: u8, timbre: Option<Timbre>, maintenant: u64, rythme: bool, sortir: &mut impl FnMut(Sortant)) -> bool {
+    fn envoyer_donnees(&mut self, n: usize, plus: u8, timbre: Option<Timbre>, morceau: Option<Morceau>, maintenant: u64, rythme: bool,
+                       sortir: &mut impl FnMut(Sortant)) -> bool {
         if self.file.try_reserve(1).is_err() {
             return false;
         }
@@ -4471,7 +4520,7 @@ impl<P: Charge> Tcb<P> {
         let h = self.entete(self.snd_nxt, drapeaux);
         let numero = self.compter_envoi(n);
         let prevu = self.compter_sortie(n);
-        sortir(Sortant { entete: h, debut, longueur: n, numero, compte: Compte::Neuf, timbre });
+        sortir(Sortant { entete: h, debut, longueur: n, numero, compte: Compte::Neuf, timbre, morceau });
         // L'ACK d'abord, puis la donnée (`__tcp_transmit_skb`) : sortir du mode rapide remet `ato` au
         // plus bas, ce que lit le test du ping-pong. Avant que le segment ne compte comme en vol ; un
         // FIN seul n'est pas une donnée.
@@ -4552,7 +4601,7 @@ impl<P: Charge> Tcb<P> {
                 self.compter_sortie(0);
             }
             let compte = if actif { Compte::Coupure } else { Compte::Reponse { rst: true } };
-            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None });
+            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None, morceau: None });
             if self.etat == Etat::Fermee {
                 return;
             }
@@ -4579,7 +4628,7 @@ impl<P: Charge> Tcb<P> {
             if renvoi != RenvoiSyn::Non && self.sans_route {
                 if self.fille {
                     let h = self.entete_avec(self.iss, drapeaux, 0);
-                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::SynAck { renvoi: true }, timbre: None });
+                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::SynAck { renvoi: true }, timbre: None, morceau: None });
                     if renvoi == RenvoiSyn::Minuteur {
                         self.abandonner(&mut Effets::default());
                     }
@@ -4639,7 +4688,7 @@ impl<P: Charge> Tcb<P> {
                 (false, false, true) => Compte::Aucun,
                 (false, false, false) => Compte::Neuf,
             };
-            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None });
+            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None, morceau: None });
             self.snd_nxt = self.iss.wrapping_add(1);
             // Le premier SYN est chronométré ; pas ceux qui le répètent.
             if self.retransmissions == 0 && self.total_retrans == 0 {
@@ -4663,7 +4712,7 @@ impl<P: Charge> Tcb<P> {
                 self.compter_sortie(0);
                 // Celui d'une fille part de sa demande (`tcp_v4_reqsk_send_ack`).
                 let compte = if self.fille { Compte::Reponse { rst: false } } else { Compte::Neuf };
-                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None });
+                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None, morceau: None });
                 self.ack_envoye();
             }
             return;
@@ -4709,11 +4758,11 @@ impl<P: Charge> Tcb<P> {
                 if entre(self.snd_up, self.snd_una.wrapping_add(1), self.snd_una.wrapping_add(0xFFFF)) {
                     let h = self.entete(self.snd_una, tcp::ACK);
                     self.compter_sortie(0);
-                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None });
+                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None, morceau: None });
                 }
                 let h = self.entete(self.snd_una.wrapping_sub(1), tcp::ACK);
                 self.compter_sortie(0);
-                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None });
+                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None, morceau: None });
                 self.ack_envoye();
             }
         }
@@ -4747,7 +4796,7 @@ impl<P: Charge> Tcb<P> {
         if self.ack_maintenant {
             let h = self.entete(self.seq_acceptable(), tcp::ACK);
             self.compter_sortie(0);
-            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None });
+            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None, morceau: None });
             self.ack_envoye();
         }
         if core::mem::take(&mut self.place_a_voir) {
@@ -4904,6 +4953,7 @@ impl<P: Charge> Tcb<P> {
             return 0;
         }
         let t = &self.tranches[i];
+        let mut morceau = Some(Morceau { fin, taille_vraie: t.taille_vraie as u32 });
         let plus = if t.psh { tcp::PSH } else { 0 } | if t.fin_tcp { tcp::FIN } else { 0 };
         // Le rythme interne avance une fois, de toute la tranche (`tcp_update_skb_after_send`).
         let prevu = self.depart;
@@ -4912,8 +4962,8 @@ impl<P: Charge> Tcb<P> {
             let reste = fin.wrapping_sub(self.snd_nxt);
             let n = reste.min(mss);
             let dernier = n == reste;
-            let timbre = horodatage.and_then(|h| Timbre::du_segment(h, self.snd_nxt, n, debut, fin));
-            if !self.envoyer_donnees(n as usize, if dernier { plus } else { 0 }, timbre, maintenant, false, sortir) {
+            let timbre = horodatage.and_then(|h| Timbre::du_segment(h, self.snd_nxt, n, debut));
+            if !self.envoyer_donnees(n as usize, if dernier { plus } else { 0 }, timbre, morceau.take(), maintenant, false, sortir) {
                 if partis > 0 {
                     let fait = self.snd_nxt.wrapping_sub(debut);
                     self.couper_tranche(i, fait);

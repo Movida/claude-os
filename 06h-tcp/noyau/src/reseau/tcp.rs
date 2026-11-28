@@ -50,11 +50,12 @@
 //! sous le verrou court se fait dans le contexte réseau (contexte.rs) :
 //! ce qui part par `lo` y est déposé, livré à la fin.
 
+use super::boucle;
 use super::contexte;
 use super::horodatage;
 use super::ipv4;
 use super::filtre::{self, Filtre, Verdict};
-use super::paquet::{Contexte, Paquet, Retenue};
+use super::paquet::{self, Contexte, Paquet, Retenue};
 use super::snmp::MIB;
 use super::zerocopie::{self, Avis};
 use super::socket::{self, Protocole, Socket};
@@ -69,6 +70,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use formats::reseau::ethernet as fethernet;
 use formats::reseau::ipv4 as fipv4;
 use formats::reseau::Erreur;
 use formats::reseau::tcp::{self as ftcp, Tcp};
@@ -115,9 +117,10 @@ const MAX_PORTS: usize = 1024 + MAX_TW;
 pub const MAX_TW: usize = 4096;
 
 /// Une charge reçue : le paquet, réduit à sa charge TCP. Pour la fusion à l'arrivée
-/// (inet, tcp/recus.rs) : ses octets sont dans sa tête (linéaire), comme ceux que livre
-/// une carte ; jamais clonée : par lo, chaque segment est un paquet neuf, comme ceux
-/// que la segmentation logicielle (GSO) fait d'un `sk_buff`, qui ont chacun leur tête.
+/// (inet, tcp/recus.rs) : venu d'une carte, ses octets sont dans sa tête (linéaire) ;
+/// venu par lo, c'est le clone du `sk_buff` de l'émetteur (sa taille vraie, dans son
+/// `Contexte`) : ses octets sont dans ses fragments, sa tête pèse 960 octets, et il est
+/// partagé tant que l'émetteur tient le sien.
 impl Charge for Paquet {
     fn octets(&self) -> &[u8] {
         self.donnees()
@@ -139,6 +142,27 @@ impl Charge for Paquet {
     }
     fn place_au_bout(&self) -> usize {
         Paquet::place_au_bout(self)
+    }
+    fn segments(&self) -> u32 {
+        u32::from(self.contexte().segments).max(1)
+    }
+    fn taille_des_segments(&self) -> u32 {
+        u32::from(self.contexte().taille_segments)
+    }
+    fn clonee(&self) -> bool {
+        self.partage()
+    }
+    fn lineaire(&self) -> bool {
+        self.contexte().taille_vraie == 0
+    }
+    fn fragments(&self) -> u32 {
+        u32::from(self.contexte().fragments)
+    }
+    fn tete(&self) -> usize {
+        if self.contexte().taille_vraie == 0 { Paquet::taille_vraie(self) } else { paquet::TAILLE_VIDE }
+    }
+    fn tete_rendue(&mut self) {
+        self.rendre_partage();
     }
 }
 
@@ -887,6 +911,14 @@ pub struct Segment {
     longueur_entete: u8,
 }
 
+impl Segment {
+    /// Les segments qu'il porte (`gso_segs` : plusieurs pour un `sk_buff` venu entier
+    /// par lo), qu'il compte s'il est jeté (`sk_drops_skbadd`).
+    fn segments(&self) -> u32 {
+        self.charge.segments()
+    }
+}
+
 /// La taille vraie de ce qui arrive, pour la borne de la file `backlog`.
 fn taille(a: &Arrivee) -> usize {
     match a {
@@ -1505,15 +1537,19 @@ impl Ip {
 /// le MSS ; une réponse cherche la sienne. `retenue` : ce que la carte a
 /// encore de la socket (TSQ ; ni une fille, ni une réponse sans socket), que
 /// la connexion lit avant d'émettre, et que tient chaque segment numéroté
-/// jusqu'à la fin d'émission. Un segment qui porte la demande d'horodatage
-/// de sa tranche (son `Timbre`) la donne à son paquet, pour la socket
-/// `horodatee` (une connexion de socket ; pas une fille : `demande_du_timbre`),
-/// à chaque envoi : Linux la garde sur le `skb_shared_info` qu'il partage
-/// avec chaque copie qu'il émet (`skb_clone`). Sauf quand la copie d'avant
-/// est encore tenue (dans une file de la carte : `pskb_copy`, qui ne
-/// recopie pas la demande), un hasard de sa mémoire, que rien ne fixe ici :
-/// chaque renvoi la porte. Rend vrai si un de ses segments (pas une réponse)
-/// a trouvé sa route.
+/// jusqu'à la fin d'émission. Par lo, les segments d'un morceau (un
+/// `sk_buff`, inet : `Morceau`) partent en un paquet, sa TSO : l'en-tête du
+/// premier, les drapeaux PSH et FIN du dernier (ceux du `sk_buff`), un
+/// identifiant IP par segment, OutSegs pour chacun ; au-delà de ce que lo
+/// prend d'un coup (64 Kio, `tient_dans_lo`), et par une carte, chacun le
+/// sien (ce que fait GSO). Un segment qui porte la demande d'horodatage de sa
+/// tranche (son `Timbre`) la donne à son paquet, pour la socket `horodatee`
+/// (une connexion de socket ; pas une fille : `demande_du_timbre`), à chaque
+/// envoi : Linux la garde sur le `skb_shared_info` qu'il partage avec chaque
+/// copie qu'il émet (`skb_clone`). Sauf quand la copie d'avant est encore
+/// tenue (dans une file de la carte : `pskb_copy`, qui ne recopie pas la
+/// demande), un hasard de sa mémoire, que rien ne fixe ici : chaque renvoi la
+/// porte. Rend vrai si un de ses segments (pas une réponse) a trouvé sa route.
 #[allow(clippy::too_many_arguments)]
 fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
                retenue: Option<&Arc<Retenue>>, horodatee: Option<&Weak<Socket>>, hachage_rst: Option<u32>) -> bool {
@@ -1550,7 +1586,16 @@ fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], i
             }
         }
     });
-    for (k, &s) in a_envoyer.iter().enumerate() {
+    // Le morceau (le `sk_buff`) en cours : ses segments dans le lot, [début, fin) ; et
+    // s'il tient entier dans une trame de lo (`tient_dans_lo`).
+    let mut morceau = (0, 0);
+    let mut tient = true;
+    let mut k = 0;
+    while let Some(&s) = a_envoyer.get(k) {
+        if s.morceau.is_some() || k >= morceau.1 {
+            morceau = (k, fin_du_morceau(&a_envoyer, k));
+            tient = tient_dans_lo(&a_envoyer[morceau.0..morceau.1], usize::from(ip.options.longueur));
+        }
         // La réponse à un segment refusé (le RST d'une connexion ou d'une
         // fille, l'ACK d'une fille à un segment hors de sa fenêtre) part comme
         // celle d'un segment sans connexion, pas avec ce qu'a demandé la socket
@@ -1565,17 +1610,27 @@ fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], i
                 Some(ip) => (ip, route_de_segment(&ip, source, distante, true)),
                 None => {
                     s.compte.compter(&MIB, false, false);
+                    k += 1;
                     continue;
                 }
             },
             _ => (ip, route),
         };
-        // Un ACK pur, un RST ne tiennent pas la socket (`skb_is_tcp_pure_ack`).
-        let suivi = retenue.filter(|_| s.numero != 0).map(|r| (r, s.numero));
         let reponse = matches!(s.compte, Compte::Reponse { .. });
         let par_lo = sa_route.as_ref().is_some_and(|(c, _)| ipv4::par_lo(c));
+        // Par lo, le morceau part entier, en un paquet (sa TSO : inet, `Morceau`), s'il
+        // tient dans une trame ; plus grand, ou par une carte, segment par segment (ce
+        // qu'en fait GSO).
+        let entier = par_lo && tient;
+        let paquet = if entier && k == morceau.0 { morceau.1 } else { k + 1 };
+        let lot = &a_envoyer[k..paquet];
+        let dernier = lot[lot.len() - 1];
+        // Un ACK pur, un RST ne tiennent pas la socket (`skb_is_tcp_pure_ack`) ; un
+        // paquet de plusieurs segments, par le numéro du dernier (la Retenue ne garde
+        // que le plus grand numéro rendu).
+        let suivi = retenue.filter(|_| dernier.numero != 0).map(|r| (r, dernier.numero));
         let demande = match (s.timbre, horodatee) {
-            (Some(_), Some(h)) => demande_du_timbre(h, t, &a_envoyer, k, heure, par_lo),
+            (Some(_), Some(h)) => demande_du_timbre(h, t, &a_envoyer, k, morceau, heure, entier),
             _ => None,
         };
         // Son hachage, celui de la connexion (`skb_set_hash_from_sk`, `tcp_v4_send_reset`), sauf
@@ -1584,10 +1639,19 @@ fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], i
             (Compte::Reponse { rst: true }, Some(h)) => h,
             _ => t.hachage(),
         };
-        let routee = envoyer_segment(&s.entete, s.compte, source, distante, identifiant, ip, sa_route, s.longueur, suivi, demande, hachage, |o| {
+        let mut entete = s.entete;
+        entete.drapeaux |= dernier.entete.drapeaux & (ftcp::PSH | ftcp::FIN);
+        let longueur = lot.iter().map(|x| x.longueur).sum();
+        let gso = match (par_lo, entier) {
+            (true, true) => Gso::du_morceau(t, &a_envoyer, k, paquet, morceau.0),
+            (true, false) => Gso::du_segment(t, &s),
+            (false, _) => Gso::default(),
+        };
+        let routee = envoyer_segment(&entete, s.compte, source, distante, identifiant, ip, sa_route, longueur, gso, suivi, demande, hachage, |o| {
             t.copier_envoi(s.debut, o)
         });
         route_trouvee |= routee && !reponse;
+        k = paquet;
     }
     if t.prendre_etrangle()
         && let Some(r) = retenue
@@ -1597,74 +1661,154 @@ fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], i
     (route_trouvee, produit)
 }
 
+/// Ce qu'un paquet de TCP porte de son `sk_buff` (paquet.rs, `Contexte`), par lo : ses
+/// segments et leur taille (`gso_segs`, `gso_size` ; 0 pour un seul segment,
+/// `tcp_set_skb_tso_segs`), sa taille vraie à l'émetteur (rien pour un segment sans
+/// données, un ACK, un RST, sauf un FIN seul : sa tête), ses fragments et son partage
+/// avec le `sk_buff` de l'émetteur, dont il est le clone (inet, `Tcb::pour_lo`). Rien par
+/// une carte : ce qu'elle reçoit va à une autre machine.
+#[derive(Default)]
+struct Gso {
+    segments: u16,
+    taille: u16,
+    taille_vraie: u32,
+    fragments: u8,
+    partage: Option<alloc::sync::Arc<()>>,
+}
+
+impl Gso {
+    /// Celui du paquet que font les segments [k, fin) du lot `lot`, du morceau qui commence
+    /// au segment `debut` : sa taille vraie est celle du morceau, moins les octets qui n'en
+    /// partent pas avec lui (la mémoire a manqué en route : la tête reste à la première
+    /// part, `tcp_fragment`).
+    fn du_morceau(t: &mut Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, fin: usize, debut: usize) -> Gso {
+        let segments = (fin - k) as u16;
+        let taille = if segments > 1 { lot[k].longueur as u16 } else { 0 };
+        let s = &lot[k];
+        match lot[debut].morceau {
+            Some(m) if debut == k => {
+                let dernier = &lot[fin - 1];
+                let bout = dernier.entete.seq.wrapping_add(dernier.longueur as u32);
+                let taille_vraie = m.taille_vraie.saturating_sub(m.fin.wrapping_sub(bout));
+                let (partage, fragments) = t.pour_lo(s.entete.seq, bout.wrapping_sub(s.entete.seq));
+                Gso { segments, taille, taille_vraie, fragments, partage }
+            }
+            // Le FIN seul d'une connexion : un `sk_buff` sans octets (`tcp_send_fin`), sa tête.
+            _ if s.longueur == 0 && s.entete.drapeaux & ftcp::FIN != 0 && matches!(s.compte, Compte::Neuf | Compte::Renvoi) => {
+                Gso { segments, taille, taille_vraie: paquet::TAILLE_VIDE as u32, ..Gso::default() }
+            }
+            _ => Gso { segments, taille, ..Gso::default() },
+        }
+    }
+
+    /// Celui du segment `s` d'un morceau que GSO découpe avant lo (`tient_dans_lo` : seul
+    /// un morceau de plusieurs segments, tous avec des octets) : un `sk_buff` neuf
+    /// (`skb_segment`), pas un clone (rien de partagé avec l'émetteur), sa tête à lui (les
+    /// en-têtes, `__alloc_skb` : la taille de celle de TCP, mesuré, 960) et ses octets dans
+    /// les pages du morceau, dont il tient les fragments (`__skb_frag_ref`).
+    fn du_segment(t: &Tcb<Paquet>, s: &itcp::Sortant) -> Gso {
+        let fragments = t.fragments_de(s.entete.seq, s.longueur as u32);
+        Gso { segments: 1, taille: 0, taille_vraie: (paquet::TAILLE_VIDE + s.longueur) as u32, fragments, partage: None }
+    }
+}
+
+/// Le morceau `m` (ses segments, à la suite) passe-t-il entier par lo, avec `options` octets
+/// d'options IP ? Linux ne le découpe pas tant que sa trame, en-têtes compris (Ethernet, IP,
+/// TCP), reste sous ce que lo prend d'un coup (`gso_features_check` : `skb->len` contre son
+/// `gso_ipv4_max_size`) ; au-delà, GSO en fait ses segments avant le pilote
+/// (`validate_xmit_skb`, `skb_gso_segment`), chacun sa trame. Seul un morceau de deux
+/// segments de plus de 32 Kio peut dépasser (inet : un `sk_buff` ne grandit au-delà de
+/// `sk_gso_max_size` que par le minimum de deux segments de `tcp_tso_segs`) ; sans cette
+/// limite, la longueur de l'en-tête IP (16 bits) déborde, et le récepteur perd la fin.
+fn tient_dans_lo(m: &[itcp::Sortant], options: usize) -> bool {
+    let [premier, _, ..] = m else { return true };
+    let octets: usize = m.iter().map(|s| s.longueur).sum();
+    fethernet::ENTETE + fipv4::ENTETE + options + ftcp::longueur_entete(&premier.entete.options) + octets < boucle::GSO_MAX
+}
+
+/// Où finit, dans le lot `lot`, le morceau (le `sk_buff`) que commence son segment `k` :
+/// l'indice qui suit son dernier segment, ceux qui le suivent à la suite, neufs, avant la
+/// fin que dit son `Morceau` ; `k + 1` pour un segment qui n'en commence pas.
+fn fin_du_morceau(lot: &[itcp::Sortant], k: usize) -> usize {
+    let Some(m) = lot[k].morceau else { return k + 1 };
+    let mut bout = lot[k].entete.seq.wrapping_add(lot[k].longueur as u32);
+    let mut j = k + 1;
+    while let Some(suivant) = lot.get(j) {
+        if suivant.entete.seq != bout || suivant.longueur == 0 || !itcp::avant(bout, m.fin) || suivant.compte != Compte::Neuf
+            || suivant.morceau.is_some()
+        {
+            break;
+        }
+        bout = bout.wrapping_add(suivant.longueur as u32);
+        j += 1;
+    }
+    j
+}
+
 /// La demande d'horodatage que porte le segment `k` du lot `lot` que vient de
-/// faire la connexion `t` (son `Timbre`), pour la socket `socket`, à l'heure
-/// `heure`, s'il part par lo (`par_lo`) ou par une carte. Ses points : SCHED
-/// au premier segment d'un morceau (le `sk_buff` qui part), qui le voit
-/// entier ; le pilote aussi, par lo, qui le garde entier (sa TSO) ; par une
-/// carte, qui ne découpe pas (la nôtre : GSO le fait en logiciel, et ne
-/// timbre que le segment de la clé, `tcp_gso_tstamp`), au segment de la clé
-/// seulement, qui ne voit que lui. Le morceau entier, pour ces points : les
-/// octets de ses segments qui suivent dans le lot (du tampon), et les
-/// drapeaux de son dernier (PSH, FIN : le `sk_buff` les porte), qu'ajoute
+/// faire la connexion `t` (son `Timbre`), dans le morceau [debut, fin) du lot
+/// (`morceau`), pour la socket `socket`, à l'heure `heure`, s'il part par lo
+/// (`par_lo`) ou par une carte. Ses points : SCHED au premier segment d'un
+/// morceau (le `sk_buff` qui part), qui le voit entier ; par lo, le pilote
+/// aussi, qui le reçoit entier (sa TSO : le paquet est le morceau) ; par une
+/// carte, qui ne découpe pas (la nôtre : GSO le fait en logiciel, et ne timbre
+/// que le segment de la clé, `tcp_gso_tstamp`), au segment de la clé
+/// seulement, qui ne voit que lui. Par une carte, le morceau entier, pour
+/// SCHED : les octets de ses segments qui suivent dans le lot (du tampon), et
+/// les drapeaux de son dernier (PSH, FIN : le `sk_buff` les porte), qu'ajoute
 /// à sa trame l'entrée (horodatage.rs, `Demande::suite`). Avec les
 /// statistiques, si sa socket les veut (`stats_du_segment`). À part :
 /// `emettre_tcb` est sur le chemin le plus profond du réseau (lo reçoit sur
 /// la pile de qui émet), et son cadre n'a pas à garder la place de ce
 /// travail.
 #[inline(never)]
-fn demande_du_timbre(socket: &Weak<Socket>, t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, heure: u64, par_lo: bool)
-                     -> Option<Box<horodatage::Demande>> {
+fn demande_du_timbre(socket: &Weak<Socket>, t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, morceau: (usize, usize), heure: u64,
+                     par_lo: bool) -> Option<Box<horodatage::Demande>> {
     let s = &lot[k];
     let tb = s.timbre?;
     let mut permis = 0;
-    if tb.morceau.is_some() {
+    if tb.premier {
         permis |= horodatage::SCHED | if par_lo { horodatage::PILOTE } else { 0 };
     }
     if tb.cle && !par_lo {
         permis |= horodatage::PILOTE;
     }
     let mut demande = horodatage::demande_aux(socket, tb.horodatage.tx, tb.horodatage.cle, permis)?;
-    if let Some(fin) = tb.morceau {
+    let suite = &lot[(k + 1).min(morceau.1)..morceau.1];
+    if tb.premier && !par_lo
+        && let Some(dernier) = suite.last()
+    {
         // Les segments du même morceau qui suivent dans le lot, à la suite.
         let debut = s.entete.seq.wrapping_add(s.longueur as u32);
-        let (mut bout, mut drapeaux) = (debut, 0);
-        for suivant in &lot[k + 1..] {
-            if suivant.entete.seq != bout || suivant.longueur == 0 || !itcp::avant(bout, fin) || suivant.compte != Compte::Neuf {
-                break;
-            }
-            bout = bout.wrapping_add(suivant.longueur as u32);
-            drapeaux = suivant.entete.drapeaux;
-        }
-        let n = bout.wrapping_sub(debut) as usize;
-        if n > 0 {
-            // Plus de mémoire : l'entrée du premier segment seul.
-            let octets = Paquet::vide(n).and_then(|mut p| {
-                let o = p.ajouter_fin(n)?;
-                t.copier_depuis_le_numero(debut, o).then_some(p)
-            });
-            if let Some(octets) = octets {
-                demande = demande.avec_suite(octets, drapeaux & (ftcp::PSH | ftcp::FIN), par_lo);
-            }
+        let n: usize = suite.iter().map(|x| x.longueur).sum();
+        // Plus de mémoire : l'entrée du premier segment seul.
+        let octets = Paquet::vide(n).and_then(|mut p| {
+            let o = p.ajouter_fin(n)?;
+            t.copier_depuis_le_numero(debut, o).then_some(p)
+        });
+        if let Some(octets) = octets {
+            demande = demande.avec_suite(octets, dernier.entete.drapeaux & (ftcp::PSH | ftcp::FIN));
         }
     }
-    Some(if demande.veut_stats() { demande.avec_stats(stats_du_segment(t, lot, k, heure)) } else { demande })
+    Some(if demande.veut_stats() { demande.avec_stats(stats_du_segment(t, lot, morceau, heure)) } else { demande })
 }
 
-/// Ce que dit OPT_STATS (horodatage.rs, `StatsTcp`) quand le segment `k` du
-/// lot `lot` passe SCHED et SND, à l'heure `heure`. Linux le lit à ce passage,
-/// ce segment déjà compté (`__tcp_transmit_skb` : `data_segs_out`,
-/// `bytes_sent`, et pour un renvoi `total_retrans` et `bytes_retrans`), mais
-/// SND.NXT pas encore avancé pour lui (`tcp_event_new_data_sent`, après :
+/// Ce que dit OPT_STATS (horodatage.rs, `StatsTcp`) quand le morceau [debut,
+/// fin) du lot `lot` (`morceau` : un `sk_buff`) passe SCHED et SND, à l'heure
+/// `heure`. Linux le lit à ce passage, le `sk_buff` déjà compté entier
+/// (`__tcp_transmit_skb` : `data_segs_out` de tous ses segments, `bytes_sent`,
+/// et pour un renvoi `total_retrans` et `bytes_retrans`, avant `queue_xmit`),
+/// mais SND.NXT pas encore avancé pour lui (`tcp_event_new_data_sent`, après :
 /// mesuré, 3 octets envoyés, BYTES_NOTSENT 3 au passage). Notre connexion a
 /// compté tout le lot avant qu'en parte le premier : ce que comptent les
-/// segments d'après `k` est retiré, et ce qu'apportent de neuf `k` et les
-/// suivants est remis dans ce qui n'est pas parti. Dans le tas (None : plus de
-/// mémoire), et faites à part, pour la même raison que `demande_du_timbre`.
+/// segments d'après le morceau est retiré, et ce qu'apportent de neuf le
+/// morceau et les suivants est remis dans ce qui n'est pas parti. Dans le tas
+/// (None : plus de mémoire), et faites à part, pour la même raison que
+/// `demande_du_timbre`.
 #[inline(never)]
-fn stats_du_segment(t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, heure: u64) -> Option<Box<horodatage::StatsTcp>> {
+fn stats_du_segment(t: &Tcb<Paquet>, lot: &[itcp::Sortant], morceau: (usize, usize), heure: u64) -> Option<Box<horodatage::StatsTcp>> {
     let mut info = t.info(heure);
-    for (j, s) in lot.iter().enumerate().skip(k) {
+    for (j, s) in lot.iter().enumerate().skip(morceau.0) {
         let n = s.longueur as u64;
         if n == 0 {
             continue;
@@ -1672,7 +1816,7 @@ fn stats_du_segment(t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, heure: u64
         if s.compte == Compte::Neuf {
             info.non_envoyes = info.non_envoyes.saturating_add(n as u32);
         }
-        if j > k {
+        if j >= morceau.1 {
             info.data_segs_out = info.data_segs_out.saturating_sub(1);
             info.octets_envoyes = info.octets_envoyes.saturating_sub(n);
             if s.compte == Compte::Renvoi {
@@ -1873,12 +2017,17 @@ fn route_de_segment(ip: &Ip, source: [u8; 4], distante: [u8; 4], reponse: bool) 
 /// route.
 #[allow(clippy::too_many_arguments)]
 fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip,
-                   route: Option<(inet::routes::Chemin, [u8; 4])>, longueur: usize, suivi: Option<(&Arc<Retenue>, u64)>,
+                   route: Option<(inet::routes::Chemin, [u8; 4])>, longueur: usize, gso: Gso, suivi: Option<(&Arc<Retenue>, u64)>,
                    demande: Option<Box<horodatage::Demande>>, hachage: u32, remplir: impl FnOnce(&mut [u8])) -> bool {
     let n = ftcp::longueur_entete(&h.options);
     let paquet = Paquet::vide(n + longueur);
     let routee = route.is_some();
-    compte.compter(&MIB, routee, paquet.is_some());
+    // Chacun de ses segments compte (`TCP_ADD_STATS(OUTSEGS, tcp_skb_pcount)`) ; IP, le
+    // paquet une fois.
+    let segments = u32::from(gso.segments).max(1);
+    for _ in 0..segments {
+        compte.compter(&MIB, routee, paquet.is_some());
+    }
     let (Some((chemin, destination)), Some(mut p)) = (route, paquet) else {
         // Il ne partira pas : personne ne le rendra.
         if let Some((r, numero)) = suivi {
@@ -1886,8 +2035,12 @@ fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], 
         }
         return routee;
     };
-    // Le hachage du flux, que lo garde jusqu'à l'arrivée (paquet.rs, `Contexte`).
-    p.poser_contexte(Contexte { hachage, ..Contexte::default() });
+    // Le hachage du flux, et ce qu'il porte de son `sk_buff`, que lo garde jusqu'à
+    // l'arrivée (paquet.rs, `Contexte`).
+    p.poser_contexte(Contexte {
+        hachage, segments: gso.segments, taille_segments: gso.taille, taille_vraie: gso.taille_vraie, fragments: gso.fragments, ..Contexte::default()
+    });
+    p.poser_partage(gso.partage);
     let Some(o) = p.ajouter_fin(n + longueur) else { return routee };
     remplir(&mut o[n..]);
     let finale = if ip.options.places.route_source != 0 { distante } else { destination };
@@ -1904,9 +2057,11 @@ fn envoyer_segment(h: &Tcp, compte: Compte, source: [u8; 4], distante: [u8; 4], 
     if let Some(d) = demande {
         p.poser_demande(d);
     }
-    *identifiant = identifiant.wrapping_add(1);
+    // Un identifiant par segment (`ip_select_ident_segs`) : le paquet porte le premier.
+    let id = identifiant.wrapping_add(1);
+    *identifiant = identifiant.wrapping_add(segments as u16);
     let envoi = ipv4::Envoi {
-        source, destination, protocole: fipv4::TCP, ttl: ip.ttl, tos: ip.tos, identifiant: *identifiant,
+        source, destination, protocole: fipv4::TCP, ttl: ip.ttl, tos: ip.tos, identifiant: id,
         ne_pas_fragmenter: ipv4::ne_pas_fragmenter(ip.pmtudisc, destination), mtu: ipv4::mtu_d_envoi(ip.pmtudisc, &chemin, destination), confirmer: false,
         // TCP ne parle jamais à un groupe (`connect` le refuse, un SYN pour
         // un groupe est jeté) : IP_MULTICAST_LOOP n'a rien à régler.
@@ -1933,7 +2088,7 @@ fn repondre_rst(h: &Tcp, longueur_charge: usize, locale: [u8; 4], distante: [u8;
         };
         let mut id = crate::aleatoire::u32() as u16;
         let route = route_de_segment(&ip, locale, distante, true);
-        envoyer_segment(&r, Compte::Reponse { rst: true }, locale, distante, &mut id, ip, route, 0, None, None, hachage, |_| {});
+        envoyer_segment(&r, Compte::Reponse { rst: true }, locale, distante, &mut id, ip, route, 0, Gso::default(), None, None, hachage, |_| {});
     }
 }
 
@@ -2196,11 +2351,11 @@ impl Partie {
         // une fille en SYN_RECEIVED (une `request_sock`, servie avant). Une
         // perte pour elle (`discard_and_relse`).
         if self.ttl_trop_petit(s.ip.ttl, s.fille) {
-            self.perte_pour(s.fille);
+            self.perte_pour(s.fille, s.segments());
             return;
         }
         if s.somme_fausse && !matches!(self.mode, Mode::Ecoute { .. }) {
-            self.somme_fausse();
+            self.somme_fausse(s.segments());
             return;
         }
         let recu = s.ip;
@@ -2237,17 +2392,18 @@ impl Partie {
         self.apres();
     }
 
-    /// Une perte pour qui reçoit le segment (IP_MINTTL) : la socket, ou une fille
-    /// établie (une socket à part chez Linux, qui l'emportera à l'`accept`).
-    fn perte_pour(&mut self, fille: Option<u64>) {
+    /// Une perte pour qui reçoit le segment (IP_MINTTL), de ses `segments` : la
+    /// socket, ou une fille établie (une socket à part chez Linux, qui l'emportera à
+    /// l'`accept`).
+    fn perte_pour(&mut self, fille: Option<u64>, segments: u32) {
         if let (Mode::Ecoute { filles, .. }, Some(n)) = (&mut self.mode, fille)
             && let Some(f) = filles.iter_mut().find(|f| f.numero == n)
             && f.tcb.etat() != Etat::SynRecu
         {
-            f.tcb.compter_perte();
+            f.tcb.compter_pertes(segments);
             return;
         }
-        perte(self.numero, 1);
+        perte(self.numero, segments);
     }
 
     /// Un segment à la somme fausse, de plus de 76 octets, pour une socket que personne
@@ -2255,13 +2411,14 @@ impl Partie {
     /// une perte seulement pour une connexion ESTABLISHED, qui achève la somme dans
     /// `tcp_rcv_established` (`csum_error` : `tcp_drop_reason`) ; dans un autre état,
     /// `tcp_v4_do_rcv` la jette sans la compter (`csum_err`). Une socket sans connexion,
-    /// que Linux ne trouverait pas : l'erreur seule, et pas de RST.
-    fn somme_fausse(&mut self) {
+    /// que Linux ne trouverait pas : l'erreur seule, et pas de RST. La perte compte ses
+    /// `segments`.
+    fn somme_fausse(&mut self, segments: u32) {
         erreur_de_somme();
         if let Mode::Connexion(t) = &self.mode
             && t.etat() == Etat::Etablie
         {
-            perte(self.numero, 1);
+            perte(self.numero, segments);
         }
     }
 
@@ -2293,7 +2450,7 @@ impl Partie {
                     if let Some(filtre) = &f.filtre
                         && !filtrer(filtre, &mut s)
                     {
-                        f.tcb.compter_perte();
+                        f.tcb.compter_pertes(s.segments());
                         return;
                     }
                     f.processeur = s.processeur;
@@ -2301,7 +2458,7 @@ impl Partie {
                 if s.somme_fausse {
                     erreur_de_somme();
                     if f.tcb.etat() == Etat::Etablie {
-                        f.tcb.compter_perte();
+                        f.tcb.compter_pertes(s.segments());
                     }
                     return;
                 }
@@ -2316,7 +2473,7 @@ impl Partie {
                 if let Some(filtre) = &filtre
                     && !filtrer(filtre, &mut s)
                 {
-                    perte(numero_ecoute, 1);
+                    perte(numero_ecoute, s.segments());
                     return;
                 }
                 // Une demande suit son écoute ; ce qu'elle en prendra si ce segment la fait
@@ -2375,7 +2532,7 @@ impl Partie {
             // table le lui donnera.
             let objet = TABLE.verrouiller().as_ref().and_then(|t| t.objet(n));
             if let Some(Cible::Fille(..)) = objet {
-                perte(numero_ecoute, 1);
+                perte(numero_ecoute, s.segments());
                 return;
             }
             if let Some(Cible::Socket(sock)) = objet {
@@ -2390,7 +2547,7 @@ impl Partie {
             if let Some(filtre) = par_numero(numero_ecoute).and_then(|e| filtre::de(&e))
                 && !filtrer(&filtre, &mut s)
             {
-                perte(numero_ecoute, 1);
+                perte(numero_ecoute, s.segments());
                 return;
             }
         }
@@ -2404,7 +2561,8 @@ impl Partie {
         // Ce que l'écoute jette est une perte pour elle (`sk_drops`) : un RST, des drapeaux
         // qui ne demandent rien (`tcp_rcv_state_process`, TCP_LISTEN : `tcp_drop_reason`),
         // un SYN qu'elle ne prend pas (`tcp_listendrop`) ; pas un ACK, qui a son RST.
-        let perdu = || perte(numero_ecoute, 1);
+        let segments = s.segments();
+        let perdu = || perte(numero_ecoute, segments);
         if h.drapeaux & ftcp::RST != 0 {
             perdu();
             return;
@@ -2679,7 +2837,7 @@ fn vers_la_socket(sock: &Arc<Socket>, mut s: Segment, connexion: bool) {
         if let Some(f) = filtre::de(sock)
             && !filtrer(&f, &mut s)
         {
-            sock.pertes.fetch_add(1, Ordering::Relaxed);
+            sock.pertes.fetch_add(s.segments(), Ordering::Relaxed);
             return;
         }
         if connexion {
@@ -2735,8 +2893,12 @@ fn vers_socket(sock: &Arc<Socket>, a: Arrivee) {
     let limite = flux.court(|c| 2 * c.rcvbuf + c.sndbuf / 2 + 65_536);
     let ailleurs = sock.compte_tcp.as_ref().map_or(0, |c| c.memoire());
     let t = taille(&a);
+    let segments = match &a {
+        Arrivee::Segment(s) => s.segments(),
+        _ => 1,
+    };
     if !flux.du_reseau(a, t, limite, ailleurs) {
-        sock.pertes.fetch_add(1, Ordering::Relaxed);
+        sock.pertes.fetch_add(segments, Ordering::Relaxed);
     }
 }
 
@@ -2762,7 +2924,7 @@ fn perte(numero: u64, n: u32) {
 /// une perte, et pas d'erreur de somme. Une socket sans connexion : l'erreur seule.
 fn somme_fausse_vers(sock: &Arc<Socket>, s: Segment) {
     let Some(flux) = sock.flux.as_ref() else { return };
-    let ttl = s.ip.ttl;
+    let (ttl, segments) = (s.ip.ttl, s.segments());
     let verdict = flux.du_reseau_ou(Arrivee::Segment(s), |p: &Premier| {
         let connexion = !p.ecoute && p.etat.is_some_and(|e| e != Etat::Fermee);
         let ttl_bas = ttl_bas(p, ttl);
@@ -2773,7 +2935,7 @@ fn somme_fausse_vers(sock: &Arc<Socket>, s: Segment) {
             erreur_de_somme();
         }
         if perdu {
-            sock.pertes.fetch_add(1, Ordering::Relaxed);
+            sock.pertes.fetch_add(segments, Ordering::Relaxed);
         }
     }
 }
@@ -2885,7 +3047,7 @@ fn envoyer_ack_tw(e: &TempsAttente, recu: &ipv4::EnteteRecu, hors_fenetre: bool)
     };
     let mut id = crate::aleatoire::u32() as u16;
     let route = route_de_segment(&ip, e.locale, e.distante, true);
-    envoyer_segment(&r, Compte::Reponse { rst: false }, e.locale, e.distante, &mut id, ip, route, 0, None, None, e.hachage, |_| {});
+    envoyer_segment(&r, Compte::Reponse { rst: false }, e.locale, e.distante, &mut id, ip, route, 0, Gso::default(), None, None, e.hachage, |_| {});
 }
 
 fn effacer_temps_attente(n: u64) {

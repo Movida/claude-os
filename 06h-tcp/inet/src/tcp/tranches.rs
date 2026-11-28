@@ -60,6 +60,7 @@
 //! un fil écrit de petits morceaux à plusieurs sockets tour à tour.
 
 use super::*;
+use alloc::sync::Arc;
 
 /// La taille vraie d'une tête de `sk_buff` de la file d'envoi (mesuré, Linux
 /// 6.18 : 960 octets, sous WSL comme sous le Linux de référence ;
@@ -94,6 +95,29 @@ pub(super) struct Fragment {
     bout: u32,
 }
 
+/// Ce qu'un `sk_buff` partage avec son clone que lo a livré (la `skb_shared_info` et
+/// son `dataref`, que `skb_cloned` regarde) : une référence de chaque côté, la tranche et
+/// le paquet du récepteur (noyau, paquet.rs). Le récepteur ne fond rien à un `sk_buff`
+/// encore partagé (`skb_try_coalesce`, tcp/recus.rs) ; l'émetteur lâche la sienne quand
+/// Linux décroche le clone (`skb_unclone` : `tcp_trim_head`, `tcp_fragment`,
+/// `skb_shift`) ou rend le `sk_buff` ; le récepteur, quand la tête de son paquet est
+/// rendue. Une copie de la tranche (pour la lire) n'est pas le `sk_buff` : elle ne
+/// partage rien.
+#[derive(Default)]
+pub(super) struct Partage(Option<Arc<()>>);
+
+impl Clone for Partage {
+    fn clone(&self) -> Partage {
+        Partage(None)
+    }
+}
+
+impl core::fmt::Debug for Partage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Partage({})", self.0.as_ref().map_or(0, Arc::strong_count))
+    }
+}
+
 /// Un `sk_buff` de la file d'envoi (voir le haut du module).
 #[derive(Debug, Clone)]
 pub(super) struct Tranche {
@@ -125,13 +149,15 @@ pub(super) struct Tranche {
     pub(super) mss: u32,
     nb_fragments: u8,
     fragments: [Fragment; FRAGMENTS_MAX],
+    /// Son partage avec le clone que lo a livré (`Partage`).
+    partage: Partage,
 }
 
 impl Tranche {
     fn neuve(seq: u32) -> Tranche {
         Tranche {
             debut: seq, fin: seq, syn: false, fin_tcp: false, taille_vraie: TETE, pure: false, avis: None, horodatage: None, psh: false, eor: false,
-            segments: 0, mss: 0, nb_fragments: 0, fragments: [Fragment::default(); FRAGMENTS_MAX],
+            segments: 0, mss: 0, nb_fragments: 0, fragments: [Fragment::default(); FRAGMENTS_MAX], partage: Partage(None),
         }
     }
 
@@ -191,14 +217,14 @@ impl Tranche {
 
 impl Timbre {
     /// Ce que porte de la demande `h` le segment [seq, seq + n) d'un morceau qui
-    /// part de `debut` à `fin` : le premier segment, et celui de la clé (le
-    /// premier dont la fin passe la clé, `tcp_gso_tstamp` : le premier aussi,
-    /// pour une clé d'avant le morceau, que `tcp_grow_skb` a passée à la tranche
-    /// d'avant sans sa demande). None pour les autres.
-    pub(super) fn du_segment(h: Horodatage, seq: u32, n: u32, debut: u32, fin: u32) -> Option<Timbre> {
+    /// part de `debut` : le premier segment, et celui de la clé (le premier dont
+    /// la fin passe la clé, `tcp_gso_tstamp` : le premier aussi, pour une clé
+    /// d'avant le morceau, que `tcp_grow_skb` a passée à la tranche d'avant sans
+    /// sa demande). None pour les autres.
+    pub(super) fn du_segment(h: Horodatage, seq: u32, n: u32, debut: u32) -> Option<Timbre> {
         let premier = seq == debut;
         let cle = avant(h.cle, seq.wrapping_add(n)) && (premier || !avant(h.cle, seq));
-        (premier || cle).then_some(Timbre { horodatage: h, morceau: premier.then_some(fin), cle })
+        (premier || cle).then_some(Timbre { horodatage: h, premier, cle })
     }
 }
 
@@ -265,17 +291,17 @@ pub struct Horodatage {
 }
 
 /// Ce qu'un segment qui part porte de la demande d'horodatage de sa tranche :
-/// la demande, et pourquoi lui. `morceau` : il est le premier du morceau qui
+/// la demande, et pourquoi lui. `premier` : il est le premier du morceau qui
 /// part (le `sk_buff` que reçoit la carte, d'un ou plusieurs segments : une
-/// tranche neuve, ou un renvoi), qui finit là ; SCHED voit ce morceau entier,
-/// et le pilote d'une carte qui sait le découper elle-même (lo, et sa TSO).
-/// `cle` : il porte la clé, le seul segment que timbre la découpe en logiciel
-/// (GSO, `tcp_gso_tstamp`) : le pilote d'une carte qui ne sait pas découper
-/// ne voit que lui. (Le noyau sait par où part le segment.)
+/// tranche neuve, ou un renvoi ; son `Sortant::morceau` dit où il finit) ;
+/// SCHED voit ce morceau entier, et le pilote de lo, qui le reçoit entier (sa
+/// TSO). `cle` : il porte la clé, le seul segment que timbre la découpe en
+/// logiciel (GSO, `tcp_gso_tstamp`) : le pilote d'une carte qui ne sait pas
+/// découper ne voit que lui. (Le noyau sait par où part le segment.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timbre {
     pub horodatage: Horodatage,
-    pub morceau: Option<u32>,
+    pub premier: bool,
     pub cle: bool,
 }
 
@@ -411,7 +437,71 @@ impl<P: Charge> Tcb<P> {
             return None;
         }
         h.depart = maintenant;
-        Some(Timbre { horodatage: *h, morceau: Some(fin), cle: true })
+        Some(Timbre { horodatage: *h, premier: true, cle: true })
+    }
+
+    /// Ce que lo livre de la tranche qui commence à `seq`, pour `n` octets
+    /// (`loopback_xmit` : le clone du `sk_buff`, `__tcp_transmit_skb`) : le partage
+    /// (`Partage`) et ses fragments. Pas de partage pour une tranche déjà partagée avec un
+    /// clone encore vivant (une tête neuve, `pskb_copy` : un renvoi ne s'y trouve plus, qui
+    /// décroche d'abord l'original, `decrocher_clone`), ni pour un envoi qui ne la commence
+    /// pas (un renvoi d'une partie : `tcp_fragment` en ferait un `sk_buff` neuf), ni pour
+    /// MSG_ZEROCOPY : la réception recopie ses pages dans des pages neuves,
+    /// et décroche le clone (`skb_orphan_frags_rx`, `skb_copy_ubufs`) ; ses fragments
+    /// sont alors ces pages. Sans mémoire pour le partage : pas de partage (`pskb_copy`).
+    pub fn pour_lo(&mut self, seq: u32, n: u32) -> (Option<Arc<()>>, u8) {
+        let fragments = self.fragments_de(seq, n);
+        let Some(j) = self.tranche_de(seq) else { return (None, fragments) };
+        let t = &mut self.tranches[j];
+        let partage = match &t.partage.0 {
+            _ if t.avis.is_some() || t.debut != seq => None,
+            Some(a) if Arc::strong_count(a) > 1 => None,
+            Some(a) => Some(a.clone()),
+            // L'`Arc` d'`alloc`, qui panique sur un tas plein : inet n'a pas d'`Arc` à lui
+            // (celui du noyau, partage.rs, ne se partage pas avec une bibliothèque).
+            None => {
+                let a = Arc::new(());
+                t.partage = Partage(Some(a.clone()));
+                Some(a)
+            }
+        };
+        (partage, fragments)
+    }
+
+    /// Les fragments que tiennent les octets [seq, seq + n) de leur tranche, quand lo
+    /// les reçoit : ceux de ses pages qu'ils touchent ; pour MSG_ZEROCOPY, les pages
+    /// neuves où la réception les recopie (`skb_copy_ubufs` : une par page pleine).
+    /// Aussi ceux d'un segment que GSO fait d'un morceau trop grand pour lo : il tient
+    /// les pages de ses octets (`skb_segment`, `__skb_frag_ref`).
+    pub fn fragments_de(&self, seq: u32, n: u32) -> u8 {
+        let Some(j) = self.tranche_de(seq) else { return 0 };
+        let t = &self.tranches[j];
+        if t.avis.is_some() {
+            return n.div_ceil(PAGE as u32).min(FRAGMENTS_MAX as u32) as u8;
+        }
+        let fin = seq.wrapping_add(n);
+        let mut debut_f = t.debut;
+        let mut fragments = 0;
+        for f in t.fragments() {
+            if avant(debut_f, fin) && apres(f.fin, seq) {
+                fragments += 1;
+            }
+            debut_f = f.fin;
+        }
+        fragments
+    }
+
+    /// La taille vraie du renvoi du segment [seq, seq + n) (son `Morceau`) : celle
+    /// de sa tranche s'il en est une à lui seul ; le début d'une tranche plus
+    /// longue, ce qu'en garde la première part de `tcp_fragment` (la tête, et
+    /// tout ce que la suite n'emporte pas) ; ailleurs, une tête et ses octets
+    /// (la suite d'une coupe).
+    pub(super) fn taille_vraie_du_renvoi(&self, seq: u32, n: u32) -> u32 {
+        let vraie = match self.tranche_de(seq).map(|j| &self.tranches[j]) {
+            Some(t) if t.debut == seq => t.taille_vraie.saturating_sub(t.longueur().saturating_sub(n) as usize),
+            _ => TETE + n as usize,
+        };
+        vraie as u32
     }
 
     /// La tranche qui attend en queue de la file d'émission
@@ -820,6 +910,8 @@ impl<P: Charge> Tcb<P> {
             return false;
         }
         let t = &mut self.tranches[i];
+        // `tcp_fragment` décroche le clone (`skb_unclone_keeptruesize`).
+        t.partage = Partage(None);
         let coupe = t.debut.wrapping_add(n);
         let mut suite = Tranche::neuve(coupe);
         suite.fin = t.fin;
@@ -955,9 +1047,12 @@ impl<P: Charge> Tcb<P> {
             }
             d = f.fin;
         }
+        // `skb_prepare_for_shift` décroche les clones des deux.
         let t = &mut self.tranches[i];
         t.taille_vraie += n as usize;
+        t.partage = Partage(None);
         let s = &mut self.tranches[i + 1];
+        s.partage = Partage(None);
         s.fragments.copy_within(entiers..s.nb_fragments as usize, 0);
         s.nb_fragments -= entiers as u8;
         s.debut = coupe;
@@ -1059,6 +1154,8 @@ impl<P: Charge> Tcb<P> {
             self.lacher_fragment(page);
         }
         let t = &mut self.tranches[j];
+        // `tcp_trim_head` décroche le clone (`skb_unclone`).
+        t.partage = Partage(None);
         t.fragments.copy_within(manges..t.nb_fragments as usize, 0);
         t.nb_fragments -= manges as u8;
         t.debut = jusqu_a;
@@ -1097,6 +1194,22 @@ impl<P: Charge> Tcb<P> {
         let j = self.tranche_de(seq)?;
         let t = &self.tranches[j];
         (t.debut == seq && t.fin_seq() == fin_seq).then_some(j)
+    }
+
+    /// `skb_unclone_keeptruesize` de la tranche qui contient `seq` : son original ne
+    /// partage plus sa tête avec le clone que lo a livré (la copie se fait en place : ses
+    /// octets, déjà comptés, ne changent pas, d'où « keeptruesize »).
+    pub(super) fn decrocher_clone(&mut self, seq: u32) {
+        if let Some(j) = self.tranche_de(seq) {
+            self.tranches[j].partage = Partage(None);
+        }
+    }
+
+    /// La tranche `k` est-elle partagée avec un clone que le récepteur tient encore
+    /// (`skb_cloned`) ? `tcp_can_collapse` refuse d'en fondre une : le clone garde sa
+    /// tête, et la fondre lui arracherait ce qu'il lit.
+    pub(super) fn tranche_clonee(&self, k: usize) -> bool {
+        self.tranches[k].partage.0.as_ref().is_some_and(|a| Arc::strong_count(a) > 1)
     }
 
     /// `tcp_retrans_try_collapse` sur des tranches entières : la tranche `j`
@@ -1270,6 +1383,42 @@ mod essais {
         }, |_| {}), Ok(500));
         assert!(c.horodater(1), "la queue de la file d'émission attend de partir");
         assert!(c.tranches[1].horodatage.is_some_and(|h| h.cle == ISS + 1 + 1500 - 1 && h.depart == 0));
+    }
+
+    /// Un renvoi décroche l'original (`skb_unclone_keeptruesize`, `__tcp_retransmit_skb`) : le
+    /// clone que le récepteur tient n'est plus partagé, il peut recevoir de nouveau des fusions ;
+    /// et le renvoi part en clone du nouvel original.
+    #[test]
+    fn un_renvoi_decroche_le_clone_de_lo() {
+        let mut c = etablie(true);
+        c.reglages.nodelay = true;
+        let debut = ISS + 1;
+        ecrire(&mut c, 1000);
+        let livre = c.pour_lo(debut, 1000).0.unwrap();
+        assert_eq!(Arc::strong_count(&livre), 2, "l'original et son clone");
+        assert!(c.envoyer_entree(0, HEURE, &mut |_| {}));
+        assert_eq!(Arc::strong_count(&livre), 1, "le clone du récepteur n'est plus partagé");
+        let renvoye = c.pour_lo(debut, 1000).0.unwrap();
+        assert_eq!(Arc::strong_count(&renvoye), 2, "le renvoi part en clone du nouvel original");
+    }
+
+    /// Un renvoi n'accole pas la tranche suivante quand lo en a livré un clone que le récepteur
+    /// tient encore (`tcp_can_collapse` : `skb_cloned`) ; sans ce clone, il l'accole.
+    #[test]
+    fn un_renvoi_n_accole_pas_une_tranche_clonee() {
+        let mut c = etablie(true);
+        c.reglages.nodelay = true;
+        let debut = ISS + 1;
+        ecrire(&mut c, 100);
+        ecrire(&mut c, 100);
+        assert_eq!(c.tranches.len(), 2);
+        let livre = c.pour_lo(debut + 100, 100).0.unwrap();
+        assert_eq!(Arc::strong_count(&livre), 2);
+        assert!(c.envoyer_entree(0, HEURE, &mut |_| {}));
+        assert_eq!((c.file[0].fin_seq.wrapping_sub(c.file[0].seq), c.file.len()), (100, 2), "la suivante, clonée, reste à part");
+        drop(livre);
+        assert!(c.envoyer_entree(0, HEURE, &mut |_| {}));
+        assert_eq!((c.file[0].fin_seq.wrapping_sub(c.file[0].seq), c.file.len()), (200, 1), "sans clone, elle s'accole");
     }
 
     /// Un envoi MSG_ZEROCOPY dont le deuxième morceau de l'iovec faute : rien n'est écrit, le

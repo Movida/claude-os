@@ -214,15 +214,16 @@ impl<P: Charge> Tcb<P> {
         (neuve.min(FENETRE_MAX << e) >> e) as u16
     }
 
-    /// `tcp_measure_rcv_mss`, pour un segment de `longueur` octets, de taille vraie
-    /// `vraie` : la taille des segments de l'autre, et le rapport, qui change avec
-    /// elle. Un plus petit segment ne dit rien, sauf répété deux fois (il est plein
-    /// pour l'autre : un MSS plus petit, ou des options) ; et il dit, s'il y en a deux,
-    /// que l'autre n'envoie pas de quoi faire partir un ACK (ICSK_ACK_PUSHED).
+    /// `tcp_measure_rcv_mss`, pour un `sk_buff` de `longueur` octets, de taille vraie
+    /// `vraie`, dont les segments font `taille_segments` octets (`gso_size`, ou sa
+    /// longueur s'il n'en porte qu'un ; plusieurs : venu entier par lo, ou fondu dans la
+    /// file `backlog`) : la taille des segments de l'autre, mesurée par eux, et le
+    /// rapport, par le `sk_buff` entier, qui change avec elle. Un plus petit segment ne
+    /// dit rien, sauf répété deux fois (il est plein pour l'autre : un MSS plus petit,
+    /// ou des options) ; et il dit, s'il y en a deux, que l'autre n'envoie pas de quoi
+    /// faire partir un ACK (ICSK_ACK_PUSHED).
     pub(super) fn mesurer_rcv_mss(&mut self, longueur: u32, taille_segments: u32, vraie: usize, t: &Tcp) {
         let precedent = core::mem::take(&mut self.ack.dernier_segment);
-        // La taille d'un segment (`gso_size`, ou la longueur d'un `sk_buff` d'un seul
-        // segment), pour le MSS ; celle du `sk_buff` entier, pour le rapport.
         if taille_segments >= self.ack.rcv_mss {
             if taille_segments != self.ack.rcv_mss {
                 let val = ((longueur as u64) << RATIO_DECALAGE) / vraie.max(1) as u64;
@@ -712,6 +713,27 @@ mod tests {
         c.mesurer_rcv_mss(1100, 1100, 2200, &entete(tcp::ACK));
         assert_eq!(c.ratio, 128);
         assert_eq!(c.espace.octets, c.window_clamp);
+    }
+
+    /// Un `sk_buff` de plusieurs segments venu entier par lo (mesuré, Linux 6.18 : 3000
+    /// octets en segments de 988, `tcpi_rcv_mss` 988) : l'estimation prend la taille de
+    /// ses segments, le rendement le paquet entier ; un plus petit que l'estimation est
+    /// jugé par elle aussi.
+    #[test]
+    fn le_mss_mesure_par_les_segments_d_un_paquet_de_lo() {
+        let mut c = cas();
+        c.mss_local = 65_483;
+        c.ack.rcv_mss = 536;
+        c.ack.pousse = 0;
+        c.mesurer_rcv_mss(3000, 988, 3960, &entete(tcp::ACK | tcp::PSH));
+        assert_eq!(c.ack.rcv_mss, 988);
+        assert_eq!(c.ratio, ((3000u64 << 8) / 3960) as u8);
+        assert_eq!(c.ack.pousse, ACK_POUSSE);
+        // Ses segments sous l'estimation : deux fois, et elle baisse (sans PSH).
+        c.mesurer_rcv_mss(1800, 900, 2760, &entete(tcp::ACK));
+        assert_eq!(c.ack.rcv_mss, 988);
+        c.mesurer_rcv_mss(1800, 900, 2760, &entete(tcp::ACK));
+        assert_eq!(c.ack.rcv_mss, 900);
     }
 
     /// Un segment plus petit que l'estimation : deux de même taille la font baisser ; sinon, seuls

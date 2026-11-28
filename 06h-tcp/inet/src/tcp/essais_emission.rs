@@ -430,7 +430,7 @@ fn psh_et_fin() {
 /// Le RTO n'est réarmé que par le premier segment en vol, ou s'il remplace une sonde de fin de rafale.
 #[test]
 fn le_rto_d_un_segment_neuf() {
-    let lancer = |c: &mut C| c.envoyer_donnees(5, 0, None, HEURE, true, &mut |_| {});
+    let lancer = |c: &mut C| c.envoyer_donnees(5, 0, None, None, HEURE, true, &mut |_| {});
     let prete = || {
         let mut c = etablie(true);
         en_vol(&mut c, 1);

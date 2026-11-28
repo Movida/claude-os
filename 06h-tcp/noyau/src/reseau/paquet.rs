@@ -21,9 +21,9 @@
 use super::horodatage::Demande;
 use super::zerocopie::Avis;
 use crate::attente::FileAttente;
+use crate::faillible;
 use crate::partage::Arc;
 use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
-use crate::faillible::{self, VecFaillible};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -302,7 +302,9 @@ pub struct Sortie {
 
 
 pub struct Paquet {
-    tampon: Vec<u8>,
+    /// Son tampon, à sa taille : sa longueur est sa capacité (une `Box`, 16
+    /// octets, plutôt qu'un `Vec`, 24 : voir la taille, plus bas).
+    tampon: Box<[u8]>,
     /// Les bornes des données dans `tampon`. En u32 : un paquet tient dans
     /// 64 Kio et sa marge, et la place gagnée paie `liaison` et `reseau` (voir
     /// la taille, plus bas).
@@ -320,6 +322,9 @@ pub struct Paquet {
     sortie: Option<Sortie>,
     /// Son contexte (`Contexte`), que gardent ses copies et ses morceaux.
     contexte: Contexte,
+    /// Ce qu'un paquet de TCP venu par lo partage avec le `sk_buff` de l'émetteur, dont
+    /// il est le clone (inet, tcp/tranches.rs, `Partage` : `skb_cloned`).
+    partage: Option<alloc::sync::Arc<()>>,
     /// Ce qu'il demande d'horodater en partant (SO_TIMESTAMPING,
     /// horodatage.rs) : ni ses copies, ni ses morceaux après le premier.
     /// Dans le tas : peu de paquets en ont une, et chaque `Paquet` du réseau,
@@ -328,7 +333,7 @@ pub struct Paquet {
     demande: Option<Box<Demande>>,
 }
 
-/// Ce qu'un paquet porte avec lui, hors de ses octets (dix champs du
+/// Ce qu'un paquet porte avec lui, hors de ses octets (onze champs du
 /// `sk_buff`) :
 ///   - `horodatage` : l'heure de son arrivée (`tstamp`), en nanosecondes de
 ///     la date (CLOCK_REALTIME), posée à l'entrée de la pile (`recevoir`,
@@ -358,14 +363,18 @@ pub struct Paquet {
 ///     renvoie à une diffusion (ipv4.rs, `fragments_echus`) : IP et UDP trient
 ///     par l'adresse, pas par la trame ;
 ///   - `segments`, `taille_segments` : les segments qu'il porte et leur taille
-///     (`gso_segs`, `gso_size`), pour un datagramme d'UDP de plusieurs segments
-///     (UDP_SEGMENT, udp.rs) qui passe entier par IP, et par lo tant qu'il y
-///     tient ; 0 sinon (un seul) ;
+///     (`gso_segs`, `gso_size`), pour un `sk_buff` de plusieurs segments que TCP
+///     fait passer entier par lo (tcp.rs, `Morceau`), ou un datagramme d'UDP de
+///     plusieurs segments (UDP_SEGMENT, udp.rs) qui passe entier par IP, et par
+///     lo tant qu'il y tient ; 0 sinon (un seul) ;
 ///   - `taille_vraie` : sa taille vraie à l'émetteur (`truesize`), que lo garde
-///     jusqu'à la socket qui le reçoit (le même `sk_buff`), pour un datagramme
-///     d'UDP, un écho de ping, une réponse ou une erreur d'ICMP (les `sk_buff`
-///     de `__ip_append_data`, inet::assemblage) ; 0 : celle de son tampon
-///     (`Paquet::taille_vraie`) ;
+///     jusqu'à la socket qui le reçoit (le même `sk_buff`), pour les données de
+///     TCP et un FIN seul, et pour un datagramme d'UDP, un écho de ping, une
+///     réponse ou une erreur d'ICMP (les `sk_buff` de `__ip_append_data`,
+///     inet::assemblage) ; 0 : celle de son tampon (`Paquet::taille_vraie`) ;
+///   - `fragments` : les fragments de pages où sont ses octets (`nr_frags`), pour
+///     les données de TCP par lo (que la fusion à l'arrivée compte, inet,
+///     tcp/recus.rs) ; leurs octets sont alors hors de sa tête ;
 ///   - `tete` : la classe de la tête du `sk_buff` d'un datagramme assemblé
 ///     (`Assemblage::classe`), que lit `skb_condense` à son arrivée dans une
 ///     file d'UDP par lo (udp.rs) ; 0 : inconnue (rien ne se condense) ;
@@ -384,6 +393,7 @@ pub struct Contexte {
     pub segments: u16,
     pub taille_segments: u16,
     pub taille_vraie: u32,
+    pub fragments: u8,
     pub tete: u8,
     pub somme_faite: bool,
 }
@@ -400,39 +410,42 @@ const AUCUN: u16 = u16::MAX;
 /// La taille d'un `Paquet`, que tout chemin du réseau garde dans ses cadres de
 /// pile (lo reçoit sur la pile de qui émet : le plus profond va jusqu'à TCP,
 /// sous 12 Kio) : 120 octets, au plus (son `Contexte` en prend 32 : ce que lo
-/// garde d'un `sk_buff` d'UDP, ses segments, sa taille vraie et la classe de
-/// sa tête, huit octets qu'aucun champ ne pouvait céder ; les mettre dans le
-/// tas, comme la `Demande`, coûterait une allocation à chaque datagramme).
+/// garde d'un `sk_buff` d'UDP ou de TCP, ses segments, sa taille vraie, ses
+/// fragments et la classe de sa tête, huit octets qu'aucun champ ne pouvait
+/// céder ; les mettre dans le tas, comme la `Demande`, coûterait une allocation
+/// à chaque paquet par lo ; le partage, huit de plus, que paie le tampon en
+/// `Box`).
 const _: () = assert!(core::mem::size_of::<Paquet>() <= 120);
 
 impl Paquet {
     /// Un paquet sans octets ni place, qui n'alloue rien (les données d'un
     /// avis de MSG_ZEROCOPY, socket.rs).
     pub fn rien() -> Paquet {
-        Paquet::de(Vec::new(), 0, 0)
+        // (Vide, la conversion n'alloue rien, et ne peut pas échouer.)
+        Paquet::de(faillible::en_boite(Vec::new()).unwrap_or_default(), 0, 0)
     }
 
     /// Un paquet vide, avec la marge pour ses en-têtes et la place pour
     /// `longueur` octets de données. None : plus de mémoire.
     pub fn vide(longueur: usize) -> Option<Paquet> {
-        let tampon = faillible::remplie(MARGE + longueur, 0).ok()?;
-        VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
+        let tampon = faillible::en_boite(faillible::remplie(MARGE + longueur, 0).ok()?).ok()?;
+        VIVANTS.fetch_add(tampon.len(), Ordering::Relaxed);
         Some(Paquet::de(tampon, MARGE, MARGE))
     }
 
     /// Une copie de la trame `octets` (reçue), sans marge.
     pub fn copie(octets: &[u8]) -> Option<Paquet> {
-        let tampon = faillible::copie(octets).ok()?;
-        VIVANTS.fetch_add(tampon.capacity(), Ordering::Relaxed);
+        let tampon = faillible::boite_de_tranche(octets).ok()?;
+        VIVANTS.fetch_add(tampon.len(), Ordering::Relaxed);
         Some(Paquet::de(tampon, 0, octets.len()))
     }
 
     /// Un paquet de ce tampon, ses données entre `debut` et `fin` (qui tiennent
     /// en 32 bits : le tampon vient d'être fait, au plus 64 Kio et la marge).
-    fn de(tampon: Vec<u8>, debut: usize, fin: usize) -> Paquet {
+    fn de(tampon: Box<[u8]>, debut: usize, fin: usize) -> Paquet {
         Paquet {
             tampon, debut: debut as u32, fin: fin as u32, liaison: AUCUN, reseau: AUCUN, proprietaire: None, sortie: None,
-            contexte: Contexte::default(), demande: None,
+            contexte: Contexte::default(), partage: None, demande: None,
         }
     }
 
@@ -477,9 +490,12 @@ impl Paquet {
     pub fn agrandir(&mut self, n: usize) -> Option<&mut [u8]> {
         let fin = self.fin().checked_add(n).filter(|&f| f <= u32::MAX as usize)?;
         if fin > self.tampon.len() {
-            let avant = self.tampon.capacity();
-            self.tampon.redimensionner(fin, 0).ok()?;
-            VIVANTS.fetch_add(self.tampon.capacity() - avant, Ordering::Relaxed);
+            // Le double, ou ce qu'il faut (la croissance d'un `Vec`, `grow_amortized`).
+            let mut neuf = faillible::remplie(fin.max(2 * self.tampon.len()), 0).ok()?;
+            neuf[..self.tampon.len()].copy_from_slice(&self.tampon);
+            let neuf = faillible::en_boite(neuf).ok()?;
+            VIVANTS.fetch_add(neuf.len() - self.tampon.len(), Ordering::Relaxed);
+            self.tampon = neuf;
         }
         self.ajouter_fin(n)
     }
@@ -495,10 +511,11 @@ impl Paquet {
     /// La taille vraie du paquet (le `truesize` de Linux) : son tampon, plus
     /// ce que coûtent ses structures chez Linux, pour que les limites des
     /// files comptent à peu près comme les siennes ; celle qu'avait à son
-    /// émetteur un datagramme que la machine a assemblé (`Contexte::taille_vraie`).
+    /// émetteur un `sk_buff` de TCP venu par lo, ou un datagramme que la machine a
+    /// assemblé (`Contexte::taille_vraie`).
     pub fn taille_vraie(&self) -> usize {
         match self.contexte.taille_vraie {
-            0 => self.tampon.capacity() + SURCOUT,
+            0 => self.tampon.len() + SURCOUT,
             v => v as usize,
         }
     }
@@ -516,6 +533,21 @@ impl Paquet {
     pub fn entete_retiree(&self, n: usize) -> Option<&[u8]> {
         let d = self.debut();
         self.tampon.get(d.checked_sub(n)?..d)
+    }
+
+    /// Le partage de ce paquet de TCP avec le `sk_buff` de l'émetteur (`partage`), que
+    /// lo lui donne ; s'il l'est encore (`skb_cloned` : l'émetteur tient le sien) ; et
+    /// sa tête rendue, il ne l'est plus.
+    pub fn poser_partage(&mut self, p: Option<alloc::sync::Arc<()>>) {
+        self.partage = p;
+    }
+
+    pub fn partage(&self) -> bool {
+        self.partage.as_ref().is_some_and(|a| alloc::sync::Arc::strong_count(a) > 1)
+    }
+
+    pub fn rendre_partage(&mut self) {
+        self.partage = None;
     }
 
     /// Retire les `n` premiers octets des données (le `skb_pull`), et les
@@ -706,7 +738,7 @@ impl Paquet {
 
 impl Drop for Paquet {
     fn drop(&mut self) {
-        VIVANTS.fetch_sub(self.tampon.capacity(), Ordering::Relaxed);
+        VIVANTS.fetch_sub(self.tampon.len(), Ordering::Relaxed);
         self.orpheliner();
     }
 }
