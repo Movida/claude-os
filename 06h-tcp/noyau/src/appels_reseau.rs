@@ -821,6 +821,17 @@ fn envoyer(o: &FichierTenu, nom: Option<&[u8]>, morceaux: &[(u64, u64)], mut dra
     }
     let longueur = total(morceaux);
     let remplir = |decalage, d: &mut [u8]| copier_des_morceaux(morceaux, decalage, d);
+    // Où est chaque octet chez le programme : ce que compte MSG_ZEROCOPY (les pages
+    // épinglées de TCP), et jusqu'où va son morceau de l'iovec.
+    let pages = |mut decalage: usize| {
+        for &(adresse, longueur) in morceaux {
+            if decalage < longueur as usize {
+                return (adresse + decalage as u64, longueur as usize - decalage);
+            }
+            decalage -= longueur as usize;
+        }
+        (0, 0)
+    };
     let r = match o.socket().protocole {
         Protocole::Udp => udp::envoyer(o.socket(), nom, longueur, drapeaux, controle, remplir),
         Protocole::Ping => ping::envoyer(o.socket(), nom, longueur, drapeaux, controle, remplir),
@@ -832,7 +843,7 @@ fn envoyer(o: &FichierTenu, nom: Option<&[u8]>, morceaux: &[(u64, u64)], mut dra
             // Les drapeaux d'émission de SO_TIMESTAMPING : ceux du message de
             // contrôle, sinon ceux de la socket (`sockcm_init`).
             let tx = controle.map(|c| c.horodatage.unwrap_or(o.socket().tsflags.load(Ordering::Relaxed)) & socket::SOF_TX_RECORD_MASK);
-            let r = tcp::envoyer(o.socket(), longueur, drapeaux, tx, remplir);
+            let r = tcp::envoyer(o.socket(), longueur, drapeaux, tx, Some(&pages), remplir);
             if r == Err(-EPIPE) && drapeaux & MSG_NOSIGNAL == 0 {
                 crate::signaux::au_fil_courant(13);
             }

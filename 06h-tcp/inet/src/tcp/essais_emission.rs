@@ -15,10 +15,10 @@ fn sortants(c: &mut C, t: u64) -> Vec<Tcp> {
 
 /// `n` octets écrits, pas encore envoyés.
 fn ecrits(c: &mut C, n: usize) {
-    let r = c.ecrire::<()>(n, |d| {
+    let r = c.ecrire_simple::<()>(n, |d| {
         d.fill(1);
         Ok(())
-    });
+    }, |_| {});
     assert_eq!(r, Ok(n));
 }
 
@@ -194,15 +194,18 @@ fn le_prochain_segment() {
     ecrits(&mut c, 10);
     assert_eq!(c.prochain_segment(), Some(10));
     c.fin_voulue = true;
+    c.fin_dans_les_tranches();
     assert_eq!(c.prochain_segment(), Some(11));
     // Un MSS, et pas encore le FIN.
     let mut c = etablie(true);
     ecrits(&mut c, 2 * MSS as usize);
     c.fin_voulue = true;
+    c.fin_dans_les_tranches();
     assert_eq!(c.prochain_segment(), Some(MSS));
-    // Le FIN seul.
+    // Le FIN seul, une tranche à lui.
     let mut c = etablie(true);
     c.fin_voulue = true;
+    c.fin_dans_les_tranches();
     assert_eq!(c.prochain_segment(), Some(1));
     // Le FIN déjà parti : plus rien.
     c.snd_nxt += 1;
@@ -427,7 +430,7 @@ fn psh_et_fin() {
 /// Le RTO n'est réarmé que par le premier segment en vol, ou s'il remplace une sonde de fin de rafale.
 #[test]
 fn le_rto_d_un_segment_neuf() {
-    let lancer = |c: &mut C| c.envoyer_donnees(5, false, HEURE, false, &mut |_| {});
+    let lancer = |c: &mut C| c.envoyer_donnees(5, 0, HEURE, true, &mut |_| {});
     let prete = || {
         let mut c = etablie(true);
         en_vol(&mut c, 1);
@@ -513,6 +516,7 @@ fn la_sonde_et_le_fin() {
         c.reglages.nodelay = true;
         ecrits(&mut c, ecrit);
         c.fin_voulue = true;
+        c.fin_dans_les_tranches();
         c.snd_wnd = fenetre;
         c.sonde_due = true;
         let v = sortants(&mut c, HEURE);
@@ -547,6 +551,8 @@ fn le_silence_et_la_cwnd() {
         c.dernier_envoi = HEURE;
         // (Un programme qui attend : `tcp_cwnd_validate` ne la réduit pas de son côté.)
         c.sans_place = true;
+        // Regardé quand le `sk_buff` entre dans la file (`tcp_skb_entail`).
+        c.heure = HEURE + silence;
         ecrits(&mut c, 10);
         sortants(&mut c, HEURE + silence);
         (c.cc.cwnd, c.cc.ssthresh)
@@ -569,34 +575,34 @@ fn apres_avoir_emis() {
         c
     };
     let mut c = prete();
-    c.apres_xmit(1, tard);
+    c.apres_xmit(1, false, tard);
     assert_eq!(c.cc.cwnd, (100 + CWND_INITIALE) >> 1);
     // Rien de parti, sans être limitée : on ne valide pas.
     let mut c = prete();
-    c.apres_xmit(0, tard);
+    c.apres_xmit(0, false, tard);
     assert_eq!(c.cc.cwnd, 100);
     // Une orpheline, un programme qui attend, une reprise : on n'y touche pas.
     let mut c = prete();
     c.reglages.orpheline = true;
-    c.apres_xmit(1, tard);
+    c.apres_xmit(1, false, tard);
     assert_eq!(c.cc.cwnd, 100);
     let mut c = prete();
     c.sans_place = true;
-    c.apres_xmit(1, tard);
+    c.apres_xmit(1, false, tard);
     assert_eq!(c.cc.cwnd, 100);
     let mut c = prete();
     c.cc.phase = Phase::Reprise;
-    c.apres_xmit(1, tard);
+    c.apres_xmit(1, false, tard);
     assert_eq!(c.cc.cwnd, 100);
     // Les segments partis pendant une réduction (`tcp_cwnd_reduction`).
     let mut c = prete();
     c.cc.phase = Phase::Reprise;
     c.prr_sortis = 3;
-    c.apres_xmit(2, tard);
+    c.apres_xmit(2, false, tard);
     assert_eq!(c.prr_sortis, 5);
     let mut c = prete();
     c.prr_sortis = 3;
-    c.apres_xmit(2, tard);
+    c.apres_xmit(2, false, tard);
     assert_eq!(c.prr_sortis, 3);
 }
 

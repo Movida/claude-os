@@ -72,10 +72,10 @@ pub(super) fn etablie(sack: bool) -> C {
 /// `n` segments d'un MSS en vol, partis à `HEURE`.
 pub(super) fn en_vol(c: &mut C, n: usize) {
     c.reglages.nodelay = true;
-    let a = c.ecrire::<()>(n * MSS as usize, |d| {
+    let a = c.ecrire_simple::<()>(n * MSS as usize, |d| {
         d.fill(1);
         Ok(())
-    });
+    }, |_| {});
     assert_eq!(a, Ok(n * MSS as usize));
     c.emettre(HEURE, |_| {});
     assert_eq!(c.file.len(), n);

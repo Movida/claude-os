@@ -57,7 +57,10 @@
  *     `tcpi_rehash`, les RTO d'un SYN sans réponse ;
  *   - les coupures : un FIN puis un RST, shutdown en SYN_SENT et d'une écoute,
  *     connect(AF_UNSPEC), le connect qui suit une erreur ; les lectures sans copie
- *     ni retrait ; une connexion morte qui garde son port, le SO_REUSEADDR des filles.
+ *     ni retrait ; une connexion morte qui garde son port, le SO_REUSEADDR des filles ;
+ *   - la file d'envoi comptée comme Linux, `sk_buff` par `sk_buff` (SO_MEMINFO) : la tête de
+ *     960 octets, la queue qui grandit jusqu'à sa taille visée sans regarder SO_SNDBUF, MSG_EOR
+ *     et MSG_OOB, le SYN, POLLOUT, les pages épinglées de MSG_ZEROCOPY.
  * Les valeurs comparées sont celles d'un Linux 6.18 à sa configuration par défaut, sur l'hôte (le
  * Linux de référence) comme chez nous. Les délais sont des multiples de 4 ms (le tic du noyau :
  * HZ = 250 sous WSL, 1000 sous le Linux de référence).
@@ -3715,6 +3718,207 @@ static void liees(void)
     close(c);
 }
 
+/* La file d'envoi (`sk_wmem_queued`, que dit SO_MEMINFO) : ce qu'elle garde. */
+static unsigned file_envoi(int s)
+{
+    unsigned m[9] = {0};
+    socklen_t l = sizeof m;
+    getsockopt(s, SOL_SOCKET, SO_MEMINFO, m, &l);
+    return m[5];
+}
+
+/* Une connexion sur lo dont le client a SO_SNDBUF `sndbuf` (0 : rien) et la fille
+ * SO_RCVBUF `rcvbuf` (0 : rien), posés avant la poignée de main. */
+static void paire_reglee(int *c, int *a, int sndbuf, int rcvbuf)
+{
+    int port, l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in x = lo(0);
+    if (rcvbuf)
+        setsockopt(l, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    bind(l, (void *)&x, sizeof x);
+    listen(l, 1);
+    port = port_de(l);
+    *c = socket(AF_INET, SOCK_STREAM, 0);
+    if (sndbuf)
+        setsockopt(*c, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+    x = lo(port);
+    connect(*c, (void *)&x, sizeof x);
+    *a = accept(l, NULL, NULL);
+    close(l);
+}
+
+/* Attend que qui ne lit pas ait fini d'absorber ce qui arrivait de `c` : sa fenêtre fermée
+ * (tcpi_snd_wnd 0) et plus rien en vol (SIOCOUTQ égal à SIOCOUTQNSD : tout ce qui est parti
+ * est acquitté), 5 s au plus (au-delà, la mesure se fait quand même, et sa vérification
+ * échoue). Le dernier sk_buff qu'il prend n'est acquitté que par son ACK retardé : mesuré sous
+ * 6.18.33, 2048 octets sont en vol juste après le 16e envoi, acquittés 42 à 46 ms plus tard
+ * (TCP_DELACK_MIN vaut 40 ms, et le délai grandit avec l'écart entre les arrivées, jusqu'au
+ * RTO). Une attente fixe de 50 ms ne laissait que 10 ms à cet ACK : sous une machine chargée,
+ * ou chez nous sous QEMU, il arrivait entre les deux mesures et rognait la file d'un sk_buff
+ * (188 octets de moins par envoi, 316 en MSG_ZEROCOPY). Une attente fixe plus longue ne ferait
+ * que déplacer la course ; l'état attendu, lui, se lit. */
+static void attendre_fenetre_fermee(int c)
+{
+    for (int i = 0; i < 1250 && (champ(c, TCPI_SND_WND) != 0 || ioctl_de(c, SIOCOUTQ) != ioctl_de(c, SIOCOUTQNSD)); i++)
+        attendre_ms(4);
+}
+
+/* Envoie des morceaux de 8 Kio de `p` (MSG_ZEROCOPY ou non) à qui ne lit pas, jusqu'à EAGAIN ;
+ * rend ce qu'a pris chacun, en moyenne, de la file d'envoi, entre le 16e et le 32e : chaque
+ * mesure attend que l'autre ait fini d'absorber ce qui lui arrivait. */
+static unsigned remplir_par_8_kio(char *p, int zc)
+{
+    int c, a, un = 1;
+    paire_reglee(&c, &a, 0, 4096);
+    if (zc)
+        setsockopt(c, SOL_SOCKET, SO_ZEROCOPY, &un, sizeof un);
+    unsigned q16 = 0, q32 = 0;
+    for (int i = 1; i <= 32 && send(c, p, 8192, MSG_DONTWAIT | (zc ? MSG_ZEROCOPY : 0)) == 8192; i++) {
+        if (i == 16 || i == 32)
+            attendre_fenetre_fermee(c);
+        if (i == 16)
+            q16 = file_envoi(c);
+        if (i == 32)
+            q32 = file_envoi(c);
+    }
+    close(c), close(a);
+    return (q32 - q16) / 16;
+}
+
+/* La file d'envoi comptée comme Linux (mesuré sous 6.18.33 ; notre
+ * inet/src/tcp/tranches.rs) : un `sk_buff` coûte une tête de 960 octets et ses données ; la
+ * queue, tant qu'elle n'est pas partie, grandit jusqu'à sa taille visée (la moitié de la plus
+ * grande fenêtre de l'autre), même au-delà de SO_SNDBUF ; un `sk_buff` neuf ne se fait que
+ * sous SO_SNDBUF, sauf le premier d'une connexion sans rien en file ; MSG_EOR le finit, et
+ * le suivant le fait partir même bouché ; MSG_OOB pousse tout. Le SYN est un `sk_buff`
+ * jusqu'à son ACK. POLLOUT : le libre, au moins la moitié de la file. MSG_ZEROCOPY compte les
+ * pages entières qu'il épingle, à chaque envoi, même déjà épinglées. */
+static void file_d_envoi(void)
+{
+    static char b[1 << 20];
+    int c, a, un = 1;
+    /* Bouchée. */
+    paire(&c, &a);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    send(c, b, 100, 0);
+    unsigned q1 = file_envoi(c);
+    send(c, b, 100, 0);
+    unsigned q2 = file_envoi(c);
+    send(c, b, 1, MSG_EOR);
+    unsigned q3 = file_envoi(c);
+    send(c, b, 100, 0);
+    attendre_ms(20);
+    unsigned q4 = file_envoi(c);
+    int outq = -1;
+    ioctl(c, SIOCOUTQ, &outq);
+    send(c, b, 100, MSG_OOB);
+    attendre_ms(20);
+    unsigned q5 = file_envoi(c);
+    verifier(q1 == 960 + 100 && q2 == 960 + 200 && q3 == 960 + 201 && q4 == 960 + 100 && outq == 100 && q5 == 0,
+             "file d'envoi bouchee : 960 octets par sk_buff et ses donnees ; MSG_EOR le finit, le suivant le pousse ; MSG_OOB pousse tout");
+    close(c), close(a);
+    /* SO_SNDBUF minimal (4608), bouchée : la queue grandit sans le regarder ; le sk_buff
+     * neuf qu'il faudrait après MSG_EOR ne passe plus. */
+    paire_reglee(&c, &a, 1, 0);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    int ok = option(c, SOL_SOCKET, SO_SNDBUF) == 4608;
+    for (unsigned i = 1; i <= 6; i++)
+        ok &= send(c, b, 3000, MSG_DONTWAIT) == 3000 && file_envoi(c) == 960 + 3000 * i;
+    ok &= send(c, b, 3000, MSG_DONTWAIT | MSG_EOR) == 3000;
+    ok &= erreur(send(c, b, 3000, MSG_DONTWAIT)) == EAGAIN && file_envoi(c) == 960 + 21000 && !(masque(c) & POLLOUT);
+    verifier(ok, "SO_SNDBUF minimal, bouchee : 21 000 octets dans un sk_buff, au-dela de SO_SNDBUF ; un neuf : EAGAIN, pas de POLLOUT");
+    close(c), close(a);
+    /* SO_SNDBUF à 4096 (8192) : un envoi non bloquant de 1 Mio écrit le premier sk_buff, à
+     * sa taille visée : la moitié de la fenêtre du SYN-ACK de lo (65 483). */
+    paire_reglee(&c, &a, 4096, 0);
+    long n = send(c, b, sizeof b, MSG_DONTWAIT);
+    verifier(n == 32741, "SO_SNDBUF 4096 : un envoi non bloquant de 1 Mio ecrit 32 741 octets (la taille visee du premier sk_buff)");
+    close(c), close(a);
+    /* Le SYN, tant qu'il n'est pas acquitté (une file d'acceptation pleine le jette). */
+    int port, l = ecoute(&port, 0);
+    struct sockaddr_in x = lo(port);
+    int c1 = socket(AF_INET, SOCK_STREAM, 0);
+    connect(c1, (void *)&x, sizeof x);
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    connect(c, (void *)&x, sizeof x);
+    attendre_ms(20);
+    unsigned syn = file_envoi(c), etablie = file_envoi(c1);
+    verifier(syn == 960 && etablie == 0, "SO_MEMINFO en SYN_SENT : le sk_buff du SYN (960) ; etablie : rien");
+    close(c), close(c1), close(l);
+    /* POLLOUT : SO_SNDBUF fixé (65536), l'autre lit 4 Kio à la fois. */
+    paire_reglee(&c, &a, 32768, 4096);
+    while (send(c, b, 1000, MSG_DONTWAIT) > 0)
+        ;
+    int sndbuf = option(c, SOL_SOCKET, SO_SNDBUF), regle = 1, vu = 0;
+    for (int i = 0; i < 400 && !vu; i++) {
+        attendre_ms(2);
+        unsigned q = file_envoi(c);
+        int m = masque(c) & POLLOUT;
+        regle &= (m != 0) == (q < (unsigned)sndbuf && 2 * ((unsigned)sndbuf - q) >= q);
+        vu = m != 0;
+        recv(a, b, 4096, MSG_DONTWAIT);
+    }
+    verifier(vu && regle, "POLLOUT quand SO_SNDBUF moins la file vaut au moins la moitie de la file (__sk_stream_is_writeable)");
+    close(c), close(a);
+    /* MSG_ZEROCOPY, bouché : chaque envoi compte ses pages entières. */
+    paire(&c, &a);
+    setsockopt(c, SOL_SOCKET, SO_ZEROCOPY, &un, sizeof un);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    char *p = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(p, 1, 4 * 4096);
+    send(c, p, 100, MSG_ZEROCOPY);
+    unsigned z1 = file_envoi(c);
+    send(c, p + 100, 100, MSG_ZEROCOPY);
+    unsigned z2 = file_envoi(c);
+    send(c, p + 4000, 200, MSG_ZEROCOPY);
+    unsigned z3 = file_envoi(c);
+    send(c, b, 100, 0);
+    unsigned z4 = file_envoi(c);
+    /* 17 fragments au plus (quatre déjà pris : [0, 200), [4000, 4096) et [0, 104) de la page
+     * suivante, la copie) : des envois d'un octet qui ne se suivent pas en font chacun un ; le
+     * sk_buff plein part (il n'est plus la queue), 7 restent dans le suivant. */
+    for (int i = 0; i < 20; i++)
+        send(c, p + 8192 + (i % 2) * 8, 1, MSG_ZEROCOPY);
+    attendre_ms(20);
+    unsigned z5 = file_envoi(c);
+    ioctl(c, SIOCOUTQ, &outq);
+    verifier(z1 == 960 + 4096 && z2 == z1 + 4096 && z3 == z2 + 8192 && z4 == z3 + 100 && z5 == 960 + 7 * 4096 && outq == 7,
+             "MSG_ZEROCOPY : les pages entieres epinglees, a chaque envoi ; 17 fragments par sk_buff");
+    close(c), close(a);
+    /* Une faute dans un morceau de l'iovec d'un envoi MSG_ZEROCOPY défait tout l'appel
+     * (`skb_zerocopy_iter_stream` : `iov_iter_revert`, `___pskb_trim`) : EFAULT, rien d'écrit,
+     * pas d'avis, la file d'envoi comme avant (la tranche vide est ôtée : `tcp_remove_empty_skb`,
+     * `tcp_wmem_free_skb`) ; que le morceau fautif soit le premier ou le second (mesuré sous le
+     * Linux de référence). Puis un envoi sain passe. */
+    char *mal = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    paire(&c, &a);
+    setsockopt(c, SOL_SOCKET, SO_ZEROCOPY, &un, sizeof un);
+    unsigned avant_faute = file_envoi(c);
+    struct iovec bon_puis_mal[2] = {{p, 1000}, {mal, 1000}}, mal_puis_bon[2] = {{mal, 1000}, {p, 1000}};
+    struct msghdr mh = {.msg_iov = bon_puis_mal, .msg_iovlen = 2};
+    long f1 = sendmsg(c, &mh, MSG_ZEROCOPY);
+    int e1 = errno;
+    mh.msg_iov = mal_puis_bon;
+    long f2 = sendmsg(c, &mh, MSG_ZEROCOPY);
+    int e2 = errno;
+    attendre_ms(30);
+    long lu_apres = recv(a, b, sizeof b, MSG_DONTWAIT);
+    int pas_d_avis = recvmsg(c, &(struct msghdr){.msg_control = b, .msg_controllen = 64}, MSG_ERRQUEUE | MSG_DONTWAIT) < 0;
+    unsigned apres_faute = file_envoi(c);
+    long sain = send(c, p, 100, MSG_ZEROCOPY);
+    verifier(f1 == -1 && e1 == EFAULT && f2 == -1 && e2 == EFAULT && lu_apres == -1 && pas_d_avis && apres_faute == avant_faute && sain == 100,
+             "MSG_ZEROCOPY, un morceau de l'iovec qui faute : EFAULT, tout defait, rien envoye, pas d'avis ; un envoi sain ensuite");
+    close(c), close(a);
+    munmap(mal, 4096);
+    /* Vers qui ne lit pas (SO_RCVBUF 4096 : des sk_buff de 2048, la moitié de sa fenêtre) : un
+     * envoi de 8 Kio prend 4 têtes et ses octets, ou ses pages. */
+    unsigned copie = remplir_par_8_kio(p, 0), alignes = remplir_par_8_kio(p, 1), decales = remplir_par_8_kio(p + 100, 1);
+    printf("[linux] tcp : 8 Kio vers qui ne lit pas : %u, %u en MSG_ZEROCOPY, %u decales\n", copie, alignes, decales);
+    verifier(copie == 8192 + 4 * 960 && alignes == 4 * (960 + 4096) && decales == 4 * 960 + 3 * 8192,
+             "8 Kio en sk_buff de 2048 : 4 tetes, et les octets, ou les pages epinglees (deux de plus, decales)");
+    munmap(p, 4 * 4096);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -3770,6 +3974,7 @@ int main(void)
     lectures_fines();
     serveur_qui_redemarre();
     morte_mais_tenue();
+    file_d_envoi();
     herites();
     peek_avec_decalage();
     printf("[linux] tcp : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");

@@ -380,7 +380,7 @@ mod tests {
             let mut c = etablie(true);
             c.reglages.nodelay = true;
             if n > 0 {
-                assert_eq!(c.ecrire::<()>(n, |d| { d.fill(1); Ok(()) }), Ok(n));
+                assert_eq!(c.ecrire_simple::<()>(n, |d| { d.fill(1); Ok(()) }, |_| {}), Ok(n));
             }
             c.mesures.app_limite = 0;
             c

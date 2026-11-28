@@ -714,8 +714,9 @@ enum AvisEnvoi {
 /// suivant qui s'ajoute au même `sk_buff` la remplace (son octet, et les
 /// drapeaux en OU), un découpage la passe au morceau qui porte l'octet
 /// (`tcp_fragment_tstamp`), une fusion au renvoi la fond dans le suivant
-/// (`tcp_skb_collapse_tstamp`). Nos segments ne naissent qu'à l'émission,
-/// découpés dans le flux : la demande s'y attache par son octet. Les mêmes
+/// (`tcp_skb_collapse_tstamp`). Ici, la demande ne regarde que nos segments,
+/// découpés dans le flux à l'émission, pas les tranches de la file
+/// (inet, tranches.rs) : elle s'y attache par son octet. Les mêmes
 /// règles en découlent : une demande qui arrive alors que la précédente
 /// n'est pas encore partie la remplace (le même `sk_buff` en attente) ; dont
 /// tout est déjà parti, elle remplace celle du dernier segment en vol ; un
@@ -839,7 +840,10 @@ pub struct Premier {
     pub rcv_nxt: u32,
     pub fin_recue: bool,
     pub erreur: i32,
+    /// SO_SNDBUF moins la file d'envoi (en taille vraie : un retour de place se voit), et
+    /// si un programme peut écrire (`__sk_stream_is_writeable`).
     pub place: usize,
+    pub ecrivable: bool,
     pub sndbuf: usize,
     /// SO_RCVBUF (la borne de la file `backlog`).
     pub rcvbuf: usize,
@@ -921,17 +925,17 @@ impl Partie {
     /// Le premier étage d'après la partie ; `sndbuf` : SO_SNDBUF d'une
     /// socket sans connexion (une connexion a le sien, qui grandit).
     fn premier(&self, arret: u8, sndbuf: usize, rcvbuf: usize) -> Premier {
-        let (etat, lisibles, fin_recue, erreur, place, sndbuf, rcvbuf, urgent, fenetre_basse) = match &self.mode {
-            Mode::Connexion(t) => (Some(t.etat()), t.lisibles_dans_le_flux(), t.fin_recue(), t.erreur(), t.place(), t.sndbuf, t.rcvbuf, t.urgent_a_lire(),
-                                   t.fenetre_presque_fermee()),
-            _ => (None, 0, false, self.erreur_seule, sndbuf, sndbuf, rcvbuf, false, false),
+        let (etat, lisibles, fin_recue, erreur, place, ecrivable, sndbuf, rcvbuf, urgent, fenetre_basse) = match &self.mode {
+            Mode::Connexion(t) => (Some(t.etat()), t.lisibles_dans_le_flux(), t.fin_recue(), t.erreur(), t.sndbuf.saturating_sub(t.memoire_envoi()),
+                                   t.ecrivable(), t.sndbuf, t.rcvbuf, t.urgent_a_lire(), t.fenetre_presque_fermee()),
+            _ => (None, 0, false, self.erreur_seule, sndbuf, true, sndbuf, rcvbuf, false, false),
         };
         let (ecoute, pretes, file) = match &self.mode {
             Mode::Ecoute { filles, ecoute } => (true, filles.iter().filter(|f| f.prete()).count(), ecoute.backlog),
             _ => (false, 0, 0),
         };
         Premier {
-            etat, ecoute, lisibles, fin_recue, erreur, place, sndbuf, rcvbuf, pretes, file, urgent, arret, rcvlowat: self.options.rcvlowat as usize,
+            etat, ecoute, lisibles, fin_recue, erreur, place, ecrivable, sndbuf, rcvbuf, pretes, file, urgent, arret, rcvlowat: self.options.rcvlowat as usize,
             fenetre_basse, sans_place: false,
             en_file: if let Mode::Connexion(t) = &self.mode { t.lisibles() } else { 0 },
             rcv_nxt: if let Mode::Connexion(t) = &self.mode { t.numeros().2 } else { 0 },
@@ -959,7 +963,7 @@ impl Partie {
         if neuf.lisibles > court.lisibles || neuf.fin_recue != court.fin_recue || neuf.pretes > court.pretes || ferme {
             m |= POLLIN | POLLRDNORM;
         }
-        if neuf.place > court.place {
+        if neuf.ecrivable && (neuf.place > court.place || !court.ecrivable) {
             m |= POLLOUT | POLLWRNORM;
         }
         if neuf.etat != court.etat || neuf.erreur != court.erreur {
@@ -975,7 +979,8 @@ impl Partie {
 
     /// Ce qu'il y a à dire à ceux qui veulent un signal (`sk_wake_async`), d'après ce qui a changé : ce
     /// que `sk_data_ready` et `tcp_fin` (la lecture), `tcp_rcv_synsent_state_process` (établie),
-    /// `sk_error_report`, `sk_stream_write_space` (la place, au tiers de SO_SNDBUF) et `tcp_check_urg`.
+    /// `sk_error_report`, `sk_stream_write_space` (la place : la file d'envoi sous SO_SNDBUF, le libre au
+    /// moins sa moitié, `ecrivable`) et `tcp_check_urg`.
     fn evenements_asynchrones(avant: &Premier, neuf: &Premier) -> u32 {
         use crate::asynchrone::{A_COUPURE, A_ERREUR, A_ETABLIE, A_FIN, A_LECTURE, A_OCTET_URGENT, A_PLACE, A_URGENT};
         let mut m = 0;
@@ -998,7 +1003,7 @@ impl Partie {
         if neuf.erreur != 0 && neuf.erreur != avant.erreur {
             m |= A_ERREUR;
         }
-        if neuf.place > avant.place && neuf.place >= neuf.sndbuf / 3 && neuf.arret & socket::ARRET_ECRITURE == 0 {
+        if neuf.place > avant.place && neuf.ecrivable && neuf.arret & socket::ARRET_ECRITURE == 0 {
             m |= A_PLACE;
         }
         if neuf.urgents != avant.urgents {
@@ -1013,6 +1018,19 @@ impl Partie {
     /// Émet ce que la connexion a à envoyer.
     fn emettre(&mut self) {
         self.emettre_apres(None);
+    }
+
+    /// Une écriture du programme (`Tcb::ecrire`, `produire`) : ce qu'elle fait partir
+    /// en route (`tcp_push_one`) part comme ce que fait `emettre`. None : pas de connexion.
+    fn ecrire_et_emettre<R>(&mut self, produire: impl FnOnce(&mut Tcb<Paquet>, u64, bool, &mut dyn FnMut(itcp::Sortant)) -> R) -> Option<R> {
+        let Mode::Connexion(t) = &mut self.mode else { return None };
+        let ip = Ip::de(&self.options);
+        let (routee, r) = emettre_tcb_par(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, ip, None, Some(&self.retenue),
+                                          Some(&mut self.demandes), None, produire);
+        if routee {
+            self.route_oubliee = false;
+        }
+        Some(r)
     }
 
     /// Le même, juste après avoir reçu un segment de l'en-tête IPv4 `recu`,
@@ -1083,7 +1101,7 @@ impl Partie {
     /// quand le `sk_buff` en queue de la file d'émission le tient
     /// (`msg_zerocopy_realloc(sk, size, skb_zcopy(tcp_write_queue_tail(sk)))`,
     /// zerocopie.rs), sinon un neuf ; None : sans SO_ZEROCOPY, ou 0 octet.
-    /// Notre file d'émission n'a pas de `sk_buff` : l'avis en queue tient le
+    /// L'avis ne regarde pas les tranches de la file (inet, tranches.rs) : l'avis en queue tient le
     /// sien quand son dernier octet est le dernier écrit, et pas encore parti
     /// (une part du `sk_buff` peut être partie, l'avis le suit chez Linux
     /// aussi). L'écart : un envoi sans MSG_ZEROCOPY qui s'est ajouté au même
@@ -1558,7 +1576,17 @@ impl Ip {
 /// Rend vrai si un de ses segments (pas une réponse) a trouvé sa route.
 #[allow(clippy::too_many_arguments)]
 fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
-               retenue: Option<&Arc<Retenue>>, mut demandes: Option<&mut VecDeque<DemandeTx>>, hachage_rst: Option<u32>) -> bool {
+               retenue: Option<&Arc<Retenue>>, demandes: Option<&mut VecDeque<DemandeTx>>, hachage_rst: Option<u32>) -> bool {
+    emettre_tcb_par(t, source, distante, identifiant, ip, recu, retenue, demandes, hachage_rst, |t, heure, route, sortir| t.emettre_route(heure, route, sortir)).0
+}
+
+/// `emettre_tcb`, les segments venant de `produire` (l'émission, ou une écriture qui en
+/// fait partir en route : `Tcb::ecrire`), à l'heure et avec la route qu'il reçoit ; rend
+/// aussi ce qu'il rend.
+#[allow(clippy::too_many_arguments)]
+fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
+                      retenue: Option<&Arc<Retenue>>, mut demandes: Option<&mut VecDeque<DemandeTx>>, hachage_rst: Option<u32>,
+                      produire: impl FnOnce(&mut Tcb<Paquet>, u64, bool, &mut dyn FnMut(itcp::Sortant)) -> R) -> (bool, R) {
     if let Some(r) = retenue {
         t.poser_en_file(r.octets(), r.rendu());
     }
@@ -1569,7 +1597,7 @@ fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifi
     let mut a_envoyer: Vec<itcp::Sortant> = Vec::new();
     let mut route_trouvee = false;
     let heure = maintenant();
-    t.emettre_route(heure, route.is_some(), |s| {
+    let produit = produire(t, heure, route.is_some(), &mut |s| {
         // Sans place, le segment ne part pas : la retransmission y pourvoira, et personne ne doit
         // le croire encore dans la carte. Il compte comme un paquet que Linux n'a pas pu faire.
         let (numero, compte) = (s.numero, s.compte);
@@ -1622,7 +1650,7 @@ fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifi
     {
         r.etrangler();
     }
-    route_trouvee
+    (route_trouvee, produit)
 }
 
 /// La demande d'horodatage que porte le segment de données [seq, seq +
@@ -3460,10 +3488,11 @@ pub fn pair_garde(s: &Socket) -> Option<([u8; 4], u16)> {
 /// d'émettre ce qu'il a écrit en dernier, ou en rendant moins que voulu
 /// (le `out:` de `tcp_sendmsg_locked` : ce qui est déjà parti ne portera la
 /// demande qu'à son renvoi). Rend ce qui a été écrit.
-pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, i64>, mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>)
-               -> Result<usize, i64> {
+pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, i64>, pages: Option<itcp::PagesDuProgramme>,
+               mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const MSG_OOB: u64 = 1;
     const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_EOR: u64 = 0x80;
     const MSG_MORE: u64 = 0x8000;
     let non_bloquant = drapeaux & MSG_DONTWAIT != 0;
     let delai = s.appels.verrouiller().options.sndtimeo;
@@ -3516,29 +3545,43 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, 
         }
         let poignee = matches!(t.etat(), Etat::SynEnvoye | Etat::SynRecu);
         if !poignee {
+            // L'écriture découpe en `sk_buff` (inet, tranches.rs) et fait partir en
+            // route les pleins (`tcp_push_one`) : dans le contexte réseau, comme `emettre`.
             let mut decalage = fait;
-            let ecrit = t.ecrire(longueur - fait, |o| {
-                remplir(decalage, o)?;
-                decalage += o.len();
-                Ok::<(), i64>(())
+            let d = itcp::Drapeaux { eor: drapeaux & MSG_EOR != 0, oob: drapeaux & MSG_OOB != 0, plus: drapeaux & MSG_MORE != 0 };
+            // MSG_ZEROCOPY compte les pages du programme (`skb_zerocopy_iter_stream`).
+            let depuis = fait;
+            let pages_ici = |x: usize| pages.map_or((0, 0), |f| f(depuis + x));
+            let pages_ici: Option<itcp::PagesDuProgramme> = if avis.is_some() && pages.is_some() { Some(&pages_ici) } else { None };
+            let _contexte = contexte::entrer();
+            let ecrit = p.ecrire_et_emettre(|t, heure, route, sortir| {
+                let r = t.ecrire(longueur - fait, d, pages_ici, |o| {
+                    remplir(decalage, o)?;
+                    decalage += o.len();
+                    Ok::<(), i64>(())
+                }, heure, route, sortir);
+                // La fin de l'envoi (`tcp_push`) : l'octet urgent, MSG_MORE.
+                if let Ok(e) = &r {
+                    if drapeaux & MSG_OOB != 0 && e.octets > 0 {
+                        t.marquer_urgent();
+                    }
+                    t.plus_a_venir = drapeaux & MSG_MORE != 0 && fait + e.octets == longueur;
+                }
+                r
             });
             // Une copie qui faute après des octets déjà écrits : ceux-là
             // (`tcp_sendmsg_locked`).
-            let n = match ecrit {
-                Ok(n) => n,
-                Err(_) if fait > 0 => return Ok(fait),
-                Err(e) => return Err(e),
+            let (n, manque_de_place) = match ecrit {
+                Some(Ok(e)) => (e.octets, e.attendre),
+                Some(Err(_)) | None if fait > 0 => return Ok(fait),
+                Some(Err(e)) => return Err(e),
+                None => return Err(-EPIPE),
             };
             fait += n;
-            if drapeaux & MSG_OOB != 0 && n > 0 {
-                t.marquer_urgent();
-            }
-            t.plus_a_venir = drapeaux & MSG_MORE != 0 && fait == longueur;
             if fait == longueur && fait > 0 {
                 p.demander_horodatage(s, tx);
                 demandee = true;
             }
-            let _contexte = contexte::entrer();
             if fait == longueur
                 && let Some(a) = avis.take()
             {
@@ -3549,6 +3592,13 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, 
             drop(_contexte);
             g.publier(|p, c| p.rafraichir(c));
             if fait == longueur {
+                return Ok(fait);
+            }
+            // Une écriture qui n'a ni fini ni manqué de place s'est arrêtée sur une faute de la
+            // copie (`do_error:` de `tcp_sendmsg_locked`) : ce qui est copié est rendu aussitôt,
+            // sans attendre une place qui ne changerait rien (un pair qui ne lit plus la ferait
+            // attendre pour toujours).
+            if fait > 0 && !manque_de_place {
                 return Ok(fait);
             }
         }
@@ -3577,7 +3627,7 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, 
         let r = g.attendre(flux(s).file(), Sommeil::Interruptible, echeance_ici, |c| {
             let vivante = matches!(c.etat, Some(Etat::Etablie | Etat::AttenteFermeture | Etat::SynEnvoye | Etat::SynRecu));
             let fin_poignee = !matches!(c.etat, Some(Etat::SynEnvoye | Etat::SynRecu));
-            c.erreur != 0 || !vivante || if poignee { fin_poignee } else { c.place > 0 }
+            c.erreur != 0 || !vivante || if poignee { fin_poignee } else { c.ecrivable }
         });
         if poignee {
             if let Mode::Connexion(t) = &mut g.donnee().mode {
@@ -4028,8 +4078,9 @@ fn masque(c: &Premier) -> u32 {
             m |= POLLIN | POLLRDNORM;
         }
         if c.arret & ARRET_ECRITURE == 0 {
-            // Un tiers de SO_SNDBUF libre (`__sk_stream_is_writeable`).
-            if fermee || c.place >= c.sndbuf / 3 {
+            // La file d'envoi sous SO_SNDBUF, le libre au moins sa moitié
+            // (`__sk_stream_is_writeable`).
+            if fermee || c.ecrivable {
                 m |= POLLOUT | POLLWRNORM;
             }
         } else {

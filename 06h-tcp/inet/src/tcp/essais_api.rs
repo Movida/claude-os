@@ -625,33 +625,80 @@ fn l_ack_quand_la_fenetre_double() {
     assert!(!c.lu(1, HEURE).a_emettre);
 }
 
-/// `sk_wmem_schedule`, et SIOCOUTQ.
+/// Un envoi ordinaire de `n` octets, ou avec `d` (`ecrire`), sans rien en route.
+fn ecrire_avec(c: &mut C, n: usize, d: Drapeaux) -> Ecrit {
+    c.ecrire::<()>(n, d, None, |o| {
+        o.fill(1);
+        Ok(())
+    }, HEURE, true, |_| {}).unwrap()
+}
+
+/// La file d'envoi comptée comme Linux (tranches.rs ; mesuré sous 6.18.33) :
+/// chaque `sk_buff` coûte sa tête et ses octets ; la queue grandit sans regarder SO_SNDBUF ;
+/// un `sk_buff` neuf seulement sous SO_SNDBUF, sauf le premier ; MSG_EOR finit la queue ;
+/// `__sk_stream_is_writeable` ; la mémoire de TCP (`sk_wmem_schedule`).
 #[test]
-fn la_place_et_ce_qui_reste() {
+fn la_file_d_envoi_et_sndbuf() {
     let mut c = etablie(true);
-    c.sndbuf = 1000;
-    assert_eq!(c.place(), 1000);
-    c.octets_envoi = 400;
-    assert_eq!(c.place(), 600);
+    c.reglages.cork = true;
+    c.sndbuf = 500;
+    // Bouchée, des envois plus petits que le MSS restent dans la même tranche, SO_SNDBUF dépassé.
+    for k in 1..=4 {
+        assert_eq!(ecrire_avec(&mut c, 200, Drapeaux::default()), Ecrit { octets: 200, attendre: false });
+        c.emettre(HEURE, |_| {});
+        assert_eq!(c.memoire_envoi(), TETE + 200 * k);
+    }
+    assert_eq!(c.tranches.len(), 1);
+    assert!(!c.ecrivable());
+    // MSG_EOR : la queue prend encore, puis est finie ; un `sk_buff` neuf ne passe plus.
+    assert_eq!(ecrire_avec(&mut c, 100, Drapeaux { eor: true, ..Drapeaux::default() }), Ecrit { octets: 100, attendre: false });
+    assert!(c.tranches[0].eor);
+    assert_eq!(ecrire_avec(&mut c, 100, Drapeaux::default()), Ecrit { octets: 0, attendre: true });
+    assert!(c.sans_place);
+    assert_eq!(c.tranches.len(), 1, "la tranche neuve vide est retirée (`tcp_remove_empty_skb`)");
+    assert_eq!(c.memoire_envoi(), TETE + 900);
+    // Le premier `sk_buff` d'une connexion sans rien en file passe toujours, jusqu'à sa taille visée.
+    let mut c = etablie(true);
+    c.reglages.cork = true;
+    c.sndbuf = 1;
+    let but = c.taille_visee(MSS, false);
+    assert_eq!(but, 32_000, "la moitié de la fenêtre de 65 535, en MSS");
+    assert_eq!(ecrire_avec(&mut c, 100_000, Drapeaux::default()), Ecrit { octets: but, attendre: true });
+    // MSG_OOB : des tranches d'un MSS.
+    let mut c = etablie(true);
+    c.reglages.cork = true;
+    assert_eq!(ecrire_avec(&mut c, 2500, Drapeaux { oob: true, ..Drapeaux::default() }).octets, 2500);
+    assert_eq!(c.tranches.iter().map(|t| t.longueur()).collect::<Vec<_>>(), vec![1000, 1000, 500]);
+    assert_eq!(c.memoire_envoi(), 3 * TETE + 2500);
+    // `__sk_stream_is_writeable` : sous SO_SNDBUF, et le libre au moins la moitié de la file.
+    let mut c = etablie(true);
+    c.sndbuf = 3000;
+    for (file, ecrivable) in [(0, true), (1999, true), (2000, true), (2001, false), (2999, false), (3000, false)] {
+        c.file_envoi = file;
+        assert_eq!(c.ecrivable(), ecrivable, "{file}");
+    }
+    // La mémoire de TCP : à la limite, rien de neuf sauf le premier `sk_buff` ; au-delà de la juste
+    // part, ce qui reste sous `tcp_wmem[0]`.
+    let mut c = etablie(true);
+    c.reglages.cork = true;
     c.memoire = Memoire::Limite;
-    assert_eq!(c.place(), 0);
-    c.octets_envoi = 0;
-    assert_eq!(c.place(), 1000, "un tampon vide passe toujours");
-    // Au-delà de la juste part : `tcp_wmem[0]` reste garanti.
+    assert_eq!(ecrire_avec(&mut c, 500, Drapeaux::default()), Ecrit { octets: 500, attendre: false });
+    // La copie refusée, ce qui reste sous `tcp_wmem[0]` passe quand même (`tcp_wmem_schedule`).
+    assert_eq!(ecrire_avec(&mut c, 5000, Drapeaux::default()), Ecrit { octets: WMEM0 - TETE - 500, attendre: true });
+    let mut c = etablie(true);
+    c.reglages.cork = true;
     c.memoire = Memoire::Excedent;
-    c.sndbuf = 1 << 20;
-    c.octets_envoi = WMEM0 - 1;
-    assert_eq!(c.place(), (1 << 20) - WMEM0 + 1);
-    c.octets_envoi = WMEM0;
-    assert_eq!(c.place(), 0);
+    assert_eq!(ecrire_avec(&mut c, 5000, Drapeaux { oob: true, ..Drapeaux::default() }).octets, 2000, "deux tranches sous 4096 octets");
     // La mémoire de la connexion, les deux sens.
     let mut c = etablie(true);
     recus(&mut c, 4);
     let r = c.memoire_reception();
     assert!(r > 0);
     assert_eq!(c.memoire(), r);
-    c.octets_envoi = 7;
+    c.file_envoi = 7;
     assert_eq!(c.memoire(), r + 7);
+    c.pages_pures = 3;
+    assert_eq!(c.memoire(), r + 4, "sans les pages de pur MSG_ZEROCOPY");
     // SIOCOUTQ : rien pendant la poignée de main.
     let mut c = etablie(true);
     en_vol(&mut c, 1);
@@ -675,10 +722,10 @@ fn les_files_d_une_connexion_finie() {
     let mut c = etablie(true);
     en_vol(&mut c, 2);
     c.cc.cwnd = 2;
-    assert_eq!(c.ecrire::<()>(3 * MSS as usize, |d| {
+    assert_eq!(c.ecrire_simple::<()>(3 * MSS as usize, |d| {
         d.fill(2);
         Ok(())
-    }), Ok(3 * MSS as usize));
+    }, |_| {}), Ok(3 * MSS as usize));
     c.emettre(HEURE, |_| {});
     let (a, n) = (c.a_acquitter(), c.non_envoyes());
     assert_eq!((a, n, c.non_acquittes()), (5 * MSS, 3 * MSS as usize, 5 * MSS as usize));
@@ -1010,62 +1057,78 @@ fn verifier_la_place() {
     let b = c.sndbuf;
     c.verifier_place(HEURE);
     assert_eq!(c.sndbuf, b, "la cwnd tout juste pleine");
-    // Un tiers libre, tout juste : il n'attend plus.
+    // Le libre la moitié de la file, tout juste (`__sk_stream_is_writeable`) : il n'attend plus.
     let mut c = prete(1, 1);
-    c.sndbuf = 3 * MSS as usize / 2;
+    let file = c.memoire_envoi();
+    assert_eq!(file, TETE + MSS as usize);
+    c.sndbuf = 3 * file / 2;
     c.sndbuf_fixe = true;
     c.verifier_place(HEURE);
     assert!(!c.sans_place);
     let mut c = prete(1, 1);
     c.sndbuf_fixe = true;
-    c.sndbuf = MSS as usize + 1;
+    c.sndbuf = 3 * file / 2 - 1;
     c.verifier_place(HEURE);
     assert!(c.sans_place);
 }
 
-/// `ecrire` : la place, les blocs, la copie qui échoue.
+/// `stocker` : les blocs du tampon d'émission ; `ecrire` : la copie qui échoue.
 #[test]
 fn ecrire_() {
-    // Tout juste la place : le programme ne devient pas « sans place ».
-    let mut c = etablie(true);
-    c.sndbuf = 100;
-    assert_eq!(c.ecrire::<()>(100, |d| { d.fill(1); Ok(()) }), Ok(100));
-    assert!(!c.sans_place);
-    let mut c = etablie(true);
-    c.sndbuf = 100;
-    assert_eq!(c.ecrire::<()>(101, |d| { d.fill(1); Ok(()) }), Ok(100));
-    assert!(c.sans_place);
     // Chaque bloc fait au plus BLOC ; ce qui est écrit après tient dans le dernier s'il reste de la place.
     let mut c = etablie(true);
-    c.sndbuf = 10 * BLOC;
     let mut vus = Vec::new();
-    assert_eq!(c.ecrire::<()>(BLOC + 10, |d| { vus.push(d.len()); d.fill(1); Ok(()) }), Ok(BLOC + 10));
+    assert_eq!(c.stocker::<()>(BLOC + 10, &mut |d| {
+        vus.push(d.len());
+        d.fill(1);
+        Ok(())
+    }), Ok(()));
     assert_eq!(vus, vec![BLOC, 10]);
     assert_eq!(c.envoi.back().unwrap().capacity(), 10, "pas plus que demandé");
     vus.clear();
-    assert_eq!(c.ecrire::<()>(BLOC, |d| { vus.push(d.len()); d.fill(1); Ok(()) }), Ok(BLOC));
+    assert_eq!(c.stocker::<()>(BLOC, &mut |d| {
+        vus.push(d.len());
+        d.fill(1);
+        Ok(())
+    }), Ok(()));
     assert_eq!(vus, vec![BLOC - 10, 10]);
-    // La copie échoue : l'erreur si rien n'est écrit, sinon ce qui l'a été ; rien de plus ne reste.
+    // Une copie qui échoue ne laisse rien de ce morceau.
+    let mut fois = 0;
+    assert_eq!(c.stocker::<u8>(BLOC, &mut |d| {
+        fois += 1;
+        if fois == 1 {
+            d.fill(1);
+            Ok(())
+        } else {
+            Err(9)
+        }
+    }), Err(Some(9)));
+    assert_eq!((c.octets_envoi, c.envoi.len(), c.envoi.back().unwrap().len()), (2 * BLOC + 10, 3, 10));
+    // `ecrire` : l'erreur si rien n'est pris, rien ne reste ; sinon ce qui l'a été.
     let mut c = etablie(true);
-    c.sndbuf = 10 * BLOC;
-    assert_eq!(c.ecrire::<u8>(5, |_| Err(9)), Err(9));
-    assert_eq!(c.octets_envoi, 0);
+    c.reglages.cork = true;
+    assert_eq!(c.ecrire_simple::<u8>(5, |_| Err(9), |_| {}), Err(9));
+    assert_eq!((c.octets_envoi, c.memoire_envoi(), c.tranches.len()), (0, 0, 0));
     assert!(c.envoi.is_empty());
     let mut fois = 0;
-    let r = c.ecrire::<u8>(BLOC + 5, |d| {
+    let r = c.ecrire_simple::<u8>(40_000, |d| {
         fois += 1;
-        if fois == 1 { d.fill(1); Ok(()) } else { Err(9) }
-    });
-    assert_eq!(r, Ok(BLOC));
-    assert_eq!(c.octets_envoi, BLOC);
-    assert_eq!(c.envoi.len(), 1);
+        if fois == 1 {
+            d.fill(1);
+            Ok(())
+        } else {
+            Err(9)
+        }
+    }, |_| {});
+    assert_eq!(r, Ok(32_000), "la première tranche, à sa taille visée");
+    assert_eq!((c.octets_envoi, c.memoire_envoi()), (32_000, TETE + 32_000));
 }
 
 /// Des octets acquittés en deux fois : le reste d'un bloc commencé compte, pas le bloc entier.
 #[test]
 fn acquitter_un_bloc_en_deux_fois() {
     let mut c = etablie(true);
-    assert_eq!(c.ecrire::<()>(100, |d| { d.fill(1); Ok(()) }), Ok(100));
+    assert_eq!(c.ecrire_simple::<()>(100, |d| { d.fill(1); Ok(()) }, |_| {}), Ok(100));
     c.acquitter_octets(10);
     assert_eq!((c.decalage_envoi, c.octets_envoi, c.envoi.len()), (10, 90, 1));
     c.acquitter_octets(90);
@@ -1081,12 +1144,12 @@ fn copier_par_numero_et_dernier_en_vol() {
     assert_eq!(c.dernier_en_vol(), None);
     assert_eq!(c.write_seq(), ISS + 1);
     let n = BLOC + 20;
-    assert_eq!(c.ecrire::<()>(n, |d| {
+    assert_eq!(c.ecrire_simple::<()>(n, |d| {
         for (i, o) in d.iter_mut().enumerate() {
             *o = i as u8;
         }
         Ok(())
-    }), Ok(n));
+    }, |_| {}), Ok(n));
     assert_eq!(c.write_seq(), ISS + 1 + n as u32);
     assert_eq!(c.fin_des_donnees(), ISS + 1 + n as u32);
     let mut o = [0u8; 15];

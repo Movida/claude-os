@@ -113,10 +113,10 @@ fn le_keepalive() {
     assert_eq!(c.t_keepalive, Some(t + idle));
     let mut c = prete();
     c.reglages.nodelay = true;
-    c.ecrire::<()>(10, |d| {
+    c.ecrire_simple::<()>(10, |d| {
         d.fill(1);
         Ok(())
-    })
+    }, |_| {})
     .unwrap();
     assert!(c.file.is_empty());
     lancer(&mut c, t);

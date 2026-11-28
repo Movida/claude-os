@@ -134,6 +134,9 @@ struct Cote {
     erreur: i32,
     /// Sa prochaine action (None : il n'a rien à faire pour l'instant).
     prochaine: Option<u64>,
+    /// Les segments qu'une écriture a fait partir en route (`tcp_push_one`), copiés
+    /// tout de suite, qui partiront sur le lien avec les suivants.
+    a_emettre: Vec<(Tcp, Vec<u8>)>,
 }
 
 impl Cote {
@@ -193,7 +196,7 @@ impl Simulation {
             _ => alea.sous(max) as usize,
         };
         let (ta, tb) = (taille(&mut alea), taille(&mut alea));
-        let cote = |nom, total| Cote { nom, tcb: None, total, ecrits: 0, ferme: false, lus: 0, fin_vue: false, erreur: 0, prochaine: Some(0) };
+        let cote = |nom, total| Cote { nom, tcb: None, total, ecrits: 0, ferme: false, lus: 0, fin_vue: false, erreur: 0, prochaine: Some(0), a_emettre: Vec::new() };
         let mut a = cote(1, ta);
         let b = cote(2, tb);
         // Des numéros de séquence initiaux au hasard : ils font le tour
@@ -251,14 +254,12 @@ impl Simulation {
         let i = c.info(heure);
         assert!(i.sackes + i.perdus <= i.non_acquittes && i.retransmis <= i.non_acquittes && i.cwnd >= 1,
                 "graine {} : en file {}, arrivés {}, perdus {}, renvoyés {}, cwnd {}", self.graine, i.non_acquittes, i.sackes, i.perdus, i.retransmis, i.cwnd);
-        let segments: Vec<(Tcp, Vec<u8>)> = sortants
-            .into_iter()
-            .map(|s| {
-                let mut o = vec![0u8; s.longueur];
-                c.copier_envoi(s.debut, &mut o);
-                (s.entete, o)
-            })
-            .collect();
+        let mut segments = core::mem::take(&mut cote.a_emettre);
+        segments.extend(sortants.into_iter().map(|s| {
+            let mut o = vec![0u8; s.longueur];
+            c.copier_envoi(s.debut, &mut o);
+            (s.entete, o)
+        }));
         let trace = std::env::var("SIMULATEUR_TRACE").is_ok();
         for (h, o) in segments {
             if trace {
@@ -319,21 +320,27 @@ impl Simulation {
             fait = true;
         }
         // Écrire, puis fermer.
-        if matches!(c.etat(), Etat::Etablie | Etat::AttenteFermeture) && cote.ecrits < cote.total && c.place() > 0 {
+        if matches!(c.etat(), Etat::Etablie | Etat::AttenteFermeture) && cote.ecrits < cote.total && c.ecrivable() {
             let n = (1 + alea.sous(65_536) as usize).min(cote.total - cote.ecrits);
             let nom = cote.nom;
             // `ecrire` remplit ses blocs morceau par morceau : chaque appel
             // de `remplir` reprend où le précédent s'est arrêté.
             let mut position = cote.ecrits;
+            let mut en_route = Vec::new();
             let ecrit = c
-                .ecrire::<()>(n, |o| {
+                .ecrire_simple::<()>(n, |o| {
                     for x in o.iter_mut() {
                         *x = octet(nom, position);
                         position += 1;
                     }
                     Ok(())
-                })
+                }, |s| en_route.push(s))
                 .unwrap();
+            for s in en_route {
+                let mut o = vec![0u8; s.longueur];
+                c.copier_envoi(s.debut, &mut o);
+                cote.a_emettre.push((s.entete, o));
+            }
             cote.ecrits += ecrit;
             fait |= ecrit > 0;
         }

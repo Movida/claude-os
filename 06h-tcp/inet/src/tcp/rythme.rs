@@ -139,7 +139,7 @@ mod tests {
     /// Écrit `n` octets, et rend les longueurs des segments partis à `t`.
     fn ecrire_et_emettre(c: &mut C, n: usize, t: u64) -> Vec<usize> {
         if n > 0 {
-            assert_eq!(c.ecrire::<()>(n, |d| { d.fill(1); Ok(()) }), Ok(n));
+            assert_eq!(c.ecrire_simple::<()>(n, |d| { d.fill(1); Ok(()) }, |_| {}), Ok(n));
         }
         let mut partis = Vec::new();
         c.emettre(t, |s| partis.push(s.longueur));
@@ -147,26 +147,28 @@ mod tests {
     }
 
     /// Dix segments sans attendre, le dixième comptant déjà (`data_segs_out` le compte
-    /// avant `tcp_update_skb_after_send`) ; puis un par durée au débit, le minuteur du
-    /// rythme armé à l'heure du suivant, une échéance fine ; à son heure, le suivant part.
+    /// avant `tcp_update_skb_after_send`) ; puis un `sk_buff` par durée au débit, le minuteur
+    /// du rythme armé à l'heure du suivant, une échéance fine ; à son heure, le suivant part.
+    /// Au débit de 100 000 octets/s, un `sk_buff` fait deux segments (`tcp_tso_autosize` : une
+    /// milliseconde de débit, moins qu'un MSS, et deux au moins, `tcp_min_tso_segs`).
     #[test]
     fn dix_segments_puis_au_rythme() {
-        // 1000 octets à 100 000 octets/s : 10 ms par segment.
+        // 2000 octets à 100 000 octets/s : 20 ms par tranche de deux segments.
         let mut c = au_rythme(100_000);
         let partis = ecrire_et_emettre(&mut c, 20 * MSS as usize, HEURE);
         assert_eq!(partis.len(), 10);
-        // Le dixième est parti à HEURE ; le suivant, 10 ms plus tard.
-        assert_eq!(c.depart, HEURE + 10 * MS);
-        assert_eq!(c.t_rythme, Some(HEURE + 10 * MS));
-        assert_eq!(c.echeance_fine(), Some(HEURE + 10 * MS));
-        assert!(c.echeance().is_some_and(|e| e <= HEURE + 10 * MS));
+        // La cinquième tranche, du neuvième et du dixième, est partie à HEURE ; la suivante, 20 ms plus tard.
+        assert_eq!(c.depart, HEURE + 20 * MS);
+        assert_eq!(c.t_rythme, Some(HEURE + 20 * MS));
+        assert_eq!(c.echeance_fine(), Some(HEURE + 20 * MS));
+        assert!(c.echeance().is_some_and(|e| e <= HEURE + 20 * MS));
         // Rien de plus avant l'heure.
-        assert!(ecrire_et_emettre(&mut c, 0, HEURE + 10 * MS - 1).is_empty());
-        let e = c.minuteur(HEURE + 10 * MS);
+        assert!(ecrire_et_emettre(&mut c, 0, HEURE + 20 * MS - 1).is_empty());
+        let e = c.minuteur(HEURE + 20 * MS);
         assert!(e.a_emettre);
         assert_eq!(c.t_rythme, None);
-        assert_eq!(ecrire_et_emettre(&mut c, 0, HEURE + 10 * MS), [MSS as usize]);
-        assert_eq!(c.depart, HEURE + 20 * MS);
+        assert_eq!(ecrire_et_emettre(&mut c, 0, HEURE + 20 * MS), [MSS as usize, MSS as usize]);
+        assert_eq!(c.depart, HEURE + 40 * MS);
     }
 
     /// Le retard pris sur l'heure prévue se rattrape, au plus la moitié de la durée.
@@ -174,14 +176,14 @@ mod tests {
     fn le_retard_se_rattrape_a_moitie() {
         let mut c = au_rythme(100_000);
         ecrire_et_emettre(&mut c, 20 * MSS as usize, HEURE);
-        // 3 ms de retard : le suivant est prévu 7 ms après son départ.
-        c.minuteur(HEURE + 13 * MS);
-        ecrire_et_emettre(&mut c, 0, HEURE + 13 * MS);
-        assert_eq!(c.depart, HEURE + 20 * MS);
-        // 8 ms de retard : la moitié seulement, 5 ms.
-        c.minuteur(HEURE + 28 * MS);
-        ecrire_et_emettre(&mut c, 0, HEURE + 28 * MS);
-        assert_eq!(c.depart, HEURE + 33 * MS);
+        // 3 ms de retard : la tranche suivante est prévue 17 ms après son départ.
+        c.minuteur(HEURE + 23 * MS);
+        ecrire_et_emettre(&mut c, 0, HEURE + 23 * MS);
+        assert_eq!(c.depart, HEURE + 40 * MS);
+        // 15 ms de retard : la moitié de sa durée seulement, 10 ms.
+        c.minuteur(HEURE + 55 * MS);
+        ecrire_et_emettre(&mut c, 0, HEURE + 55 * MS);
+        assert_eq!(c.depart, HEURE + 65 * MS);
     }
 
     /// Sans plafond jamais posé, à un débit nul, ou infini (rien de mesuré encore) :
@@ -214,16 +216,16 @@ mod tests {
     fn la_reprise_et_les_minuteurs_attendent() {
         let mut c = au_rythme(100_000);
         ecrire_et_emettre(&mut c, 10 * MSS as usize, HEURE);
-        assert_eq!(c.depart, HEURE + 10 * MS);
-        // Le RTO réarmé après un progrès : 10 ms de plus, 2 jiffies entiers (8 ms).
+        assert_eq!(c.depart, HEURE + 20 * MS, "la dernière tranche, de deux segments");
+        // Le RTO réarmé après un progrès : 20 ms de plus, 5 jiffies entiers.
         c.rearmer_rto(HEURE);
-        assert_eq!(c.t_xmit, Some(HEURE + c.rto + 8 * MS));
+        assert_eq!(c.t_xmit, Some(HEURE + c.rto + 20 * MS));
         // La sonde de fin de rafale : de même.
         assert!(c.programmer_sonde_de_perte(true, HEURE));
         let d = c.t_xmit.unwrap() - HEURE;
         c.depart = HEURE;
         assert!(c.programmer_sonde_de_perte(true, HEURE));
-        assert_eq!(c.t_xmit, Some(HEURE + d - 8 * MS));
+        assert_eq!(c.t_xmit, Some(HEURE + d - 20 * MS));
         // Un segment perdu attend l'heure du rythme pour être renvoyé.
         c.depart = HEURE + 10 * MS;
         c.file[0].marques |= super::super::retrans::PERDU;

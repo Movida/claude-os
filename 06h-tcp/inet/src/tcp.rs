@@ -70,9 +70,10 @@
 //!   - l'agrandissement de SO_SNDBUF (`tcp_sndbuf_expand`), et ce que
 //!     rendent TCP_INFO et /proc/net/tcp (`Info`).
 //!
-//! LES TAMPONS : les données à envoyer, des blocs de 64 Kio au plus (la
-//! `size_goal` de Linux), remplis par `ecrire`, découpés au MSS par
-//! `emettre`, rendus quand ils sont acquittés ; les données reçues, les
+//! LES TAMPONS : les données à envoyer, des blocs de 64 Kio au plus, remplis
+//! par `ecrire`, et à côté leurs `sk_buff` de Linux, comptés comme lui
+//! (tranches.rs : ce que borne SO_SNDBUF), découpés au MSS par `emettre`,
+//! rendus quand ils sont acquittés ; les données reçues, les
 //! charges des segments telles quelles (`P`, le paquet du noyau : aucune
 //! copie de plus), lues par `lire`. Tout est alloué faillible : un manque
 //! de mémoire jette le segment reçu (il reviendra), ou rend moins à
@@ -114,6 +115,7 @@ mod retrans;
 mod rtt;
 mod rythme;
 mod sack;
+mod tranches;
 
 use attente::Attente;
 use congestion::{Congestion, Phase, TCP_REORDERING};
@@ -126,9 +128,12 @@ use rtt::Rtt;
 use sack::Rack;
 
 pub use congestion::{CWND_INITIALE, Controle, PACING_MAX};
+pub use tranches::{Drapeaux, Ecrit, PagesDuProgramme, TETE};
+use tranches::{PageDesCopies, Tranche, NAGLE_CORK, NAGLE_OFF, NAGLE_PUSH};
 pub use rtt::{RTO_INITIAL, RTO_MAX, RTO_MIN, RTO_REPLI, temps_modele};
 
-/// La plus grande taille d'un bloc du tampon d'émission.
+/// La plus grande taille d'un bloc du tampon d'émission (le stockage des octets ;
+/// leurs `sk_buff`, ce qui se compte, sont les tranches : tranches.rs).
 pub const BLOC: usize = 65_536;
 /// Le MSS par défaut, quand l'autre n'en dit rien (RFC 9293 : 536).
 pub const MSS_DEFAUT: u16 = 536;
@@ -158,7 +163,8 @@ pub enum Memoire {
     Excedent,
     /// Au-delà du dernier (`tcp_mem[2]`) : plus rien de neuf n'est gardé,
     /// sauf pour qu'une connexion avance (`__sk_mem_raise_allocated` qui
-    /// échoue) : un envoi n'écrit que dans un tampon vide, une réception ne
+    /// échoue) : un envoi n'écrit plus que le premier `sk_buff` d'une file
+    /// vide et sous `tcp_wmem[0]` (`tcp_wmem_schedule`), une réception ne
     /// garde un segment dans l'ordre que si sa file est vide
     /// (`sk_forced_mem_schedule`), et la file hors d'ordre ne prend plus
     /// rien (`tcp_data_queue_ofo`) ; l'autre retransmettra.
@@ -1087,6 +1093,20 @@ pub struct Tcb<P: Charge> {
     decalage_envoi: usize,
     octets_envoi: usize,
     seq_envoi: u32,
+    /// Les `sk_buff` de Linux que seraient ces octets (tranches.rs), de la plus
+    /// ancienne non acquittée à la dernière écrite ; leur taille vraie
+    /// (`sk_wmem_queued`), et la part des pages de pur MSG_ZEROCOPY ; la page
+    /// des copies (`sk_frag`) et le numéro de la dernière faite ; le nombre de
+    /// segments de la taille visée (`gso_segs`), la dernière taille visée d'un
+    /// envoi (pour l'autocork), et la fin de la dernière poussée (`pushed_seq`).
+    tranches: VecDeque<Tranche>,
+    file_envoi: usize,
+    pages_pures: usize,
+    page_copies: Option<PageDesCopies>,
+    pages_faites: u32,
+    gso_segs: u32,
+    but_ecrit: usize,
+    pushed_seq: u32,
     /// Le programme ne veut plus écrire : un FIN suit les données (son
     /// numéro : `fin_seq`).
     fin_voulue: bool,
@@ -1373,6 +1393,14 @@ impl<P: Charge> Tcb<P> {
             decalage_envoi: 0,
             octets_envoi: 0,
             seq_envoi: iss.wrapping_add(1),
+            tranches: VecDeque::new(),
+            file_envoi: 0,
+            pages_pures: 0,
+            page_copies: None,
+            pages_faites: 0,
+            gso_segs: 0,
+            but_ecrit: 0,
+            pushed_seq: iss.wrapping_add(1),
             fin_voulue: false,
             en_file: 0,
             rendu: u64::MAX,
@@ -1509,6 +1537,7 @@ impl<P: Charge> Tcb<P> {
         mib.tcp(snmp::Tcp::ActiveOpens);
         t.etat = Etat::SynEnvoye;
         t.syn_du = true;
+        t.tranche_du_syn();
         // L'échelle est proposée, même 0 (comme Linux) ; elle ne vaudra que
         // si l'autre la propose aussi.
         t.echelle_reception = echelle.min(ECHELLE_MAX);
@@ -1905,13 +1934,6 @@ impl<P: Charge> Tcb<P> {
         self.taille_vraie_reception + self.hors_ordre.taille_vraie
     }
 
-    /// Ce que garde la file d'envoi (SO_MEMINFO, `sk_wmem_queued`) : les
-    /// octets écrits et pas encore acquittés, que borne SO_SNDBUF. Linux les
-    /// compte en taille vraie ; nos files d'envoi comptent les octets.
-    pub fn memoire_envoi(&self) -> usize {
-        self.octets_envoi
-    }
-
     /// La part de la file hors d'ordre.
     pub fn memoire_hors_ordre(&self) -> usize {
         self.hors_ordre.taille_vraie
@@ -2169,15 +2191,6 @@ impl<P: Charge> Tcb<P> {
 
     // --- L'émission, vue du programme ---
 
-    /// La place libre du tampon d'émission, en octets.
-    pub fn place(&self) -> usize {
-        // (`sk_wmem_schedule` qui échoue, sauf pour un tampon vide : `sk_forced_mem_schedule`.)
-        if (self.memoire == Memoire::Limite && self.octets_envoi > 0) || (self.memoire == Memoire::Excedent && self.octets_envoi >= WMEM0) {
-            return 0;
-        }
-        self.sndbuf.saturating_sub(self.octets_envoi)
-    }
-
     /// `poll` a trouvé le tampon d'envoi trop plein (`tcp_poll`, SOCK_NOSPACE).
     pub fn marquer_sans_place(&mut self) {
         self.sans_place = true;
@@ -2185,8 +2198,8 @@ impl<P: Charge> Tcb<P> {
 
     /// `tcp_check_space`, après chaque segment neuf envoyé et chaque segment reçu :
     /// pour un programme qui attend de la place, SO_SNDBUF suit la cwnd
-    /// (`tcp_new_space`), si elle n'est pas pleine ; et il n'attend plus quand un
-    /// tiers du tampon est libre (`sk_stream_write_space`).
+    /// (`tcp_new_space`), si elle n'est pas pleine ; et il n'attend plus quand la
+    /// file d'envoi le permet (`sk_stream_write_space` : `ecrivable`).
     fn verifier_place(&mut self, maintenant: u64) {
         if !self.sans_place {
             return;
@@ -2195,19 +2208,20 @@ impl<P: Charge> Tcb<P> {
             self.agrandir_sndbuf();
             self.cc.poser_instant(maintenant);
         }
-        if self.place() >= self.sndbuf / 3 {
+        if self.ecrivable() {
             self.sans_place = false;
             self.chrono_arreter(Chrono::TamponPlein, maintenant);
         }
     }
 
     /// La mémoire que garde la connexion, en octets : la réception du flux
-    /// (en taille vraie) et ce qui attend d'être acquitté : le compte de
-    /// `tcp_mem`, sans la file d'erreurs de la socket, que Linux n'y charge
-    /// pas (`sock_queue_err_skb`). (La juste part d'une socket sous pression,
-    /// elle, la compte : `sk_rmem_alloc`, le noyau l'ajoute.)
+    /// et la file d'envoi, en taille vraie (sans les pages de pur MSG_ZEROCOPY,
+    /// que Linux n'y charge pas) : le compte de `tcp_mem`, sans la file
+    /// d'erreurs de la socket, que Linux n'y charge pas non plus
+    /// (`sock_queue_err_skb`). (La juste part d'une socket sous pression, elle,
+    /// la compte : `sk_rmem_alloc`, le noyau l'ajoute.)
     pub fn memoire(&self) -> usize {
-        self.memoire_du_flux() + self.octets_envoi
+        self.memoire_du_flux() + self.memoire_envoi_chargee()
     }
 
     /// Le numéro qui suit tout ce que le programme a écrit, FIN compris
@@ -2255,24 +2269,21 @@ impl<P: Charge> Tcb<P> {
         self.fin_voulue.then(|| self.seq_envoi.wrapping_add(self.octets_envoi as u32))
     }
 
-    /// Ajoute jusqu'à `n` octets au tampon d'émission, remplis par
-    /// `remplir` (qui copie depuis le programme), dans la limite de la
-    /// place ; rend combien. Moins si la mémoire manque (0 : rien n'a pu
-    /// être ajouté). Le programme ne doit plus écrire après `fermer_envoi`.
-    pub fn ecrire<E>(&mut self, n: usize, mut remplir: impl FnMut(&mut [u8]) -> Result<(), E>) -> Result<usize, E> {
-        if n > self.place() {
-            self.sans_place = true;
-        }
-        let n = n.min(self.place());
+    /// Ajoute `n` octets au bout du tampon d'émission, remplis par `remplir`
+    /// (qui copie depuis le programme) ; tout ou rien : Err(None) si la mémoire
+    /// manque, Err(Some) si la copie échoue (`skb_copy_to_page_nocache` :
+    /// une faute, et ce morceau ne compte pas). L'écriture et ses tranches :
+    /// `ecrire` (tranches.rs).
+    fn stocker<E>(&mut self, n: usize, remplir: &mut impl FnMut(&mut [u8]) -> Result<(), E>) -> Result<(), Option<E>> {
+        let (blocs, dernier) = (self.envoi.len(), self.envoi.back().map_or(0, |b| b.len()));
         let mut fait = 0;
+        let mut r = Ok(());
         while fait < n {
             let dernier_plein = self.envoi.back().is_none_or(|b| b.len() >= BLOC);
             if dernier_plein {
                 let mut b = Vec::new();
-                if b.try_reserve_exact((n - fait).min(BLOC)).is_err() {
-                    break;
-                }
-                if self.envoi.try_reserve(1).is_err() {
+                if b.try_reserve_exact((n - fait).min(BLOC)).is_err() || self.envoi.try_reserve(1).is_err() {
+                    r = Err(None);
                     break;
                 }
                 self.envoi.push_back(b);
@@ -2280,22 +2291,50 @@ impl<P: Charge> Tcb<P> {
             let b = self.envoi.back_mut().expect("un bloc");
             let m = (BLOC - b.len()).min(n - fait);
             if b.try_reserve(m).is_err() {
+                r = Err(None);
                 break;
             }
             let debut = b.len();
             b.resize(debut + m, 0);
             if let Err(e) = remplir(&mut b[debut..]) {
-                b.truncate(debut);
-                if b.is_empty() {
-                    self.envoi.pop_back();
-                }
-                return if fait == 0 { Err(e) } else { Ok(fait) };
+                r = Err(Some(e));
+                break;
             }
             fait += m;
-            self.octets_envoi += m;
-            self.ecrit = true;
         }
-        Ok(fait)
+        if r.is_err() {
+            self.envoi.truncate(blocs);
+            if let Some(b) = self.envoi.back_mut() {
+                b.truncate(dernier);
+            }
+            return r;
+        }
+        self.octets_envoi += n;
+        Ok(())
+    }
+
+    /// Reprend les `n` derniers octets que `stocker` a ajoutés : ce qui précède la faute dans
+    /// un envoi MSG_ZEROCOPY de plusieurs morceaux (`ecrire_des_pages`, tranches.rs). Laissés
+    /// là, ils partiraient à la place des premiers octets de l'envoi suivant.
+    fn reprendre_du_bout(&mut self, mut n: usize) {
+        self.octets_envoi -= n;
+        while n > 0 {
+            let Some(b) = self.envoi.back_mut() else { break };
+            if b.len() > n {
+                b.truncate(b.len() - n);
+                break;
+            }
+            n -= b.len();
+            self.envoi.pop_back();
+        }
+    }
+
+    /// `ecrire` d'un envoi ordinaire (ni MSG_EOR, ni MSG_OOB, ni MSG_MORE, ni
+    /// MSG_ZEROCOPY), à l'heure de la connexion et avec une route ; ce qui part
+    /// en route va à `sortir`. Rend ce qui a été pris (les essais, l'auto-test).
+    pub fn ecrire_simple<E>(&mut self, n: usize, remplir: impl FnMut(&mut [u8]) -> Result<(), E>, sortir: impl FnMut(Sortant)) -> Result<usize, E> {
+        let heure = self.heure;
+        self.ecrire(n, Drapeaux::default(), None, remplir, heure, true, sortir).map(|e| e.octets)
     }
 
     /// Copie dans `o` les octets du tampon d'émission à partir du décalage
@@ -2377,6 +2416,7 @@ impl<P: Charge> Tcb<P> {
             _ => return e,
         }
         self.fin_voulue = true;
+        self.fin_dans_les_tranches();
         e.a_emettre = true;
         e
     }
@@ -2505,6 +2545,7 @@ impl<P: Charge> Tcb<P> {
         self.envoi.clear();
         self.decalage_envoi = 0;
         self.octets_envoi = 0;
+        self.jeter_les_tranches();
         self.file.clear();
         self.sacked_out = 0;
         self.lost_out = 0;
@@ -2834,6 +2875,7 @@ impl<P: Charge> Tcb<P> {
                 if ack {
                     self.snd_una = t.ack;
                     self.syn_acquitte = true;
+                    self.liberer_tranches();
                     self.octets_acquittes += 1;
                     if apres(self.snd_una, self.snd_nxt) {
                         self.snd_nxt = self.snd_una;
@@ -3249,6 +3291,7 @@ impl<P: Charge> Tcb<P> {
         }
         self.acquitter_octets(n);
         self.snd_una = ack;
+        self.liberer_tranches();
     }
 
     /// Notre FIN acquitté : ce que devient la connexion
@@ -4137,15 +4180,14 @@ impl<P: Charge> Tcb<P> {
         self.finir(erreur, e);
     }
 
-    /// La longueur, en numéros de séquence, du prochain segment neuf (ses
-    /// données et son FIN) ; None : rien à envoyer.
+    /// La longueur, en numéros de séquence, du prochain segment neuf : le
+    /// premier de la tranche qui attend de partir, ses données et son FIN ;
+    /// None : rien à envoyer.
     fn prochain_segment(&self) -> Option<u32> {
-        let debut = self.snd_nxt.wrapping_sub(self.seq_envoi) as usize;
-        let reste = self.octets_envoi.saturating_sub(debut);
-        let fin = self.fin_seq().is_some_and(|f| !apres(self.snd_nxt, f));
-        let n = reste.min(self.mss_courant() as usize);
-        let avec_fin = fin && n == reste;
-        (n > 0 || avec_fin).then_some(n as u32 + u32::from(avec_fin))
+        let t = &self.tranches[self.tete_non_partie()?];
+        let n = t.longueur().min(self.mss_courant());
+        let avec_fin = t.fin_tcp && n == t.longueur();
+        (n > 0 || avec_fin).then_some(n + u32::from(avec_fin))
     }
 
     /// Le délai de la prochaine sonde (`tcp_probe0_when`) : le RTO (au
@@ -4283,34 +4325,27 @@ impl<P: Charge> Tcb<P> {
         }
     }
 
-    /// Envoie un segment neuf de `n` octets à partir de SND.NXT, et le FIN si
-    /// `avec_fin` ; son entrée va dans la file (`tcp_event_new_data_sent`). Faux
-    /// si rien n'est parti : la place manque dans la file (on réessaiera), ou
-    /// il n'a pas de route (`emettre_route`).
-    fn envoyer_donnees(&mut self, n: usize, avec_fin: bool, maintenant: u64, pousser: bool, sortir: &mut impl FnMut(Sortant)) -> bool {
+    /// Envoie un segment neuf de `n` octets à partir de SND.NXT, avec `plus`
+    /// (PSH et FIN, que porte le dernier segment d'une tranche) ; son entrée va
+    /// dans la file (`tcp_event_new_data_sent`). Faux si rien n'est parti : la
+    /// place manque dans la file (on réessaiera), ou il n'a pas de route
+    /// (`emettre_route`).
+    /// `rythme` faux : le segment fait partie d'une tranche, dont le départ suivant se
+    /// compte une fois, pour toute la tranche (`envoyer_tranche`).
+    fn envoyer_donnees(&mut self, n: usize, plus: u8, maintenant: u64, rythme: bool, sortir: &mut impl FnMut(Sortant)) -> bool {
         if self.file.try_reserve(1).is_err() {
             return false;
         }
         let debut = self.snd_nxt.wrapping_sub(self.seq_envoi) as usize;
-        let reste = self.octets_envoi.saturating_sub(debut);
-        let mut drapeaux = tcp::ACK;
-        // PSH : la fin de ce que le programme a écrit, ou une sonde de fenêtre (`tcp_write_wakeup`).
-        if n > 0 && (n == reste || pousser) {
-            drapeaux |= tcp::PSH;
-        }
-        if avec_fin {
-            drapeaux |= tcp::FIN;
-        }
+        let avec_fin = plus & tcp::FIN != 0;
+        let drapeaux = tcp::ACK | plus & (tcp::PSH | tcp::FIN);
         let h = self.entete(self.snd_nxt, drapeaux);
         let numero = self.compter_envoi(n);
         let prevu = self.compter_sortie(n);
         sortir(Sortant { entete: h, debut, longueur: n, numero, compte: Compte::Neuf });
         // L'ACK d'abord, puis la donnée (`__tcp_transmit_skb`) : sortir du mode rapide remet `ato` au
         // plus bas, ce que lit le test du ping-pong. Avant que le segment ne compte comme en vol ; un
-        // FIN seul n'est pas une donnée. Petit ou plein, d'après le MSS de ce segment-ci : une fois
-        // parti le D-SACK qu'il porte, le MSS courant grandit d'autant, et un segment plein passerait
-        // pour petit (`tcp_minshall_update` : `mss_now`).
-        let petit = n < self.mss_courant() as usize;
+        // FIN seul n'est pas une donnée.
         self.ack_envoye();
         if n > 0 {
             self.segment_de_donnees_parti(maintenant);
@@ -4322,16 +4357,14 @@ impl<P: Charge> Tcb<P> {
             return false;
         }
         let fin_segment = self.snd_nxt.wrapping_add(n as u32 + u32::from(avec_fin));
-        if petit {
-            // Un petit segment (`tcp_minshall_update`).
-            self.snd_sml = fin_segment;
-        }
         // Une sonde de fin de rafale armée laisse la place au RTO (`tcp_event_new_data_sent`).
         let rearmer = self.file.is_empty() || (self.t_xmit.is_some() && self.t_sorte == Minuteur::SondeDePerte);
         let tx = self.debit_parti(maintenant);
         self.file.push_back(Envoye::neuf(self.snd_nxt, fin_segment, maintenant, drapeaux, tx, numero));
         self.tri_ajouter(self.snd_nxt, maintenant);
-        self.avancer_le_depart(n, prevu);
+        if rythme {
+            self.avancer_le_depart(n, prevu);
+        }
         self.snd_nxt = fin_segment;
         if rearmer {
             self.rearmer_rto(maintenant);
@@ -4517,18 +4550,28 @@ impl<P: Charge> Tcb<P> {
         let sonde = core::mem::take(&mut self.sonde_due);
         if sonde {
             let bord = self.snd_una.wrapping_add(self.snd_wnd);
-            let debut = self.snd_nxt.wrapping_sub(self.seq_envoi) as usize;
-            let reste = self.octets_envoi.saturating_sub(debut);
-            let fenetre = bord.wrapping_sub(self.snd_nxt);
-            if self.prochain_segment().is_some() && avant(self.snd_nxt, bord) {
-                let n = reste.min(self.mss_courant() as usize).min(fenetre as usize);
-                let avec_fin = self.fin_seq().is_some_and(|f| !apres(self.snd_nxt, f)) && n == reste && (n as u32) < fenetre;
+            if let Some(i) = self.tete_non_partie()
+                && avant(self.tranches[i].debut, bord)
+            {
+                // Ce qui tient dans la fenêtre, au plus un MSS, PSH : la tranche coupée
+                // là s'il le faut (`tcp_fragment`), puis envoyée.
+                let mss = self.mss_courant();
+                let (debut, fin_seq, longueur) = (self.tranches[i].debut, self.tranches[i].fin_seq(), self.tranches[i].longueur());
+                if avant(self.pushed_seq, fin_seq) {
+                    self.pushed_seq = fin_seq;
+                }
+                let taille = bord.wrapping_sub(debut);
+                self.tranches[i].psh = true;
+                let coupee = (taille >= fin_seq.wrapping_sub(debut) && longueur <= mss) || self.couper_tranche(i, taille.min(mss));
                 // Quelque chose est parti : ce n'est plus une sonde, et le recul ne vaut plus :
                 // c'est le RTO qui veille (`tcp_send_probe0`).
-                if self.envoyer_donnees(n, avec_fin, maintenant, true, &mut sortir) {
-                    self.sondes = 0;
-                    self.sondes_debut = None;
-                    self.recul = 0;
+                if coupee {
+                    self.tranches[i].psh = true;
+                    if self.envoyer_tranche(i, mss, maintenant, &mut sortir) > 0 {
+                        self.sondes = 0;
+                        self.sondes_debut = None;
+                        self.recul = 0;
+                    }
                 }
             } else {
                 // Un octet urgent pas encore acquitté : le signaler à l'autre, par un segment au
@@ -4554,10 +4597,10 @@ impl<P: Charge> Tcb<P> {
             Rexmit::Rien => {}
             Rexmit::Perdus => self.renvoyer_perdus(maintenant, &mut sortir),
             Rexmit::Neuf => {
-                // F-RTO (`tcp_xmit_recovery`) : du neuf ; s'il n'a pas pu partir,
-                // la reprise ordinaire.
-                self.pousser = true;
-                self.envoyer_neuf(maintenant, &mut sortir);
+                // F-RTO (`tcp_xmit_recovery`) : du neuf, Nagle à part ; s'il n'a pas pu
+                // partir, la reprise ordinaire.
+                self.xmit(maintenant, NAGLE_OFF, 0, &mut sortir);
+                self.armer_sonde_si_bloque(maintenant);
                 if !apres(self.snd_nxt, self.high_seq) {
                     self.frto = false;
                     self.renvoyer_perdus(maintenant, &mut sortir);
@@ -4583,102 +4626,187 @@ impl<P: Charge> Tcb<P> {
         }
     }
 
-    /// Les données neuves, et le FIN (`tcp_write_xmit`), tant que la fenêtre
-    /// de congestion a de la place : un segment entier dans la fenêtre de
-    /// l'autre (`tcp_snd_wnd_test` : on attend plutôt que de le couper) ; sauf ce
-    /// que l'autocork retient (carte.rs), tant que la carte n'en garde pas trop, et
-    /// à l'heure du rythme interne (rythme.rs).
+    /// Les données neuves et le FIN d'un `emettre` : ce que pousse la fin d'un
+    /// `send` (`tcp_push` : l'autocork le retient tout, carte.rs) ou un ACK
+    /// (`tcp_data_snd_check`), avec le Nagle de la connexion ; puis la sonde de
+    /// fenêtre s'il ne reste que des données qui attendent sans rien en vol.
     fn envoyer_neuf(&mut self, maintenant: u64, sortir: &mut impl FnMut(Sortant)) {
-        let retenu = self.autocork();
-        let mut sortis = 0;
-        let a_envoyer = self.non_envoyes() > 0;
-        let mut fenetre_de_l_autre = false;
-        loop {
-            let debut = self.snd_nxt.wrapping_sub(self.seq_envoi) as usize;
-            let reste = self.octets_envoi.saturating_sub(debut);
-            let fin_ici = self.fin_seq().is_some_and(|f| !apres(self.snd_nxt, f));
-            if reste == 0 && !fin_ici {
-                break;
-            }
-            if retenu > 0 && reste <= retenu {
-                break;
-            }
-            if self.retenu_par_le_rythme() {
-                break;
-            }
-            if self.paquets_en_vol() >= self.cc.cwnd {
-                break;
-            }
-            let n = reste.min(self.mss_courant() as usize);
-            let avec_fin = fin_ici && n == reste;
-            if apres(self.snd_nxt.wrapping_add(n as u32 + u32::from(avec_fin)), self.snd_una.wrapping_add(self.snd_wnd)) {
-                fenetre_de_l_autre = true;
-                break;
-            }
-            // Nagle (`tcp_nagle_test`) : le dernier segment, incomplet,
-            // attend ; TCP_CORK et MSG_MORE le retiennent toujours ; sinon,
-            // tant qu'un petit segment déjà envoyé n'est pas acquitté (la
-            // règle de Minshall : de gros segments en vol ne retiennent
-            // pas le petit qui suit), sauf TCP_NODELAY. Ni le FIN, ni le
-            // mode urgent, ni une poussée n'attendent.
-            let partiel = n < self.mss_courant() as usize && n == reste;
-            if partiel && !avec_fin && !self.pousser && !self.mode_urgent() {
-                let bouchon = self.reglages.cork || self.plus_a_venir;
-                let petit_en_vol = apres(self.snd_sml, self.snd_una) && !apres(self.snd_sml, self.snd_nxt);
-                let nagle = !self.reglages.nodelay && !self.file.is_empty() && petit_en_vol;
-                if bouchon || nagle {
-                    break;
-                }
-            }
-            if self.file.is_empty() && n > 0 {
-                // Rien en vol : après un long silence, la cwnd ne vaut plus.
-                let silence = maintenant.saturating_sub(self.dernier_envoi);
-                if silence > self.rto {
-                    self.cc.redemarrer(silence, self.rto, maintenant);
-                }
-            }
-            if self.carte_trop_pleine(n, 0) {
-                break;
-            }
-            if !self.envoyer_donnees(n, avec_fin, maintenant, false, sortir) {
-                break;
-            }
-            sortis += 1;
-            if avec_fin {
-                break;
-            }
+        if !self.autocork() {
+            let nonagle = self.nagle_courant();
+            self.xmit(maintenant, nonagle, 0, sortir);
         }
         self.pousser = false;
         self.plus_a_venir = false;
-        if a_envoyer {
-            if fenetre_de_l_autre {
-                self.chrono_commencer(Chrono::FenetreDeLAutre, maintenant);
-            } else {
-                self.chrono_arreter(Chrono::FenetreDeLAutre, maintenant);
-            }
+        self.armer_sonde_si_bloque(maintenant);
+    }
+
+    /// Les bits de `nonagle` de Linux : TCP_NODELAY, TCP_CORK ou MSG_MORE, une
+    /// poussée (TCP_NAGLE_PUSH : TCP_NODELAY posé, TCP_CORK retiré, un `send` qui
+    /// attend de la place).
+    fn nagle_courant(&self) -> u8 {
+        let mut n = 0;
+        if self.reglages.nodelay {
+            n |= NAGLE_OFF;
         }
-        // Sans rien à envoyer, `tcp_write_xmit` n'est même pas appelé (`tcp_push_pending_frames`).
-        if a_envoyer {
-            self.apres_xmit(sortis, maintenant);
+        if self.reglages.cork || self.plus_a_venir {
+            n |= NAGLE_CORK;
         }
-        if sortis > 0 {
-            // Une sonde par fin de rafale.
-            self.programmer_sonde_de_perte(false, maintenant);
+        if self.pousser {
+            n |= NAGLE_PUSH;
         }
-        // Rien en vol, et des données qui attendent (la fenêtre de l'autre ne
-        // les laisse pas passer, ou TCP_CORK les retient) : la sonde
-        // (`tcp_check_probe_timer`), qui les poussera au plus tard.
+        n
+    }
+
+    /// Rien en vol, et des données qui attendent (la fenêtre de l'autre ne les
+    /// laisse pas passer, ou TCP_CORK les retient) : la sonde
+    /// (`tcp_check_probe_timer`), qui les poussera au plus tard.
+    pub(super) fn armer_sonde_si_bloque(&mut self, maintenant: u64) {
         if self.file.is_empty() && self.prochain_segment().is_some() && self.t_xmit.is_none() {
             self.armer_xmit_au_rythme(Minuteur::Sonde, self.rto.max(RTO_MIN), maintenant);
         }
+    }
+
+    /// `tcp_write_xmit` : tranche par tranche (un `sk_buff`), tant que le rythme
+    /// interne, la cwnd et la fenêtre de l'autre le permettent. Une tranche plus
+    /// petite que ce que permet la cwnd absorbe les suivantes (`tcp_grow_skb`) ;
+    /// une plus grande est coupée (`tcp_mss_split_point`, `tso_fragment`), ou
+    /// attend un ACK proche (`tcp_tso_should_defer`) ; Nagle ne regarde que la
+    /// dernière (les autres ne recevront plus rien) ; TSQ arrête tout (carte.rs).
+    /// Chaque tranche part en segments d'un MSS, à la suite (ce que la carte, ou
+    /// GSO, ferait de son `sk_buff`). `nonagle` : les bits de Linux ; `un_seul` :
+    /// son `push_one` (1 : une tranche, de `tcp_push_one` ; 2 : la sonde de fin
+    /// de rafale, qui part même sans cwnd). Rend les segments partis.
+    pub(super) fn xmit(&mut self, maintenant: u64, nonagle: u8, un_seul: u8, sortir: &mut impl FnMut(Sortant)) -> u32 {
+        self.heure = maintenant;
+        // Sans rien à envoyer, `tcp_write_xmit` n'est même pas appelé (`tcp_push_pending_frames`).
+        let Some(_) = self.tete_non_partie() else { return 0 };
+        let mss = self.mss_courant();
+        let max_segs = self.segments_tso(mss);
+        let mut sortis = 0;
+        let (mut cwnd_limitee, mut rwnd_limitee) = (false, false);
+        while let Some(i) = self.tete_non_partie() {
+            if self.retenu_par_le_rythme() {
+                break;
+            }
+            let mut quota = self.quota_cwnd();
+            if quota == 0 {
+                if un_seul != 2 {
+                    break;
+                }
+                quota = 1;
+            }
+            let quota = quota.min(max_segs);
+            let manque = i64::from(quota * mss) - i64::from(self.tranches[i].longueur());
+            if manque > 0 {
+                self.grandir_tranche(i, manque as u32);
+            }
+            let segments = self.tranches[i].segments_pour(mss);
+            if !self.premier_segment_passe(i, mss) {
+                rwnd_limitee = true;
+                break;
+            }
+            let derniere = i + 1 == self.tranches.len();
+            if segments == 1 {
+                if !self.nagle_laisse(i, mss, if derniere { nonagle } else { NAGLE_PUSH }) {
+                    break;
+                }
+            } else if un_seul == 0 && self.reporter(i, max_segs, &mut cwnd_limitee, &mut rwnd_limitee) {
+                break;
+            }
+            let limite = if segments > 1 && !self.mode_urgent() { self.point_de_coupe(i, mss, quota, nonagle) } else { mss };
+            if self.tranches[i].longueur() > limite && !self.couper_tranche(i, limite) {
+                break;
+            }
+            if self.tranche_trop_pleine_pour_la_carte(i) {
+                break;
+            }
+            // Une tranche vide sans FIN : un `send` qui attend la place l'a faite
+            // (`tcp_write_xmit` ne fait pas d'ACK pur d'un `sk_buff` vide).
+            if self.tranches[i].longueur() == 0 && !self.tranches[i].fin_tcp {
+                break;
+            }
+            let n = self.envoyer_tranche(i, mss, maintenant, sortir);
+            if n == 0 {
+                break;
+            }
+            // `tcp_minshall_update` : la tranche finit par un petit segment. Au MSS de ce tour
+            // (`mss_now`) : une fois parti le D-SACK que porte le premier segment, le MSS courant
+            // grandit d'autant, et un segment plein passerait pour petit.
+            let t = &self.tranches[i];
+            if t.longueur() < n * mss {
+                self.snd_sml = t.fin_seq();
+            }
+            sortis += n;
+            if un_seul > 0 {
+                break;
+            }
+        }
+        if rwnd_limitee {
+            self.chrono_commencer(Chrono::FenetreDeLAutre, maintenant);
+        } else {
+            self.chrono_arreter(Chrono::FenetreDeLAutre, maintenant);
+        }
+        self.apres_xmit(sortis, cwnd_limitee, maintenant);
+        // Une sonde par fin de rafale.
+        if sortis > 0 && un_seul != 2 {
+            self.programmer_sonde_de_perte(false, maintenant);
+        }
+        sortis
+    }
+
+    /// Les segments de la tranche `i`, d'un MSS chacun, à la suite (`tcp_transmit_skb`
+    /// d'un `sk_buff`, que la carte ou GSO découpe) : PSH et FIN sur le dernier ;
+    /// ses segments comptés à cet envoi (`tcp_set_skb_tso_segs`). Rend les segments
+    /// partis ; partie en partie seulement (la mémoire de la file, la route), la
+    /// tranche est coupée là où l'envoi s'est arrêté, comme un `sk_buff` qui
+    /// n'aurait été que cela.
+    fn envoyer_tranche(&mut self, i: usize, mss: u32, maintenant: u64, sortir: &mut impl FnMut(Sortant)) -> u32 {
+        let t = &self.tranches[i];
+        let (debut, fin, segments) = (t.debut, t.fin, t.segments_pour(mss));
+        // La coupe qu'un segment manqué en route demanderait (`couper_tranche`, plus bas) ne doit
+        // plus pouvoir échouer, les segments partis ne se rappelant pas : sa place d'abord. Sans
+        // elle, la tranche resterait entière avec SND.NXT en son milieu, et sa fin ne partirait
+        // jamais (ni en vol, ni « à partir »). Rien n'est parti : elle attend de la mémoire.
+        if segments > 1 && self.tranches.try_reserve(1).is_err() {
+            return 0;
+        }
+        let t = &self.tranches[i];
+        let plus = if t.psh { tcp::PSH } else { 0 } | if t.fin_tcp { tcp::FIN } else { 0 };
+        // Le rythme interne avance une fois, de toute la tranche (`tcp_update_skb_after_send`).
+        let prevu = self.depart;
+        let mut partis = 0;
+        loop {
+            let reste = fin.wrapping_sub(self.snd_nxt);
+            let n = reste.min(mss);
+            let dernier = n == reste;
+            if !self.envoyer_donnees(n as usize, if dernier { plus } else { 0 }, maintenant, false, sortir) {
+                if partis > 0 {
+                    let fait = self.snd_nxt.wrapping_sub(debut);
+                    self.couper_tranche(i, fait);
+                }
+                break;
+            }
+            partis += 1;
+            if dernier {
+                break;
+            }
+        }
+        if partis > 0 {
+            self.avancer_le_depart(self.snd_nxt.wrapping_sub(debut).min(fin.wrapping_sub(debut)) as usize, prevu);
+            let t = &mut self.tranches[i];
+            t.segments = if partis < segments { t.segments_pour(mss) } else { segments };
+            t.mss = mss;
+        }
+        partis
     }
 }
 
 impl<P: Charge> Tcb<P> {
     /// La fin de `tcp_write_xmit`, `sortis` segments neufs partis : la cwnd a-t-elle servi
-    /// (`tcp_cwnd_validate`), et ce qui compte dans une réduction.
-    fn apres_xmit(&mut self, sortis: u32, maintenant: u64) {
-        let limitee = self.paquets_en_vol() >= self.cc.cwnd;
+    /// (`tcp_cwnd_validate` ; `limitee` : `tcp_tso_should_defer` l'a dit), et ce qui
+    /// compte dans une réduction.
+    fn apres_xmit(&mut self, sortis: u32, limitee: bool, maintenant: u64) {
+        let limitee = limitee || self.paquets_en_vol() >= self.cc.cwnd;
         if sortis > 0 || limitee {
             let relachable = self.cc.phase == Phase::Ouverte && !self.reglages.orpheline && !self.sans_place;
             let affamee = self.cc.valider(limitee, self.file.len() as u32, self.snd_una, self.snd_nxt, self.rto, relachable, maintenant);

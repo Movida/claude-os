@@ -197,10 +197,10 @@ fn renvois_du_syn() {
 fn renvoi_et_defi() {
     static M: Mib = Mib::new();
     let (mut c, mut f) = poignee(&M);
-    c.ecrire::<()>(100, |d| {
+    c.ecrire_simple::<()>(100, |d| {
         d.fill(7);
         Ok(())
-    })
+    }, |_| {})
     .unwrap();
     let s = sortis(&mut c, T0);
     assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), [Compte::Neuf]);

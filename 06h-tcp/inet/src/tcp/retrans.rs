@@ -902,6 +902,13 @@ impl<P: Charge> Tcb<P> {
             return false;
         }
         let e = self.file[i];
+        // Une entrée qui est toute une tranche (un `sk_buff` d'un segment) : la
+        // tranche est coupée avec elle, une tête de plus (tranches.rs).
+        if let Some(j) = self.tranche_entiere(e.seq, e.fin_seq)
+            && !self.couper_tranche(j, n)
+        {
+            return false;
+        }
         let suite = Envoye { seq: e.seq.wrapping_add(n), ..e };
         self.file[i].fin_seq = suite.seq;
         self.file[i].drapeaux &= !(tcp::FIN | tcp::PSH);
@@ -928,15 +935,34 @@ impl<P: Charge> Tcb<P> {
         true
     }
 
+    /// `tcp_send_fin` sous la pression de la mémoire : le dernier segment en vol
+    /// porte désormais le FIN, qui partira avec son renvoi.
+    pub(super) fn fin_au_dernier_en_vol(&mut self) {
+        if let Some(e) = self.file.back_mut() {
+            e.fin_seq = e.fin_seq.wrapping_add(1);
+            e.drapeaux |= tcp::FIN;
+        }
+    }
+
     /// Accole à l'entrée `i` les suivantes, tant qu'elles tiennent dans `place`
     /// octets (`tcp_retrans_try_collapse`) : renvoyer une série de petits
-    /// segments en un seul coûte moins au réseau.
+    /// segments en un seul coûte moins au réseau. Linux ne fond que des `sk_buff`
+    /// d'un segment (`tcp_can_collapse`) : chacune doit être toute une tranche, et
+    /// les deux tranches se fondent (`tcp_collapse_retrans`, tranches.rs ; ni
+    /// MSG_EOR, ni MSG_ZEROCOPY, ni plus de 17 fragments).
     fn accoler(&mut self, i: usize, mut place: i64) {
         place -= self.file[i].longueur() as i64;
         while let Some(s) = self.file.get(i + 1).copied() {
             place -= s.longueur() as i64;
             if place < 0 || apres(s.fin_seq, self.snd_una.wrapping_add(self.snd_wnd)) || self.file[i].drapeaux & tcp::FIN != 0 || s.marques & SACKE != 0 {
                 break;
+            }
+            let (e, n) = (self.file[i], self.tranches.len());
+            match (self.tranche_entiere(e.seq, e.fin_seq), self.tranche_entiere(s.seq, s.fin_seq)) {
+                (Some(j), Some(k)) if k == j + 1 && self.fondre_tranches(j) => {}
+                // Hors des tranches (les essais qui posent la file à la main) : rien à fondre.
+                _ if n == 0 => {}
+                _ => break,
             }
             if self.indice_renvoi == Some(s.seq) {
                 self.indice_renvoi = Some(self.file[i].seq);
@@ -970,8 +996,12 @@ impl<P: Charge> Tcb<P> {
         if self.encore_dans_la_carte(i) {
             return false;
         }
-        // Sa tête a pu être acquittée depuis (`tcp_trim_head`).
+        // Sa tête a pu être acquittée depuis (`tcp_trim_head`) ; toute une tranche,
+        // elle perd ces octets aussi.
         if avant(self.file[i].seq, self.snd_una) {
+            if let Some(j) = self.tranche_entiere(self.file[i].seq, self.file[i].fin_seq) {
+                self.rogner_tranche(j);
+            }
             self.file[i].seq = self.snd_una;
         }
         // Sans route, rien ne part, rien ne compte, rien n'est marqué renvoyé
@@ -1258,10 +1288,10 @@ mod tests {
         let cas = |preparer: &dyn Fn(&mut C, &mut EtatSack)| {
             let mut c = etablie(true);
             c.reglages.nodelay = true;
-            c.ecrire::<()>(100, |d| {
+            c.ecrire_simple::<()>(100, |d| {
                 d.fill(1);
                 Ok(())
-            })
+            }, |_| {})
             .unwrap();
             c.emettre(HEURE, |_| {});
             let mut e = EtatSack::default();
@@ -1707,7 +1737,11 @@ mod tests {
         let mut c = perte(true);
         c.snd_una = fin(0);
         c.undo_marker = None;
-        c.octets_envoi += 1000;
+        c.reglages.cork = true;
+        assert_eq!(c.ecrire_simple::<()>(1000, |d| {
+            d.fill(1);
+            Ok(())
+        }, |_| {}), Ok(1000));
         c.rexmit = Rexmit::Rien;
         c.traiter_perte(FLAG_SND_UNA_ADVANCED, 0);
         assert_eq!(c.rexmit, Rexmit::Neuf);

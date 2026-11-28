@@ -574,18 +574,10 @@ impl<P: Charge> Tcb<P> {
             if let Some(l) = self.prochain_segment()
                 && !apres(self.snd_nxt.wrapping_add(l), bord)
             {
-                let debut = self.snd_nxt.wrapping_sub(self.seq_envoi) as usize;
-                let reste = self.octets_envoi.saturating_sub(debut);
-                let n = reste.min(self.mss_courant() as usize);
-                let avec_fin = self.fin_seq().is_some_and(|f| !apres(self.snd_nxt, f)) && n == reste;
-                // `tcp_write_xmit` (`push_one` à 2) : le rythme interne et TSQ ont leur mot à
-                // dire, et ce qui part compte.
-                partie = !self.retenu_par_le_rythme()
-                    && !self.carte_trop_pleine(n, 0)
-                    && self.envoyer_donnees(n, avec_fin, maintenant, false, sortir);
-                if partie {
-                    self.apres_xmit(1, maintenant);
-                }
+                // `tcp_write_xmit` (`push_one` à 2, sans Nagle) : le rythme interne et TSQ
+                // ont leur mot à dire, et ce qui part compte ; rien parti, pas de renvoi
+                // à la place (`rearm_timer`).
+                partie = self.xmit(maintenant, super::tranches::NAGLE_OFF, 2, sortir) > 0;
             } else if !self.file.is_empty() && self.envoyer_entree(self.file.len() - 1, maintenant, sortir) {
                 self.tlp_renvoi = true;
                 partie = true;
@@ -1404,12 +1396,15 @@ mod tests {
         let prete = |fin_voulue: bool| {
             let mut c = avec(true, 1);
             c.reglages.nodelay = false;
-            c.ecrire::<()>(500, |d| {
+            c.ecrire_simple::<()>(500, |d| {
                 d.fill(1);
                 Ok(())
-            })
+            }, |_| {})
             .unwrap();
-            c.fin_voulue = fin_voulue;
+            if fin_voulue {
+                c.fin_voulue = true;
+                c.fin_dans_les_tranches();
+            }
             c
         };
         for (voulue, attendu) in [(true, tcp::FIN), (false, 0)] {

@@ -56,17 +56,30 @@ type Connexion = Tcb<Octets>;
 /// essais tournent en parallèle).
 static MIB: inet::snmp::Mib = inet::snmp::Mib::new();
 
+thread_local! {
+    /// Les segments qu'une écriture a fait partir en route (`tcp_push_one` : une tranche
+    /// pleine part tout de suite), par connexion, copiés aussitôt : `sortants` les rend
+    /// avant ceux de `emettre`, comme si l'écriture et l'émission ne faisaient qu'un.
+    static EN_ROUTE: core::cell::RefCell<Vec<(usize, Tcp, Vec<u8>)>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
 /// Les segments que `c` a à envoyer, avec leur charge copiée.
 fn sortants(c: &mut Connexion) -> Vec<(Tcp, Vec<u8>)> {
+    let cle = c as *const Connexion as usize;
+    let mut v: Vec<(Tcp, Vec<u8>)> = EN_ROUTE.with(|e| {
+        let mut e = e.borrow_mut();
+        let (a_elle, autres): (Vec<_>, Vec<_>) = e.drain(..).partition(|(k, _, _)| *k == cle);
+        *e = autres;
+        a_elle.into_iter().map(|(_, h, o)| (h, o)).collect()
+    });
     let mut s: Vec<Sortant> = Vec::new();
     c.emettre(maintenant(), |x| s.push(x));
-    s.into_iter()
-        .map(|x| {
-            let mut o = vec![0u8; x.longueur];
-            c.copier_envoi(x.debut, &mut o);
-            (x.entete, o)
-        })
-        .collect()
+    v.extend(s.into_iter().map(|x| {
+        let mut o = vec![0u8; x.longueur];
+        c.copier_envoi(x.debut, &mut o);
+        (x.entete, o)
+    }));
+    v
 }
 
 /// Livre à `b` tout ce que `a` envoie ; rend le nombre de segments.
@@ -130,12 +143,24 @@ fn paire() -> (Connexion, Connexion) {
 }
 
 fn ecrire(c: &mut Connexion, o: &[u8]) -> usize {
-    c.ecrire::<()>(o.len(), |d| {
-        let n = d.len();
-        d.copy_from_slice(&o[..n]);
-        Ok(())
-    })
-    .unwrap()
+    let mut fait = 0;
+    let mut en_route = Vec::new();
+    let n = c
+        .ecrire::<()>(o.len(), t::Drapeaux::default(), None, |d| {
+            let n = d.len();
+            d.copy_from_slice(&o[fait..fait + n]);
+            fait += n;
+            Ok(())
+        }, maintenant(), true, |s| en_route.push(s))
+        .unwrap()
+        .octets;
+    let cle = c as *const Connexion as usize;
+    for x in en_route {
+        let mut o = vec![0u8; x.longueur];
+        c.copier_envoi(x.debut, &mut o);
+        EN_ROUTE.with(|e| e.borrow_mut().push((cle, x.entete, o)));
+    }
+    n
 }
 
 fn lire(c: &mut Connexion, n: usize) -> Vec<u8> {
@@ -868,13 +893,23 @@ fn sndbuf_suit_la_cwnd_si_le_programme_attend() {
     let cwnd = c.congestion().0 as usize;
     assert!(cwnd > 60, "cwnd {cwnd}");
     assert_eq!(c.sndbuf, depart);
-    // Le programme veut écrire plus que la place : au premier segment qui part,
-    // la cwnd n'étant pas pleine, SO_SNDBUF suit.
-    assert_eq!(ecrire(&mut c, &vec![0u8; 2 * depart]), depart);
+    // Le programme veut écrire plus que la place : il en écrit jusqu'à ce qu'un
+    // `sk_buff` neuf ne passe plus (le dernier commencé sous SO_SNDBUF grandit
+    // jusqu'à sa taille visée, tranches.rs) ; au premier segment qui part ensuite, la
+    // cwnd n'étant pas pleine, SO_SNDBUF suit.
+    let ecrit = ecrire(&mut c, &vec![0u8; 2 * depart]);
+    assert!(ecrit > depart && ecrit < 2 * depart && c.memoire_envoi() >= depart, "{ecrit} {}", c.memoire_envoi());
     assert_eq!(c.sndbuf, depart);
     for (h, o) in sortants(&mut c) {
         f.recevoir(&h, Octets(o, 0), maintenant());
     }
+    // Ce qui est parti en route l'a été avant que le programme n'attende (`tcp_push_one`) ;
+    // la cwnd est pleine : c'est le premier ACK qui fait suivre SO_SNDBUF (`tcp_data_snd_check`).
+    assert_eq!(c.sndbuf, depart);
+    let (h, o) = sortants(&mut f).remove(0);
+    c.recevoir(&h, Octets(o, 0), maintenant());
+    let cwnd = c.congestion().0 as usize;
+    let _ = sortants(&mut c);
     assert_eq!(c.sndbuf, 2 * cwnd * (4096 + 256));
     // Il n'attend plus (tout est acquitté, la place revenue) : un envoi qui tient,
     // une autre fenêtre de congestion, SO_SNDBUF ne bouge pas.
@@ -2550,16 +2585,24 @@ fn tsq_borne_ce_que_garde_la_carte() {
     grandir_sans_carte(&mut c);
     let cwnd = c.congestion().0 as usize;
     assert!(cwnd > 20);
-    ecrire(&mut c, &vec![1u8; cwnd * MSS as usize]);
+    // Trois `sk_buff` de deux segments (MSG_EOR : rien ne les fond, `tcp_grow_skb`).
+    for _ in 0..3 {
+        let fin = t::Drapeaux { eor: true, ..t::Drapeaux::default() };
+        let r = c.ecrire::<()>(2 * MSS as usize, fin, None, |d| {
+            d.fill(1);
+            Ok(())
+        }, maintenant(), true, |_| panic!("rien ne part en route"));
+        assert_eq!(r.map(|e| e.octets), Ok(2 * MSS as usize));
+    }
     c.poser_en_file(5 << 20, 0);
     let s = sortants(&mut c);
-    assert_eq!(s.len(), 2, "la carte déborde : le premier, seul en vol, et le suivant : la règle regarde avant d'envoyer");
+    assert_eq!(s.len(), 4, "la carte déborde : le premier `sk_buff`, rien en vol, et le suivant, un seul en vol ; la règle regarde avant d'envoyer");
     assert!(c.prendre_etrangle());
     // La fin d'émission : la suite ; sans doublon.
     c.poser_en_file(0, u64::MAX);
     let s2 = sortants(&mut c);
-    assert_eq!(s2.len(), cwnd - 2);
-    assert_eq!(s2[0].0.seq, s[1].0.seq.wrapping_add(MSS as u32));
+    assert_eq!(s2.len(), 2);
+    assert_eq!(s2[0].0.seq, s[3].0.seq.wrapping_add(MSS as u32));
     assert!(!c.prendre_etrangle());
 }
 
@@ -3009,7 +3052,8 @@ fn minshall_petit_apres_des_pleins() {
     assert_eq!(s.iter().map(|(_, o)| o.len()).collect::<Vec<_>>(), vec![MSS as usize, MSS as usize, 1]);
 }
 
-/// Un segment plein qui emporte un D-SACK (12 octets de moins) reste plein : le petit qui suit part, lui.
+/// Un segment plein qui emporte un D-SACK (12 octets de moins) reste plein, comme le suivant du même
+/// `sk_buff`, coupé à la même taille sans le porter : le petit qui suit part, lui.
 #[test]
 fn minshall_un_plein_avec_un_dsack() {
     let (mut c, _f) = paire_sack(false);
@@ -3019,9 +3063,10 @@ fn minshall_un_plein_avec_un_dsack() {
     let _ = sortants(&mut c);
     // Le même, déjà reçu : le D-SACK attend un segment, celui des données qui suivent.
     c.recevoir(&m, Octets(vec![1; 100], 0), maintenant());
-    ecrire(&mut c, &vec![1u8; MSS as usize - 12]);
+    ecrire(&mut c, &vec![1u8; 2 * (MSS as usize - 12)]);
     let s = sortants(&mut c);
-    assert_eq!((s[0].1.len(), blocs(&s[0].0)), (MSS as usize - 12, vec![(n, n.wrapping_add(100))]));
+    assert_eq!(s.iter().map(|(_, o)| o.len()).collect::<Vec<_>>(), [MSS as usize - 12; 2]);
+    assert_eq!((blocs(&s[0].0), blocs(&s[1].0)), (vec![(n, n.wrapping_add(100))], vec![]));
     ecrire(&mut c, b"x");
     assert_eq!(sortants(&mut c).iter().map(|(_, o)| o.len()).collect::<Vec<_>>(), [1]);
 }
@@ -3052,10 +3097,12 @@ fn memoire_de_toute_la_machine() {
     let mut f = Connexion::depuis_syn(&MIB, &syn, 7000, MSS, 131_072, 16_384, ECHELLE);
     calmer(&mut c, &mut f);
     assert_eq!(c.sndbuf, depart);
-    // Limite : un envoi dans un tampon vide passe, puis plus rien.
+    // Limite : un envoi dans une file vide passe ; puis seulement ce qui reste sous
+    // `tcp_wmem[0]` (`tcp_wmem_schedule`).
     c.memoire = t::Memoire::Limite;
     assert_eq!(ecrire(&mut c, b"abc"), 3);
-    assert_eq!((c.place(), ecrire(&mut c, b"def")), (0, 0));
+    assert_eq!(ecrire(&mut c, &[7; 5000]), 4096 - t::TETE - 3);
+    assert_eq!(ecrire(&mut c, b"def"), 0);
     // Limite : un segment dans l'ordre gardé (la file vide), le suivant
     // jeté ; hors d'ordre, rien.
     f.memoire = t::Memoire::Limite;
