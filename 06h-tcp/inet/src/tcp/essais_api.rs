@@ -1024,17 +1024,17 @@ fn le_fin_dans_la_file_de_reception() {
     assert_eq!(c.en_reception(), 4);
     let mut debut = 0;
     assert_eq!(lire(&mut c, &mut debut, 2, false).len(), 2);
-    c.lecture_finie();
+    c.lecture_finie(true);
     assert_eq!(c.en_reception(), 2);
     assert_eq!(lire(&mut c, &mut debut, 8, false).len(), 1);
-    c.lecture_finie();
+    c.lecture_finie(true);
     assert_eq!(c.en_reception(), 0);
     // Le FIN après les données lues : la lecture qui rend 0 le passe.
     let mut c = etablie(true);
-    c.lecture_finie();
+    c.lecture_finie(true);
     c.recevoir(&segment(&c, 0, tcp::FIN), octets(0, 0), HEURE);
     assert_eq!(c.en_reception(), 1);
-    c.lecture_finie();
+    c.lecture_finie(true);
     assert_eq!(c.en_reception(), 0);
 }
 

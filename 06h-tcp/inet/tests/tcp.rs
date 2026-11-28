@@ -536,11 +536,12 @@ fn pas_de_petite_fenetre() {
     calmer(&mut c, &mut f);
     let w0 = f.fenetre_annoncee();
     assert!(w0 < 512, "{w0}");
-    // Un peu lu : aucune mémoire rendue, rien.
+    // Un peu lu : aucune mémoire rendue, rien. (Les cinq segments se sont fondus en un
+    // `sk_buff`, `tcp_try_coalesce` : sa mémoire ne revient qu'à sa dernière lecture.)
     lire(&mut f, 100);
     sortants(&mut f);
     assert_eq!(f.fenetre_annoncee(), w0, "la place rendue ne fait pas un MSS");
-    lire(&mut f, 2 * MSS as usize);
+    lire(&mut f, 7200);
     sortants(&mut f);
     assert!(f.fenetre_annoncee() >= MSS as u32, "{}", f.fenetre_annoncee());
 }
@@ -3165,14 +3166,22 @@ fn segments_acceptables_comme_linux() {
 /// lui.
 #[test]
 fn fenetre_fermee_seul_un_fin_passe() {
-    // Remplie jusqu'à fermer la fenêtre, sans lire.
+    // Remplie jusqu'à fermer la fenêtre, sans lire, et jusqu'à ce qu'elle le
+    // reste après l'ACK d'une donnée au bord : les segments se fondent
+    // (`tcp_try_coalesce`), la mémoire qu'ils prennent est moindre que ce
+    // qu'en prévoit le rapport, et cet ACK, qui recalcule la fenêtre, peut la
+    // rouvrir un peu.
     let remplie = || {
         let (mut c, f) = paire();
         let modele = Tcp { drapeaux: tcp::ACK, ack: c.numeros().0, fenetre: 1000, ..Tcp::default() };
         let mut n = bord(&c);
         for _ in 0..1000 {
             if c.fenetre_annoncee() == 0 {
-                break;
+                c.recevoir(&Tcp { seq: n, ..modele }, Octets(vec![2; 1], 0), maintenant());
+                let _ = sortants(&mut c);
+                if c.fenetre_annoncee() == 0 {
+                    break;
+                }
             }
             let m = (c.fenetre_annoncee() as usize).min(1000);
             c.recevoir(&Tcp { seq: n, ..modele }, Octets(vec![1; m], 0), maintenant());

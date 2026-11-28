@@ -176,12 +176,11 @@ impl Mesures {
         self.rto_temps + self.rto_debut.map_or(0, |d| ms(maintenant).wrapping_sub(ms(d)))
     }
 
-    /// Un segment de `n` octets arrive (`tcp_segs_in`).
-    pub(super) fn segment_recu(&mut self, n: u32) {
-        self.segs_in += 1;
-        if n > 0 {
-            self.data_segs_in += 1;
-        }
+    /// Un `sk_buff` arrive (`tcp_segs_in`) : ses segments, et ceux qui portaient des octets
+    /// (plusieurs quand la file `backlog` en a fondu, tcp/recus.rs).
+    pub(super) fn segment_recu(&mut self, segments: u32, de_donnees: u32) {
+        self.segs_in = self.segs_in.wrapping_add(segments);
+        self.data_segs_in = self.data_segs_in.wrapping_add(de_donnees);
     }
 }
 
@@ -325,9 +324,9 @@ impl<P: Charge> Tcb<P> {
 
     /// Une fille naît (`tcp_create_openreq_child`) : son SYN et ce dernier segment, de `n`
     /// octets ; et le temps que ses SYN-ACK ont mis à servir.
-    pub(super) fn compter_naissance(&mut self, n: u32, maintenant: u64) {
+    pub(super) fn compter_naissance(&mut self, segments: u32, de_donnees: u32, maintenant: u64) {
         self.mesures.segs_in = 1;
-        self.mesures.segment_recu(n);
+        self.mesures.segment_recu(segments, de_donnees);
         if self.total_rto > 0 {
             self.mesures.rto_reprises = 1;
             self.mesures.rto_temps = ms(maintenant).wrapping_sub(ms(self.retrans_stamp));

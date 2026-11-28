@@ -39,7 +39,7 @@
 //! en dernier recours, le segment est jeté et un ACK annonce une fenêtre nulle
 //! (ICSK_ACK_NOMEM), que l'émetteur respecte, et une lecture rouvrira.
 
-use super::{ACK_POUSSE, ACK_POUSSE2, Charge, ECHELLE_MAX, FENETRE_MAX, MSS_DEFAUT, MSS_MIN, Memoire, TS_ALIGNE, Tcb, Tcp, apres};
+use super::{ACK_POUSSE, ACK_POUSSE2, Charge, ECHELLE_MAX, Recu, FENETRE_MAX, MSS_DEFAUT, MSS_MIN, Memoire, TS_ALIGNE, Tcb, Tcp, apres};
 use formats::reseau::tcp;
 
 /// Le rapport de départ (TCP_DEFAULT_SCALING_RATIO), sur 256 (TCP_RMEM_TO_WIN_SCALE).
@@ -219,10 +219,12 @@ impl<P: Charge> Tcb<P> {
     /// elle. Un plus petit segment ne dit rien, sauf répété deux fois (il est plein
     /// pour l'autre : un MSS plus petit, ou des options) ; et il dit, s'il y en a deux,
     /// que l'autre n'envoie pas de quoi faire partir un ACK (ICSK_ACK_PUSHED).
-    pub(super) fn mesurer_rcv_mss(&mut self, longueur: u32, vraie: usize, t: &Tcp) {
+    pub(super) fn mesurer_rcv_mss(&mut self, longueur: u32, taille_segments: u32, vraie: usize, t: &Tcp) {
         let precedent = core::mem::take(&mut self.ack.dernier_segment);
-        if longueur >= self.ack.rcv_mss {
-            if longueur != self.ack.rcv_mss {
+        // La taille d'un segment (`gso_size`, ou la longueur d'un `sk_buff` d'un seul
+        // segment), pour le MSS ; celle du `sk_buff` entier, pour le rapport.
+        if taille_segments >= self.ack.rcv_mss {
+            if taille_segments != self.ack.rcv_mss {
                 let val = ((longueur as u64) << RATIO_DECALAGE) / vraie.max(1) as u64;
                 let ancien = self.ratio;
                 self.ratio = val.clamp(1, 255) as u8;
@@ -232,7 +234,7 @@ impl<P: Charge> Tcb<P> {
                     self.espace.octets = self.espace.octets.min(self.window_clamp);
                 }
             }
-            self.ack.rcv_mss = longueur.min(self.mss_local as u32);
+            self.ack.rcv_mss = taille_segments.min(self.mss_local as u32);
             // Exactement un MSS, avec PSH : sans doute la fin d'une écriture ;
             // qu'une lecture qui vide tout fasse partir un ACK.
             if t.drapeaux & tcp::PSH != 0 {
@@ -241,7 +243,7 @@ impl<P: Charge> Tcb<P> {
             return;
         }
         // La longueur en comptant l'en-tête, qui ne change pas avec les blocs SACK.
-        let avec_entete = longueur + tcp::longueur_entete(&t.options) as u32;
+        let avec_entete = taille_segments + tcp::longueur_entete(&t.options) as u32;
         const ENTETE: u32 = tcp::ENTETE as u32;
         let reste = t.drapeaux & (tcp::FIN | tcp::URG | tcp::SYN | tcp::PSH) != 0;
         if avec_entete >= MSS_DEFAUT as u32 + ENTETE || (avec_entete >= MSS_MIN as u32 + ENTETE && !reste) {
@@ -440,6 +442,16 @@ impl<P: Charge> Tcb<P> {
     fn elaguer_hors_ordre(&mut self, seq: u32) -> bool {
         let mut but = (self.rcvbuf >> 3) as i64;
         let mut elague = false;
+        // Un FIN seul après le trou est le plus lointain : son `sk_buff` part le premier.
+        if let Some((f, v)) = self.fin_hors_ordre
+            && v > 0
+            && !apres(seq, f)
+        {
+            self.fin_hors_ordre = None;
+            self.compter_pertes(1);
+            elague = true;
+            but -= v as i64;
+        }
         while let Some(d) = self.hors_ordre.derniere_seq() {
             if apres(seq, d) {
                 break;
@@ -476,54 +488,62 @@ impl<P: Charge> Tcb<P> {
         true
     }
 
-    /// `tcp_collapse`, sur la file de lecture : à partir du premier paquet de
+    /// `tcp_collapse`, sur la file de lecture : à partir du premier `sk_buff` de
     /// mauvais rendement, tout est recopié en paquets denses d'une page (de petits
-    /// segments gardent chacun un tampon et ses structures ; Linux les fond d'ailleurs
-    /// dès l'arrivée quand il le peut, ce que nos tampons exacts ne permettent pas). La
-    /// mémoire manque : on s'arrête là.
+    /// segments que rien n'a fondus gardent chacun un tampon et ses structures), jusqu'à
+    /// celui qui porte le FIN, qui reste tel quel. La mémoire manque : on s'arrête là.
     fn fondre_reception(&mut self) {
-        let Some(premier) = self.reception.iter().position(|p| self.fenetre_de(p.taille_vraie() as i64) > p.octets().len() as i64) else { return };
-        let mut reste: usize = self.reception.iter().skip(premier).map(|p| p.octets().len()).sum();
+        let avec_fin = usize::from(self.fin_en_file == super::FinEnFile::AvecLeDernier);
+        let bout = self.reception.len().saturating_sub(avec_fin);
+        let Some(premier) = self.reception.range(..bout).position(|r| self.fenetre_de(r.taille_vraie() as i64) > r.longueur() as i64) else { return };
+        let total: usize = self.reception.range(premier..bout).map(|r| r.longueur()).sum();
         let mut neuves: alloc::vec::Vec<P> = alloc::vec::Vec::new();
-        let (mut i, mut decalage) = (premier, 0);
-        while reste > 0 {
-            let n = reste.min(TAILLE_FONTE);
-            let Some(mut neuve) = P::neuve(n) else { break };
-            let mut fait = 0;
-            while fait < n {
-                let o = &self.reception[i].octets()[decalage..];
-                let m = o.len().min(n - fait);
-                neuve.completer(&o[..m]);
-                fait += m;
-                decalage += m;
-                if decalage == self.reception[i].octets().len() {
-                    i += 1;
-                    decalage = 0;
+        // Ce qui a été recopié dans des paquets pris.
+        let mut recopie = 0;
+        {
+            let mut morceaux = self.reception.range(premier..bout).flat_map(|r| r.morceaux());
+            let mut courant: &[u8] = &[];
+            while recopie < total {
+                let n = (total - recopie).min(TAILLE_FONTE);
+                let Some(mut neuve) = P::neuve(n) else { break };
+                let mut fait = 0;
+                while fait < n {
+                    if courant.is_empty() {
+                        let Some(o) = morceaux.next() else { break };
+                        courant = o;
+                    }
+                    let m = courant.len().min(n - fait);
+                    neuve.completer(&courant[..m]);
+                    courant = &courant[m..];
+                    fait += m;
                 }
-            }
-            if neuves.try_reserve(1).is_err() {
                 // Ce paquet-là n'est pas pris : ce qu'il a recopié reste à sa place.
-                let (j, d) = revenir(&self.reception, i, decalage, fait);
-                (i, decalage) = (j, d);
-                break;
+                if neuves.try_reserve(1).is_err() {
+                    break;
+                }
+                neuves.push(neuve);
+                recopie += n;
             }
-            neuves.push(neuve);
-            reste -= n;
         }
         if neuves.is_empty() || self.reception.try_reserve(neuves.len()).is_err() {
             return;
         }
-        // Les paquets entièrement recopiés sont rendus ; le dernier, s'il ne l'a été
+        // Les `sk_buff` entièrement recopiés sont rendus ; le dernier, s'il ne l'a été
         // qu'en partie (la mémoire a manqué), perd ce qui a été recopié, et reste.
-        for p in self.reception.drain(premier..i) {
-            self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(p.taille_vraie());
-        }
-        if decalage > 0 && let Some(p) = self.reception.get_mut(premier) {
-            p.avancer(decalage);
+        while recopie > 0 {
+            let l = self.reception[premier].longueur();
+            if l > recopie {
+                self.reception[premier].avancer(recopie);
+                break;
+            }
+            recopie -= l;
+            if let Some(r) = self.reception.remove(premier) {
+                self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(r.taille_vraie());
+            }
         }
         for (k, p) in neuves.into_iter().enumerate() {
             self.taille_vraie_reception += p.taille_vraie();
-            self.reception.insert(premier + k, p);
+            self.reception.insert(premier + k, Recu::from(p));
         }
     }
 
@@ -538,16 +558,6 @@ impl<P: Charge> Tcb<P> {
     pub(super) fn reception_pressee(&self) -> bool {
         self.memoire >= Memoire::Pression || self.memoire_reception() > self.rcvbuf - (self.rcvbuf >> 3)
     }
-}
-
-/// Revient de `n` octets en arrière depuis la place (`i`, `decalage`) d'une file.
-fn revenir<P: Charge>(file: &alloc::collections::VecDeque<P>, mut i: usize, mut decalage: usize, mut n: usize) -> (usize, usize) {
-    while n > decalage {
-        n -= decalage;
-        i -= 1;
-        decalage = file[i].octets().len();
-    }
-    (i, decalage - n)
 }
 
 #[cfg(test)]
@@ -669,37 +679,37 @@ mod tests {
         c.ack.rcv_mss = 500;
         c.ack.pousse = 0;
         // Le rendement change : (1000 << 8) / 4000 = 64 ; le plafond suit.
-        c.mesurer_rcv_mss(1000, 4000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(1000, 1000, 4000, &entete(tcp::ACK));
         assert_eq!(c.ack.rcv_mss, 1000);
         assert_eq!(c.ratio, 64);
         assert_eq!(c.window_clamp, 25_000);
         assert_eq!(c.ack.pousse, 0, "sans PSH");
         // Rien ne change à longueur égale, même de rendement différent.
-        c.mesurer_rcv_mss(1000, 8000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(1000, 1000, 8000, &entete(tcp::ACK));
         assert_eq!(c.ratio, 64);
         // Avec PSH : la fin d'une écriture.
-        c.mesurer_rcv_mss(1000, 8000, &entete(tcp::ACK | tcp::PSH));
+        c.mesurer_rcv_mss(1000, 1000, 8000, &entete(tcp::ACK | tcp::PSH));
         assert_eq!(c.ack.pousse, ACK_POUSSE);
         // Borné par ce qu'on a annoncé.
-        c.mesurer_rcv_mss(2000, 8000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(2000, 2000, 8000, &entete(tcp::ACK));
         assert_eq!(c.ack.rcv_mss, 1460);
         // Un rendement hors de 1..255.
         c.ack.rcv_mss = 1000;
-        c.mesurer_rcv_mss(1100, 1 << 30, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(1100, 1100, 1 << 30, &entete(tcp::ACK));
         assert_eq!(c.ratio, 1);
-        c.mesurer_rcv_mss(1200, 1, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(1200, 1200, 1, &entete(tcp::ACK));
         assert_eq!(c.ratio, 255);
         // Le même rendement : `espace` ne change pas.
         c.ratio = 64;
         c.espace.octets = 1 << 30;
         c.window_clamp = 1 << 24;
         c.ack.rcv_mss = 1000;
-        c.mesurer_rcv_mss(1100, 4400, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(1100, 1100, 4400, &entete(tcp::ACK));
         assert_eq!(c.window_clamp, 1 << 24);
         assert_eq!(c.espace.octets, 1 << 30);
         // Un autre rendement : `espace` est borné par le nouveau plafond.
         c.ack.rcv_mss = 1000;
-        c.mesurer_rcv_mss(1100, 2200, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(1100, 1100, 2200, &entete(tcp::ACK));
         assert_eq!(c.ratio, 128);
         assert_eq!(c.espace.octets, c.window_clamp);
     }
@@ -712,41 +722,41 @@ mod tests {
         c.ack.rcv_mss = 1000;
         c.ack.pousse = 0;
         // 536 + 20 d'en-tête tout juste : il compte, même avec PSH.
-        c.mesurer_rcv_mss(536, 2000, &entete(tcp::ACK | tcp::PSH));
+        c.mesurer_rcv_mss(536, 536, 2000, &entete(tcp::ACK | tcp::PSH));
         assert_eq!(c.ack.rcv_mss, 1000);
         assert_eq!(c.ack.dernier_segment, 536);
         assert_eq!(c.ack.pousse, ACK_POUSSE);
-        c.mesurer_rcv_mss(536, 2000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(536, 536, 2000, &entete(tcp::ACK));
         assert_eq!(c.ack.rcv_mss, 536, "deux de suite");
         assert_eq!(c.ack.pousse, ACK_POUSSE, "il revient avant d'avoir compté");
         // En dessous de 536, avec un des drapeaux : il n'est pas mesuré.
         for d in [tcp::FIN, tcp::URG, tcp::SYN, tcp::PSH] {
             c.ack.rcv_mss = 1000;
             c.ack.dernier_segment = 300;
-            c.mesurer_rcv_mss(300, 2000, &entete(tcp::ACK | d));
+            c.mesurer_rcv_mss(300, 300, 2000, &entete(tcp::ACK | d));
             assert_eq!(c.ack.rcv_mss, 1000, "{d:#x}");
             assert_eq!(c.ack.dernier_segment, 0, "{d:#x}");
         }
         // Sans drapeau : à partir de 88 + 20.
         c.ack.dernier_segment = 88;
-        c.mesurer_rcv_mss(88, 2000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(88, 88, 2000, &entete(tcp::ACK));
         assert_eq!(c.ack.rcv_mss, 88);
         c.ack.rcv_mss = 1000;
         c.ack.dernier_segment = 87;
-        c.mesurer_rcv_mss(87, 2000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(87, 87, 2000, &entete(tcp::ACK));
         assert_eq!(c.ack.rcv_mss, 1000);
         assert_eq!(c.ack.dernier_segment, 0);
         // Pas la même taille : retenue pour la prochaine fois.
         c.ack.dernier_segment = 200;
-        c.mesurer_rcv_mss(300, 2000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(300, 300, 2000, &entete(tcp::ACK));
         assert_eq!(c.ack.rcv_mss, 1000);
         assert_eq!(c.ack.dernier_segment, 300);
         // Les « poussés » : un, puis deux.
         c.ack.pousse = 0;
         c.ack.dernier_segment = 0;
-        c.mesurer_rcv_mss(50, 2000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(50, 50, 2000, &entete(tcp::ACK));
         assert_eq!(c.ack.pousse, ACK_POUSSE);
-        c.mesurer_rcv_mss(50, 2000, &entete(tcp::ACK));
+        c.mesurer_rcv_mss(50, 50, 2000, &entete(tcp::ACK));
         assert_eq!(c.ack.pousse, ACK_POUSSE | ACK_POUSSE2);
         // Les horodatages ne comptent pas dans la taille retenue, les autres options comptent dans
         // le seuil.
@@ -755,7 +765,7 @@ mod tests {
         c.ack.dernier_segment = 0;
         let mut t = entete(tcp::ACK);
         t.options.horodatage = Some((1, 2));
-        c.mesurer_rcv_mss(100, 2000, &t);
+        c.mesurer_rcv_mss(100, 100, 2000, &t);
         assert_eq!(c.ack.dernier_segment, 100, "(100 + 32 - 20 - 12)");
     }
 
@@ -1073,12 +1083,12 @@ mod tests {
         let mut c = cas();
         c.ratio = 128;
         // Le premier de bon rendement reste ; ensuite, recopiés en paquets denses.
-        c.reception.push_back(octets(1000, 2000));
-        c.reception.push_back(octets(100, 2000));
-        c.reception.push_back(octets(3700, 8000));
+        c.reception.push_back(Recu::from(octets(1000, 2000)));
+        c.reception.push_back(Recu::from(octets(100, 2000)));
+        c.reception.push_back(Recu::from(octets(3700, 8000)));
         c.taille_vraie_reception = 12_000;
         c.fondre_reception();
-        let tailles: Vec<usize> = c.reception.iter().map(|p| p.octets().len()).collect();
+        let tailles: Vec<usize> = c.reception.iter().map(|p| p.longueur()).collect();
         assert_eq!(tailles, vec![1000, TAILLE_FONTE, 24]);
         // Le tout, moins ce qui a été rendu, plus ce qui a été fait.
         let vraie: usize = c.reception.iter().map(|p| p.taille_vraie()).sum();
@@ -1086,23 +1096,11 @@ mod tests {
         assert_eq!(c.reception[0].taille_vraie(), 2000);
         // Rien de mauvais rendement : rien.
         let mut d = cas();
-        d.reception.push_back(octets(1000, 2000));
+        d.reception.push_back(Recu::from(octets(1000, 2000)));
         d.taille_vraie_reception = 2000;
         d.fondre_reception();
         assert_eq!(d.reception[0].taille_vraie(), 2000);
         assert_eq!(d.reception.len(), 1);
-    }
-
-    #[test]
-    fn revenir_en_arriere() {
-        let mut f = alloc::collections::VecDeque::new();
-        f.push_back(octets(10, 0));
-        f.push_back(octets(20, 0));
-        f.push_back(octets(30, 0));
-        assert_eq!(revenir(&f, 2, 5, 3), (2, 2));
-        assert_eq!(revenir(&f, 2, 5, 5), (2, 0));
-        assert_eq!(revenir(&f, 2, 5, 6), (1, 19));
-        assert_eq!(revenir(&f, 2, 5, 26), (0, 9));
     }
 
     /// `tcp_rcvbuf_grow` : 2 × lu ; plus ce qui a crû depuis la dernière fois, proportionnellement
@@ -1306,11 +1304,11 @@ mod tests {
     #[test]
     fn fondre_garde_la_memoire_bonne() {
         let mut c = cas();
-        c.reception.push_back(octets(100, 2000));
+        c.reception.push_back(Recu::from(octets(100, 2000)));
         c.taille_vraie_reception = 2000;
         // Rendement mauvais : (2000 * 128 >> 8) = 1000 > 100 : recopié.
         c.fondre_reception();
-        assert_eq!(c.reception[0].octets().len(), 100);
+        assert_eq!(c.reception[0].longueur(), 100);
         assert_eq!(c.reception.len(), 1);
         assert_eq!(c.taille_vraie_reception, 96 + 100 + 576);
     }
@@ -1363,11 +1361,11 @@ mod tests {
         let entete = Tcp { drapeaux: tcp::ACK | tcp::PSH, options: tcp::Options::default(), ..Tcp::default() };
         c.ack.rcv_mss = 1000;
         c.ack.dernier_segment = 535;
-        c.mesurer_rcv_mss(535, 2000, &entete);
+        c.mesurer_rcv_mss(535, 535, 2000, &entete);
         assert_eq!(c.ack.rcv_mss, 1000);
         assert_eq!(c.ack.dernier_segment, 0);
         c.ack.dernier_segment = 536;
-        c.mesurer_rcv_mss(536, 2000, &entete);
+        c.mesurer_rcv_mss(536, 536, 2000, &entete);
         assert_eq!(c.ack.rcv_mss, 536);
     }
 
@@ -1458,10 +1456,10 @@ mod tests {
     fn fondre_quand_la_memoire_manque() {
         let mut c = cas();
         // TAILLE_FONTE octets recopiés, puis le reste n'a pas de quoi être créé.
-        c.reception.push_back(octets(TAILLE_FONTE + REFUSEE, 2 * TAILLE_FONTE + 8000));
+        c.reception.push_back(Recu::from(octets(TAILLE_FONTE + REFUSEE, 2 * TAILLE_FONTE + 8000)));
         c.taille_vraie_reception = 2 * TAILLE_FONTE + 8000;
         c.fondre_reception();
-        let tailles: Vec<usize> = c.reception.iter().map(|p| p.octets().len()).collect();
+        let tailles: Vec<usize> = c.reception.iter().map(|p| p.longueur()).collect();
         assert_eq!(tailles, vec![TAILLE_FONTE, REFUSEE]);
     }
 
@@ -1476,8 +1474,9 @@ mod tests {
             for p in [1000u32, 3000, 5000] {
                 c.hors_ordre.ranger(base + p, octets(100, 1000)).unwrap();
             }
-            c.hors_ordre.ranger(base + 7000, octets(100, 2000)).unwrap();
+            // (Le second d'abord, pour qu'ils ne se fondent pas à l'arrivée.)
             c.hors_ordre.ranger(base + 7100, octets(100, 2000)).unwrap();
+            c.hors_ordre.ranger(base + 7000, octets(100, 2000)).unwrap();
             c
         };
         let mut c = prete(8000);

@@ -111,6 +111,7 @@ mod essais_pertes;
 mod hors_ordre;
 mod minmax;
 mod reception;
+mod recus;
 mod retrans;
 mod rtt;
 mod rythme;
@@ -121,6 +122,7 @@ use attente::Attente;
 use congestion::{Congestion, Phase, TCP_REORDERING};
 use debit::{Chrono, Mesures};
 use hors_ordre::HorsOrdre;
+pub use recus::Recu;
 use minmax::MinMax;
 use reception::{EspaceLu, RATIO_DEFAUT};
 use retrans::{Envoye, EtatSack, Rexmit, ResultatAck, FLAG_CA_ALERT, FLAG_DATA, FLAG_DSACKING_ACK, FLAG_NO_CHALLENGE_ACK, FLAG_NOT_DUP, FLAG_SET_XMIT_TIMER, FLAG_SND_UNA_ADVANCED, FLAG_SYN_ACKED, FLAG_WIN_UPDATE};
@@ -442,8 +444,42 @@ pub trait Charge {
     /// Une charge neuve, pour `n` octets à recopier (`tcp_collapse`) ; None : plus de
     /// mémoire.
     fn neuve(n: usize) -> Option<Self> where Self: Sized;
-    /// Ajoute ces octets à sa fin : la place a été prise par `neuve`.
+    /// Ajoute ces octets à sa fin : la place a été prise par `neuve`, ou c'est sa place
+    /// libre (`place_au_bout`).
     fn completer(&mut self, o: &[u8]);
+    /// Ce que regarde la fusion d'un paquet reçu à la suite d'un autre (tcp/recus.rs,
+    /// `skb_try_coalesce`) : s'il partage sa tête avec l'émetteur (`skb_cloned`) ; si ses
+    /// octets sont dans sa tête (linéaire : ce que livre une carte, et nos paquets), ou
+    /// dans des fragments de pages (combien : `nr_frags`), et alors ce que pèse sa tête
+    /// seule (`SKB_TRUESIZE(skb_end_offset)`) ; la place libre au bout de sa tête
+    /// (`skb_tailroom`), que `completer` peut remplir.
+    fn clonee(&self) -> bool {
+        false
+    }
+    fn lineaire(&self) -> bool {
+        true
+    }
+    fn fragments(&self) -> u32 {
+        0
+    }
+    fn tete(&self) -> usize {
+        self.taille_vraie()
+    }
+    fn place_au_bout(&self) -> usize {
+        0
+    }
+}
+
+/// Où est le FIN reçu dans la file de lecture, tant qu'aucune lecture ne l'a passé :
+/// fondu au dernier `sk_buff` (`tcp_try_coalesce` : ses drapeaux prennent FIN), ou porté
+/// par ce dernier quand il est arrivé avec ses octets, et alors passé avec sa fin ; ou
+/// seul, un `sk_buff` vide de cette taille vraie, que passe une lecture qui a encore de
+/// la place, ou qui rend 0 (`tcp_recvmsg_locked`, `found_fin_ok`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinEnFile {
+    Aucun,
+    AvecLeDernier,
+    Seul(usize),
 }
 
 /// Un segment à envoyer : son en-tête, et sa charge, désignée dans le
@@ -1129,10 +1165,16 @@ pub struct Tcb<P: Charge> {
     /// est arrivé depuis le dernier regard (`tcp_data_snd_check`).
     sans_place: bool,
     place_a_voir: bool,
-    // La réception.
-    reception: VecDeque<P>,
+    // La réception : la file de lecture, en `sk_buff` (tcp/recus.rs), ses octets et
+    // sa mémoire (une taille vraie ne compte qu'à la fin de son `sk_buff`).
+    reception: VecDeque<Recu<P>>,
     octets_reception: usize,
     taille_vraie_reception: usize,
+    /// Le FIN reçu, tant qu'aucune lecture ne l'a passé (`FinEnFile`).
+    fin_en_file: FinEnFile,
+    /// Les segments du `sk_buff` en cours de réception (`gso_segs`) : ce que compte
+    /// sa perte (`compter_perte`).
+    segments_recus: u32,
     hors_ordre: HorsOrdre<P>,
     /// La mémoire de la file d'erreurs de la socket (ses horodatages
     /// d'émission, SO_TIMESTAMPING), que Linux compte dans le même
@@ -1140,8 +1182,10 @@ pub struct Tcb<P: Charge> {
     /// voient. La file est au noyau, pas au moteur : il en pose ici la
     /// mémoire chaque fois qu'il prend la connexion (`Possede::descendre`).
     pub memoire_erreurs: usize,
-    /// Le numéro du FIN de l'autre, arrivé après un trou.
-    fin_hors_ordre: Option<u32>,
+    /// Le numéro du FIN de l'autre, arrivé après un trou, et la taille vraie de son
+    /// paquet s'il est seul (un `sk_buff` vide : il compte dans la file hors d'ordre, et
+    /// s'y range comme les autres).
+    fin_hors_ordre: Option<(u32, usize)>,
     /// Le numéro du prochain octet que lira le programme (`copied_seq`).
     rcv_lu: u32,
     /// Combien de pointeurs urgents neufs ont été vus : chacun fait envoyer SIGURG
@@ -1415,6 +1459,8 @@ impl<P: Charge> Tcb<P> {
             reception: VecDeque::new(),
             octets_reception: 0,
             taille_vraie_reception: 0,
+            fin_en_file: FinEnFile::Aucun,
+            segments_recus: 1,
             hors_ordre: HorsOrdre::new(),
             memoire_erreurs: 0,
             fin_hors_ordre: None,
@@ -1933,12 +1979,12 @@ impl<P: Charge> Tcb<P> {
 
     /// La part du flux seul : la file de lecture et la file hors d'ordre.
     pub fn memoire_du_flux(&self) -> usize {
-        self.taille_vraie_reception + self.hors_ordre.taille_vraie
+        self.taille_vraie_reception + self.memoire_hors_ordre()
     }
 
-    /// La part de la file hors d'ordre.
+    /// La part de la file hors d'ordre (un FIN seul après un trou compris).
     pub fn memoire_hors_ordre(&self) -> usize {
-        self.hors_ordre.taille_vraie
+        self.hors_ordre.taille_vraie + self.fin_hors_ordre.map_or(0, |(_, v)| v)
     }
 
     /// Plus personne ne lira (`close` d'une orpheline, shutdown(SHUT_RD)).
@@ -2013,13 +2059,22 @@ impl<P: Charge> Tcb<P> {
         self.fin_recue
     }
 
-    /// Une lecture (pas MSG_PEEK) vient de finir : si plus rien n'est à lire et que le FIN
-    /// est là, elle l'a passé (`tcp_recvmsg_locked` le prend avec les données du segment
-    /// où `tcp_try_coalesce` l'a fondu, ou seul, par une lecture qui rend 0).
-    pub fn lecture_finie(&mut self) {
-        if self.fin_recue && self.octets_reception == 0 {
-            self.fin_lue = true;
+    /// Une lecture (pas MSG_PEEK) vient de finir, avec encore de la `place` ou non : si
+    /// plus rien n'est à lire, elle a passé le FIN (`found_fin_ok` de `tcp_recvmsg_locked`)
+    /// qui était avec le dernier `sk_buff`, lu en entier ; ou le FIN seul, si elle avait
+    /// encore de la place (sa boucle revient alors à la file, et l'y trouve), ou si elle
+    /// rend 0 (le `do ... while` regarde la file au moins une fois). Son `sk_buff` est rendu.
+    pub fn lecture_finie(&mut self, place: bool) {
+        if !self.fin_recue || self.fin_lue || self.octets_reception > 0 {
+            return;
         }
+        match self.fin_en_file {
+            FinEnFile::Seul(_) if !place => return,
+            FinEnFile::Seul(v) => self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(v),
+            FinEnFile::AvecLeDernier | FinEnFile::Aucun => {}
+        }
+        self.fin_en_file = FinEnFile::Aucun;
+        self.fin_lue = true;
     }
 
     /// La file de réception de /proc/net/tcp (`rcv_nxt - copied_seq`) : ce qui reste à lire,
@@ -2087,44 +2142,50 @@ impl<P: Charge> Tcb<P> {
             }
         }
         let mut fait = 0;
-        let mut i = 0;
-        // Le décalage dans le premier morceau regardé (MSG_PEEK saute
-        // l'octet urgent sans le retirer).
-        let mut decalage = 0;
+        // Une copie qui échoue après des octets déjà pris rend ce qui a été lu ;
+        // l'erreur, seulement si rien ne l'a été (`tcp_recvmsg_locked`) : sans cela, ces
+        // octets seraient perdus.
         if garder {
-            decalage = *debut + saut;
-            while let Some(p) = self.reception.get(i)
-                && decalage >= p.octets().len()
-            {
-                decalage -= p.octets().len();
-                i += 1;
-            }
-        } else if saut > 0 {
-            self.retirer_tete(1);
-        }
-        while fait < n && i < self.reception.len() {
-            let morceau = &self.reception[i].octets()[decalage.min(self.reception[i].octets().len())..];
-            decalage = 0;
-            let m = morceau.len().min(n - fait);
-            // Une copie qui échoue après des octets déjà pris rend ce qui a
-            // été lu ; l'erreur, seulement si rien ne l'a été
-            // (`tcp_recvmsg_locked`) : sans cela, ces octets seraient perdus.
-            let c = match copier(&morceau[..m]) {
-                Ok(c) => c,
-                Err(_) if fait > 0 => break,
-                Err(e) => return Err(e),
-            };
-            fait += c;
-            if garder {
+            // MSG_PEEK : rien n'est retiré ; on saute ce que la lecture a déjà vu, et
+            // l'octet urgent.
+            let mut decalage = *debut + saut;
+            for o in self.reception.iter().flat_map(|r| r.morceaux()) {
+                if fait >= n {
+                    break;
+                }
+                if decalage >= o.len() {
+                    decalage -= o.len();
+                    continue;
+                }
+                let morceau = &o[core::mem::take(&mut decalage)..];
+                let m = morceau.len().min(n - fait);
+                let c = match copier(&morceau[..m]) {
+                    Ok(c) => c,
+                    Err(_) if fait > 0 => break,
+                    Err(e) => return Err(e),
+                };
+                fait += c;
                 if c < m {
                     break;
                 }
-                i += 1;
-                continue;
             }
-            self.retirer_tete(c);
-            if c < m {
-                break;
+        } else {
+            if saut > 0 {
+                self.retirer_tete(1);
+            }
+            while fait < n {
+                let Some(morceau) = self.reception.front().and_then(|r| r.morceaux().next()) else { break };
+                let m = morceau.len().min(n - fait);
+                let c = match copier(&morceau[..m]) {
+                    Ok(c) => c,
+                    Err(_) if fait > 0 => break,
+                    Err(e) => return Err(e),
+                };
+                fait += c;
+                self.retirer_tete(c);
+                if c < m {
+                    break;
+                }
             }
         }
         if garder {
@@ -2136,16 +2197,17 @@ impl<P: Charge> Tcb<P> {
         Ok(fait)
     }
 
-    /// Retire `n` octets lus du début de la file de réception.
+    /// Retire `n` octets lus du début de la file de réception ; un `sk_buff` lu en
+    /// entier est rendu, et sa taille vraie avec lui (`tcp_eat_recv_skb`).
     fn retirer_tete(&mut self, mut n: usize) {
         while n > 0 {
             let Some(p) = self.reception.front_mut() else { break };
-            let m = n.min(p.octets().len());
+            let m = n.min(p.longueur());
             p.avancer(m);
             n -= m;
             self.octets_reception -= m;
             self.rcv_lu = self.rcv_lu.wrapping_add(m as u32);
-            if p.octets().is_empty()
+            if p.est_vide()
                 && let Some(p) = self.reception.pop_front()
             {
                 self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(p.taille_vraie());
@@ -2702,21 +2764,24 @@ impl<P: Charge> Tcb<P> {
         if let Some(ts) = self.ts.as_mut() {
             ts.instant = maintenant;
         }
-        self.compter_naissance(longueur_charge, maintenant);
+        self.compter_naissance(self.segments_recus, u32::from(longueur_charge > 0) * self.segments_recus, maintenant);
         self.mib.tcp(snmp::Tcp::PassiveOpens);
         true
     }
 
-    /// Un segment jeté (`tcp_drop_reason`, `sk_drops_skbadd`) : une perte pour la socket.
-    /// Linux compte les segments que portait le paquet (`gso_segs`, que la fusion de
-    /// paquets contigus additionne, `tcp_try_coalesce`) ; chez nous, un paquet reçu est un
-    /// segment, et une charge de la file hors d'ordre aussi (rien ne les fond à
-    /// l'arrivée ; ce que `fondre` recopie compte pour un, comme les paquets de
-    /// `tcp_collapse`, qui ne reportent pas `gso_segs`). Pour une fille en SYN_RECEIVED,
-    /// c'est une perte de l'écoute (`tcp_v4_rcv` : `discard_and_relse` sur elle) : le
-    /// noyau la lui donne.
+    /// Le `sk_buff` reçu est jeté (`tcp_drop_reason`, `sk_drops_skbadd`) : une perte
+    /// pour la socket par segment qu'il portait (`gso_segs`, `segments_recus` : plusieurs
+    /// quand la file `backlog` en a fondu, tcp/recus.rs ; ce que `fondre` recopie compte
+    /// pour un, comme les paquets de `tcp_collapse`, qui ne reportent pas `gso_segs`).
+    /// Pour une fille en SYN_RECEIVED, c'est une perte de l'écoute (`tcp_v4_rcv` :
+    /// `discard_and_relse` sur elle) : le noyau la lui donne.
     pub fn compter_perte(&mut self) {
-        self.pertes = self.pertes.wrapping_add(1);
+        self.compter_pertes(self.segments_recus);
+    }
+
+    /// `n` segments perdus.
+    pub fn compter_pertes(&mut self, n: u32) {
+        self.pertes = self.pertes.wrapping_add(n);
     }
 
     /// Les pertes depuis la dernière fois, celles de la file hors d'ordre comprises,
@@ -2778,31 +2843,32 @@ impl<P: Charge> Tcb<P> {
     /// Reçoit le segment `t`, de charge `charge` (vide pour un segment sans
     /// données), à l'heure `maintenant`, dans l'ordre de la RFC 9293
     /// (3.10.7) et de `tcp_rcv_state_process`.
-    pub fn recevoir(&mut self, t: &Tcp, charge: P, maintenant: u64) -> Effets {
-        self.recevoir_et_naitre(t, charge, maintenant, None)
+    pub fn recevoir(&mut self, t: &Tcp, charge: impl Into<Recu<P>>, maintenant: u64) -> Effets {
+        self.recevoir_et_naitre(t, charge.into(), maintenant, None)
     }
 
     /// De même pour une fille en SYN_RECEIVED, avec ce qu'elle prendra de son écoute si ce
     /// segment la fait naître (`Heritage`).
-    pub fn recevoir_fille(&mut self, t: &Tcp, charge: P, maintenant: u64, naissance: &Heritage) -> Effets {
-        self.recevoir_et_naitre(t, charge, maintenant, Some(naissance))
+    pub fn recevoir_fille(&mut self, t: &Tcp, charge: impl Into<Recu<P>>, maintenant: u64, naissance: &Heritage) -> Effets {
+        self.recevoir_et_naitre(t, charge.into(), maintenant, Some(naissance))
     }
 
-    fn recevoir_et_naitre(&mut self, t: &Tcp, charge: P, maintenant: u64, naissance: Option<&Heritage>) -> Effets {
+    fn recevoir_et_naitre(&mut self, t: &Tcp, charge: Recu<P>, maintenant: u64, naissance: Option<&Heritage>) -> Effets {
         let mut e = Effets::default();
         self.heure = maintenant;
         self.place_a_voir = true;
         // Les horodatages du segment, seulement s'ils sont en service (ou
         // proposés, pour le SYN de l'autre), notre décalage retiré de TSecr.
         self.ts_recu = self.ts.and(t.options.horodatage).map(|(val, ecr)| (val, if ecr != 0 { ecr.wrapping_sub(self.ts.map_or(0, |x| x.decalage)) } else { 0 }));
-        let longueur_charge = charge.octets().len() as u32;
+        let longueur_charge = charge.longueur() as u32;
+        self.segments_recus = charge.segments();
         let syn = t.drapeaux & tcp::SYN != 0;
         let fin = t.drapeaux & tcp::FIN != 0;
         let rst = t.drapeaux & tcp::RST != 0;
         let ack = t.drapeaux & tcp::ACK != 0;
         // Ce que voit `tcp_v4_rcv` pour cette socket ; une fille compte à sa naissance.
         if !matches!(self.etat, Etat::Fermee | Etat::TempsAttente) && !(self.fille && self.etat == Etat::SynRecu) {
-            self.mesures.segment_recu(longueur_charge);
+            self.mesures.segment_recu(self.segments_recus, charge.segments_de_donnees());
         }
         match self.etat {
             Etat::Fermee => {
@@ -3076,7 +3142,7 @@ impl<P: Charge> Tcb<P> {
             self.pointeur_urgent(t.urgent, seq);
         }
         if self.urgent == Urgent::Attendu
-            && let Some(&o) = charge.octets().get(self.urg_seq.wrapping_sub(seq) as usize)
+            && let Some(o) = charge.octet(self.urg_seq.wrapping_sub(seq) as usize)
         {
             self.urgent = Urgent::Valide(o);
             e.lisible = true;
@@ -3105,10 +3171,19 @@ impl<P: Charge> Tcb<P> {
             // qui fait passer CLOSING à TIME_WAIT, est pris : `consume`.)
             self.compter_perte();
         }
-        if self.fin_hors_ordre == Some(self.rcv_nxt) && self.etat.recoit() {
+        if let Some((f, seul)) = self.fin_hors_ordre
+            && f == self.rcv_nxt
+            && self.etat.recoit()
+        {
             // Le trou est comblé : un ACK sans attendre, comme pour la file hors d'ordre
-            // (le FIN y serait, chez Linux : `tcp_ofo_queue`).
+            // (le FIN y serait, chez Linux : `tcp_ofo_queue`), et son `sk_buff` passe dans
+            // la file de lecture : seul, ou avec les octets qu'il portait.
             self.ack.urgent = true;
+            if seul > 0 {
+                self.ranger_fin_seule(seul);
+            } else {
+                self.fin_en_file = FinEnFile::AvecLeDernier;
+            }
             self.recevoir_fin(&mut e);
         }
         self.verifier_ack(maintenant);
@@ -3200,7 +3275,10 @@ impl<P: Charge> Tcb<P> {
         self.traiter_ack_de_sonde(t.ack, flag);
         // `tcp_ack_is_dubious`.
         if flag & FLAG_NOT_DUP == 0 || flag & FLAG_CA_ALERT != 0 || self.cc.phase != Phase::Ouverte {
-            let dupack = u32::from(flag & (FLAG_SND_UNA_ADVANCED | FLAG_NOT_DUP | FLAG_DSACKING_ACK) == 0);
+            // Un ACK dupliqué, pur, en vaut autant que la file `backlog` en a fondus
+            // (`tcp_add_backlog` ; `tcp_ack` : `gso_segs`) : sans SACK, c'est leur nombre
+            // qui déclenche la retransmission rapide.
+            let dupack = if flag & (FLAG_SND_UNA_ADVANCED | FLAG_NOT_DUP | FLAG_DSACKING_ACK) == 0 { self.segments_recus.max(1) } else { 0 };
             self.alerte(una_avant, dupack, &mut flag, maintenant);
         }
         // `tcp_set_xmit_timer` : la sonde de fin de rafale, sinon le RTO.
@@ -3592,8 +3670,9 @@ impl<P: Charge> Tcb<P> {
 
     /// Le texte d'un segment acceptable, ses données et son FIN
     /// (`tcp_data_queue`).
-    fn recevoir_texte(&mut self, t: &Tcp, seq: u32, mut charge: P, fin: bool, maintenant: u64, e: &mut Effets) {
-        let n = charge.octets().len() as u32;
+    fn recevoir_texte(&mut self, t: &Tcp, seq: u32, charge: impl Into<Recu<P>>, fin: bool, maintenant: u64, e: &mut Effets) {
+        let mut charge = charge.into();
+        let n = charge.longueur() as u32;
         let fin_seq = seq.wrapping_add(n + u32::from(fin));
         if fin_seq == seq {
             return;
@@ -3636,7 +3715,10 @@ impl<P: Charge> Tcb<P> {
             self.recevoir_hors_ordre(t, seq, charge, fin, fin_seq);
             return;
         }
-        let vraie = charge.taille_vraie();
+        // Un début déjà reçu : chez Linux, ce `sk_buff` commence avant la fin du dernier
+        // de la file, et ne s'y fond pas (`tcp_try_coalesce`).
+        let rogne = avant(seq, self.rcv_nxt);
+        let (vraie, taille_segments) = (charge.taille_vraie(), charge.taille_des_segments());
         // La mémoire (reception.rs) : malgré tout ce qu'on sait faire, pas de place :
         // une fenêtre nulle, tout de suite ; le segment n'est gardé que s'il ne reste
         // rien à lire, ou qu'il ne porte rien : la connexion doit pouvoir avancer.
@@ -3650,15 +3732,20 @@ impl<P: Charge> Tcb<P> {
                 return;
             }
         }
-        if !charge.octets().is_empty() {
+        if !charge.est_vide() {
             // (Une place de la file qui manque au noyau : jeté aussi, une perte.)
-            if !self.ajouter_recu(charge) {
+            if !self.ajouter_recu(charge, rogne) {
                 self.ack_maintenant = true;
                 self.compter_perte();
                 return;
             }
-            self.donnees_recues(t, n, vraie, maintenant);
+            self.donnees_recues(t, n, taille_segments, vraie, maintenant);
             e.lisible = true;
+            if fin {
+                self.fin_en_file = FinEnFile::AvecLeDernier;
+            }
+        } else if fin {
+            self.ranger_fin_seule(vraie);
         }
         if fin {
             self.recevoir_fin(e);
@@ -3666,9 +3753,10 @@ impl<P: Charge> Tcb<P> {
         if !self.hors_ordre.vide() {
             let haut = self.rcv_nxt;
             let mut doublon = self.dsack;
-            while let Some(p) = self.hors_ordre.suivante(self.rcv_nxt, haut, &mut doublon) {
-                if !self.ajouter_recu(p) {
-                    self.compter_perte();
+            while let Some((p, rogne)) = self.hors_ordre.suivante(self.rcv_nxt, haut, &mut doublon) {
+                let segments = p.segments();
+                if !self.ajouter_recu(p, rogne) {
+                    self.compter_pertes(segments);
                     break;
                 }
             }
@@ -3689,14 +3777,14 @@ impl<P: Charge> Tcb<P> {
     /// que le trou se comble) ; l'ACK dupliqué le dit à l'émetteur (`verifier_ack`).
     /// La fenêtre ne grandit que pour un pair SACK : à un autre, il faut les ACK
     /// dupliqués, que la fenêtre qui bouge empêcherait de compter.
-    fn recevoir_hors_ordre(&mut self, t: &Tcp, seq: u32, charge: P, fin: bool, fin_seq: u32) {
-        let n = charge.octets().len() as u32;
+    fn recevoir_hors_ordre(&mut self, t: &Tcp, seq: u32, charge: Recu<P>, fin: bool, fin_seq: u32) {
+        let n = charge.longueur() as u32;
         if !self.reserver_reception(seq) {
             self.compter_perte();
             return;
         }
         let vraie = charge.taille_vraie();
-        self.mesurer_rcv_mss(n, vraie, t);
+        self.mesurer_rcv_mss(n, charge.taille_des_segments(), vraie, t);
         self.ack.programme = true;
         self.mesures.hors_ordre += 1;
         let premier = self.hors_ordre.vide();
@@ -3722,7 +3810,8 @@ impl<P: Charge> Tcb<P> {
             self.rcvbuf_suit(self.espace.octets);
         }
         if fin {
-            self.fin_hors_ordre = Some(fin_seq.wrapping_sub(1));
+            // Seul, son `sk_buff` vide attend dans la file hors d'ordre, et y compte.
+            self.fin_hors_ordre = Some((fin_seq.wrapping_sub(1), if n == 0 { vraie } else { 0 }));
         }
     }
 
@@ -3738,22 +3827,50 @@ impl<P: Charge> Tcb<P> {
         self.ack.programme = true;
     }
 
-    /// Ajoute une charge qui commence à RCV.NXT à la file de réception ;
-    /// faux si la mémoire manque (elle est jetée).
-    fn ajouter_recu(&mut self, charge: P) -> bool {
-        let n = charge.octets().len();
+    /// Ajoute un `sk_buff` qui commence à RCV.NXT à la file de réception (`tcp_queue_rcv`) :
+    /// fondu au dernier s'il le peut (`tcp_try_coalesce`, tcp/recus.rs ; pas s'il a été
+    /// `rogne` de ce qui était déjà reçu), sinon derrière lui ; faux si la mémoire manque
+    /// (il est jeté).
+    fn ajouter_recu(&mut self, charge: Recu<P>, rogne: bool) -> bool {
+        let n = charge.longueur();
         if n == 0 {
             return true;
         }
-        if self.reception.try_reserve(1).is_err() {
-            return false;
+        let charge = match self.reception.back_mut() {
+            Some(dernier) if !rogne => match dernier.fondre(charge) {
+                Ok(delta) => {
+                    self.taille_vraie_reception += delta;
+                    None
+                }
+                Err(c) => Some(c),
+            },
+            _ => Some(charge),
+        };
+        if let Some(c) = charge {
+            if self.reception.try_reserve(1).is_err() {
+                return false;
+            }
+            self.taille_vraie_reception += c.taille_vraie();
+            self.reception.push_back(c);
         }
-        self.taille_vraie_reception += charge.taille_vraie();
         self.octets_reception += n;
         self.rcv_nxt = self.rcv_nxt.wrapping_add(n as u32);
         self.mesures.octets_recus += n as u64;
-        self.reception.push_back(charge);
         true
+    }
+
+    /// Un FIN sans octets, à son tour, dont le `sk_buff` a cette taille vraie
+    /// (`tcp_queue_rcv` d'un `sk_buff` vide) : fondu au dernier de la file de lecture si
+    /// celui-ci ne partage pas sa tête (sans octets, il tient toujours dans sa place
+    /// libre : `skb_try_coalesce`) ; sinon seul derrière lui, et il compte.
+    fn ranger_fin_seule(&mut self, taille_vraie: usize) {
+        match self.reception.back() {
+            Some(dernier) if !dernier.tete().clonee() => self.fin_en_file = FinEnFile::AvecLeDernier,
+            _ => {
+                self.taille_vraie_reception += taille_vraie;
+                self.fin_en_file = FinEnFile::Seul(taille_vraie);
+            }
+        }
     }
 
     /// Le FIN de l'autre, à son tour (`tcp_fin`).
@@ -3794,9 +3911,9 @@ impl<P: Charge> Tcb<P> {
     /// Des données sont arrivées (`tcp_event_data_recv`, avec
     /// `tcp_measure_rcv_mss`) : l'`ato` suit l'écart entre les arrivées ;
     /// et la fenêtre peut grandir, pour tout segment qui n'est pas minuscule.
-    fn donnees_recues(&mut self, t: &Tcp, longueur: u32, vraie: usize, maintenant: u64) {
+    fn donnees_recues(&mut self, t: &Tcp, longueur: u32, taille_segments: u32, vraie: usize, maintenant: u64) {
         self.ack.programme = true;
-        self.mesurer_rcv_mss(longueur, vraie, t);
+        self.mesurer_rcv_mss(longueur, taille_segments, vraie, t);
         self.rtt_reception_fenetre(maintenant);
         if self.ack.ato == 0 {
             // Les premières données : le mode « quickack ».

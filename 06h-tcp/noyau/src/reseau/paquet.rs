@@ -503,6 +503,21 @@ impl Paquet {
         }
     }
 
+    /// La place libre au bout des données (`skb_tailroom` : la fin du tampon, que
+    /// `ajouter_fin` peut prendre). Nos tampons sont à la taille de la trame reçue :
+    /// il n'y en a guère (le bourrage d'une trame Ethernet trop courte, ce qu'un filtre
+    /// a coupé), là où une carte de Linux reçoit dans des tampons plus grands.
+    pub fn place_au_bout(&self) -> usize {
+        self.tampon.len().saturating_sub(self.fin())
+    }
+
+    /// Les `n` octets juste avant les données : l'en-tête que le dernier étage a
+    /// retiré (`retirer_entete` ne les efface pas). None : hors du tampon.
+    pub fn entete_retiree(&self, n: usize) -> Option<&[u8]> {
+        let d = self.debut();
+        self.tampon.get(d.checked_sub(n)?..d)
+    }
+
     /// Retire les `n` premiers octets des données (le `skb_pull`), et les
     /// rend. None : il y en a moins.
     pub fn retirer_entete(&mut self, n: usize) -> Option<&[u8]> {

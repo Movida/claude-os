@@ -1550,6 +1550,26 @@ mod tests {
         assert_eq!(c.sacked_out, 4, "le contrôle se fait même sans rien d'acquitté");
     }
 
+    /// Trois ACK dupliqués fondus en un dans la file `backlog` (`tcp_add_backlog` : un appel tenait la
+    /// socket) en valent trois (`tcp_ack`, `gso_segs`) : la tête repart tout de suite, sans attendre le RTO.
+    #[test]
+    fn trois_ack_dupliques_fondus_en_valent_trois() {
+        let mut c = avec(false, 10);
+        let ack = tcp::Tcp { seq: c.rcv_nxt, ack: c.snd_una, drapeaux: tcp::ACK, fenetre: 65535, ..tcp::Tcp::default() };
+        // La fenêtre que ces ACK rediront : un ACK qui la change n'est pas un doublon.
+        c.snd_wnd = 65535;
+        let mut fondus = super::super::Recu::from(octets(0, 576));
+        for _ in 0..2 {
+            assert_eq!(fondus.fondre(octets(0, 576).into()).ok(), Some(0));
+        }
+        let e = c.recevoir(&ack, fondus, HEURE + MS);
+        assert_eq!((c.sacked_out, c.cc.phase), (3, Phase::Reprise));
+        assert!(e.a_emettre);
+        let mut partis = Vec::new();
+        c.emettre(HEURE + MS, |s| partis.push(s.entete.seq));
+        assert_eq!(partis.first(), Some(&debut(0)), "la tête, renvoyée");
+    }
+
     #[test]
     fn marquer_perdu_() {
         let mut c = avec(true, 3);

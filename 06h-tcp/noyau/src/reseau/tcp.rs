@@ -76,7 +76,7 @@ use inet::groupes::{Choix, Refus as RefusDeGroupe};
 use inet::ports_tcp::{self, Destinataire, Lien, Sorte};
 use inet::routes::Portee;
 use inet::snmp::{Icmp as CompteurIcmp, Ip as CompteurIp, Tcp as Compteur};
-use inet::tcp::{self as itcp, Charge, Compte, Etat, Tcb};
+use inet::tcp::{self as itcp, Charge, Compte, Etat, Recu, Tcb};
 
 const EINVAL: i64 = 22;
 const EAGAIN: i64 = 11;
@@ -114,7 +114,10 @@ pub const TEMPS_ATTENTE: u64 = 60_000_000_000;
 const MAX_PORTS: usize = 1024 + MAX_TW;
 pub const MAX_TW: usize = 4096;
 
-/// Une charge reçue : le paquet, réduit à sa charge TCP.
+/// Une charge reçue : le paquet, réduit à sa charge TCP. Pour la fusion à l'arrivée
+/// (inet, tcp/recus.rs) : ses octets sont dans sa tête (linéaire), comme ceux que livre
+/// une carte ; jamais clonée : par lo, chaque segment est un paquet neuf, comme ceux
+/// que la segmentation logicielle (GSO) fait d'un `sk_buff`, qui ont chacun leur tête.
 impl Charge for Paquet {
     fn octets(&self) -> &[u8] {
         self.donnees()
@@ -133,6 +136,9 @@ impl Charge for Paquet {
         if let Some(d) = self.ajouter_fin(o.len()) {
             d.copy_from_slice(o);
         }
+    }
+    fn place_au_bout(&self) -> usize {
+        Paquet::place_au_bout(self)
     }
 }
 
@@ -621,6 +627,12 @@ impl CompteReception {
         self.flux.load(Ordering::Relaxed) + erreurs + taille < rcvbuf
     }
 
+    /// Ce que garde la socket dans ses files de lecture, hors d'ordre et d'erreurs
+    /// (`sk_rmem_alloc`), tel qu'à la fin du dernier événement.
+    pub fn memoire(&self) -> usize {
+        self.flux.load(Ordering::Relaxed) + self.erreurs.load(Ordering::Relaxed)
+    }
+
     /// La file d'erreurs garde maintenant `octets`.
     pub fn poser_erreurs(&self, octets: usize) {
         self.erreurs.store(octets, Ordering::Relaxed);
@@ -844,7 +856,8 @@ pub enum Arrivee {
 /// Un segment reçu, pour une socket (ou la fille d'une écoute).
 pub struct Segment {
     entete: Tcp,
-    charge: Paquet,
+    /// Sa charge : le paquet, et ceux que la file `backlog` y a fondus (`tcp_add_backlog`).
+    charge: Recu<Paquet>,
     source: [u8; 4],
     destination: [u8; 4],
     /// Ce que la réception a gardé de son en-tête IPv4 (le TTL, le TOS, les
@@ -1807,7 +1820,7 @@ fn jeter_les_avis(avis: &mut VecDeque<AvisGarde>, nxt: Option<u32>) {
 /// sur la pile de qui émet), et son cadre n'a pas à garder la place de ce
 /// travail, que ne fait pas une connexion sans demande.
 #[inline(never)]
-fn recevoir_avec_demandes(socket: &Weak<Socket>, t: &mut Tcb<Paquet>, h: &Tcp, charge: Paquet, ttl: u8) {
+fn recevoir_avec_demandes(socket: &Weak<Socket>, t: &mut Tcb<Paquet>, h: &Tcp, charge: Recu<Paquet>, ttl: u8) {
     let (una, avant) = (t.numeros().0, avant_l_ack(socket, t, h));
     t.recevoir(h, charge, maintenant());
     acquitter_les_demandes(socket, una, t, ttl, avant);
@@ -1924,6 +1937,42 @@ fn repondre_rst(h: &Tcp, longueur_charge: usize, locale: [u8; 4], distante: [u8;
     }
 }
 
+/// Les en-têtes de `tcp_add_backlog` : `s` suit exactement `d` (son premier numéro est
+/// le bout de `d`, SYN et FIN compris), au même TOS (`ip_dsfield`, ECN compris), sans SYN,
+/// RST ni URG d'un côté ou de l'autre, avec ACK des deux, les mêmes ECE, CWR et AE, et un
+/// en-tête de même longueur aux options identiques octet pour octet (lues dans le paquet,
+/// juste avant la charge : des horodatages égaux, la même milliseconde). Linux ne regarde
+/// pas les adresses : une connexion n'en a qu'un jeu, et une écoute reçoit des SYN, exclus ;
+/// nous les comparons pour qu'aucun hasard des numéros ne mêle deux flux.
+///
+/// Rien ne se fond pour une fille (la socket d'une écoute, ou sa demande), ni quand une somme
+/// est fausse, ni entre deux TTL différents : Linux n'a pas de file `backlog` pour une fille
+/// (une `request_sock`, ou une socket que personne ne possède avant `accept`), et jette un
+/// segment de somme fausse (`tcp_checksum_complete`, en tête de `tcp_add_backlog`), ou sous
+/// IP_MINTTL (`tcp_v4_rcv`), AVANT la file ; chez nous ces deux règles, et le filtre d'une
+/// fille, se jugent plus tard, sur le premier segment d'une série fondue seul : un segment abîmé
+/// fondu à un bon serait livré, un forgé de loin passerait IP_MINTTL, et une coupe du filtre ne
+/// raccourcirait que la tête de la série.
+fn se_fondent(d: &Segment, s: &Segment) -> bool {
+    if d.fille.is_some() || s.fille.is_some() || d.somme_fausse || s.somme_fausse || d.ip.ttl != s.ip.ttl {
+        return false;
+    }
+    let (a, b) = (&d.entete, &s.entete);
+    let bout = a.seq.wrapping_add(d.charge.longueur() as u32 + u32::from(a.drapeaux & ftcp::SYN != 0) + u32::from(a.drapeaux & ftcp::FIN != 0));
+    let meme_flux = d.source == s.source && d.destination == s.destination && a.source == b.source && a.destination == b.destination;
+    let drapeaux = (a.drapeaux | b.drapeaux) & (ftcp::SYN | ftcp::RST | ftcp::URG) == 0
+        && a.drapeaux & b.drapeaux & ftcp::ACK != 0
+        && (a.drapeaux ^ b.drapeaux) & (ftcp::ECE | ftcp::CWR) == 0;
+    if !meme_flux || bout != b.seq || d.ip.tos != s.ip.tos || !drapeaux || d.longueur_entete != s.longueur_entete {
+        return false;
+    }
+    let n = d.longueur_entete as usize;
+    match (d.charge.tete().entete_retiree(n), s.charge.tete().entete_retiree(n)) {
+        (Some(x), Some(y)) if n >= ftcp::ENTETE => x[12] & ftcp::AE == y[12] & ftcp::AE && x[ftcp::ENTETE..] == y[ftcp::ENTETE..],
+        _ => false,
+    }
+}
+
 impl Possede for Partie {
     type Court = Premier;
     type Element = Arrivee;
@@ -1945,6 +1994,42 @@ impl Possede for Partie {
                 t.marquer_sans_place();
             }
             t.memoire_erreurs = self.compte.erreurs.load(Ordering::Relaxed);
+        }
+    }
+
+    /// `tcp_add_backlog` : le segment `e` se fond au dernier de la file `backlog` (voir
+    /// `se_fondent`) si leurs charges se fondent (inet, tcp/recus.rs : sinon, il y entre à
+    /// part). Le dernier prend alors son bout, son ACK et sa fenêtre si l'ACK n'a pas
+    /// reculé, ses drapeaux (FIN compris : sans quoi le chemin rapide de
+    /// `tcp_rcv_established` le prendrait), et son heure d'arrivée ; ses segments
+    /// s'additionnent, leur taille est la plus grande. Mesuré sous le Linux de référence :
+    /// deux ACK arrivés pendant qu'un `send` tient la socket ne font qu'un, qui porte la
+    /// cwnd de 10 à 20 d'un coup.
+    fn fondre(dernier: &mut Arrivee, e: Arrivee) -> Result<usize, Arrivee> {
+        let Arrivee::Segment(mut s) = e else { return Err(e) };
+        let Arrivee::Segment(d) = dernier else { return Err(Arrivee::Segment(s)) };
+        if !se_fondent(d, &s) {
+            return Err(Arrivee::Segment(s));
+        }
+        let (h, heure) = (s.entete, s.charge.tete().contexte().horodatage);
+        match d.charge.fondre(s.charge) {
+            Ok(delta) => {
+                if !itcp::avant(h.ack, d.entete.ack) {
+                    (d.entete.ack, d.entete.fenetre) = (h.ack, h.fenetre);
+                }
+                d.entete.drapeaux |= h.drapeaux;
+                if heure != 0 {
+                    let tete = d.charge.tete_mut();
+                    let mut c = tete.contexte();
+                    c.horodatage = heure;
+                    tete.poser_contexte(c);
+                }
+                Ok(delta)
+            }
+            Err(c) => {
+                s.charge = c;
+                Err(Arrivee::Segment(s))
+            }
         }
     }
 
@@ -2121,7 +2206,7 @@ impl Partie {
         let recu = s.ip;
         match &mut self.mode {
             Mode::Connexion(t) => {
-                let (avant, heure) = (t.lisibles_dans_le_flux(), s.charge.contexte().horodatage);
+                let (avant, heure) = (t.lisibles_dans_le_flux(), s.charge.tete().contexte().horodatage);
                 match &self.horodatee {
                     None => {
                         t.recevoir(&s.entete, s.charge, maintenant());
@@ -2242,7 +2327,7 @@ impl Partie {
                         f.preparer_naissance(e, &self.options);
                     }
                 }
-                let (avant, heure) = (f.tcb.lisibles_dans_le_flux(), s.charge.contexte().horodatage);
+                let (avant, heure) = (f.tcb.lisibles_dans_le_flux(), s.charge.tete().contexte().horodatage);
                 if en_poignee && ecoute.is_some() {
                     f.tcb.recevoir_fille(&s.entete, s.charge, maintenant(), &f.heritage.connexion);
                 } else {
@@ -2547,7 +2632,7 @@ fn processeur_de(c: &Cible) -> i32 {
 fn destinataire(s: &Segment) -> Option<Destinataire<Cible>> {
     let h = s.entete;
     let hachage = || hachage_du_flux(s.destination, h.destination, s.source, h.source);
-    let programme = |f: &Arc<Filtre>| filtre::index_ip(f, &s.charge, s.longueur_entete as usize, true, s.carte);
+    let programme = |f: &Arc<Filtre>| filtre::index_ip(f, s.charge.tete(), s.longueur_entete as usize, true, s.carte);
     let c = Choix { ici: s.processeur, processeur: &processeur_de, hachage: &hachage, programme: Some(&programme) };
     TABLE.verrouiller().as_ref().and_then(|t| t.trouver(s.source, h.source, s.destination, h.destination, s.interface, &c))
 }
@@ -2622,10 +2707,10 @@ fn vers_la_socket(sock: &Arc<Socket>, mut s: Segment, connexion: bool) {
 #[inline(never)]
 fn filtrer(f: &Filtre, s: &mut Segment) -> bool {
     let h = s.longueur_entete as usize;
-    match filtre::passer_ip(f, &s.charge, h, h, s.carte, h as u32) {
+    match filtre::passer_ip(f, s.charge.tete(), h, h, s.carte, h as u32) {
         Verdict::Jeter => false,
         Verdict::Garder(n) => {
-            s.charge.couper(n - h);
+            s.charge.tete_mut().couper(n - h);
             true
         }
     }
@@ -2640,13 +2725,17 @@ fn ttl_bas(p: &Premier, ttl: u8) -> bool {
 
 /// Donne le segment à la socket : traité tout de suite, ou mis dans sa
 /// file `backlog` si un appel la possède (bornée comme `tcp_add_backlog` :
-/// deux fois SO_RCVBUF, plus la moitié de SO_SNDBUF, plus 64 Kio ; au-delà,
-/// une perte, `sk_drops`).
+/// ce que la file et la file de lecture gardent, sans le segment qui arrive
+/// (`sk_rcvqueues_full`), ne dépasse pas deux fois SO_RCVBUF plus la moitié
+/// de SO_SNDBUF plus 64 Kio ; une file de lecture pleine laisse donc à la
+/// file `backlog` à peu près SO_RCVBUF, la moitié de SO_SNDBUF et 64 Kio ;
+/// au-delà, une perte, `sk_drops`).
 fn vers_socket(sock: &Arc<Socket>, a: Arrivee) {
     let Some(flux) = sock.flux.as_ref() else { return };
     let limite = flux.court(|c| 2 * c.rcvbuf + c.sndbuf / 2 + 65_536);
+    let ailleurs = sock.compte_tcp.as_ref().map_or(0, |c| c.memoire());
     let t = taille(&a);
-    if !flux.du_reseau(a, t, limite) {
+    if !flux.du_reseau(a, t, limite, ailleurs) {
         sock.pertes.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -2864,7 +2953,7 @@ pub fn recevoir(ip: &fipv4::Ipv4, recu: &ipv4::EnteteRecu, i: &super::interface:
     let _ = p.retirer_entete(entete);
     let _contexte = contexte::entrer();
     livrer(Segment {
-        entete: h, charge: p, source, destination, ip: *recu, interface: iif, diffusion, fille: None, isn: None, somme_fausse,
+        entete: h, charge: Recu::from(p), source, destination, ip: *recu, interface: iif, diffusion, fille: None, isn: None, somme_fausse,
         // UNIPROCESSEUR : le processeur qui le reçoit, le seul qui tourne : le 0.
         processeur: 0, carte: filtre::carte(i), longueur_entete: entete as u8,
     });
@@ -3732,7 +3821,8 @@ pub fn recevoir_programme_horodate(s: &Arc<Socket>, longueur: usize, drapeaux: u
                 s.peek_avance(n);
             } else {
                 s.peek_recule(n);
-                t.lecture_finie();
+                // Le FIN qui suit, passé par cette lecture si elle a encore de la place.
+                t.lecture_finie(fait < longueur);
             }
             let _contexte = contexte::entrer();
             t.lu(n, maintenant());
@@ -3768,7 +3858,7 @@ pub fn recevoir_programme_horodate(s: &Arc<Socket>, longueur: usize, drapeaux: u
         }
         if t.fin_recue() || arret & socket::ARRET_LECTURE != 0 || t.etat() == Etat::Fermee {
             if !peek {
-                t.lecture_finie();
+                t.lecture_finie(true);
             }
             return Ok((fait, heure));
         }

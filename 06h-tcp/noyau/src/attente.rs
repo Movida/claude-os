@@ -931,6 +931,13 @@ pub trait Possede {
     /// de la file d'erreurs de TCP), pris par quiconque prend la donnée :
     /// avant de traiter ce qui arrive ou un minuteur, et par la possession.
     fn descendre(&mut self, court: &mut Self::Court);
+    /// Fond `e`, qui arrive pendant une possession, dans le dernier de la file
+    /// (`tcp_add_backlog` : un segment qui suit exactement le dernier, aux mêmes
+    /// en-têtes) ; rend ce que la taille de la file a pris, ou `e` intact. Par défaut,
+    /// rien ne se fond.
+    fn fondre(_dernier: &mut Self::Element, e: Self::Element) -> Result<usize, Self::Element> {
+        Err(e)
+    }
 }
 
 struct Court<U, B> {
@@ -1031,12 +1038,27 @@ impl<T: Possede> Possession<T> {
 
     /// Ce que la réception a pour la donnée : traité tout de suite sous le
     /// verrou court si personne ne possède ; sinon mis dans la file (taille
-    /// `taille`, refusé au-delà de `limite` : jeté, comme `sk_add_backlog`).
+    /// `taille`), et refusé quand la file et la mémoire que la socket garde
+    /// déjà ailleurs (`ailleurs` : `sk_rmem_alloc`, sa file de lecture) passent
+    /// `limite` SANS l'élément qui arrive : jeté, comme `sk_add_backlog`
+    /// (`sk_rcvqueues_full` : `sk_backlog.len + sk_rmem_alloc > limit`).
     /// Rend faux si l'élément est jeté.
-    pub fn du_reseau(&self, e: T::Element, taille: usize, limite: usize) -> bool {
+    pub fn du_reseau(&self, e: T::Element, taille: usize, limite: usize, ailleurs: usize) -> bool {
         let mut c = self.court.verrouiller();
         if c.possede {
-            if c.taille + taille > limite || c.file.ajouter_derriere(e).is_err() {
+            // D'abord fondu dans le dernier, même au-delà de la limite (`tcp_add_backlog` :
+            // ce qu'il peut porter est borné par ses fragments).
+            let e = match c.file.back_mut() {
+                Some(dernier) => match T::fondre(dernier, e) {
+                    Ok(delta) => {
+                        c.taille += delta;
+                        return true;
+                    }
+                    Err(e) => e,
+                },
+                None => e,
+            };
+            if c.taille + ailleurs > limite || c.file.ajouter_derriere(e).is_err() {
                 return false;
             }
             c.taille += taille;
@@ -1117,10 +1139,13 @@ impl<T: Possede> Possession<T> {
                 let mut c = self.court.verrouiller();
                 if c.file.is_empty() && !c.minuteur {
                     c.possede = false;
+                    // `sk_backlog.len` ne revient à 0 qu'ici, à la FIN de `__release_sock` : « Doing the
+                    // zeroing here guarantee we can not loop forever while a wild producer attempts to
+                    // flood us ». Remis à zéro à chaque tour, un flot qui arrive aussi vite qu'il est
+                    // traité (un autre processeur) ne finirait jamais de rendre la socket.
                     c.taille = 0;
                     break;
                 }
-                c.taille = 0;
                 // SAFETY: nous possédons : nul autre ne touche la donnée.
                 unsafe { &mut *self.donnee.get() }.descendre(&mut c.premier);
                 (core::mem::take(&mut c.file), core::mem::take(&mut c.minuteur))

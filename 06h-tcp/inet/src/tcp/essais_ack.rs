@@ -144,7 +144,7 @@ fn l_ato_suit_les_arrivees() {
         c.ack.lrcvtime = HEURE;
         c.ack.rcv_mss = 1000;
         let t = texte(&c, c.rcv_nxt);
-        c.donnees_recues(&t, 10, 600, HEURE + m);
+        c.donnees_recues(&t, 10, 10, 600, HEURE + m);
         assert_eq!(c.ack.lrcvtime, HEURE + m);
         (c.ack.ato, c.ack.rapides)
     };
@@ -298,4 +298,78 @@ fn l_ack_retarde() {
     c.ack.t = Some(HEURE + 25 * MS);
     c.retarder_ack(HEURE);
     assert!(c.ack_maintenant);
+}
+
+/// La file de lecture en `sk_buff` (`tcp_queue_rcv`, `tcp_try_coalesce`, mesuré) : ce qui suit
+/// le dernier s'y fond, sa tête volée (256 rendus) ; la mémoire d'un `sk_buff` ne revient qu'à
+/// sa dernière lecture ; un début déjà reçu ne se fond pas.
+#[test]
+fn la_file_de_lecture_fond_ses_sk_buff() {
+    let mut c = fenetre(65535);
+    let mut e = Effets::default();
+    for _ in 0..3 {
+        let seq = c.rcv_nxt;
+        c.recevoir_texte(&texte(&c, seq), seq, octets(1000, 2000), false, HEURE, &mut e);
+    }
+    assert_eq!(c.reception.len(), 1);
+    assert_eq!(c.taille_vraie_reception, 2000 + 2 * (2000 - 256));
+    let _ = c.lire::<()>(500, false, |m| Ok(m.len()));
+    assert_eq!(c.taille_vraie_reception, 2000 + 2 * (2000 - 256), "lu en partie : rien ne revient");
+    let _ = c.lire::<()>(2500, false, |m| Ok(m.len()));
+    assert_eq!((c.taille_vraie_reception, c.reception.len()), (0, 0));
+    // Le début de celui-ci est déjà là : il commence avant la fin du dernier, à part.
+    let seq = c.rcv_nxt;
+    c.recevoir_texte(&texte(&c, seq), seq, octets(1000, 2000), false, HEURE, &mut e);
+    c.recevoir_texte(&texte(&c, seq + 500), seq + 500, octets(1000, 2000), false, HEURE, &mut e);
+    assert_eq!((c.reception.len(), c.lisibles()), (2, 1500));
+    assert_eq!(c.taille_vraie_reception, 4000);
+}
+
+/// Le FIN dans la file de lecture (`found_fin_ok` de `tcp_recvmsg_locked`, mesuré) :
+/// seul, son `sk_buff` compte (960 par lo), et ne passe qu'avec une lecture qui a encore de la
+/// place ; fondu au dernier (sans octets, il tient toujours dans sa place), il passe avec sa fin.
+#[test]
+fn le_fin_dans_la_file_de_lecture() {
+    let mut e = Effets::default();
+    // Seul : rien à lire devant lui.
+    let mut c = fenetre(65535);
+    let seq = c.rcv_nxt;
+    c.recevoir_texte(&texte(&c, seq), seq, octets(0, 960), true, HEURE, &mut e);
+    assert!(c.fin_recue);
+    assert_eq!((c.taille_vraie_reception, c.en_reception()), (960, 1));
+    c.lecture_finie(false);
+    assert_eq!((c.taille_vraie_reception, c.en_reception()), (960, 1), "une lecture sans place ne le voit pas");
+    c.lecture_finie(true);
+    assert_eq!((c.taille_vraie_reception, c.en_reception()), (0, 0));
+    // Fondu : derrière des octets pas encore lus.
+    let mut c = fenetre(65535);
+    let seq = c.rcv_nxt;
+    c.recevoir_texte(&texte(&c, seq), seq, octets(1000, 1960), false, HEURE, &mut e);
+    c.recevoir_texte(&texte(&c, seq + 1000), seq + 1000, octets(0, 960), true, HEURE, &mut e);
+    assert_eq!((c.taille_vraie_reception, c.en_reception()), (1960, 1001));
+    let _ = c.lire::<()>(1000, false, |m| Ok(m.len()));
+    c.lecture_finie(false);
+    assert_eq!((c.taille_vraie_reception, c.en_reception()), (0, 0), "passé avec la fin de son sk_buff");
+    // Avec des octets : de même.
+    let mut c = fenetre(65535);
+    let seq = c.rcv_nxt;
+    c.recevoir_texte(&texte(&c, seq), seq, octets(1000, 1960), true, HEURE, &mut e);
+    let _ = c.lire::<()>(1000, false, |m| Ok(m.len()));
+    c.lecture_finie(false);
+    assert_eq!(c.en_reception(), 0);
+}
+
+/// Un FIN seul après un trou attend dans la file hors d'ordre, et y compte ; le trou comblé, il
+/// passe dans la file de lecture (fondu au dernier).
+#[test]
+fn le_fin_seul_apres_un_trou() {
+    let mut c = fenetre(65535);
+    let seq = c.rcv_nxt;
+    let mut e = Effets::default();
+    c.recevoir_texte(&texte(&c, seq + 1000), seq + 1000, octets(0, 960), true, HEURE, &mut e);
+    assert_eq!((c.memoire_hors_ordre(), c.fin_recue), (960, false));
+    let t = Tcp { drapeaux: tcp::ACK, ..texte(&c, seq) };
+    let _ = c.recevoir(&t, octets(1000, 1960), HEURE);
+    assert!(c.fin_recue);
+    assert_eq!((c.memoire_hors_ordre(), c.taille_vraie_reception), (0, 1960));
 }

@@ -99,6 +99,9 @@ fn essai(graine: u64) {
     let niveaux = [t::Memoire::Libre, t::Memoire::Souple, t::Memoire::Pression, t::Memoire::Excedent, t::Memoire::Limite];
     let pression = r.sous(3) == 0;
     let mut ecr = ecr0;
+    // Où finissaient les derniers segments : un autre qui commence là se fond au sien, dans la
+    // file de lecture ou hors d'ordre, et recouvre souvent les suivants, qui y restent.
+    let mut fins = [base; 8];
     for pas in 0..20_000u32 {
         match r.sous(100) {
             0..=69 => {
@@ -108,6 +111,7 @@ fn essai(graine: u64) {
                 let debut = match r.sous(10) {
                     0 => nxt.wrapping_sub(r.sous(3000) as u32),
                     1 | 2 => nxt.wrapping_add(r.sous(1 + fen + 200) as u32),
+                    3 | 4 => fins[r.sous(8) as usize],
                     _ => nxt,
                 };
                 let n = match r.sous(5) {
@@ -116,6 +120,7 @@ fn essai(graine: u64) {
                     2 => 1460,
                     _ => 1 + r.sous(1460),
                 } as u32;
+                fins[r.sous(8) as usize] = debut.wrapping_add(n);
                 let o: Vec<u8> = (0..n).map(|i| octet(debut.wrapping_add(i).wrapping_sub(base))).collect();
                 tsval = tsval.wrapping_add(r.sous(3) as u32);
                 let drapeaux = tcp::ACK | if r.sous(4) == 0 { tcp::PSH } else { 0 };

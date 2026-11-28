@@ -60,7 +60,9 @@
  *     ni retrait ; une connexion morte qui garde son port, le SO_REUSEADDR des filles ;
  *   - la file d'envoi comptée comme Linux, `sk_buff` par `sk_buff` (SO_MEMINFO) : la tête de
  *     960 octets, la queue qui grandit jusqu'à sa taille visée sans regarder SO_SNDBUF, MSG_EOR
- *     et MSG_OOB, le SYN, POLLOUT, les pages épinglées de MSG_ZEROCOPY.
+ *     et MSG_OOB, le SYN, POLLOUT, les pages épinglées de MSG_ZEROCOPY ;
+ *   - la file de lecture aussi : les paquets qui se fondent à l'arrivée, la mémoire rendue à la
+ *     fin d'un `sk_buff`, le FIN seul ou fondu.
  * Les valeurs comparées sont celles d'un Linux 6.18 à sa configuration par défaut, sur l'hôte (le
  * Linux de référence) comme chez nous. Les délais sont des multiples de 4 ms (le tic du noyau :
  * HZ = 250 sous WSL, 1000 sous le Linux de référence).
@@ -3919,6 +3921,53 @@ static void file_d_envoi(void)
     munmap(p, 4 * 4096);
 }
 
+/* La mémoire de la file de lecture (`sk_rmem_alloc`, que dit SO_MEMINFO). */
+static unsigned file_lecture(int s)
+{
+    unsigned m[9] = {0};
+    socklen_t l = sizeof m;
+    getsockopt(s, SOL_SOCKET, SO_MEMINFO, m, &l);
+    return m[0];
+}
+
+/* La file de lecture en `sk_buff` (mesuré sous 6.18.33 ; notre inet/src/tcp/recus.rs) : ce qui
+ * arrive à la suite du dernier `sk_buff` s'y fond (`tcp_try_coalesce`), et sa tête est rendue :
+ * chaque envoi qui suit le premier ajoute moins que lui, et toujours autant ; la mémoire d'un
+ * `sk_buff` fondu ne revient qu'à sa dernière lecture ; un FIN seul compte (un `sk_buff` vide),
+ * jusqu'à la lecture qui rend 0 ; un FIN derrière des octets s'y fond. */
+static void file_de_lecture(void)
+{
+    static char b[4000];
+    int c, a, un = 1;
+    unsigned r[4];
+    paire(&c, &a);
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
+    for (int i = 0; i < 4; i++) {
+        send(c, b, 1000, 0);
+        attendre_ms(8);
+        r[i] = file_lecture(a);
+    }
+    verifier(r[1] - r[0] < r[0] && r[2] - r[1] == r[1] - r[0] && r[3] - r[2] == r[1] - r[0],
+             "file de lecture : ce qui suit se fond, sa tete rendue");
+    verifier(recv(a, b, 500, 0) == 500 && file_lecture(a) == r[3], "file de lecture : lue en partie, rien ne revient");
+    verifier(recv(a, b, 3500, 0) == 3500 && file_lecture(a) == 0, "file de lecture : lue en entier, tout revient");
+    shutdown(c, SHUT_WR);
+    attendre_ms(8);
+    unsigned f = file_lecture(a);
+    verifier(f > 0 && recv(a, b, 10, 0) == 0 && file_lecture(a) == 0, "file de lecture : un FIN seul compte, jusqu'a la lecture de 0");
+    close(c), close(a);
+    paire(&c, &a);
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
+    send(c, b, 1000, 0);
+    attendre_ms(8);
+    unsigned d = file_lecture(a);
+    shutdown(c, SHUT_WR);
+    attendre_ms(8);
+    verifier(file_lecture(a) == d && recv(a, b, 1000, 0) == 1000 && file_lecture(a) == 0 && recv(a, b, 10, MSG_DONTWAIT) == 0,
+             "file de lecture : un FIN derriere des octets s'y fond");
+    close(c), close(a);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -3975,6 +4024,7 @@ int main(void)
     serveur_qui_redemarre();
     morte_mais_tenue();
     file_d_envoi();
+    file_de_lecture();
     herites();
     peek_avec_decalage();
     printf("[linux] tcp : toutes les verifications : %s\n", echecs ? "ECHEC" : "ok");

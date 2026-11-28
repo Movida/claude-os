@@ -30,6 +30,11 @@ pub const RST: u8 = 0x04;
 pub const PSH: u8 = 0x08;
 pub const ACK: u8 = 0x10;
 pub const URG: u8 = 0x20;
+/// ECN (RFC 3168), que nous n'émettons pas, mais qu'on peut recevoir : ECE et CWR
+/// (l'octet des drapeaux), AE (RFC 9768, le dernier bit de l'octet de la longueur).
+pub const ECE: u8 = 0x40;
+pub const CWR: u8 = 0x80;
+pub const AE: u8 = 0x01;
 
 // Les options.
 const EOL: u8 = 0;
