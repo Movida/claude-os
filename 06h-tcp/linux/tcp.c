@@ -4035,6 +4035,50 @@ static unsigned file_lecture(int s)
     return m[0];
 }
 
+/* Vingt envois de 4000 octets : chacun un sk_buff, dont les octets sont copiés à la suite
+ * dans les pages de 32 Kio de l'émetteur (sk_page_frag_refill) ; un sk_buff qui passe d'une
+ * page à la suivante a deux fragments. Le récepteur les fond jusqu'à 17 fragments : le 17e
+ * envoi (de 64000 à 68000, à cheval sur la 2e et la 3e page) en fait un neuf, où se fondent
+ * les trois suivants. La page ne resservit pas depuis son début quand l'émetteur rend ses
+ * sk_buff acquittés : ce que le récepteur garde la tient (mesuré sous 6.18.33).
+ *
+ * Les envois partent d'un fil neuf (`b` : leurs octets). Chez Linux, la page des copies est
+ * celle du fil (`sk_page_frag` : `current->task_frag`), que partagent toutes ses sockets, et
+ * elle ne repart de son début que si plus rien d'autre ne la tient (`page_ref_count` 1). Dans
+ * le fil principal, les vingt copies commençaient où les tests d'avant l'avaient laissée, ou
+ * à son début, selon le moment où leurs sk_buff étaient rendus : décalées, elles passent deux
+ * fois d'une page à l'autre avant le 16e envoi, qui fait alors le sk_buff neuf (mesuré sous
+ * 6.18.33, cent essais de suite dans un même fil : 21 échecs, 43 en attendant l'ACK avant
+ * chaque mesure, tous de cette forme ; un fil neuf par essai : aucun, avec comme sans
+ * l'attente). Un fil neuf n'a pas de page (`dup_task_struct` : `task_frag.page` à NULL) : la
+ * première copie en prend une neuve, à son début. Chez nous, chaque connexion a la sienne
+ * (inet/src/tcp/tranches.rs) : neuve aussi. Un échec dit l'écart à l'attendu après chaque
+ * envoi. */
+static void *vingt_envois(void *b)
+{
+    int c, a, un = 1;
+    paire(&c, &a);
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
+    unsigned v[20];
+    for (int i = 0; i < 20; i++) {
+        send(c, b, 4000, 0);
+        attendre_ms(10);
+        v[i] = file_lecture(a);
+    }
+    int ok = 1;
+    for (int i = 0; i < 20; i++)
+        ok &= v[i] == 960u + 4000u * (i + 1) + (i >= 16 ? 960u : 0u);
+    if (!ok) {
+        printf("[linux] tcp : file de lecture, l'ecart a l'attendu apres chaque envoi :");
+        for (int i = 0; i < 20; i++)
+            printf(" %d", (int)(v[i] - (960u + 4000u * (i + 1) + (i >= 16 ? 960u : 0u))));
+        printf("\n");
+    }
+    verifier(ok, "file de lecture : 20 envois de 4000, le 17e fait un sk_buff neuf (17 fragments, la page des copies tenue)");
+    close(c), close(a);
+    return NULL;
+}
+
 /* La file de lecture en `sk_buff` (mesuré sous 6.18.33 ; notre inet/src/tcp/recus.rs) : ce qui
  * arrive à la suite du dernier `sk_buff` s'y fond (`tcp_try_coalesce`), et sa tête est rendue :
  * chaque envoi qui suit le premier ajoute moins que lui, et toujours autant ; la mémoire d'un
@@ -4070,6 +4114,9 @@ static void file_de_lecture(void)
     verifier(file_lecture(a) == d && recv(a, b, 1000, 0) == 1000 && file_lecture(a) == 0 && recv(a, b, 10, MSG_DONTWAIT) == 0,
              "file de lecture : un FIN derriere des octets s'y fond");
     close(c), close(a);
+    pthread_t fil;
+    pthread_create(&fil, NULL, vingt_envois, b);
+    pthread_join(fil, NULL);
 }
 
 int main(void)

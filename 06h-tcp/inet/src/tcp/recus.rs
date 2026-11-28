@@ -26,10 +26,10 @@
 //! un `Recu` est la suite des charges qu'un `sk_buff` de Linux aurait réunies (sa
 //! première, puis celles qui s'y sont fondues), avec ce que Linux en compte : sa
 //! taille vraie, ses fragments, ses segments. La mémoire est celle de Linux, pas celle
-//! de nos tampons ; une charge lue en entier peut être rendue tout de suite (c'est
-//! notre mémoire), mais la taille vraie du `Recu` ne l'est qu'à sa fin, comme le
-//! `sk_buff`. Seule la copie dans la place libre est vraie : les octets vont dans
-//! le tampon du dernier.
+//! de nos tampons ; une charge lue en entier reste au `Recu` jusqu'à sa fin, comme les
+//! fragments du `sk_buff` : par lo, elle tient la page des copies de l'émetteur
+//! (tcp/tranches.rs, `Partage`), qui ne doit pas resservir avant. Seule la copie dans
+//! la place libre est vraie : les octets vont dans le tampon du dernier.
 //!
 //! Choix de conception : une suite de charges plutôt qu'une charge qui grandit (en
 //! recopiant chaque arrivée dans un tampon plus grand) : une copie par octet reçu, et
@@ -103,8 +103,10 @@ impl<P> core::ops::DerefMut for Boite<P> {
 /// Ce qu'un `sk_buff` est devenu après une première fusion.
 struct Fondu<P> {
     /// Les charges qui s'y sont fondues, dans l'ordre (sans celles copiées dans
-    /// la place libre de sa tête).
+    /// la place libre de sa tête) ; les `lues` premières l'ont été en entier, et
+    /// la première lue est sa tête d'avant (`avancer` les échange).
     suite: VecDeque<P>,
+    lues: usize,
     /// Sa taille vraie (`truesize`), ses fragments (`nr_frags`), ses segments
     /// (`gso_segs`), ceux qui portaient des octets, et leur plus grande taille
     /// (`gso_size`).
@@ -131,9 +133,9 @@ impl<P: Charge> Recu<P> {
         &mut self.tete
     }
 
-    /// Ses charges, dans l'ordre.
+    /// Ses charges qui ont encore des octets à lire, dans l'ordre.
     pub fn charges(&self) -> impl Iterator<Item = &P> {
-        core::iter::once(&self.tete).chain(self.fondu.iter().flat_map(|f| f.suite.iter()))
+        core::iter::once(&self.tete).chain(self.fondu.iter().flat_map(|f| f.suite.range(f.lues..)))
     }
 
     /// Ses octets, morceau par morceau.
@@ -210,8 +212,9 @@ impl<P: Charge> Recu<P> {
         }
     }
 
-    /// Retire `n` octets du début (lus, ou déjà reçus) ; les charges vidées sont
-    /// rendues (notre mémoire), sa taille vraie ne bouge pas (celle de Linux).
+    /// Retire `n` octets du début (lus, ou déjà reçus) ; les charges vidées restent
+    /// jusqu'à sa fin (les fragments du `sk_buff`, et leurs pages), comme sa taille
+    /// vraie : la première charge qui a encore des octets devient sa tête.
     pub fn avancer(&mut self, mut n: usize) {
         while n > 0 {
             let m = n.min(self.tete.octets().len());
@@ -220,10 +223,18 @@ impl<P: Charge> Recu<P> {
             if n == 0 && !self.tete.octets().is_empty() {
                 break;
             }
-            let Some(f) = self.fondu.as_mut() else { break };
-            let Some(p) = f.suite.pop_front() else { break };
-            self.tete = p;
+            // `Fondu` lui-même (pas sa `Boite`) : ses champs s'empruntent chacun à part.
+            let Some(f) = self.fondu.as_deref_mut() else { break };
+            let Some(p) = f.suite.get_mut(f.lues) else { break };
+            core::mem::swap(&mut self.tete, p);
+            f.lues += 1;
         }
+    }
+
+    /// Les charges qu'il tient, lues comprises.
+    #[cfg(test)]
+    fn charges_tenues(&self) -> usize {
+        1 + self.fondu.as_ref().map_or(0, |f| f.suite.len())
     }
 
     /// Sa place libre au bout de sa tête (`skb_tailroom` : nulle s'il a des fragments).
@@ -268,7 +279,7 @@ impl<P: Charge> Recu<P> {
         if self.fondu.is_none() {
             // Ce qu'il est déjà : une suite refusée plus bas (la mémoire) ne doit rien changer.
             let neuf = Fondu {
-                suite: VecDeque::new(), taille_vraie: self.taille_vraie(), fragments: a, segments: self.segments(),
+                suite: VecDeque::new(), lues: 0, taille_vraie: self.taille_vraie(), fragments: a, segments: self.segments(),
                 segments_de_donnees: self.segments_de_donnees(), taille_segments: self.taille_des_segments(),
             };
             let Some(f) = Boite::new(neuf) else { return Err(autre) };
@@ -291,6 +302,7 @@ impl<P: Charge> Recu<P> {
             if !tete.octets().is_empty() {
                 f.suite.push_back(tete);
             }
+            // (Une arrivée n'a rien de lu : toutes ses charges ont des octets.)
             for p in fondu.into_iter().flat_map(|g| g.dedans().suite) {
                 f.suite.push_back(p);
             }
@@ -413,15 +425,15 @@ mod tests {
     }
 
     #[test]
-    fn avancer_rend_les_charges_lues_mais_pas_la_taille_vraie() {
+    fn avancer_garde_les_charges_lues_et_la_taille_vraie() {
         let mut r = Recu::from(lo(1000, 1, false));
         r.fondre(Recu::from(lo(1000, 1, false))).ok();
         r.fondre(Recu::from(lo(1000, 1, false))).ok();
         r.avancer(1500);
-        assert_eq!((r.longueur(), r.morceaux().count(), r.taille_vraie()), (1500, 2, 3960));
+        assert_eq!((r.longueur(), r.morceaux().count(), r.taille_vraie(), r.charges_tenues()), (1500, 2, 3960, 3));
         r.avancer(1500);
         assert!(r.est_vide());
-        assert_eq!(r.taille_vraie(), 3960);
+        assert_eq!((r.taille_vraie(), r.charges_tenues()), (3960, 3));
     }
 
     #[test]

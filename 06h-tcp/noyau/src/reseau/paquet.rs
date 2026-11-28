@@ -24,6 +24,7 @@ use crate::attente::FileAttente;
 use crate::faillible;
 use crate::partage::Arc;
 use crate::sondage::{POLLOUT, POLLWRBAND, POLLWRNORM};
+use inet::tcp as itcp;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -322,9 +323,10 @@ pub struct Paquet {
     sortie: Option<Sortie>,
     /// Son contexte (`Contexte`), que gardent ses copies et ses morceaux.
     contexte: Contexte,
-    /// Ce qu'un paquet de TCP venu par lo partage avec le `sk_buff` de l'émetteur, dont
-    /// il est le clone (inet, tcp/tranches.rs, `Partage` : `skb_cloned`).
-    partage: Option<alloc::sync::Arc<()>>,
+    /// Ce qu'un paquet de TCP venu par lo tient du `sk_buff` de l'émetteur (inet,
+    /// tcp/tranches.rs, `Partage`) : son partage s'il en est le clone (`skb_cloned`), et
+    /// la page des copies de ses fragments, jusqu'à sa fin.
+    partage: Option<itcp::Livre>,
     /// Ce qu'il demande d'horodater en partant (SO_TIMESTAMPING,
     /// horodatage.rs) : ni ses copies, ni ses morceaux après le premier.
     /// Dans le tas : peu de paquets en ont une, et chaque `Paquet` du réseau,
@@ -535,19 +537,22 @@ impl Paquet {
         self.tampon.get(d.checked_sub(n)?..d)
     }
 
-    /// Le partage de ce paquet de TCP avec le `sk_buff` de l'émetteur (`partage`), que
-    /// lo lui donne ; s'il l'est encore (`skb_cloned` : l'émetteur tient le sien) ; et
-    /// sa tête rendue, il ne l'est plus.
-    pub fn poser_partage(&mut self, p: Option<alloc::sync::Arc<()>>) {
+    /// Ce que ce paquet de TCP tient du `sk_buff` de l'émetteur (`partage`), que lo lui
+    /// donne ; s'il en est encore le clone partagé (`skb_cloned` : l'émetteur tient
+    /// l'original, et sa tête n'a pas été rendue) ; sa tête rendue à une fusion, il ne
+    /// l'est plus, mais tient toujours la page de ses fragments.
+    pub fn poser_partage(&mut self, p: Option<itcp::Livre>) {
         self.partage = p;
     }
 
     pub fn partage(&self) -> bool {
-        self.partage.as_ref().is_some_and(|a| alloc::sync::Arc::strong_count(a) > 1)
+        self.partage.as_ref().is_some_and(itcp::Livre::clonee)
     }
 
-    pub fn rendre_partage(&mut self) {
-        self.partage = None;
+    pub fn rendre_tete(&self) {
+        if let Some(l) = &self.partage {
+            l.rendre_tete();
+        }
     }
 
     /// Retire les `n` premiers octets des données (le `skb_pull`), et les

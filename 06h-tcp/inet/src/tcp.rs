@@ -132,6 +132,7 @@ use sack::Rack;
 pub use congestion::{CWND_INITIALE, Controle, PACING_MAX};
 pub use tranches::{Drapeaux, Ecrit, EnvoiZerocopie, Horodatage, PagesDuProgramme, Timbre, TETE};
 use tranches::{PageDesCopies, Tranche, NAGLE_CORK, NAGLE_OFF, NAGLE_PUSH};
+pub use tranches::Livre;
 pub use rtt::{RTO_INITIAL, RTO_MAX, RTO_MIN, RTO_REPLI, temps_modele};
 
 /// La plus grande taille d'un bloc du tampon d'émission (le stockage des octets ;

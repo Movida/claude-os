@@ -162,7 +162,7 @@ impl Charge for Paquet {
         if self.contexte().taille_vraie == 0 { Paquet::taille_vraie(self) } else { paquet::TAILLE_VIDE }
     }
     fn tete_rendue(&mut self) {
-        self.rendre_partage();
+        self.rendre_tete();
     }
 }
 
@@ -1677,7 +1677,7 @@ struct Gso {
     taille: u16,
     taille_vraie: u32,
     fragments: u8,
-    partage: Option<alloc::sync::Arc<()>>,
+    partage: Option<itcp::Livre>,
     /// Il suit le premier segment de son `sk_buff`, découpé après IP (par une carte, ou
     /// par lo au-delà de 64 Kio) : `ipv4::Envoi::suite_gso`.
     suite: bool,
@@ -1697,7 +1697,7 @@ impl Gso {
                 let dernier = &lot[fin - 1];
                 let bout = dernier.entete.seq.wrapping_add(dernier.longueur as u32);
                 let taille_vraie = m.taille_vraie.saturating_sub(m.fin.wrapping_sub(bout));
-                let (partage, fragments) = t.pour_lo(s.entete.seq, bout.wrapping_sub(s.entete.seq));
+                let (partage, fragments) = t.pour_lo(s.entete.seq, bout.wrapping_sub(s.entete.seq), false);
                 Gso { segments, taille, taille_vraie, fragments, partage, suite: false }
             }
             // Le FIN seul d'une connexion : un `sk_buff` sans octets (`tcp_send_fin`), sa tête.
@@ -1710,12 +1710,12 @@ impl Gso {
 
     /// Celui du segment `s` d'un morceau que GSO découpe avant lo (`tient_dans_lo` : seul
     /// un morceau de plusieurs segments, tous avec des octets) : un `sk_buff` neuf
-    /// (`skb_segment`), pas un clone (rien de partagé avec l'émetteur), sa tête à lui (les
-    /// en-têtes, `__alloc_skb` : la taille de celle de TCP, mesuré, 960) et ses octets dans
-    /// les pages du morceau, dont il tient les fragments (`__skb_frag_ref`).
-    fn du_segment(t: &Tcb<Paquet>, s: &itcp::Sortant) -> Gso {
-        let fragments = t.fragments_de(s.entete.seq, s.longueur as u32);
-        Gso { segments: 1, taille: 0, taille_vraie: (paquet::TAILLE_VIDE + s.longueur) as u32, fragments, partage: None, suite: false }
+    /// (`skb_segment`), pas un clone, sa tête à lui (les en-têtes, `__alloc_skb` : la
+    /// taille de celle de TCP, mesuré, 960) et ses octets dans les pages du morceau, dont
+    /// il tient les fragments (`__skb_frag_ref`), et la page des copies (inet, `pour_lo`).
+    fn du_segment(t: &mut Tcb<Paquet>, s: &itcp::Sortant) -> Gso {
+        let (partage, fragments) = t.pour_lo(s.entete.seq, s.longueur as u32, true);
+        Gso { segments: 1, taille: 0, taille_vraie: (paquet::TAILLE_VIDE + s.longueur) as u32, fragments, partage, suite: false }
     }
 }
 
