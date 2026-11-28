@@ -1040,7 +1040,8 @@ impl<P: Charge> Tcb<P> {
         let h = self.entete(e.seq, e.drapeaux);
         let numero = self.compter_envoi(e.longueur() as usize);
         let prevu = self.compter_sortie(e.longueur() as usize);
-        sortir(Sortant { entete: h, debut, longueur: e.longueur() as usize, numero, compte: Compte::Renvoi });
+        let timbre = self.timbre_du_renvoi(e.seq, e.longueur(), maintenant);
+        sortir(Sortant { entete: h, debut, longueur: e.longueur() as usize, numero, compte: Compte::Renvoi, timbre });
         self.file[i].numero = numero;
         self.file[i].envoi = maintenant;
         self.file[i].marques = (self.file[i].marques | DEJA_RENVOYE) & !COMPTE;

@@ -128,7 +128,7 @@ use rtt::Rtt;
 use sack::Rack;
 
 pub use congestion::{CWND_INITIALE, Controle, PACING_MAX};
-pub use tranches::{Drapeaux, Ecrit, PagesDuProgramme, TETE};
+pub use tranches::{Drapeaux, Ecrit, EnvoiZerocopie, Horodatage, PagesDuProgramme, Timbre, TETE};
 use tranches::{PageDesCopies, Tranche, NAGLE_CORK, NAGLE_OFF, NAGLE_PUSH};
 pub use rtt::{RTO_INITIAL, RTO_MAX, RTO_MIN, RTO_REPLI, temps_modele};
 
@@ -460,6 +460,8 @@ pub struct Sortant {
     pub numero: u64,
     /// Ce qu'il compte dans /proc/net/snmp.
     pub compte: Compte,
+    /// La demande d'horodatage de sa tranche qu'il porte (tranches.rs, `Timbre`).
+    pub timbre: Option<Timbre>,
 }
 
 /// Ce qu'un segment qui part ajoute aux compteurs de TCP (et d'IP) de
@@ -3273,25 +3275,34 @@ impl<P: Charge> Tcb<P> {
     }
 
     /// SND.UNA avance jusqu'à `ack` : le SYN, les octets, le FIN acquittés
-    /// (`tcp_snd_una_update`).
+    /// (`tcp_snd_una_update`), les tranches rendues ou rognées ; le tampon
+    /// d'émission rend ce qui précède la première tranche qui reste : une
+    /// tranche d'un segment acquittée en partie garde tous ses octets, comme
+    /// son `sk_buff`, que Linux ne rogne pas (son entrée ACK d'horodatage les
+    /// copiera tous).
     fn acquitter_jusqu_a(&mut self, ack: u32) {
-        let mut n = ack.wrapping_sub(self.snd_una) as usize;
-        self.octets_acquittes += n as u64;
+        self.octets_acquittes += u64::from(ack.wrapping_sub(self.snd_una));
         if !self.syn_acquitte {
             // Le SYN compte pour un, pas dans le tampon ; et pas du tout pour une fille :
             // chez Linux, son `snd_una` part d'après lui (`tcp_create_openreq_child`).
             self.syn_acquitte = true;
-            n -= 1;
             if self.fille {
                 self.octets_acquittes -= 1;
             }
         }
-        if self.fin_seq().is_some_and(|f| apres(ack, f)) {
-            n = n.saturating_sub(1);
-        }
-        self.acquitter_octets(n);
         self.snd_una = ack;
         self.liberer_tranches();
+        let fin = self.fin_des_donnees();
+        let mut jusqu_a = if apres(ack, fin) { fin } else { ack };
+        if let Some(t) = self.tranches.front()
+            && !t.syn
+            && avant(t.debut, jusqu_a)
+        {
+            jusqu_a = t.debut;
+        }
+        if apres(jusqu_a, self.seq_envoi) {
+            self.acquitter_octets(jusqu_a.wrapping_sub(self.seq_envoi) as usize);
+        }
     }
 
     /// Notre FIN acquitté : ce que devient la connexion
@@ -4326,13 +4337,14 @@ impl<P: Charge> Tcb<P> {
     }
 
     /// Envoie un segment neuf de `n` octets à partir de SND.NXT, avec `plus`
-    /// (PSH et FIN, que porte le dernier segment d'une tranche) ; son entrée va
+    /// (PSH et FIN, que porte le dernier segment d'une tranche), et ce qu'il
+    /// porte de la demande d'horodatage de sa tranche (`timbre`) ; son entrée va
     /// dans la file (`tcp_event_new_data_sent`). Faux si rien n'est parti : la
     /// place manque dans la file (on réessaiera), ou il n'a pas de route
     /// (`emettre_route`).
     /// `rythme` faux : le segment fait partie d'une tranche, dont le départ suivant se
     /// compte une fois, pour toute la tranche (`envoyer_tranche`).
-    fn envoyer_donnees(&mut self, n: usize, plus: u8, maintenant: u64, rythme: bool, sortir: &mut impl FnMut(Sortant)) -> bool {
+    fn envoyer_donnees(&mut self, n: usize, plus: u8, timbre: Option<Timbre>, maintenant: u64, rythme: bool, sortir: &mut impl FnMut(Sortant)) -> bool {
         if self.file.try_reserve(1).is_err() {
             return false;
         }
@@ -4342,7 +4354,7 @@ impl<P: Charge> Tcb<P> {
         let h = self.entete(self.snd_nxt, drapeaux);
         let numero = self.compter_envoi(n);
         let prevu = self.compter_sortie(n);
-        sortir(Sortant { entete: h, debut, longueur: n, numero, compte: Compte::Neuf });
+        sortir(Sortant { entete: h, debut, longueur: n, numero, compte: Compte::Neuf, timbre });
         // L'ACK d'abord, puis la donnée (`__tcp_transmit_skb`) : sortir du mode rapide remet `ato` au
         // plus bas, ce que lit le test du ping-pong. Avant que le segment ne compte comme en vol ; un
         // FIN seul n'est pas une donnée.
@@ -4423,7 +4435,7 @@ impl<P: Charge> Tcb<P> {
                 self.compter_sortie(0);
             }
             let compte = if actif { Compte::Coupure } else { Compte::Reponse { rst: true } };
-            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte });
+            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None });
             if self.etat == Etat::Fermee {
                 return;
             }
@@ -4450,7 +4462,7 @@ impl<P: Charge> Tcb<P> {
             if renvoi != RenvoiSyn::Non && self.sans_route {
                 if self.fille {
                     let h = self.entete_avec(self.iss, drapeaux, 0);
-                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::SynAck { renvoi: true } });
+                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::SynAck { renvoi: true }, timbre: None });
                     if renvoi == RenvoiSyn::Minuteur {
                         self.abandonner(&mut Effets::default());
                     }
@@ -4510,7 +4522,7 @@ impl<P: Charge> Tcb<P> {
                 (false, false, true) => Compte::Aucun,
                 (false, false, false) => Compte::Neuf,
             };
-            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte });
+            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None });
             self.snd_nxt = self.iss.wrapping_add(1);
             // Le premier SYN est chronométré ; pas ceux qui le répètent.
             if self.retransmissions == 0 && self.total_retrans == 0 {
@@ -4534,7 +4546,7 @@ impl<P: Charge> Tcb<P> {
                 self.compter_sortie(0);
                 // Celui d'une fille part de sa demande (`tcp_v4_reqsk_send_ack`).
                 let compte = if self.fille { Compte::Reponse { rst: false } } else { Compte::Neuf };
-                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte });
+                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte, timbre: None });
                 self.ack_envoye();
             }
             return;
@@ -4580,11 +4592,11 @@ impl<P: Charge> Tcb<P> {
                 if entre(self.snd_up, self.snd_una.wrapping_add(1), self.snd_una.wrapping_add(0xFFFF)) {
                     let h = self.entete(self.snd_una, tcp::ACK);
                     self.compter_sortie(0);
-                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf });
+                    sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None });
                 }
                 let h = self.entete(self.snd_una.wrapping_sub(1), tcp::ACK);
                 self.compter_sortie(0);
-                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf });
+                sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None });
                 self.ack_envoye();
             }
         }
@@ -4618,7 +4630,7 @@ impl<P: Charge> Tcb<P> {
         if self.ack_maintenant {
             let h = self.entete(self.seq_acceptable(), tcp::ACK);
             self.compter_sortie(0);
-            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf });
+            sortir(Sortant { entete: h, debut: 0, longueur: 0, numero: 0, compte: Compte::Neuf, timbre: None });
             self.ack_envoye();
         }
         if core::mem::take(&mut self.place_a_voir) {
@@ -4756,13 +4768,17 @@ impl<P: Charge> Tcb<P> {
 
     /// Les segments de la tranche `i`, d'un MSS chacun, à la suite (`tcp_transmit_skb`
     /// d'un `sk_buff`, que la carte ou GSO découpe) : PSH et FIN sur le dernier ;
-    /// ses segments comptés à cet envoi (`tcp_set_skb_tso_segs`). Rend les segments
-    /// partis ; partie en partie seulement (la mémoire de la file, la route), la
-    /// tranche est coupée là où l'envoi s'est arrêté, comme un `sk_buff` qui
-    /// n'aurait été que cela.
+    /// sa demande d'horodatage au premier et à celui de sa clé (`Timbre`), son
+    /// heure de départ notée ; ses segments comptés à cet envoi
+    /// (`tcp_set_skb_tso_segs`). Rend les segments partis ; partie en partie
+    /// seulement (la mémoire de la file, la route), la tranche est coupée là où
+    /// l'envoi s'est arrêté, comme un `sk_buff` qui n'aurait été que cela.
     fn envoyer_tranche(&mut self, i: usize, mss: u32, maintenant: u64, sortir: &mut impl FnMut(Sortant)) -> u32 {
+        if let Some(h) = &mut self.tranches[i].horodatage {
+            h.depart = maintenant;
+        }
         let t = &self.tranches[i];
-        let (debut, fin, segments) = (t.debut, t.fin, t.segments_pour(mss));
+        let (debut, fin, segments, horodatage) = (t.debut, t.fin, t.segments_pour(mss), t.horodatage);
         // La coupe qu'un segment manqué en route demanderait (`couper_tranche`, plus bas) ne doit
         // plus pouvoir échouer, les segments partis ne se rappelant pas : sa place d'abord. Sans
         // elle, la tranche resterait entière avec SND.NXT en son milieu, et sa fin ne partirait
@@ -4779,7 +4795,8 @@ impl<P: Charge> Tcb<P> {
             let reste = fin.wrapping_sub(self.snd_nxt);
             let n = reste.min(mss);
             let dernier = n == reste;
-            if !self.envoyer_donnees(n as usize, if dernier { plus } else { 0 }, maintenant, false, sortir) {
+            let timbre = horodatage.and_then(|h| Timbre::du_segment(h, self.snd_nxt, n, debut, fin));
+            if !self.envoyer_donnees(n as usize, if dernier { plus } else { 0 }, timbre, maintenant, false, sortir) {
                 if partis > 0 {
                     let fait = self.snd_nxt.wrapping_sub(debut);
                     self.couper_tranche(i, fait);

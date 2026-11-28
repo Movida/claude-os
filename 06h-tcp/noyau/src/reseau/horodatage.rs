@@ -24,13 +24,20 @@
 //! à la machine n'en a pas (le `skb_clone` d'`ip_mc_output` n'a pas de
 //! socket).
 //!
-//! TCP (`tcp_tx_timestamp`) : un envoi demande pour son DERNIER octet, que
-//! la connexion garde (tcp.rs, `DemandeTx`) ; chaque segment qui porte cet
-//! octet, à chaque envoi, reçoit la `Demande` de SCHED et SND, avec le numéro
-//! de cet octet pour clé ; l'ACK qui le passe fait l'entrée ACK
-//! (`acquitte`), une seule fois. Avec OPT_TSONLY et OPT_STATS, l'entrée porte
-//! à la place des octets les statistiques de la connexion à ce point
-//! (`StatsTcp`).
+//! TCP (`tcp_tx_timestamp`) : un envoi demande pour son DERNIER octet, sa
+//! clé, et la demande va au `sk_buff` qui le porte, une par `sk_buff` (inet,
+//! tranches.rs, `Horodatage` : une demande neuve sur le même remplace
+//! l'ancienne, une coupe ou une fusion la déplace comme chez Linux). Le
+//! morceau qui part de ce `sk_buff` la donne à son premier segment, dont
+//! SCHED voit le morceau entier (la trame d'un `sk_buff` de plusieurs
+//! segments : `Demande::suite`), et le pilote de lo aussi (sa TSO le garde
+//! entier) ; par une carte, qui ne découpe pas, le pilote ne voit que le
+//! segment de la clé (GSO : `tcp_gso_tstamp`). Mesuré, MSS de 1000 par lo :
+//! 3000 octets font une entrée SCHED et une SND de 3066 octets. L'ACK qui
+//! rend le `sk_buff` (ou le rogne : plusieurs segments) et passe la clé fait
+//! l'entrée ACK (`acquitte`), une seule fois, avec ses octets. Avec
+//! OPT_TSONLY et OPT_STATS, l'entrée porte à la place des octets les
+//! statistiques de la connexion à ce point (`StatsTcp`).
 //!
 //! LA MÉMOIRE : une entrée compte dans la réception de sa socket (SO_RCVBUF,
 //! SO_MEMINFO) la taille vraie de son `sk_buff` chez Linux : la copie d'un
@@ -94,6 +101,20 @@ pub struct Demande {
     /// Les statistiques d'OPT_STATS au passage du segment de TCP qui la porte
     /// (`StatsTcp`), faites quand il part, si sa socket les voulait alors.
     stats: Option<Box<StatsTcp>>,
+    /// Pour le premier segment d'un morceau de TCP de plusieurs segments, la
+    /// suite du morceau (`SuiteDuMorceau`).
+    suite: Option<SuiteDuMorceau>,
+}
+
+/// Le reste d'un morceau de TCP (un `sk_buff` de plusieurs segments, que lo
+/// ou GSO découpe ; tcp.rs, `demande_du_timbre`) que son premier segment
+/// ajoute à sa trame pour en faire celle du `sk_buff` (`trame_du_morceau`) :
+/// les octets des segments qui suivent, les drapeaux de son dernier (PSH,
+/// FIN), et si le pilote le voit aussi (lo), ou seulement SCHED.
+struct SuiteDuMorceau {
+    octets: Paquet,
+    drapeaux: u8,
+    au_pilote: bool,
 }
 
 impl Demande {
@@ -106,6 +127,14 @@ impl Demande {
     /// La même, avec les statistiques `stats` (None : plus de mémoire).
     pub fn avec_stats(mut self: Box<Self>, stats: Option<Box<StatsTcp>>) -> Box<Demande> {
         self.stats = stats;
+        self
+    }
+
+    /// La même, pour le premier segment d'un morceau de TCP : la suite du
+    /// morceau, ses `octets` et les `drapeaux` de son dernier segment, que voit
+    /// SCHED, et le pilote si `au_pilote`.
+    pub fn avec_suite(mut self: Box<Self>, octets: Paquet, drapeaux: u8, au_pilote: bool) -> Box<Demande> {
+        self.suite = Some(SuiteDuMorceau { octets, drapeaux, au_pilote });
         self
     }
 }
@@ -223,11 +252,18 @@ pub fn demander(s: &Arc<Socket>, p: &mut Paquet, tx: u32, cle: u32) {
 /// TX_COMPLETION, rien chez nous), ou plus de mémoire (rien ne sera dit de
 /// ce paquet).
 pub fn demande(socket: &Weak<Socket>, tx: u32, cle: u32) -> Option<Box<Demande>> {
+    demande_aux(socket, tx, cle, SCHED | PILOTE)
+}
+
+/// La même, aux seuls points de `permis` (un segment de TCP que l'un d'eux
+/// ne voit pas : tcp.rs, `demande_du_timbre`).
+pub fn demande_aux(socket: &Weak<Socket>, tx: u32, cle: u32, permis: u8) -> Option<Box<Demande>> {
     let points = if tx & socket::SOF_TX_SCHED != 0 { SCHED } else { 0 } | if tx & socket::SOF_TX_SOFTWARE != 0 { PILOTE } else { 0 };
+    let points = points & permis;
     if points == 0 {
         return None;
     }
-    crate::faillible::boite(Demande { socket: socket.clone(), points, cle, stats: None }).ok()
+    crate::faillible::boite(Demande { socket: socket.clone(), points, cle, stats: None, suite: None }).ok()
 }
 
 /// Le paquet `p` passe le point `point` (`SCHED` ou `PILOTE`) de l'interface
@@ -241,9 +277,41 @@ pub fn passer(p: &Paquet, point: u8, interface: u32) {
     }
     let Some(s) = d.socket.upgrade() else { return };
     let info = if point == SCHED { SCM_TSTAMP_SCHED } else { SCM_TSTAMP_SND };
-    if let Some(erreur) = entree(&s, p.donnees(), p.taille_vraie(), info, d.cle, interface, d.stats.as_deref()) {
+    let erreur = match d.suite.as_ref().filter(|x| point == SCHED || x.au_pilote) {
+        None => entree(&s, p.donnees(), p.taille_vraie(), info, d.cle, interface, d.stats.as_deref()),
+        Some(x) => trame_du_morceau(p.donnees(), x).and_then(|t| entree(&s, t.donnees(), t.taille_vraie(), info, d.cle, interface, d.stats.as_deref())),
+    };
+    if let Some(erreur) = erreur {
         deposer(s, erreur);
     }
+}
+
+/// La trame du `sk_buff` de TCP dont `trame` est celle du premier segment
+/// et `suite` le reste : ses octets ajoutés, la longueur d'IPv4 et sa somme
+/// refaites, les drapeaux de TCP du dernier segment (PSH, FIN) ajoutés, la
+/// somme de TCP partielle (celle que porte un `sk_buff` que la carte ou GSO
+/// découpera : mesuré par lo, Linux 6.18). None : plus de mémoire (rien ne
+/// sera dit de ce passage, comme le `skb_clone` qui échoue).
+#[inline(never)]
+fn trame_du_morceau(trame: &[u8], suite: &SuiteDuMorceau) -> Option<Paquet> {
+    let ajout = suite.octets.donnees();
+    let mut p = Paquet::vide(trame.len() + ajout.len())?;
+    let o = p.ajouter_fin(trame.len() + ajout.len())?;
+    o[..trame.len()].copy_from_slice(trame);
+    o[trame.len()..].copy_from_slice(ajout);
+    let ip = o.get_mut(ethernet::ENTETE..)?;
+    let ihl = usize::from(ip.first()? & 0xf) * 4;
+    if ihl < 20 || ip.len() < ihl + 20 || ip.len() > usize::from(u16::MAX) {
+        return None;
+    }
+    let total = ip.len() as u16;
+    ip[2..4].copy_from_slice(&total.to_be_bytes());
+    ip[10..12].fill(0);
+    let somme = formats::reseau::plier(formats::reseau::somme(&ip[..ihl], 0));
+    ip[10..12].copy_from_slice(&somme.to_be_bytes());
+    ip[ihl + 13] |= suite.drapeaux;
+    somme_partielle(o);
+    Some(p)
 }
 
 /// Dépose l'entrée `erreur` de la socket `s` dans la file de `lo`, vidée à

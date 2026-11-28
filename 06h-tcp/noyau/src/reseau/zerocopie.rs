@@ -31,18 +31,24 @@
 //! ou quand il est jeté (l'avis voyage dans son `Proprietaire`, paquet.rs,
 //! sur le dernier morceau d'un datagramme fragmenté) ; `lo` le dépose à
 //! l'émission, après l'horodatage SND et avant la trame (boucle.rs) : l'ordre
-//! de Linux. TCP, quand l'ACK passe le dernier octet de l'envoi, ou quand la
-//! connexion jette ses files (tcp.rs, `Partie::avis`) : après l'entrée ACK
-//! de SO_TIMESTAMPING, comme chez Linux (`tcp_ack_tstamp` avant de libérer
-//! le `sk_buff`).
+//! de Linux. TCP, quand plus rien ne tient ses pages : ni l'envoi, jusqu'à
+//! sa fin, ni un `sk_buff` (une tranche d'inet, qui note l'avis dont elle
+//! tient des pages : acquittée, ou jetée avec les files de la connexion ;
+//! tcp.rs, `Partie::avis`) ; après l'entrée ACK de SO_TIMESTAMPING, comme
+//! chez Linux (`tcp_ack_tstamp` avant de libérer le `sk_buff`). Une copie
+//! qu'un envoi sans MSG_ZEROCOPY ajoute au même `sk_buff` le retient donc
+//! jusqu'à son propre ACK.
 //!
 //! UN AVIS QUI S'ALLONGE (`msg_zerocopy_realloc`) : l'envoi qui s'ajoute au
 //! datagramme bouché d'UDP (`allonger`), ou au `sk_buff` de TCP qui attend
-//! encore de partir et tient déjà un avis (`suite`, puis `fondre`), ne fait
-//! pas d'avis à lui : il allonge celui-là d'un numéro (s'il le suit), qui
-//! ne vient qu'une fois tout lâché. Pour TCP, jusqu'à 512 Kio d'envois et
-//! 65534 numéros (`byte_limit`, USHRT_MAX - 1), puis un neuf : mesuré, 93
-//! envois de 8 Kio vers qui ne lit pas font deux avis, [0, 63] et [64, 92].
+//! encore de partir et tient déjà un avis (`allonger_tcp`), même après une
+//! copie d'un envoi sans MSG_ZEROCOPY ou un MSG_EOR (mesuré : un avis, [0,
+//! 1], et 960 octets de mémoire des options), ne fait pas d'avis à lui : il
+//! allonge celui-là d'un numéro (s'il le suit), qui ne vient qu'une fois
+//! tout lâché. Pour TCP, jusqu'à 512 Kio d'envois et 65534 numéros
+//! (`byte_limit`, USHRT_MAX - 1), puis un neuf, dans un `sk_buff` neuf (un
+//! `sk_buff` ne tient qu'un avis) : mesuré, 93 envois de 8 Kio vers qui ne
+//! lit pas font deux avis, [0, 63] et [64, 92].
 //! Écarté : un avis par envoi, fondu seulement dans la file d'erreurs : un
 //! programme qui lit sa file entre deux ACK y voit des avis plus fins et
 //! plus tôt, et chaque envoi en attente prend sa part de la mémoire des
@@ -119,6 +125,19 @@ static PAGES: AtomicU64 = AtomicU64::new(0);
 /// Les avis finis hors du contexte réseau, que livrera la tâche du réseau
 /// (le dernier fini devant).
 static FINIS: Verrou<Option<Box<Avis>>> = Verrou::new(None);
+
+impl Avis {
+    /// Son identité : le premier de ses numéros (ce que notent les tranches
+    /// d'inet qui tiennent ses pages).
+    pub fn premier(&self) -> u32 {
+        self.premier
+    }
+
+    /// Ses numéros : un par envoi qui l'a fait ou allongé.
+    pub fn nombre(&self) -> u32 {
+        self.nombre
+    }
+}
 
 impl Drop for Avis {
     fn drop(&mut self) {
@@ -197,69 +216,20 @@ pub fn allonger(s: &Socket, avis: &mut Avis, taille: usize) -> Result<bool, i64>
 
 /// Un envoi de TCP de `taille` octets de la socket `s` avec MSG_ZEROCOPY,
 /// quand le `sk_buff` en queue de sa file d'émission, qui attend de partir,
-/// tient l'avis `en_queue` (`msg_zerocopy_realloc` : tcp.rs dit quand) : s'il
-/// le suit (son numéro est le prochain de la socket) et sous les bornes
-/// (`OCTETS_MAX`, `NOMBRE_MAX`), sa suite : son numéro et ses pages (au-delà
-/// de RLIMIT_MEMLOCK : ENOBUFS), sans mémoire des options, à fondre dans
-/// `en_queue` quand l'envoi aura écrit (`fondre`). Elle est faite en boîte, et
-/// sa place dans la file d'erreurs gardée, pour le cas où `en_queue` viendrait
-/// avant : l'ACK de ce qu'il tient, pendant que l'envoi attend la place
-/// (Linux, lui, le retient par le `sk_buff` de l'envoi). None : un avis neuf
-/// (`preparer`).
-pub fn suite(s: &Arc<Socket>, en_queue: &Avis, taille: usize) -> Result<Option<Box<Avis>>, i64> {
-    if !s.drapeau(socket::ZEROCOPIE)
-        || taille == 0
-        || en_queue.premier.wrapping_add(en_queue.nombre) != s.cle_zerocopie.load(Ordering::Relaxed)
-        || en_queue.nombre >= NOMBRE_MAX
-        || en_queue.octets + taille > OCTETS_MAX
-    {
-        return Ok(None);
+/// tient l'avis `avis` (`msg_zerocopy_realloc` : tcp.rs dit quand) : s'il le
+/// suit (son numéro est le prochain de la socket) et sous les bornes
+/// (`OCTETS_MAX`, `NOMBRE_MAX`), l'avis s'allonge de son numéro et de ses
+/// pages (au-delà de RLIMIT_MEMLOCK : ENOBUFS), sans mémoire des options de
+/// plus ; Ok(false) : l'envoi en fera un neuf (`preparer`). L'envoi tient
+/// l'avis jusqu'à sa fin (tcp.rs, `AvisGarde`), comme la référence que Linux
+/// en prend : l'avis ne vient pas pendant qu'il attend la place, même si
+/// tout ce qu'il tenait déjà est acquitté. Sans SO_ZEROCOPY, ou 0 octet :
+/// Ok(false), et `preparer` ne fera rien.
+pub fn allonger_tcp(s: &Socket, avis: &mut Avis, taille: usize) -> Result<bool, i64> {
+    if !s.drapeau(socket::ZEROCOPIE) || taille == 0 || avis.nombre >= NOMBRE_MAX || avis.octets + taille > OCTETS_MAX {
+        return Ok(false);
     }
-    let pages = compter_les_pages(taille)?;
-    let mut suite = crate::faillible::boite(Avis { socket: Arc::downgrade(s), premier: 0, nombre: 1, octets: taille, pages, suivant: None })
-        .map_err(|_| -ENOBUFS)?;
-    {
-        let mut r = s.reception.verrouiller();
-        let en_vol = r.avis_en_vol + 1;
-        if r.erreurs.try_reserve(en_vol).is_err() {
-            return Err(-ENOBUFS);
-        }
-        r.avis_en_vol = en_vol;
-    }
-    suite.premier = s.cle_zerocopie.fetch_add(1, Ordering::Relaxed);
-    Ok(Some(suite))
-}
-
-/// L'envoi de la suite `suite` a écrit : elle se fond dans l'avis gardé en
-/// queue `en_queue` s'il la précède encore (ses numéros, ses octets, ses
-/// pages ; sa place dans la file d'erreurs rendue). Sinon (venu entre-temps,
-/// ou un autre envoi passé entre eux), Err : elle devient un avis à elle,
-/// compté dans la mémoire des options comme un neuf (sans limite : Linux n'a
-/// plus rien à refuser ici), à garder par l'appelant.
-pub fn fondre(en_queue: Option<&mut Avis>, mut suite: Box<Avis>) -> Result<(), Box<Avis>> {
-    let Some(s) = suite.socket.upgrade() else { return Err(suite) };
-    if let Some(q) = en_queue
-        && q.premier.wrapping_add(q.nombre) == suite.premier
-    {
-        q.nombre += suite.nombre;
-        q.octets += suite.octets;
-        q.pages += core::mem::take(&mut suite.pages);
-        let mut r = s.reception.verrouiller();
-        r.avis_en_vol = r.avis_en_vol.saturating_sub(1);
-        return Ok(());
-    }
-    s.memoire_avis.fetch_add(MEMOIRE_AVIS, Ordering::Relaxed);
-    Err(suite)
-}
-
-/// L'envoi de la suite `suite` n'a rien écrit (`msg_zerocopy_put_abort`) :
-/// son numéro et sa place rendus, ses pages avec elle.
-pub fn annuler_suite(s: &Socket, suite: Box<Avis>) {
-    s.cle_zerocopie.fetch_sub(1, Ordering::Relaxed);
-    let mut r = s.reception.verrouiller();
-    r.avis_en_vol = r.avis_en_vol.saturating_sub(1);
-    drop(r);
-    drop(suite);
+    allonger(s, avis, taille)
 }
 
 /// Ce qu'un ajout au bouchon d'UDP a fait pour son avis (`au_bouchon`).

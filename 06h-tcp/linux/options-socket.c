@@ -132,6 +132,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <linux/filter.h>
 #include <linux/net_tstamp.h>
@@ -2658,6 +2659,7 @@ static void horodatages_memoire_tcp(void)
     verifier(ok, "SO_TIMESTAMPING TCP : la file d'erreurs compte avec ce que la connexion a recu, sous son SO_RCVBUF (SO_MEMINFO : les deux)");
 }
 
+static int envoyer_horodate(int s, int v, int drapeaux);
 static void horodatage_route_source(void);
 
 static void horodatages_emission_tcp(void)
@@ -2747,6 +2749,47 @@ static void horodatages_emission_tcp(void)
     close(c);
     while (recv(d, z, sizeof z, MSG_DONTWAIT) > 0)
         ;
+    close(d);
+    /* Une demande par `sk_buff` : MSG_EOR finit le premier, l'envoi suivant en
+     * commence un autre, et garde sa demande à lui (bouchés tous les deux ; sans
+     * MSG_EOR, une seule demande, plus haut). */
+    tcp_connectee(&c, &d);
+    poser(c, TSG_OLD, TSF_SOFTWARE | TSF_OPT_ID);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    ok = envoyer_horodate(c, TSF_TX_SCHED | TSF_TX_ACK, MSG_EOR) == 0 && envoyer_horodate(c, TSF_TX_SCHED | TSF_TX_ACK, 0) == 0;
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &zero, sizeof zero);
+    attendre_ms(50);
+    ok &= entrees(c, e, 4) && horodatage_ok(&e[0], 67, 1, 0) && horodatage_ok(&e[1], 1, 2, 0) && horodatage_ok(&e[2], 67, 1, 1)
+        && horodatage_ok(&e[3], 1, 2, 1);
+    verifier(ok, "SO_TIMESTAMPING TCP : MSG_EOR entre deux envois bouches, deux sk_buff, deux demandes");
+    close(c);
+    while (recv(d, z, sizeof z, MSG_DONTWAIT) > 0)
+        ;
+    close(d);
+    /* `tcp_tx_timestamp` pose la demande sur la queue de la file d'émission
+     * (`tcp_write_queue_tail`), ou, quand tout est déjà parti, sur le dernier `sk_buff` de la
+     * file de renvoi (`skb_rb_last`, un repli de la série 6.18 stable, que v6.18 n'avait pas).
+     * Un envoi non bloquant qui remplit son tampon (SO_SNDBUF de 32 Kio, 1 Mio à envoyer) rend
+     * moins que voulu : ce qu'il a copié en dernier porte sa demande, parti ou non : UNE entrée
+     * ACK, sa clé le dernier octet copié (mesuré sous le Linux de référence : 65 482 octets
+     * copiés, clé 65 481, 5 passages sur 5). */
+    tcp_connectee(&c, &d);
+    poser(c, TSG_OLD, TSF_TX_SOFTWARE | TSF_TX_SCHED | TSF_TX_ACK | TSF_SOFTWARE | TSF_OPT_ID);
+    poser(c, SO_SNDBUF, 32768);
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    static char gros[1 << 20];
+    long partiel = send(c, gros, sizeof gros, 0);
+    for (int tour = 0; tour < 50; tour++) {
+        while (recv(d, gros, sizeof gros, MSG_DONTWAIT) > 0)
+            ;
+        attendre_ms(10);
+    }
+    struct entree fin;
+    lire_entree(c, &e[0], sizeof e[0].o);
+    ok = partiel > 0 && partiel < (long)sizeof gros && e[0].r > 0 && e[0].ee_origin == 4 && e[0].ee_info == 2
+        && e[0].ee_data == (unsigned)(partiel - 1) && lire_entree(c, &fin, sizeof fin.o) == -EAGAIN;
+    verifier(ok, "SO_TIMESTAMPING TCP : un envoi partiel, non bloquant : une entree ACK, la cle du dernier octet copie");
+    close(c);
     close(d);
     horodatage_route_source();
     horodatages_memoire_tcp();
@@ -3204,6 +3247,28 @@ static void zerocopie_tcp(void)
     ok &= lus == 3 * sizeof bloc && entrees(c, e, 1) && avis_ok(&e[0], 0, 2);
     close(c), close(f);
     verifier(ok, "MSG_ZEROCOPY TCP : un envoi qui s'ajoute au segment pas encore parti allonge son avis, qui vient quand tout est acquitte");
+    /* Le `sk_buff` en queue tient l'avis (`skb_zcopy`) : un envoi copié qui s'y ajoute
+     * le laisse allongeable, et MSG_EOR aussi (le `sk_buff` suivant reçoit le même
+     * avis) ; un seul avis, une seule mémoire. */
+    int un = 1, zero = 0;
+    tcp_connectee(&c, &f);
+    poser(c, SO_ZEROCOPY, 1);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    ok = send(c, bloc, 100, MSG_ZEROCOPY) == 100 && send(c, bloc, 100, 0) == 100 && send(c, bloc, 100, MSG_ZEROCOPY) == 100
+        && compteur(c, OPTMEM) == vide;
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &zero, sizeof zero);
+    attendre_ms(20);
+    ok &= entrees(c, e, 1) && avis_ok(&e[0], 0, 1);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    ok &= send(c, bloc, 100, MSG_ZEROCOPY | MSG_EOR) == 100 && send(c, bloc, 100, MSG_ZEROCOPY) == 100 && compteur(c, OPTMEM) == vide;
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &zero, sizeof zero);
+    attendre_ms(20);
+    ok &= entrees(c, e, 1) && avis_ok(&e[0], 2, 3);
+    close(c);
+    while (recv(f, z, sizeof z, MSG_DONTWAIT) > 0)
+        ;
+    close(f);
+    verifier(ok, "MSG_ZEROCOPY TCP : une copie ou MSG_EOR entre deux envois du meme sk_buff, un seul avis, allonge");
     /* AF_UNIX et ping : MSG_ZEROCOPY ignoré. */
     int u[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, u);

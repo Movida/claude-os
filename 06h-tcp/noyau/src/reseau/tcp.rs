@@ -673,10 +673,12 @@ pub struct Partie {
     /// lecture qui s'arrête au milieu peut chez lui dire une heure plus
     /// ancienne ; rien de ce qu'un programme demande ne le fixe.
     horodatage: u64,
-    /// Les demandes d'horodatage d'émission des envois (SO_TIMESTAMPING,
-    /// horodatage.rs), dans l'ordre de leur dernier octet, jusqu'à ce que
-    /// l'ACK passe celui-ci (`DemandeTx`).
-    demandes: VecDeque<DemandeTx>,
+    /// La socket des demandes d'horodatage d'émission de ses envois
+    /// (SO_TIMESTAMPING, horodatage.rs ; posée par la première) : les
+    /// demandes elles-mêmes sont aux tranches de la connexion, une par
+    /// `sk_buff` comme chez Linux (inet, tranches.rs, `Horodatage`), qui les
+    /// portent quand elles partent et les rendent à l'ACK.
+    horodatee: Option<Weak<Socket>>,
     /// Les avis de MSG_ZEROCOPY des envois (zerocopie.rs), dans l'ordre de
     /// leurs octets (`AvisGarde`) : Linux lâche les pages d'un envoi quand
     /// les `sk_buff` qui les tiennent sont acquittés, ou jetés avec les files
@@ -685,60 +687,19 @@ pub struct Partie {
 }
 
 /// Un avis de MSG_ZEROCOPY gardé par la connexion jusqu'à ce que ses pages
-/// soient lâchées : les numéros du premier et du dernier octet de ses envois
-/// (`debut`, `dernier` : l'ACK de celui-ci le fait venir ; celui-là dit, quand
-/// les files sont jetées, s'il est encore tout entier à partir).
+/// soient lâchées (le `ubuf_info` de Linux et ses références) : son
+/// identité (`id`, le premier de ses numéros, que notent les tranches d'inet
+/// qui tiennent ses pages : un `sk_buff` n'en tient qu'un), le numéro de son
+/// premier octet (`debut` : quand les files sont jetées, dit s'il est encore
+/// tout entier à partir), et les envois en cours qui le tiennent (`envois` :
+/// la référence que `tcp_sendmsg_locked` garde jusqu'à sa fin, même quand il
+/// attend la place). Il vient quand ni un envoi ni une tranche ne le tient
+/// plus : son dernier `sk_buff` acquitté, ou jeté.
 struct AvisGarde {
+    id: u32,
     debut: u32,
-    dernier: u32,
+    envois: u32,
     avis: Box<Avis>,
-}
-
-/// L'avis de MSG_ZEROCOPY d'un envoi de TCP (`Partie::avis_de_l_envoi`) : un
-/// neuf, ou la suite de celui que garde la queue (zerocopie.rs, `suite`).
-enum AvisEnvoi {
-    Neuf(Box<Avis>),
-    Suite(Box<Avis>),
-}
-
-/// La demande d'horodatage d'un envoi de TCP (`tcp_tx_timestamp`), que la
-/// connexion garde jusqu'à l'ACK de son dernier octet : les drapeaux TX_*
-/// de l'envoi, le numéro de ce dernier octet (le `tskey` de Linux, la clé
-/// d'OPT_ID une fois rendue relative), le premier numéro du segment qui l'a
-/// porté en dernier (None : pas encore parti) et l'heure de ce départ (en
-/// temps monotone : le `skb_mstamp_ns` que dit OPT_STATS), et sa socket (un
-/// lien faible : horodatage.rs, `Demande`).
-///
-/// LE MODÈLE. Linux pose la demande sur le `sk_buff` qui finit l'envoi (la
-/// queue de la file d'émission, ou à défaut le dernier en vol) ; un envoi
-/// suivant qui s'ajoute au même `sk_buff` la remplace (son octet, et les
-/// drapeaux en OU), un découpage la passe au morceau qui porte l'octet
-/// (`tcp_fragment_tstamp`), une fusion au renvoi la fond dans le suivant
-/// (`tcp_skb_collapse_tstamp`). Ici, la demande ne regarde que nos segments,
-/// découpés dans le flux à l'émission, pas les tranches de la file
-/// (inet, tranches.rs) : elle s'y attache par son octet. Les mêmes
-/// règles en découlent : une demande qui arrive alors que la précédente
-/// n'est pas encore partie la remplace (le même `sk_buff` en attente) ; dont
-/// tout est déjà parti, elle remplace celle du dernier segment en vol ; un
-/// segment qui porte plusieurs demandes n'en garde que la dernière (`DemandeTx`
-/// fondues : `demande_du_segment`). L'écart : Linux n'ajoute au même
-/// `sk_buff` que jusqu'à sa taille visée (64 Kio sur lo, `size_goal`), et
-/// découpe le reste au pilote (GSO) ; deux demandes à plus de 64 Kio l'une de
-/// l'autre, encore en attente toutes les deux, restent chez lui deux, et
-/// fondues chez nous (rien ne le promet : la documentation de Linux,
-/// timestamping.rst, prévient qu'une demande peut en remplacer une autre).
-/// Une demande ne coûte ainsi qu'une place par segment en vol, plus une. Elle
-/// garde le segment qui l'a portée, son début et sa fin (`debut`) : son entrée
-/// ACK copie tout ce segment, comme Linux tout le `sk_buff` (`__skb_tstamp_tx`
-/// le clone), avec ce qu'un envoi sans demande d'émission y a ajouté après
-/// elle (TCP_CORK, MSG_MORE, Nagle : `tcp_tx_timestamp` ne touche alors pas à
-/// la demande, le `sk_buff` grandit).
-struct DemandeTx {
-    dernier: u32,
-    tx: u32,
-    debut: Option<(u32, u32)>,
-    depart: u64,
-    socket: Weak<Socket>,
 }
 
 /// Les options de SOL_TCP.
@@ -1026,7 +987,7 @@ impl Partie {
         let Mode::Connexion(t) = &mut self.mode else { return None };
         let ip = Ip::de(&self.options);
         let (routee, r) = emettre_tcb_par(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, ip, None, Some(&self.retenue),
-                                          Some(&mut self.demandes), None, produire);
+                                          self.horodatee.as_ref(), None, produire);
         if routee {
             self.route_oubliee = false;
         }
@@ -1038,7 +999,7 @@ impl Partie {
     fn emettre_apres(&mut self, recu: Option<&ipv4::EnteteRecu>) {
         let Mode::Connexion(t) = &mut self.mode else { return };
         let ip = Ip::de(&self.options);
-        if emettre_tcb(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, ip, recu, Some(&self.retenue), Some(&mut self.demandes), None) {
+        if emettre_tcb(t, self.adresses.source, self.adresses.distante, &mut self.identifiant, ip, recu, Some(&self.retenue), self.horodatee.as_ref(), None) {
             self.route_oubliee = false;
         }
     }
@@ -1048,11 +1009,8 @@ impl Partie {
     /// dit à la connexion (et aux filles d'une écoute) pour la suite.
     fn apres(&mut self) {
         // Une connexion finie a jeté ses files (`tcp_write_queue_purge`, de
-        // `tcp_done`) : ses demandes d'horodatage avec, sans entrée.
-        if !self.demandes.is_empty() && !matches!(&self.mode, Mode::Connexion(t) if t.etat() != Etat::Fermee) {
-            self.demandes = VecDeque::new();
-        }
-        // Ses avis de MSG_ZEROCOPY, eux, viennent (les pages lâchées).
+        // `tcp_done`) : ses demandes d'horodatage avec ses tranches, sans
+        // entrée ; ses avis de MSG_ZEROCOPY, eux, viennent (les pages lâchées).
         if !self.avis.is_empty() && !matches!(&self.mode, Mode::Connexion(t) if t.etat() != Etat::Fermee) {
             let nxt = if let Mode::Connexion(t) = &self.mode { Some(t.numeros().1) } else { None };
             jeter_les_avis(&mut self.avis, nxt);
@@ -1064,98 +1022,67 @@ impl Partie {
     /// Un envoi de la socket `s` vient d'écrire (`tcp_tx_timestamp`, à la fin
     /// de `tcp_sendmsg_locked`) : s'il demande un horodatage d'émission (`tx`,
     /// ses drapeaux TX_* : ceux de la socket, ou de son message de contrôle),
-    /// la demande pour son dernier octet de données (voir `DemandeTx`). Rien si
-    /// tout est déjà acquitté, ou la connexion finie, ses files jetées (Linux
-    /// n'a plus de `sk_buff` où la poser).
+    /// la demande pour son dernier octet de données, sur la dernière tranche
+    /// (inet, `Tcb::horodater` : la queue de la file d'émission, ou le dernier
+    /// `sk_buff` parti). Rien si tout est déjà acquitté, ou la connexion finie,
+    /// ses files jetées (Linux n'a plus de `sk_buff` où la poser).
     fn demander_horodatage(&mut self, s: &Arc<Socket>, tx: u32) {
-        let Mode::Connexion(t) = &self.mode else { return };
+        let Mode::Connexion(t) = &mut self.mode else { return };
         let tx = tx & socket::SOF_TX_RECORD_MASK;
-        let (una, nxt, _) = t.numeros();
-        let ecrit = t.fin_des_donnees();
-        if tx == 0 || !itcp::apres(ecrit, una) || t.etat() == Etat::Fermee {
-            return;
+        if tx != 0 && t.etat() != Etat::Fermee && t.horodater(tx) && self.horodatee.is_none() {
+            self.horodatee = Some(Arc::downgrade(s));
         }
-        // Le `sk_buff` qu'elle prend : celui qui attend de partir (il commence
-        // à SND.NXT), sinon le dernier en vol.
-        // Le dernier en vol est déjà parti : l'heure de ce départ (EDT).
-        let (debut, borne, depart) = if itcp::apres(ecrit, nxt) {
-            (None, nxt, 0)
-        } else {
-            let v = t.dernier_en_vol();
-            (v.map(|(seq, fin, _)| (seq, fin)), v.map_or(una, |(seq, _, _)| seq), v.map_or(0, |(_, _, heure)| heure))
-        };
-        let dernier = ecrit.wrapping_sub(1);
-        if let Some(d) = self.demandes.back_mut()
-            && !itcp::avant(d.dernier, borne)
-        {
-            // Le même `sk_buff` : elle remplace la précédente.
-            *d = DemandeTx { dernier, tx: d.tx | tx, debut, depart: d.depart, socket: Arc::downgrade(s) };
-            return;
-        }
-        // Plus de mémoire : la demande est perdue (aucune entrée ne viendra).
-        let _ = self.demandes.ajouter_derriere(DemandeTx { dernier, tx, debut, depart, socket: Arc::downgrade(s) });
     }
 
     /// L'avis d'un envoi de `taille` octets de la socket `s` avec
-    /// MSG_ZEROCOPY (`tcp_sendmsg_locked`) : la suite de l'avis gardé en queue
-    /// quand le `sk_buff` en queue de la file d'émission le tient
+    /// MSG_ZEROCOPY (`tcp_sendmsg_locked`), par son identité : celui que tient
+    /// la tranche en queue de la file d'émission, si elle n'est pas encore
+    /// partie, allongé s'il le peut
     /// (`msg_zerocopy_realloc(sk, size, skb_zcopy(tcp_write_queue_tail(sk)))`,
-    /// zerocopie.rs), sinon un neuf ; None : sans SO_ZEROCOPY, ou 0 octet.
-    /// L'avis ne regarde pas les tranches de la file (inet, tranches.rs) : l'avis en queue tient le
-    /// sien quand son dernier octet est le dernier écrit, et pas encore parti
-    /// (une part du `sk_buff` peut être partie, l'avis le suit chez Linux
-    /// aussi). L'écart : un envoi sans MSG_ZEROCOPY qui s'est ajouté au même
-    /// `sk_buff` le laisse allongeable chez Linux ; chez nous, l'envoi
-    /// suivant fait un avis neuf (rien ne le promet : la documentation dit
-    /// que des avis peuvent se fondre, pas quand).
-    fn avis_de_l_envoi(&self, s: &Arc<Socket>, taille: usize) -> Result<Option<AvisEnvoi>, i64> {
-        if let Mode::Connexion(t) = &self.mode
-            && let Some(g) = self.avis.back()
-            && g.dernier == t.fin_des_donnees().wrapping_sub(1)
-            && !itcp::avant(g.dernier, t.numeros().1)
-            && let Some(suite) = zerocopie::suite(s, &g.avis, taille)?
+    /// zerocopie.rs) ; sinon un neuf, gardé ici dès maintenant. L'envoi le
+    /// tient jusqu'à sa fin (`finir_l_avis`). None : sans SO_ZEROCOPY, ou 0
+    /// octet ; ENOBUFS : l'avis n'a pas pu être fait ou allongé.
+    fn avis_de_l_envoi(&mut self, s: &Arc<Socket>, taille: usize) -> Result<Option<u32>, i64> {
+        let queue = if let Mode::Connexion(t) = &self.mode { t.avis_de_la_queue() } else { None };
+        if let Some(id) = queue
+            && let Some(g) = self.avis.iter_mut().find(|g| g.id == id)
+            && zerocopie::allonger_tcp(s, &mut g.avis, taille)?
         {
-            return Ok(Some(AvisEnvoi::Suite(suite)));
+            g.envois += 1;
+            return Ok(Some(id));
         }
-        Ok(zerocopie::preparer(s, taille)?.map(AvisEnvoi::Neuf))
+        let Some(a) = zerocopie::preparer(s, taille)? else { return Ok(None) };
+        if self.avis.try_reserve(1).is_err() {
+            zerocopie::annuler(s, a);
+            return Err(-ENOBUFS);
+        }
+        let debut = if let Mode::Connexion(t) = &self.mode { t.fin_des_donnees() } else { 0 };
+        let id = a.premier();
+        self.avis.ajouter_derriere_dans_la_place(AvisGarde { id, debut, envois: 1, avis: a });
+        Ok(Some(id))
     }
 
-    /// L'envoi de MSG_ZEROCOPY qui vient d'écrire `fait` octets, jusqu'au bout
-    /// des données, garde son avis `a` jusqu'à l'ACK de son dernier octet
-    /// (`avis`) ; une suite se fond dans l'avis en queue, qui va désormais
-    /// jusque-là. Tout
-    /// déjà acquitté, ou la connexion finie (ses files jetées) : il vient tout
-    /// de suite ; plus de mémoire pour le garder aussi (plus tôt que chez
-    /// Linux, mais pas perdu).
-    fn garder_avis(&mut self, a: AvisEnvoi, fait: usize) {
-        let a = match a {
-            AvisEnvoi::Neuf(a) => a,
-            AvisEnvoi::Suite(suite) => {
-                let dernier = match &self.mode {
-                    Mode::Connexion(t) => t.fin_des_donnees().wrapping_sub(1),
-                    _ => 0,
-                };
-                let (d, q) = self.avis.back_mut().map(|g| (&mut g.dernier, &mut *g.avis)).unzip();
-                match zerocopie::fondre(q, suite) {
-                    Ok(()) => {
-                        if let Some(d) = d {
-                            *d = dernier;
-                        }
-                        return;
-                    }
-                    Err(a) => a,
+    /// L'envoi qui tenait l'avis `id` finit, après avoir écrit `fait` octets
+    /// (le `net_zcopy_put` de la fin de `tcp_sendmsg_locked`). Rien d'écrit :
+    /// son numéro est rendu (`msg_zerocopy_put_abort`), et l'avis neuf qui
+    /// n'était qu'à lui, annulé, sans entrée. Puis l'avis vient si plus rien
+    /// ne le tient : tout acquitté pendant l'envoi, ou la connexion finie.
+    fn finir_l_avis(&mut self, s: &Arc<Socket>, id: u32, fait: usize) {
+        let Some(i) = self.avis.iter().position(|g| g.id == id) else { return };
+        let g = &mut self.avis[i];
+        g.envois = g.envois.saturating_sub(1);
+        if fait == 0 {
+            if g.avis.nombre() == 1 && g.envois == 0 {
+                if let Some(g) = self.avis.remove(i) {
+                    zerocopie::annuler(s, g.avis);
                 }
+                return;
             }
-        };
-        if let Mode::Connexion(t) = &self.mode
-            && t.etat() != Etat::Fermee
-            && itcp::apres(t.fin_des_donnees(), t.numeros().0)
-            && self.avis.try_reserve(1).is_ok()
-        {
-            let fin = t.fin_des_donnees();
-            self.avis.ajouter_derriere_dans_la_place(AvisGarde { debut: fin.wrapping_sub(fait as u32), dernier: fin.wrapping_sub(1), avis: a });
-        } else {
-            zerocopie::finir(a);
+            zerocopie::raccourcir(s, &mut g.avis);
+        }
+        match &self.mode {
+            Mode::Connexion(t) => acquitter_les_avis(&mut self.avis, t),
+            _ => jeter_les_avis(&mut self.avis, None),
         }
     }
 
@@ -1400,7 +1327,6 @@ impl Partie {
         }
         self.desarmer();
         self.mode = Mode::Neuve;
-        self.demandes = VecDeque::new();
         // Ses files jetées (`tcp_write_queue_purge`, de `tcp_disconnect`) lâchent les pages de
         // ses envois de MSG_ZEROCOPY : leurs avis viennent, comme pour une connexion finie (`apres`).
         jeter_les_avis(&mut self.avis, nxt);
@@ -1566,18 +1492,19 @@ impl Ip {
 /// le MSS ; une réponse cherche la sienne. `retenue` : ce que la carte a
 /// encore de la socket (TSQ ; ni une fille, ni une réponse sans socket), que
 /// la connexion lit avant d'émettre, et que tient chaque segment numéroté
-/// jusqu'à la fin d'émission. Chaque segment qui porte le dernier octet
-/// d'une des `demandes` d'horodatage (une connexion de socket ; pas une
-/// fille) la porte aussi (`demande_du_segment`), à chaque envoi : Linux la
-/// garde sur le `skb_shared_info` qu'il partage avec chaque copie qu'il
-/// émet (`skb_clone`). Sauf quand la copie d'avant est encore tenue (dans
-/// une file de la carte : `pskb_copy`, qui ne recopie pas la demande), un
-/// hasard de sa mémoire, que rien ne fixe ici : chaque renvoi la porte.
-/// Rend vrai si un de ses segments (pas une réponse) a trouvé sa route.
+/// jusqu'à la fin d'émission. Un segment qui porte la demande d'horodatage
+/// de sa tranche (son `Timbre`) la donne à son paquet, pour la socket
+/// `horodatee` (une connexion de socket ; pas une fille : `demande_du_timbre`),
+/// à chaque envoi : Linux la garde sur le `skb_shared_info` qu'il partage
+/// avec chaque copie qu'il émet (`skb_clone`). Sauf quand la copie d'avant
+/// est encore tenue (dans une file de la carte : `pskb_copy`, qui ne
+/// recopie pas la demande), un hasard de sa mémoire, que rien ne fixe ici :
+/// chaque renvoi la porte. Rend vrai si un de ses segments (pas une réponse)
+/// a trouvé sa route.
 #[allow(clippy::too_many_arguments)]
 fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
-               retenue: Option<&Arc<Retenue>>, demandes: Option<&mut VecDeque<DemandeTx>>, hachage_rst: Option<u32>) -> bool {
-    emettre_tcb_par(t, source, distante, identifiant, ip, recu, retenue, demandes, hachage_rst, |t, heure, route, sortir| t.emettre_route(heure, route, sortir)).0
+               retenue: Option<&Arc<Retenue>>, horodatee: Option<&Weak<Socket>>, hachage_rst: Option<u32>) -> bool {
+    emettre_tcb_par(t, source, distante, identifiant, ip, recu, retenue, horodatee, hachage_rst, |t, heure, route, sortir| t.emettre_route(heure, route, sortir)).0
 }
 
 /// `emettre_tcb`, les segments venant de `produire` (l'émission, ou une écriture qui en
@@ -1585,7 +1512,7 @@ fn emettre_tcb(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifi
 /// aussi ce qu'il rend.
 #[allow(clippy::too_many_arguments)]
 fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], identifiant: &mut u16, ip: Ip, recu: Option<&ipv4::EnteteRecu>,
-                      retenue: Option<&Arc<Retenue>>, mut demandes: Option<&mut VecDeque<DemandeTx>>, hachage_rst: Option<u32>,
+                      retenue: Option<&Arc<Retenue>>, horodatee: Option<&Weak<Socket>>, hachage_rst: Option<u32>,
                       produire: impl FnOnce(&mut Tcb<Paquet>, u64, bool, &mut dyn FnMut(itcp::Sortant)) -> R) -> (bool, R) {
     if let Some(r) = retenue {
         t.poser_en_file(r.octets(), r.rendu());
@@ -1633,7 +1560,11 @@ fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], i
         // Un ACK pur, un RST ne tiennent pas la socket (`skb_is_tcp_pure_ack`).
         let suivi = retenue.filter(|_| s.numero != 0).map(|r| (r, s.numero));
         let reponse = matches!(s.compte, Compte::Reponse { .. });
-        let demande = demandes.as_deref_mut().and_then(|d| demande_du_segment(d, t, &a_envoyer, k, heure));
+        let par_lo = sa_route.as_ref().is_some_and(|(c, _)| ipv4::par_lo(c));
+        let demande = match (s.timbre, horodatee) {
+            (Some(_), Some(h)) => demande_du_timbre(h, t, &a_envoyer, k, heure, par_lo),
+            _ => None,
+        };
         // Son hachage, celui de la connexion (`skb_set_hash_from_sk`, `tcp_v4_send_reset`), sauf
         // le RST d'une fille pas née (voir `Fille::emettre`).
         let hachage = match (s.compte, hachage_rst) {
@@ -1653,30 +1584,57 @@ fn emettre_tcb_par<R>(t: &mut Tcb<Paquet>, source: [u8; 4], distante: [u8; 4], i
     (route_trouvee, produit)
 }
 
-/// La demande d'horodatage que porte le segment de données [seq, seq +
-/// longueur) : celle de son dernier octet parmi `demandes`, s'il y en a. S'il
-/// en porte plusieurs, elles n'en font plus qu'une, la dernière, aux
-/// drapeaux de toutes (le `sk_buff` qu'elles partageraient chez Linux :
-/// `DemandeTx`) ; elle note où commence et finit ce segment (ce que copiera
-/// son ACK), et l'heure de ce départ, `heure`. Le segment est le `k`-ième du lot `lot`
-/// que vient de faire la connexion `t` : ses statistiques, si sa socket les
-/// veut (`stats_du_segment`). À part : `emettre_tcb` est sur le chemin le
-/// plus profond du réseau (lo reçoit sur la pile de qui émet), et son cadre
-/// n'a pas à garder la place de ce travail.
+/// La demande d'horodatage que porte le segment `k` du lot `lot` que vient de
+/// faire la connexion `t` (son `Timbre`), pour la socket `socket`, à l'heure
+/// `heure`, s'il part par lo (`par_lo`) ou par une carte. Ses points : SCHED
+/// au premier segment d'un morceau (le `sk_buff` qui part), qui le voit
+/// entier ; le pilote aussi, par lo, qui le garde entier (sa TSO) ; par une
+/// carte, qui ne découpe pas (la nôtre : GSO le fait en logiciel, et ne
+/// timbre que le segment de la clé, `tcp_gso_tstamp`), au segment de la clé
+/// seulement, qui ne voit que lui. Le morceau entier, pour ces points : les
+/// octets de ses segments qui suivent dans le lot (du tampon), et les
+/// drapeaux de son dernier (PSH, FIN : le `sk_buff` les porte), qu'ajoute
+/// à sa trame l'entrée (horodatage.rs, `Demande::suite`). Avec les
+/// statistiques, si sa socket les veut (`stats_du_segment`). À part :
+/// `emettre_tcb` est sur le chemin le plus profond du réseau (lo reçoit sur
+/// la pile de qui émet), et son cadre n'a pas à garder la place de ce
+/// travail.
 #[inline(never)]
-fn demande_du_segment(demandes: &mut VecDeque<DemandeTx>, t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, heure: u64)
-                      -> Option<Box<horodatage::Demande>> {
-    let (seq, longueur) = (lot[k].entete.seq, lot[k].longueur);
-    let dans = |d: &DemandeTx| (d.dernier.wrapping_sub(seq) as usize) < longueur;
-    let premiere = demandes.iter().position(dans)?;
-    let derniere = premiere + demandes.iter().skip(premiere + 1).take_while(|d| dans(d)).count();
-    let tx = demandes.range(premiere..=derniere).fold(0, |a, d| a | d.tx);
-    demandes.drain(premiere..derniere);
-    let d = &mut demandes[premiere];
-    d.tx = tx;
-    d.debut = Some((seq, seq.wrapping_add(longueur as u32)));
-    d.depart = heure;
-    let demande = horodatage::demande(&d.socket, d.tx, d.dernier)?;
+fn demande_du_timbre(socket: &Weak<Socket>, t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, heure: u64, par_lo: bool)
+                     -> Option<Box<horodatage::Demande>> {
+    let s = &lot[k];
+    let tb = s.timbre?;
+    let mut permis = 0;
+    if tb.morceau.is_some() {
+        permis |= horodatage::SCHED | if par_lo { horodatage::PILOTE } else { 0 };
+    }
+    if tb.cle && !par_lo {
+        permis |= horodatage::PILOTE;
+    }
+    let mut demande = horodatage::demande_aux(socket, tb.horodatage.tx, tb.horodatage.cle, permis)?;
+    if let Some(fin) = tb.morceau {
+        // Les segments du même morceau qui suivent dans le lot, à la suite.
+        let debut = s.entete.seq.wrapping_add(s.longueur as u32);
+        let (mut bout, mut drapeaux) = (debut, 0);
+        for suivant in &lot[k + 1..] {
+            if suivant.entete.seq != bout || suivant.longueur == 0 || !itcp::avant(bout, fin) || suivant.compte != Compte::Neuf {
+                break;
+            }
+            bout = bout.wrapping_add(suivant.longueur as u32);
+            drapeaux = suivant.entete.drapeaux;
+        }
+        let n = bout.wrapping_sub(debut) as usize;
+        if n > 0 {
+            // Plus de mémoire : l'entrée du premier segment seul.
+            let octets = Paquet::vide(n).and_then(|mut p| {
+                let o = p.ajouter_fin(n)?;
+                t.copier_depuis_le_numero(debut, o).then_some(p)
+            });
+            if let Some(octets) = octets {
+                demande = demande.avec_suite(octets, drapeaux & (ftcp::PSH | ftcp::FIN), par_lo);
+            }
+        }
+    }
     Some(if demande.veut_stats() { demande.avec_stats(stats_du_segment(t, lot, k, heure)) } else { demande })
 }
 
@@ -1689,7 +1647,7 @@ fn demande_du_segment(demandes: &mut VecDeque<DemandeTx>, t: &Tcb<Paquet>, lot: 
 /// compté tout le lot avant qu'en parte le premier : ce que comptent les
 /// segments d'après `k` est retiré, et ce qu'apportent de neuf `k` et les
 /// suivants est remis dans ce qui n'est pas parti. Dans le tas (None : plus de
-/// mémoire), et faites à part, pour la même raison que `demande_du_segment`.
+/// mémoire), et faites à part, pour la même raison que `demande_du_timbre`.
 #[inline(never)]
 fn stats_du_segment(t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, heure: u64) -> Option<Box<horodatage::StatsTcp>> {
     let mut info = t.info(heure);
@@ -1714,100 +1672,98 @@ fn stats_du_segment(t: &Tcb<Paquet>, lot: &[itcp::Sortant], k: usize, heure: u64
 }
 
 /// Ce que voudront les entrées ACK (horodatage.rs, `acquitte`) de ce qu'était
-/// la connexion juste avant l'ACK qui les fait (`avant_l_ack`) : les copies
-/// des octets des demandes qu'il va passer, et ce que dit TCP_INFO (dans le
-/// tas : `recevoir_avec_demandes` est sur le chemin le plus profond du
-/// réseau quand une connexion a des demandes).
+/// la connexion juste avant l'ACK qui les fait (`avant_l_ack`) : les demandes
+/// qu'il fera venir, avec la copie des octets de leur tranche, et ce que dit
+/// TCP_INFO (dans le tas : `recevoir_avec_demandes` est sur le chemin le plus
+/// profond du réseau quand une connexion a des demandes).
 struct AvantAck {
-    copies: Vec<(u32, Paquet)>,
+    venues: Vec<(itcp::Horodatage, Option<Paquet>)>,
     info: Option<Box<itcp::Info>>,
 }
 
-/// Ce que voudront les entrées ACK des demandes TX_ACK de `demandes` que le
-/// segment reçu `h` va passer, si la connexion `t` le prend (un ACK au-delà
-/// de SND.UNA, pas au-delà de SND.NXT), pris avant qu'il ne la change :
-/// - les octets de leur segment (de son début, ou de SND.UNA s'il est déjà
-///   acquitté en partie, comme le `sk_buff` que rogne `tcp_trim_head`,
-///   jusqu'à sa fin : `DemandeTx`), que l'ACK va retirer du tampon ; rien pour
-///   une socket qui a OPT_TSONLY (l'entrée sera vide). Les copier ici plutôt
-///   que de les garder depuis l'émission : rien n'est tenu pour une demande
-///   qui attend son ACK. Plus de mémoire : pas de copie (et pas d'entrée, le
+/// Ce que voudront les entrées ACK des demandes TX_ACK de la socket `socket`
+/// que le segment reçu `h` fera venir, si la connexion `t` le prend (inet,
+/// `horodatages_a_l_ack` : les tranches qu'il rendra ou rognera), pris avant
+/// qu'il ne la change :
+/// - les octets que tiendra la tranche de chacune (le `sk_buff` que copie
+///   `__skb_tstamp_tx`), que l'ACK va retirer du tampon ; rien pour une
+///   socket qui a OPT_TSONLY (l'entrée sera vide). Les copier ici plutôt que
+///   de les garder depuis l'émission : rien n'est tenu pour une demande qui
+///   attend son ACK. Plus de mémoire : pas de copie, et pas d'entrée (le
 ///   `skb_clone` qui échoue) ;
 /// - pour une socket qui veut les statistiques (OPT_STATS), TCP_INFO d'avant
 ///   l'ACK (`acquitter_les_demandes` dit ce qu'il en garde).
 ///
 /// `acquitter_les_demandes` dira, une fois l'ACK vu, lesquelles servent.
-fn avant_l_ack(demandes: &VecDeque<DemandeTx>, t: &Tcb<Paquet>, h: &Tcp) -> AvantAck {
-    let mut avant = AvantAck { copies: Vec::new(), info: None };
-    let (una, nxt, _) = t.numeros();
-    if h.drapeaux & ftcp::ACK == 0 || !itcp::apres(h.ack, una) || itcp::apres(h.ack, nxt) {
+fn avant_l_ack(socket: &Weak<Socket>, t: &Tcb<Paquet>, h: &Tcp) -> AvantAck {
+    let mut avant = AvantAck { venues: Vec::new(), info: None };
+    let Some(s) = socket.upgrade() else { return avant };
+    if h.drapeaux & ftcp::ACK == 0 {
         return avant;
     }
-    for d in demandes.iter().take_while(|d| itcp::avant(d.dernier, h.ack)) {
-        let Some(s) = d.socket.upgrade() else { continue };
+    let stats = horodatage::veut_stats(&s);
+    let tsonly = s.tsflags.load(Ordering::Relaxed) & socket::SOF_OPT_TSONLY != 0;
+    t.horodatages_a_l_ack(h.ack, |d, debut, fin| {
         if d.tx & socket::SOF_TX_ACK == 0 {
-            continue;
+            return;
         }
-        if horodatage::veut_stats(&s) {
-            if avant.info.is_none() {
-                avant.info = info_en_boite(t);
-            }
-            continue;
-        }
-        if s.tsflags.load(Ordering::Relaxed) & socket::SOF_OPT_TSONLY != 0 {
-            continue;
-        }
-        let (debut, fin) = match d.debut {
-            Some((debut, fin)) => (if itcp::avant(debut, una) { una } else { debut }, fin),
-            None => (una, d.dernier.wrapping_add(1)),
+        let octets = if stats || tsonly {
+            None
+        } else {
+            let n = fin.wrapping_sub(debut) as usize;
+            let copie = Paquet::vide(n).and_then(|mut p| {
+                let o = p.ajouter_fin(n)?;
+                t.copier_depuis_le_numero(debut, o).then_some(p)
+            });
+            let Some(copie) = copie else { return };
+            Some(copie)
         };
-        let n = fin.wrapping_sub(debut) as usize;
-        let Some(mut p) = Paquet::vide(n) else { continue };
-        let Some(o) = p.ajouter_fin(n) else { continue };
-        if t.copier_depuis_le_numero(debut, o) {
-            let _ = avant.copies.ajouter((d.dernier, p));
-        }
+        let _ = avant.venues.ajouter((d, octets));
+    });
+    if stats && !avant.venues.is_empty() {
+        avant.info = info_en_boite(t);
     }
     avant
 }
 
 /// L'ACK de TTL `ttl` a fait passer SND.UNA de la connexion `t` de `una` à
-/// sa valeur : chaque demande dont le dernier octet est passé s'en va (le
-/// `sk_buff` libéré), et fait son entrée ACK si elle a TX_ACK
-/// (`tcp_ack_tstamp`), avec sa copie, ou les statistiques d'OPT_STATS, de
-/// `avant`. Linux les lit au milieu de l'ACK, dans `tcp_clean_rtx_queue` :
-/// SND.UNA avancé, les segments livrés comptés, les blocs SACK lus (les
-/// D-SACK, le réordonnancement), les renvois de la retransmission oubliés
+/// sa valeur : chaque demande que `avant` attendait de lui et dont il a passé
+/// la clé fait son entrée ACK (`tcp_ack_tstamp`, quand le `sk_buff` est rendu
+/// ou rogné), avec sa copie, ou les statistiques d'OPT_STATS. Linux les lit
+/// au milieu de l'ACK, dans `tcp_clean_rtx_queue` : SND.UNA avancé, les
+/// segments livrés comptés, les blocs SACK lus (les D-SACK, le
+/// réordonnancement), les renvois de la retransmission oubliés
 /// (`icsk_retransmits`) ; mais le RTT, la fenêtre de congestion, son seuil et
 /// sa phase, le rythme et le débit pas encore revus par cet ACK (mesuré : le
 /// débit à 0 au premier ACK) : ceux-là, et les temps d'envoi, sont pris de
 /// TCP_INFO d'avant l'ACK, le reste d'après.
-fn acquitter_les_demandes(demandes: &mut VecDeque<DemandeTx>, una: u32, t: &Tcb<Paquet>, ttl: u8, mut avant: AvantAck) {
+fn acquitter_les_demandes(socket: &Weak<Socket>, una: u32, t: &Tcb<Paquet>, ttl: u8, avant: AvantAck) {
     let apres = t.numeros().0;
-    while let Some(d) = demandes.front()
-        && itcp::avant(d.dernier, apres)
-    {
-        let Some(d) = demandes.pop_front() else { break };
-        if d.tx & socket::SOF_TX_ACK != 0
-            && !itcp::avant(d.dernier, una)
-            && let Some(s) = d.socket.upgrade()
-        {
-            let octets = avant.copies.iter().position(|c| c.0 == d.dernier).map(|i| avant.copies.swap_remove(i).1);
-            horodatage::acquitte(s, octets, d.dernier, || stats_de_l_ack(t, avant.info.as_deref(), d.depart, ttl));
+    let AvantAck { venues, info } = avant;
+    let Some(s) = socket.upgrade() else { return };
+    for (d, octets) in venues {
+        if !itcp::avant(d.cle, una) && itcp::avant(d.cle, apres) {
+            horodatage::acquitte(s.clone(), octets, d.cle, || stats_de_l_ack(t, info.as_deref(), d.depart, ttl));
         }
     }
 }
 
-/// Les avis de MSG_ZEROCOPY dont l'ACK vient de passer le dernier octet :
-/// les pages lâchées (zerocopie.rs), après les entrées ACK des horodatages
-/// (`tcp_ack_tstamp`, avant de libérer le `sk_buff`). À part, comme
-/// `recevoir_avec_demandes`.
+/// Les avis de MSG_ZEROCOPY que plus rien ne tient (ni un envoi en cours, ni
+/// une tranche de la connexion `t`) : leurs pages lâchées (zerocopie.rs),
+/// dans l'ordre (celui où Linux rend leurs derniers `sk_buff`), après les
+/// entrées ACK des horodatages (`tcp_ack_tstamp`, avant de libérer le
+/// `sk_buff`). À part, comme `recevoir_avec_demandes`.
 #[inline(never)]
 fn acquitter_les_avis(avis: &mut VecDeque<AvisGarde>, t: &Tcb<Paquet>) {
-    let una = t.numeros().0;
-    while avis.front().is_some_and(|g| itcp::avant(g.dernier, una)) {
-        if let Some(g) = avis.pop_front() {
+    let mut i = 0;
+    while i < avis.len() {
+        if avis[i].envois == 0
+            && !t.tient_avis(avis[i].id)
+            && let Some(g) = avis.remove(i)
+        {
             zerocopie::finir(g.avis);
+        } else {
+            i += 1;
         }
     }
 }
@@ -1818,10 +1774,12 @@ fn acquitter_les_avis(avis: &mut VecDeque<AvisGarde>, t: &Tcb<Paquet>) {
 /// octet à SND.NXT `nxt` ou après) vient donc avant ceux qui ont une part en
 /// vol (mesuré : [64, 92], puis [0, 63] ; dans cet ordre, la file d'erreurs ne
 /// les fond pas). Sans `nxt` (plus de connexion), dans l'ordre des octets.
+/// Celui qu'un envoi tient encore viendra à sa fin (`finir_l_avis`).
 fn jeter_les_avis(avis: &mut VecDeque<AvisGarde>, nxt: Option<u32>) {
     let mut i = 0;
     while i < avis.len() {
-        if nxt.is_some_and(|n| !itcp::avant(avis[i].debut, n))
+        if avis[i].envois == 0
+            && nxt.is_some_and(|n| !itcp::avant(avis[i].debut, n))
             && let Some(g) = avis.remove(i)
         {
             zerocopie::finir(g.avis);
@@ -1829,23 +1787,30 @@ fn jeter_les_avis(avis: &mut VecDeque<AvisGarde>, nxt: Option<u32>) {
             i += 1;
         }
     }
-    for g in core::mem::take(avis) {
-        zerocopie::finir(g.avis);
+    let mut i = 0;
+    while i < avis.len() {
+        if avis[i].envois == 0
+            && let Some(g) = avis.remove(i)
+        {
+            zerocopie::finir(g.avis);
+        } else {
+            i += 1;
+        }
     }
 }
 
-/// La connexion `t`, qui a des `demandes` d'horodatage, reçoit le segment
-/// d'en-tête `h` et de charge `charge`, de TTL `ttl` : ce que voudront les
-/// entrées ACK (`avant_l_ack`), le segment, puis les demandes qu'il a passées
-/// (`acquitter_les_demandes`). À part : `traiter_arrivee` est sur le chemin
-/// le plus profond du réseau (lo reçoit sur la pile de qui émet), et son
-/// cadre n'a pas à garder la place de ce travail, que ne fait pas une
-/// connexion sans demande.
+/// La connexion `t`, dont la socket `socket` a demandé des horodatages,
+/// reçoit le segment d'en-tête `h` et de charge `charge`, de TTL `ttl` : ce
+/// que voudront les entrées ACK (`avant_l_ack`), le segment, puis les
+/// demandes qu'il a fait venir (`acquitter_les_demandes`). À part :
+/// `traiter_arrivee` est sur le chemin le plus profond du réseau (lo reçoit
+/// sur la pile de qui émet), et son cadre n'a pas à garder la place de ce
+/// travail, que ne fait pas une connexion sans demande.
 #[inline(never)]
-fn recevoir_avec_demandes(demandes: &mut VecDeque<DemandeTx>, t: &mut Tcb<Paquet>, h: &Tcp, charge: Paquet, ttl: u8) {
-    let (una, avant) = (t.numeros().0, avant_l_ack(demandes, t, h));
+fn recevoir_avec_demandes(socket: &Weak<Socket>, t: &mut Tcb<Paquet>, h: &Tcp, charge: Paquet, ttl: u8) {
+    let (una, avant) = (t.numeros().0, avant_l_ack(socket, t, h));
     t.recevoir(h, charge, maintenant());
-    acquitter_les_demandes(demandes, una, t, ttl, avant);
+    acquitter_les_demandes(socket, una, t, ttl, avant);
 }
 
 /// TCP_INFO de la connexion `t`, dans le tas (None : plus de mémoire).
@@ -2157,10 +2122,11 @@ impl Partie {
         match &mut self.mode {
             Mode::Connexion(t) => {
                 let (avant, heure) = (t.lisibles_dans_le_flux(), s.charge.contexte().horodatage);
-                if self.demandes.is_empty() {
-                    t.recevoir(&s.entete, s.charge, maintenant());
-                } else {
-                    recevoir_avec_demandes(&mut self.demandes, t, &s.entete, s.charge, recu.ttl);
+                match &self.horodatee {
+                    None => {
+                        t.recevoir(&s.entete, s.charge, maintenant());
+                    }
+                    Some(h) => recevoir_avec_demandes(h, t, &s.entete, s.charge, recu.ttl),
                 }
                 if !self.avis.is_empty() {
                     acquitter_les_avis(&mut self.avis, t);
@@ -2915,7 +2881,7 @@ pub fn nouvelle(numero: u64) -> Option<(Possession<Partie>, Arc<CompteReception>
     let partie = Partie {
         numero, mode: Mode::Neuve, adresses: Adresses::default(), identifiant: 0, orpheline: false, hors_table: false,
         options: OptionsTcp::DEFAUT, etat_socket: EtatSocket::NonConnectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, erreur_seule: 0, retenue,
-        compte: compte.clone(), route_oubliee: false, horodatage: 0, demandes: VecDeque::new(), avis: VecDeque::new(),
+        compte: compte.clone(), route_oubliee: false, horodatage: 0, horodatee: None, avis: VecDeque::new(),
     };
     let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
     Some((Possession::new(partie, premier), compte))
@@ -3355,7 +3321,7 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
                 // Celles de son écoute à sa naissance (`Heritage`, `Fille::naitre`).
                 options: OptionsTcp { rythme_interne, ..h.tcp },
                 etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, erreur_seule: 0, retenue,
-                compte: compte.clone(), route_oubliee: false, horodatage, demandes: VecDeque::new(), avis: VecDeque::new(),
+                compte: compte.clone(), route_oubliee: false, horodatage, horodatee: None, avis: VecDeque::new(),
             };
             let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
             let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));
@@ -3486,8 +3452,8 @@ pub fn pair_garde(s: &Socket) -> Option<([u8; 4], u16)> {
 /// qui écrit demande ainsi
 /// l'horodatage de son dernier octet (`Partie::demander_horodatage`) : avant
 /// d'émettre ce qu'il a écrit en dernier, ou en rendant moins que voulu
-/// (le `out:` de `tcp_sendmsg_locked` : ce qui est déjà parti ne portera la
-/// demande qu'à son renvoi). Rend ce qui a été écrit.
+/// (le `out:` de `tcp_sendmsg_locked` : si tout est déjà parti, le dernier
+/// `sk_buff` parti la porte ; son ACK la rendra). Rend ce qui a été écrit.
 pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, i64>, pages: Option<itcp::PagesDuProgramme>,
                mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const MSG_OOB: u64 = 1;
@@ -3552,10 +3518,13 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, 
             // MSG_ZEROCOPY compte les pages du programme (`skb_zerocopy_iter_stream`).
             let depuis = fait;
             let pages_ici = |x: usize| pages.map_or((0, 0), |f| f(depuis + x));
-            let pages_ici: Option<itcp::PagesDuProgramme> = if avis.is_some() && pages.is_some() { Some(&pages_ici) } else { None };
+            let zerocopie = match (avis, pages) {
+                (Some(avis), Some(_)) => Some(itcp::EnvoiZerocopie { avis, pages: &pages_ici }),
+                _ => None,
+            };
             let _contexte = contexte::entrer();
             let ecrit = p.ecrire_et_emettre(|t, heure, route, sortir| {
-                let r = t.ecrire(longueur - fait, d, pages_ici, |o| {
+                let r = t.ecrire(longueur - fait, d, zerocopie, |o| {
                     remplir(decalage, o)?;
                     decalage += o.len();
                     Ok::<(), i64>(())
@@ -3583,9 +3552,9 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, 
                 demandee = true;
             }
             if fait == longueur
-                && let Some(a) = avis.take()
+                && let Some(id) = avis.take()
             {
-                p.garder_avis(a, fait);
+                p.finir_l_avis(s, id, fait);
             }
             p.emettre();
             p.apres();
@@ -3649,16 +3618,9 @@ pub fn envoyer(s: &Arc<Socket>, longueur: usize, drapeaux: u64, tx: Result<u32, 
     if fait > 0 && !demandee {
         g.donnee().demander_horodatage(s, tx);
     }
-    if let Some(a) = avis {
-        if fait > 0 {
-            let _contexte = contexte::entrer();
-            g.donnee().garder_avis(a, fait);
-        } else {
-            match a {
-                AvisEnvoi::Neuf(a) => zerocopie::annuler(s, a),
-                AvisEnvoi::Suite(a) => zerocopie::annuler_suite(s, a),
-            }
-        }
+    if let Some(id) = avis {
+        let _contexte = contexte::entrer();
+        g.donnee().finir_l_avis(s, id, fait);
     }
     r
 }

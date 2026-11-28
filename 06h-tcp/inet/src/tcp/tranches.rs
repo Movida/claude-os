@@ -109,9 +109,13 @@ pub(super) struct Tranche {
     /// n'est pas comptée dans la mémoire de TCP, `sk_mem_charge`).
     pub(super) taille_vraie: usize,
     pub(super) pure: bool,
-    /// Il tient des pages du programme (`skb_zcopy`) : ni `skb_shift` ni
-    /// `tcp_grow_skb` ne le touchent.
-    pub(super) zerocopie: bool,
+    /// L'avis de MSG_ZEROCOPY dont il tient des pages (`skb_zcopy` : un seul
+    /// par `sk_buff`), par son identité (le premier de ses numéros,
+    /// `EnvoiZerocopie`) : ni `skb_shift` ni `tcp_grow_skb` ne le touchent, et
+    /// l'avis ne vient que quand plus aucune tranche ne le tient.
+    pub(super) avis: Option<u32>,
+    /// La demande d'horodatage d'émission qu'il porte (`Horodatage`).
+    pub(super) horodatage: Option<Horodatage>,
     /// PSH (`tcp_mark_push`), et MSG_EOR (rien ne s'y ajoute plus).
     pub(super) psh: bool,
     pub(super) eor: bool,
@@ -126,7 +130,7 @@ pub(super) struct Tranche {
 impl Tranche {
     fn neuve(seq: u32) -> Tranche {
         Tranche {
-            debut: seq, fin: seq, syn: false, fin_tcp: false, taille_vraie: TETE, pure: false, zerocopie: false, psh: false, eor: false,
+            debut: seq, fin: seq, syn: false, fin_tcp: false, taille_vraie: TETE, pure: false, avis: None, horodatage: None, psh: false, eor: false,
             segments: 0, mss: 0, nb_fragments: 0, fragments: [Fragment::default(); FRAGMENTS_MAX],
         }
     }
@@ -156,6 +160,15 @@ impl Tranche {
         self.fragments().last().is_some_and(|f| f.page == page && f.bout == bout)
     }
 
+    /// Elle absorbe la tranche `s` (`tcp_skb_collapse_tstamp`) : la demande
+    /// d'horodatage de `s`, s'il en a une, devient la sienne (sa clé, son heure),
+    /// avec les drapeaux des deux.
+    fn absorber_horodatage(&mut self, s: &Tranche) {
+        if let Some(h) = s.horodatage {
+            self.horodatage = Some(Horodatage { tx: h.tx | self.horodatage.map_or(0, |a| a.tx), ..h });
+        }
+    }
+
     /// Ajoute `n` octets dans la page `page`, à partir de `debut` dans la page :
     /// au dernier fragment s'il s'y prolonge, sinon un neuf (faux s'il n'y a
     /// plus de place : à l'appelant de l'avoir vu).
@@ -173,6 +186,19 @@ impl Tranche {
         }
         self.fin = fin;
         true
+    }
+}
+
+impl Timbre {
+    /// Ce que porte de la demande `h` le segment [seq, seq + n) d'un morceau qui
+    /// part de `debut` à `fin` : le premier segment, et celui de la clé (le
+    /// premier dont la fin passe la clé, `tcp_gso_tstamp` : le premier aussi,
+    /// pour une clé d'avant le morceau, que `tcp_grow_skb` a passée à la tranche
+    /// d'avant sans sa demande). None pour les autres.
+    pub(super) fn du_segment(h: Horodatage, seq: u32, n: u32, debut: u32, fin: u32) -> Option<Timbre> {
+        let premier = seq == debut;
+        let cle = avant(h.cle, seq.wrapping_add(n)) && (premier || !avant(h.cle, seq));
+        (premier || cle).then_some(Timbre { horodatage: h, morceau: premier.then_some(fin), cle })
     }
 }
 
@@ -210,6 +236,48 @@ pub struct Ecrit {
 /// l'envoi, l'adresse dans le programme, et combien d'octets suivent dans le
 /// même morceau de son iovec (`iov_iter_get_pages2` n'en franchit pas la fin).
 pub type PagesDuProgramme<'a> = &'a dyn Fn(usize) -> (u64, usize);
+
+/// Un envoi MSG_ZEROCOPY (`ecrire`) : l'avis qui dira quand ses pages sont
+/// lâchées, par son identité (le premier de ses numéros, que le noyau donne :
+/// zerocopie.rs), et où sont ses octets chez le programme. Un `sk_buff` ne
+/// tient qu'un avis (`skb_zerocopy_iter_stream` : -EEXIST pour un autre).
+#[derive(Clone, Copy)]
+pub struct EnvoiZerocopie<'a> {
+    pub avis: u32,
+    pub pages: PagesDuProgramme<'a>,
+}
+
+/// La demande d'horodatage d'émission que porte un `sk_buff` (SO_TIMESTAMPING :
+/// le `tskey` et le `tx_flags` de son `skb_shared_info`, le `txstamp_ack` de
+/// son `tcp_skb_cb`) : sa clé, le numéro du dernier octet de l'envoi qui l'a
+/// posée (`tcp_tx_timestamp`) ; les drapeaux TX_* des envois qui l'ont posée,
+/// en OU (inet ne les lit pas) ; l'heure où le segment de sa clé est parti
+/// pour la dernière fois (le `skb_mstamp_ns` de son `sk_buff`, que dit
+/// OPT_STATS ; 0 avant). Un `sk_buff` n'en a qu'une : une demande neuve sur le
+/// même remplace l'ancienne, une coupe la donne au morceau de sa clé
+/// (`tcp_fragment_tstamp`), une fusion à celui qui absorbe, si l'absorbé en
+/// avait une (`tcp_skb_collapse_tstamp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Horodatage {
+    pub cle: u32,
+    pub tx: u32,
+    pub depart: u64,
+}
+
+/// Ce qu'un segment qui part porte de la demande d'horodatage de sa tranche :
+/// la demande, et pourquoi lui. `morceau` : il est le premier du morceau qui
+/// part (le `sk_buff` que reçoit la carte, d'un ou plusieurs segments : une
+/// tranche neuve, ou un renvoi), qui finit là ; SCHED voit ce morceau entier,
+/// et le pilote d'une carte qui sait le découper elle-même (lo, et sa TSO).
+/// `cle` : il porte la clé, le seul segment que timbre la découpe en logiciel
+/// (GSO, `tcp_gso_tstamp`) : le pilote d'une carte qui ne sait pas découper
+/// ne voit que lui. (Le noyau sait par où part le segment.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timbre {
+    pub horodatage: Horodatage,
+    pub morceau: Option<u32>,
+    pub cle: bool,
+}
 
 impl<P: Charge> Tcb<P> {
     // --- Ce que compte la file ---
@@ -257,6 +325,93 @@ impl<P: Charge> Tcb<P> {
         } else {
             n.min(WMEM0.saturating_sub(self.file_envoi))
         }
+    }
+
+    /// L'avis de MSG_ZEROCOPY que tient la tranche en queue, si rien n'en est
+    /// parti (`skb_zcopy(tcp_write_queue_tail(sk))`, que regarde
+    /// `msg_zerocopy_realloc` : un envoi qui suit peut allonger cet avis).
+    pub fn avis_de_la_queue(&self) -> Option<u32> {
+        self.queue_non_partie().and_then(|i| self.tranches[i].avis)
+    }
+
+    /// Une tranche tient-elle encore des pages de l'avis `avis` ? (Son
+    /// dernier `sk_buff` rendu ou jeté, Linux le lâche.)
+    pub fn tient_avis(&self, avis: u32) -> bool {
+        self.tranches.iter().any(|t| t.avis == Some(avis))
+    }
+
+    /// `tcp_tx_timestamp` : un envoi qui a écrit demande l'horodatage
+    /// d'émission de son dernier octet (`tx`, ses drapeaux TX_*). La demande va
+    /// à la dernière tranche : la queue de la file d'émission
+    /// (`tcp_write_queue_tail`), ou, quand tout est parti, le dernier `sk_buff`
+    /// de la file de renvoi (`skb_rb_last`, un repli que la série 6.18 stable a
+    /// reçu après v6.18 : notre Linux de référence, 6.18.33, l'a ; le dernier
+    /// octet écrit y est). Sa clé ce dernier octet ; elle remplace celle que la
+    /// tranche avait (les drapeaux des deux). L'heure de départ de sa clé :
+    /// celle du dernier segment en vol si la tranche est partie, à venir sinon.
+    /// Faux sans tranche où la poser (tout est acquitté, ou les files jetées :
+    /// rien ne viendra).
+    pub fn horodater(&mut self, tx: u32) -> bool {
+        let cle = self.fin_des_donnees().wrapping_sub(1);
+        let Some(i) = self.tranches.len().checked_sub(1) else { return false };
+        let partie = !self.non_partie(i);
+        let envoi = self.file.back().map_or(0, |e| e.envoi);
+        let t = &mut self.tranches[i];
+        if t.syn || avant(cle, t.debut) || !avant(cle, t.fin) {
+            return false;
+        }
+        let ancienne = t.horodatage;
+        let depart = if partie { envoi } else { 0 };
+        t.horodatage = Some(Horodatage { cle, tx: tx | ancienne.map_or(0, |h| h.tx), depart });
+        true
+    }
+
+    /// Les demandes d'horodatage qu'un ACK jusqu'à `ack` fera venir
+    /// (`tcp_ack_tstamp`, dans `tcp_clean_rtx_queue`), chacune avec les octets
+    /// que tiendra alors sa tranche, [debut, fin) (`__skb_tstamp_tx` copie le
+    /// `sk_buff`) : celle d'une tranche rendue, ou rognée (de plusieurs
+    /// segments, dont l'ACK en passe au moins un : `tcp_tso_acked`), dont la
+    /// clé est dans ce que l'ACK acquitte de neuf. Une tranche d'un segment
+    /// acquittée en partie ne fait rien venir (Linux s'arrête avant elle), ni
+    /// plus tard (sa clé sera déjà passée). Rien pour un ACK que la connexion
+    /// ne prendra pas (pas au-delà de SND.UNA, ou au-delà de SND.NXT).
+    pub fn horodatages_a_l_ack(&self, ack: u32, mut f: impl FnMut(Horodatage, u32, u32)) {
+        if !apres(ack, self.snd_una) || apres(ack, self.snd_nxt) {
+            return;
+        }
+        let neuve = |h: Option<Horodatage>| h.filter(|h| !avant(h.cle, self.snd_una) && avant(h.cle, ack));
+        for t in self.tranches.iter() {
+            if !apres(t.fin_seq(), ack) {
+                if let Some(h) = neuve(t.horodatage) {
+                    f(h, t.debut, t.fin);
+                }
+                continue;
+            }
+            if t.segments > 1 && t.mss > 0 && apres(ack, t.debut) && avant(ack, t.fin)
+                && t.fin.wrapping_sub(ack).div_ceil(t.mss) < t.segments
+                && let Some(h) = neuve(t.horodatage)
+            {
+                f(h, ack, t.fin);
+            }
+            break;
+        }
+    }
+
+    /// Le renvoi du segment [seq, seq + n), un morceau à lui seul (nous renvoyons
+    /// segment par segment) : il porte la demande d'horodatage de sa tranche s'il
+    /// en porte la clé (Linux coupe le `sk_buff` qu'il renvoie, et la demande va
+    /// au morceau de sa clé : `tcp_fragment_tstamp`), et l'heure de départ de la
+    /// clé devient la sienne.
+    pub(super) fn timbre_du_renvoi(&mut self, seq: u32, n: u32, maintenant: u64) -> Option<Timbre> {
+        let j = self.tranche_de(seq)?;
+        let t = &mut self.tranches[j];
+        let (debut, fin) = (t.debut, seq.wrapping_add(n));
+        let h = t.horodatage.as_mut()?;
+        if !avant(h.cle, fin) || (avant(h.cle, seq) && seq != debut) {
+            return None;
+        }
+        h.depart = maintenant;
+        Some(Timbre { horodatage: *h, morceau: Some(fin), cle: true })
     }
 
     /// La tranche qui attend en queue de la file d'émission
@@ -388,15 +543,15 @@ impl<P: Charge> Tcb<P> {
 
     /// Ajoute jusqu'à `n` octets à la file d'envoi, comme `tcp_sendmsg_locked` :
     /// remplis par `remplir` (qui copie depuis le programme), découpés en
-    /// tranches ; `pages` : un envoi MSG_ZEROCOPY (où sont ses octets chez le
-    /// programme). Les tranches pleines partent en route (`tcp_push_one`, et une
+    /// tranches ; `zerocopie` : un envoi MSG_ZEROCOPY (son avis, et où sont ses
+    /// octets chez le programme). Les tranches pleines partent en route (`tcp_push_one`, et une
     /// poussée de tout ce qui attend après une demi-fenêtre : `forced_push`), par
     /// `sortir`, comme dans `emettre` ; la fin de l'envoi (`tcp_push`) est à
     /// l'appelant (`emettre`), qui la fait après. Rend ce qui a été pris, et s'il
     /// a manqué de place ; une copie qui échoue : son erreur si rien n'a été pris
     /// (sinon ce qui l'a été, comme Linux).
     #[allow(clippy::too_many_arguments)]
-    pub fn ecrire<E>(&mut self, n: usize, d: Drapeaux, pages: Option<PagesDuProgramme>, mut remplir: impl FnMut(&mut [u8]) -> Result<(), E>,
+    pub fn ecrire<E>(&mut self, n: usize, d: Drapeaux, zerocopie: Option<EnvoiZerocopie>, mut remplir: impl FnMut(&mut [u8]) -> Result<(), E>,
                      maintenant: u64, route: bool, mut sortir: impl FnMut(Sortant)) -> Result<Ecrit, E> {
         self.heure = maintenant;
         let mss = self.mss_courant();
@@ -430,13 +585,14 @@ impl<P: Charge> Tcb<P> {
             }
             let i = self.tranches.len() - 1;
             let copie = (copie as usize).min(n - fait);
-            let r = match pages {
+            let r = match zerocopie {
                 None => self.ecrire_une_copie(i, copie, &mut remplir),
-                Some(p) => self.ecrire_des_pages(i, copie, fait, p, &mut remplir),
+                Some(z) => self.ecrire_des_pages(i, copie, fait, z, &mut remplir),
             };
             let pris = match r {
                 Ok(Some(pris)) => pris,
-                // Plus de fragment libre dans cette tranche : PSH, et une neuve.
+                // Plus de fragment libre dans cette tranche, ou elle tient un autre avis :
+                // PSH, et une neuve.
                 Ok(None) => {
                     self.marquer_poussee(i);
                     neuve = true;
@@ -544,25 +700,30 @@ impl<P: Charge> Tcb<P> {
     /// Le chemin de MSG_ZEROCOPY (`skb_zerocopy_iter_stream`,
     /// `zerocopy_fill_skb_from_iter`) : au plus `copie` octets dans la tranche
     /// `i`, comptés en pages épinglées ; nous copions quand même (zerocopie.rs,
-    /// dans le noyau). Une tranche vide qui commence ainsi est « pure ». Plus de
-    /// fragment libre avant tout octet pris : Ok(None).
-    fn ecrire_des_pages<E>(&mut self, i: usize, copie: usize, fait: usize, pages: PagesDuProgramme,
+    /// dans le noyau). Une tranche vide qui commence ainsi est « pure ». La
+    /// tranche tient l'avis d'un autre envoi (-EEXIST : un `sk_buff` n'en tient
+    /// qu'un), ou plus de fragment libre, avant tout octet pris : Ok(None).
+    fn ecrire_des_pages<E>(&mut self, i: usize, copie: usize, fait: usize, z: EnvoiZerocopie,
                            remplir: &mut impl FnMut(&mut [u8]) -> Result<(), E>) -> Result<Option<usize>, Result<(), E>> {
-        if self.tranches[i].longueur() == 0 && !self.tranches[i].zerocopie {
+        if self.tranches[i].longueur() == 0 && self.tranches[i].avis.is_none() {
             self.tranches[i].pure = true;
         }
         let copie = if self.tranches[i].pure { copie } else { self.copie_permise(copie) };
         if copie == 0 {
             return Err(Ok(()));
         }
+        if self.tranches[i].avis.is_some_and(|a| a != z.avis) {
+            return Ok(None);
+        }
         let mut pris = 0;
+        let avis_avant = self.tranches[i].avis;
         while pris < copie {
             if self.tranches[i].nb_fragments as usize == FRAGMENTS_MAX {
                 break;
             }
             // Un appel à `iov_iter_get_pages2` : dans un seul morceau de l'iovec, au plus
             // les pages qu'il reste de fragments.
-            let (adresse, dans_le_morceau) = pages(fait + pris);
+            let (adresse, dans_le_morceau) = (z.pages)(fait + pris);
             let debut_page = (adresse % PAGE) as u32;
             let libres = (FRAGMENTS_MAX - self.tranches[i].nb_fragments as usize) as u64;
             let n = ((copie - pris) as u64).min(dans_le_morceau as u64).min(libres * PAGE - debut_page as u64) as usize;
@@ -595,6 +756,7 @@ impl<P: Charge> Tcb<P> {
             if let Err(e) = self.stocker(n, remplir) {
                 self.defaire_des_pages(i, pris + n);
                 self.reprendre_du_bout(pris);
+                self.tranches[i].avis = avis_avant;
                 return match e {
                     None => Err(Ok(())),
                     Some(e) => Err(Err(e)),
@@ -602,7 +764,7 @@ impl<P: Charge> Tcb<P> {
             }
             let t = &mut self.tranches[i];
             t.taille_vraie += epinglees as usize;
-            t.zerocopie = true;
+            t.avis = Some(z.avis);
             self.file_envoi += epinglees as usize;
             if t.pure {
                 self.pages_pures += epinglees as usize;
@@ -664,9 +826,13 @@ impl<P: Charge> Tcb<P> {
         suite.fin_tcp = t.fin_tcp;
         suite.psh = t.psh;
         suite.eor = t.eor;
-        suite.zerocopie = t.zerocopie;
+        suite.avis = t.avis;
         suite.pure = t.pure;
         suite.mss = t.mss;
+        // La demande d'horodatage va au morceau de sa clé (`tcp_fragment_tstamp`).
+        if t.horodatage.is_some_and(|h| !avant(h.cle, coupe)) {
+            suite.horodatage = t.horodatage.take();
+        }
         let octets = t.fin.wrapping_sub(coupe) as usize;
         // Les fragments : ceux d'après la coupe passent à la suite ; celui qui
         // l'enjambe est aux deux, raccourci dans la première.
@@ -714,14 +880,16 @@ impl<P: Charge> Tcb<P> {
     /// `tcp_grow_skb` : la tranche `i` absorbe jusqu'à `n` octets de la suivante,
     /// si elle peut s'y fondre (`tcp_skb_can_collapse`, puis `skb_shift` : ni
     /// l'une ni l'autre de MSG_ZEROCOPY, et les fragments tiennent) ; vidée, la
-    /// suivante disparaît, sa tête rendue, ses drapeaux à la première
-    /// (`tcp_eat_one_skb`).
+    /// suivante disparaît, sa tête rendue, ses drapeaux et sa demande
+    /// d'horodatage à la première (`tcp_eat_one_skb`). Une demande reste à sa
+    /// tranche quand une partie seulement des octets passe, même celui de sa
+    /// clé : Linux la garde au `sk_buff`.
     pub(super) fn grandir_tranche(&mut self, i: usize, n: u32) {
         if i + 1 >= self.tranches.len() {
             return;
         }
         let (t, s) = (&self.tranches[i], &self.tranches[i + 1]);
-        if t.eor || t.zerocopie || s.zerocopie || t.pure != s.pure {
+        if t.eor || t.avis.is_some() || s.avis.is_some() || t.pure != s.pure {
             return;
         }
         let n = n.min(s.longueur());
@@ -737,6 +905,7 @@ impl<P: Charge> Tcb<P> {
             t.psh |= s.psh;
             t.fin_tcp |= s.fin_tcp;
             t.eor = s.eor;
+            t.absorber_horodatage(&s);
             self.file_envoi -= s.taille_vraie;
         }
     }
@@ -939,7 +1108,7 @@ impl<P: Charge> Tcb<P> {
             return false;
         }
         let (t, s) = (&self.tranches[j], &self.tranches[j + 1]);
-        if t.eor || t.zerocopie || s.zerocopie || t.fin_tcp {
+        if t.eor || t.avis.is_some() || s.avis.is_some() || t.fin_tcp {
             return false;
         }
         let n = s.longueur();
@@ -951,6 +1120,7 @@ impl<P: Charge> Tcb<P> {
         t.psh |= s.psh;
         t.fin_tcp |= s.fin_tcp;
         t.eor = s.eor;
+        t.absorber_horodatage(&s);
         t.segments = 1;
         self.file_envoi -= s.taille_vraie;
         true
@@ -1071,9 +1241,36 @@ impl<P: Charge> Tcb<P> {
 
 #[cfg(test)]
 mod essais {
-    use super::super::essais::{etablie, HEURE};
+    use super::super::essais::{etablie, C, HEURE, ISS};
     use super::*;
     use alloc::{vec, vec::Vec};
+
+    fn ecrire(c: &mut C, n: usize) {
+        assert_eq!(c.ecrire_simple::<()>(n, |d| {
+            d.fill(1);
+            Ok(())
+        }, |_| {}), Ok(n));
+        c.emettre(HEURE, |_| {});
+    }
+
+    /// La demande d'horodatage va à la queue de la file d'émission (`tcp_tx_timestamp`), ou, quand
+    /// tout est déjà parti, au dernier `sk_buff` de la file de renvoi (`skb_rb_last`, en 6.18.33),
+    /// avec l'heure de départ de son dernier segment.
+    #[test]
+    fn l_horodatage_se_pose_sur_la_queue_ou_le_dernier_parti() {
+        let mut c = etablie(true);
+        c.reglages.nodelay = true;
+        ecrire(&mut c, 1000);
+        let depart = c.file.back().map(|e| e.envoi);
+        assert!(c.horodater(1), "tout est parti : le dernier sk_buff de la file de renvoi la porte");
+        assert!(c.tranches[0].horodatage.is_some_and(|h| h.cle == ISS + 1000 && Some(h.depart) == depart));
+        assert_eq!(c.ecrire_simple::<()>(500, |d| {
+            d.fill(1);
+            Ok(())
+        }, |_| {}), Ok(500));
+        assert!(c.horodater(1), "la queue de la file d'émission attend de partir");
+        assert!(c.tranches[1].horodatage.is_some_and(|h| h.cle == ISS + 1 + 1500 - 1 && h.depart == 0));
+    }
 
     /// Un envoi MSG_ZEROCOPY dont le deuxième morceau de l'iovec faute : rien n'est écrit, le
     /// premier morceau non plus (`iov_iter_revert`), et ce qui s'écrit ensuite part intact.
@@ -1091,7 +1288,7 @@ mod essais {
         let pages = |k: usize| if k < 1000 { (0x10_0000 + k as u64, 1000 - k) } else { (0x20_0000 + (k - 1000) as u64, 2000 - k) };
         for perdu in [Some(14), None] {
             let mut appels = 0;
-            let r = c.ecrire(2000, Drapeaux::default(), Some(&pages), |d| {
+            let r = c.ecrire(2000, Drapeaux::default(), Some(EnvoiZerocopie { avis: 3, pages: &pages }), |d| {
                 appels += 1;
                 d.fill(9);
                 if appels == 2 { Err(perdu) } else { Ok(()) }
