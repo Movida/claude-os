@@ -677,18 +677,39 @@ fn la_file_d_envoi_et_sndbuf() {
         c.file_envoi = file;
         assert_eq!(c.ecrivable(), ecrivable, "{file}");
     }
-    // La mémoire de TCP : à la limite, rien de neuf sauf le premier `sk_buff` ; au-delà de la juste
-    // part, ce qui reste sous `tcp_wmem[0]`.
+    // La mémoire de TCP : à la limite, rien de neuf sauf le premier `sk_buff` (sa page prise de
+    // force) ; au-delà de la juste part, ce qui reste sous `tcp_wmem[0]`.
     let mut c = etablie(true);
     c.reglages.cork = true;
     c.memoire = Memoire::Limite;
     assert_eq!(ecrire_avec(&mut c, 500, Drapeaux::default()), Ecrit { octets: 500, attendre: false });
-    // La copie refusée, ce qui reste sous `tcp_wmem[0]` passe quand même (`tcp_wmem_schedule`).
-    assert_eq!(ecrire_avec(&mut c, 5000, Drapeaux::default()), Ecrit { octets: WMEM0 - TETE - 500, attendre: true });
+    assert_eq!((c.reserve.avance(), c.reserve.prises()), (4096 - TETE as i64 - 500, 4096));
+    // La copie refusée, ce qui reste sous `tcp_wmem[0]` passe quand même (`tcp_wmem_schedule` :
+    // l'avance couvre tout juste) ; au-delà, SO_SNDBUF tombe à la moitié de la file (pas sous
+    // 4608), et une file qui l'atteint garde la mémoire qu'elle demande : la queue grandit.
+    assert_eq!(ecrire_avec(&mut c, 2636, Drapeaux::default()), Ecrit { octets: WMEM0 - TETE - 500, attendre: false });
+    assert_eq!(c.reserve.avance(), 0);
+    assert_eq!(ecrire_avec(&mut c, 5000, Drapeaux::default()), Ecrit { octets: 5000, attendre: false });
+    assert_eq!(c.sndbuf, SNDBUF_MIN);
+    assert!(c.memoire_tenue());
+    // Mais pas de tranche neuve : la file passe SO_SNDBUF.
+    assert_eq!(ecrire_avec(&mut c, 100, Drapeaux { eor: true, ..Drapeaux::default() }).octets, 100);
+    assert_eq!(ecrire_avec(&mut c, 100, Drapeaux::default()), Ecrit { octets: 0, attendre: true });
+    // SO_SNDBUF fixé : la copie s'arrête à `tcp_wmem[0]`.
+    let mut c = etablie(true);
+    c.reglages.cork = true;
+    c.sndbuf_fixe = true;
+    c.memoire = Memoire::Limite;
+    assert_eq!(ecrire_avec(&mut c, 5000, Drapeaux::default()), Ecrit { octets: WMEM0 - TETE, attendre: true });
     let mut c = etablie(true);
     c.reglages.cork = true;
     c.memoire = Memoire::Excedent;
-    assert_eq!(ecrire_avec(&mut c, 5000, Drapeaux { oob: true, ..Drapeaux::default() }).octets, 2000, "deux tranches sous 4096 octets");
+    // Au-delà de la juste part : quatre tranches d'un MSS, dont deux sur l'avance et deux sur la
+    // page accordée sous `tcp_wmem[0]` ; la cinquième passe SO_SNDBUF ramené à 4608, et la
+    // sixième n'a plus de place.
+    assert_eq!(ecrire_avec(&mut c, 6000, Drapeaux { oob: true, ..Drapeaux::default() }), Ecrit { octets: 5000, attendre: true });
+    assert_eq!((c.tranches.len(), c.sndbuf), (5, SNDBUF_MIN));
+    assert!(c.memoire_tenue());
     // La mémoire de la connexion, les deux sens.
     let mut c = etablie(true);
     recus(&mut c, 4);

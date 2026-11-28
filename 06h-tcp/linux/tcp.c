@@ -63,6 +63,8 @@
  *     et MSG_OOB, le SYN, POLLOUT, les pages épinglées de MSG_ZEROCOPY ;
  *   - la file de lecture aussi : les paquets qui se fondent à l'arrivée, la mémoire rendue à la
  *     fin d'un `sk_buff`, le FIN seul ou fondu ;
+ *   - la réserve de chaque socket (`sk_forward_alloc`, SO_MEMINFO) : la mémoire prise par pages,
+ *     chargée à l'octet, rendue par pages entières ;
  *   - la TSO de lo : un `sk_buff` de plusieurs segments y passe entier, compté en segments et
  *     acquitté d'un ACK.
  * Les valeurs comparées sont celles d'un Linux 6.18 à sa configuration par défaut, sur l'hôte (le
@@ -4119,6 +4121,68 @@ static void file_de_lecture(void)
     pthread_join(fil, NULL);
 }
 
+/* L'avance de la réserve (`sk_forward_alloc`, SO_MEMINFO[4]) : la socket prend la mémoire de
+ * TCP par pages, y charge chaque sk_buff à l'octet et rend les pages entières à chaque
+ * décharge (mesuré sous 6.18.33 ; notre inet/src/reserve.rs). */
+static int avance(int s)
+{
+    int m[9] = {0};
+    socklen_t l = sizeof m;
+    getsockopt(s, SOL_SOCKET, SO_MEMINFO, m, &l);
+    return m[4];
+}
+
+static void la_reserve(void)
+{
+    static char b[40000];
+    int c, a, un = 1;
+    /* L'envoi bouché : une page prise pour la tête et ses 100 octets ; 100 de plus sur l'avance ;
+     * puis tout acquitté, tout rendu. */
+    paire(&c, &a);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    send(c, b, 100, 0);
+    int e1 = avance(c);
+    send(c, b, 100, 0);
+    int e2 = avance(c);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &(int){0}, sizeof un);
+    attendre_ms(20);
+    verifier(e1 == 4096 - 1060 && e2 == 4096 - 1160 && avance(c) == 0, "reserve de l'envoi : 3036, 2936, puis tout rendu (0)");
+    close(c), close(a);
+    /* La réception : la taille vraie entière prévue, puis ce que la fusion ajoute chargé ; lue
+     * en partie, rien ; lue en entier, rien ne reste. */
+    paire(&c, &a);
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &un, sizeof un);
+    int tailles[] = {100, 1000, 3000, 30000}, r[4];
+    for (int i = 0; i < 4; i++) {
+        send(c, b, tailles[i], 0);
+        attendre_ms(8);
+        r[i] = avance(a);
+    }
+    verifier(r[0] == 3036 && r[1] == 2036 && r[2] == 3132 && r[3] == 1804, "reserve de la reception : 3036, 2036, 3132, 1804");
+    recv(a, b, 50, 0);
+    int r5 = avance(a);
+    while (recv(a, b, sizeof b, MSG_DONTWAIT) > 0)
+        ;
+    verifier(r5 == 1804 && avance(a) == 0, "reserve de la reception : lue en partie 1804, en entier 0");
+    close(c), close(a);
+    /* MSG_ZEROCOPY : un sk_buff pur ne charge pas ses pages ; une copie le rend ordinaire (ses
+     * pages prévues puis chargées) ; la page épinglée ensuite est chargée sans prévision :
+     * l'avance devient négative. */
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    paire(&c, &a);
+    setsockopt(c, SOL_SOCKET, SO_ZEROCOPY, &un, sizeof un);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &un, sizeof un);
+    send(c, p, 100, MSG_ZEROCOPY);
+    int z1 = avance(c);
+    send(c, b, 100, 0);
+    int z2 = avance(c);
+    send(c, p, 100, MSG_ZEROCOPY);
+    int z3 = avance(c);
+    verifier(z1 == 3136 && z2 == 3036 && z3 == -1060, "reserve et MSG_ZEROCOPY : 3136, 3036, puis -1060");
+    close(c), close(a);
+    munmap(p, 4096);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -4176,6 +4240,7 @@ int main(void)
     morte_mais_tenue();
     file_d_envoi();
     file_de_lecture();
+    la_reserve();
     tso_de_lo();
     gso_avant_lo();
     herites();

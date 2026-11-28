@@ -51,7 +51,7 @@ const FENETRE_MAX_MIN: u32 = 1152;
 /// structures) par `tcp_collapse`.
 const TAILLE_FONTE: usize = 3776;
 /// La mémoire garantie à une socket au-delà de sa juste part (`tcp_rmem[0]`).
-const RMEM0: usize = 4096;
+pub(super) const RMEM0: usize = 4096;
 
 /// L'espace de `tcp_rcv_space_adjust` (`rcvq_space`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -91,17 +91,6 @@ impl<P: Charge> Tcb<P> {
     pub(super) fn fenetre_restante(&self) -> u32 {
         let reste = self.rcv_wup.wrapping_add(self.rcv_wnd).wrapping_sub(self.rcv_nxt) as i32;
         reste.max(0) as u32
-    }
-
-    /// La mémoire est-elle accordée, pour recevoir (`sk_rmem_schedule`,
-    /// `__sk_mem_raise_allocated`) ? À la limite, non ; au-delà de la juste part, plus
-    /// que le minimum (`tcp_rmem[0]`).
-    pub(super) fn memoire_accordee(&self) -> bool {
-        match self.memoire {
-            Memoire::Limite => false,
-            Memoire::Excedent => self.memoire_reception() < RMEM0,
-            _ => true,
-        }
     }
 
     /// `tcp_adjust_rcv_ssthresh` : sous pression, plus que quatre segments.
@@ -449,6 +438,7 @@ impl<P: Charge> Tcb<P> {
             && !apres(seq, f)
         {
             self.fin_hors_ordre = None;
+            self.reserve.decharger(v);
             self.compter_pertes(1);
             elague = true;
             but -= v as i64;
@@ -457,7 +447,7 @@ impl<P: Charge> Tcb<P> {
             if apres(seq, d) {
                 break;
             }
-            let v = self.hors_ordre.jeter_la_derniere();
+            let v = self.hors_ordre.jeter_la_derniere(&mut self.reserve);
             elague = true;
             but -= v as i64;
             if self.hors_ordre.vide() || but <= 0 {
@@ -473,14 +463,15 @@ impl<P: Charge> Tcb<P> {
         elague
     }
 
-    /// `tcp_try_rmem_schedule` : la place et la mémoire pour le segment au numéro
-    /// `seq`. Faux : pas de place, malgré tout.
-    pub(super) fn reserver_reception(&mut self, seq: u32) -> bool {
-        if !self.peut_recevoir() || !self.memoire_accordee() {
+    /// `tcp_try_rmem_schedule` : la place et la mémoire (`vraie`, la taille vraie du
+    /// `sk_buff`, prévue dans la réserve : `sk_rmem_schedule`) pour le segment au
+    /// numéro `seq`. Faux : pas de place, malgré tout.
+    pub(super) fn reserver_reception(&mut self, seq: u32, vraie: usize) -> bool {
+        if !self.peut_recevoir() || !self.prevoir(vraie, false) {
             if !self.elaguer(seq) {
                 return false;
             }
-            while !self.memoire_accordee() {
+            while !self.prevoir(vraie, false) {
                 if !self.elaguer_hors_ordre(seq) {
                     return false;
                 }
@@ -529,29 +520,39 @@ impl<P: Charge> Tcb<P> {
         if neuves.is_empty() || self.reception.try_reserve(neuves.len()).is_err() {
             return;
         }
-        // Les `sk_buff` entièrement recopiés sont rendus ; le dernier, s'il ne l'a été
-        // qu'en partie (la mémoire a manqué), perd ce qui a été recopié, et reste.
-        while recopie > 0 {
-            let l = self.reception[premier].longueur();
-            if l > recopie {
-                self.reception[premier].avancer(recopie);
-                break;
-            }
-            recopie -= l;
-            if let Some(r) = self.reception.remove(premier) {
-                self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(r.taille_vraie());
-            }
-        }
-        for (k, p) in neuves.into_iter().enumerate() {
+        // Dans l'ordre de `tcp_collapse` : chaque paquet neuf est chargé
+        // (`skb_set_owner_r`) et prend place devant les anciens qui restent ; les
+        // `sk_buff` qu'il a fini de recopier sont rendus (`tcp_collapse_one`) ; le
+        // dernier, s'il ne l'a été qu'en partie (la mémoire a manqué), perd ce qui a
+        // été recopié, et reste.
+        let mut pos = premier;
+        for p in neuves {
+            let mut n = p.octets().len();
             self.taille_vraie_reception += p.taille_vraie();
-            self.reception.insert(premier + k, Recu::from(p));
+            self.reserve.charger(p.taille_vraie());
+            self.reception.insert(pos, Recu::from(p));
+            pos += 1;
+            recopie -= n;
+            while n > 0 {
+                let l = self.reception[pos].longueur();
+                if l > n {
+                    self.reception[pos].avancer(n);
+                    break;
+                }
+                n -= l;
+                if let Some(r) = self.reception.remove(pos) {
+                    self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(r.taille_vraie());
+                    self.reserve.decharger(r.taille_vraie());
+                }
+            }
         }
+        debug_assert_eq!(recopie, 0, "tout ce qui est recopié est à sa place");
     }
 
     /// `tcp_collapse_ofo_queue` : de même pour chaque suite sans trou de la file hors
     /// d'ordre, sauf les toutes petites.
     fn fondre_hors_ordre(&mut self) {
-        self.hors_ordre.fondre(TAILLE_FONTE, self.rcvbuf >> 3, self.ratio);
+        self.hors_ordre.fondre(TAILLE_FONTE, self.rcvbuf >> 3, self.ratio, &mut self.reserve);
     }
 
     /// `tcp_rmem_pressure` : sous pression, ou 7/8 de SO_RCVBUF pris : plus question
@@ -791,20 +792,63 @@ mod tests {
         assert_eq!(c.ack.dernier_segment, 100, "(100 + 32 - 20 - 12)");
     }
 
+    /// `sk_rmem_schedule` et `sk_wmem_schedule` (`Tcb::prevoir`) : ce que l'avance
+    /// couvre passe toujours ; sinon `__sk_mem_raise_allocated` décide, au niveau
+    /// que le noyau a posé.
     #[test]
-    fn la_memoire_accordee() {
+    fn la_reserve_et_la_memoire_de_tcp() {
         let mut c = cas();
         for m in [Memoire::Libre, Memoire::Souple, Memoire::Pression] {
-            c.memoire = m;
-            assert!(c.memoire_accordee());
+            let mut d = cas();
+            d.memoire = m;
+            assert!(d.prevoir(5000, false));
+            assert_eq!((d.reserve.avance(), d.reserve.prises()), (8192, 8192));
         }
+        // À la limite, rien de neuf, même sous le minimum.
         c.memoire = Memoire::Limite;
-        assert!(!c.memoire_accordee());
+        assert!(!c.prevoir(1, false));
+        assert_eq!(c.reserve.prises(), 0);
+        // Au-delà de la juste part : seulement sous `tcp_rmem[0]`. (Ces 4095 octets ont
+        // été chargés sans prévision : l'avance est négative, la prévision la couvre.)
         c.memoire = Memoire::Excedent;
         c.taille_vraie_reception = RMEM0 - 1;
-        assert!(c.memoire_accordee());
-        c.taille_vraie_reception = RMEM0;
-        assert!(!c.memoire_accordee());
+        c.reserve.charger(RMEM0 - 1);
+        assert!(c.prevoir(1000, false));
+        assert_eq!((c.reserve.avance(), c.reserve.prises()), (8192 - 4095, 8192));
+        c.taille_vraie_reception += 1000;
+        c.reserve.charger(1000);
+        assert!(!c.prevoir(4000, false), "plus sous le minimum");
+        // L'avance couvre : accordé sans rien demander, même à la limite.
+        c.memoire = Memoire::Limite;
+        assert!(c.prevoir(3097, false));
+        assert!(!c.prevoir(3098, false));
+        assert!(c.memoire_tenue());
+        // Un envoi refusé ramène SO_SNDBUF à la moitié de la file, et passe si la
+        // file y est déjà (`sk_stream_moderate_sndbuf`) ; fixé, SO_SNDBUF reste, et
+        // sous lui, l'envoi attend.
+        let mut d = cas();
+        d.memoire = Memoire::Limite;
+        d.sndbuf = 100_000;
+        d.file_envoi = 20_000;
+        d.reserve.charger(20_000);
+        assert!(!d.prevoir(super::super::TETE, false) && d.sndbuf == 100_000);
+        assert!(d.prevoir(super::super::TETE, true));
+        assert_eq!(d.sndbuf, 10_000);
+        let mut d = cas();
+        d.memoire = Memoire::Limite;
+        d.sndbuf = 100_000;
+        d.sndbuf_fixe = true;
+        d.file_envoi = 20_000;
+        d.reserve.charger(20_000);
+        assert!(!d.prevoir(super::super::TETE, true));
+        assert_eq!(d.sndbuf, 100_000);
+        // La moitié d'une petite file : pas sous SOCK_MIN_SNDBUF, et la file sous lui attend.
+        let mut d = cas();
+        d.memoire = Memoire::Limite;
+        d.file_envoi = 1000;
+        d.reserve.charger(1000);
+        assert!(!d.prevoir(super::super::TETE, true));
+        assert_eq!(d.sndbuf, super::super::SNDBUF_MIN);
     }
 
     /// `tcp_select_initial_window`.
@@ -1076,7 +1120,7 @@ mod tests {
         let base = c.rcv_nxt;
         let places = [1000u32, 2000, 3000, 4000, 5000];
         for p in places {
-            c.hors_ordre.ranger(base + p, octets(500, 1000)).unwrap();
+            c.hors_ordre.ranger(base + p, octets(500, 1000), &mut c.reserve).unwrap();
         }
         c.nb_blocs = 2;
         // Le segment arrive après tout : rien à jeter.
@@ -1109,7 +1153,9 @@ mod tests {
         c.reception.push_back(Recu::from(octets(100, 2000)));
         c.reception.push_back(Recu::from(octets(3700, 8000)));
         c.taille_vraie_reception = 12_000;
+        reserve_tenue(&mut c);
         c.fondre_reception();
+        assert!(c.memoire_tenue());
         let tailles: Vec<usize> = c.reception.iter().map(|p| p.longueur()).collect();
         assert_eq!(tailles, vec![1000, TAILLE_FONTE, 24]);
         // Le tout, moins ce qui a été rendu, plus ce qui a été fait.
@@ -1165,7 +1211,7 @@ mod tests {
         e.rcvbuf_max = 1 << 30;
         e.rcvbuf = 1000;
         e.espace.octets = 50_000;
-        e.hors_ordre.ranger(e.rcv_nxt + 1000, octets(500, 1000)).unwrap();
+        e.hors_ordre.ranger(e.rcv_nxt + 1000, octets(500, 1000), &mut e.reserve).unwrap();
         e.rcvbuf_suit(50_000);
         assert_eq!(e.rcvbuf, 2 * (100_000 + 1500));
     }
@@ -1280,24 +1326,24 @@ mod tests {
         c.rcvbuf = 10_000;
         c.rcvbuf_fixe = true;
         let base = c.rcv_nxt;
-        // La file vide : la place est là, quel que soit le segment (la règle ne compte que
-        // ce que la file garde), et la mémoire est accordée.
+        // La file vide : la place est là, même pour un segment plus grand que SO_RCVBUF (la
+        // règle ne compte que ce que la file garde), et la mémoire est accordée.
         assert!(c.peut_recevoir());
-        assert!(c.reserver_reception(base));
+        assert!(c.reserver_reception(base, 20_000));
         // Rien en mémoire : `elaguer` ne peut rien.
         assert!(!c.elaguer(base));
         // 12 000 de hors d'ordre dans 10 000 : on jette ce qui suit `seq`, par la fin,
         // jusqu'à ce que la file n'y dépasse plus.
         for k in 1..=6u32 {
-            c.hors_ordre.ranger(base + k * 1000, octets(100, 2000)).unwrap();
+            c.hors_ordre.ranger(base + k * 1000, octets(100, 2000), &mut c.reserve).unwrap();
         }
         assert_eq!(c.memoire_reception(), 12_000);
         assert!(!c.peut_recevoir());
-        assert!(c.reserver_reception(base));
+        assert!(c.reserver_reception(base, 2000));
         assert_eq!(c.memoire_reception(), 10_000);
         // Le hors d'ordre qui précède reste : pas de place, faux.
-        c.hors_ordre.ranger(base + 7000, octets(100, 2000)).unwrap();
-        assert!(!c.reserver_reception(base + 500_000));
+        c.hors_ordre.ranger(base + 7000, octets(100, 2000), &mut c.reserve).unwrap();
+        assert!(!c.reserver_reception(base + 500_000, 2000));
         // Sous pression, la file sous SO_RCVBUF : `rcv_ssthresh` réduit.
         c.rcvbuf = 20_000;
         c.memoire = Memoire::Pression;
@@ -1313,13 +1359,15 @@ mod tests {
         let mut d = cas();
         d.rcvbuf = 100_000;
         let b = d.rcv_nxt;
-        d.hors_ordre.ranger(b + 1000, octets(100, 3000)).unwrap();
-        d.hors_ordre.ranger(b + 2000, octets(100, 3000)).unwrap();
+        d.hors_ordre.ranger(b + 1000, octets(100, 3000), &mut d.reserve).unwrap();
+        d.hors_ordre.ranger(b + 2000, octets(100, 3000), &mut d.reserve).unwrap();
         d.memoire = Memoire::Excedent;
-        assert!(d.reserver_reception(b));
+        assert!(d.reserver_reception(b, 100));
         assert!(d.hors_ordre.vide(), "sous pression, on va jusqu'au bout");
+        // À la limite, ce que l'avance ne couvre pas est refusé.
         d.memoire = Memoire::Limite;
-        assert!(!d.reserver_reception(b));
+        assert!(d.reserver_reception(b, 100));
+        assert!(!d.reserver_reception(b, 5000));
     }
 
     /// Le rendement qui ne dépasse pas la limite d'une page, et la fin de la file.
@@ -1458,7 +1506,7 @@ mod tests {
         c.rcvbuf = 8000;
         let base = c.rcv_nxt;
         for p in [1000u32, 2000, 3000, 4000, 5000] {
-            c.hors_ordre.ranger(base + p, octets(500, 1000)).unwrap();
+            c.hors_ordre.ranger(base + p, octets(500, 1000), &mut c.reserve).unwrap();
         }
         // Au départ tout tient (la taille vraie du hors d'ordre : 5000) ; un huitième est
         // jeté quand même.
@@ -1494,11 +1542,11 @@ mod tests {
             let base = c.rcv_nxt;
             // Trois petits isolés, de 1000 en taille vraie, puis une suite de deux à fondre.
             for p in [1000u32, 3000, 5000] {
-                c.hors_ordre.ranger(base + p, octets(100, 1000)).unwrap();
+                c.hors_ordre.ranger(base + p, octets(100, 1000), &mut c.reserve).unwrap();
             }
             // (Le second d'abord, pour qu'ils ne se fondent pas à l'arrivée.)
-            c.hors_ordre.ranger(base + 7100, octets(100, 2000)).unwrap();
-            c.hors_ordre.ranger(base + 7000, octets(100, 2000)).unwrap();
+            c.hors_ordre.ranger(base + 7100, octets(100, 2000), &mut c.reserve).unwrap();
+            c.hors_ordre.ranger(base + 7000, octets(100, 2000), &mut c.reserve).unwrap();
             c
         };
         let mut c = prete(8000);

@@ -3427,6 +3427,7 @@ pub fn getsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
                 let place = lire_longueur(&mut l)? as usize;
                 let mut o = [0u8; 36];
                 for (i, v) in memoire_de_la_socket(s).iter().enumerate() {
+                    // (Des `u32` ; l'avance, un `int`, peut être négative.)
                     o[4 * i..4 * i + 4].copy_from_slice(&(*v as u32).to_le_bytes());
                 }
                 let n = place.min(o.len());
@@ -3529,28 +3530,27 @@ pub fn getsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
 ///   - WMEM_ALLOC : ce qui est envoyé et pas encore rendu (par la carte ; pour
 ///     AF_UNIX, par la lecture du pair) ;
 ///   - FWD_ALLOC : l'avance de la réserve de la socket (`sk_forward_alloc`,
-///     `inet::reserve`) : ce qui reste des pages prises pour UDP ; 0 pour TCP,
-///     qui compte sa mémoire à l'octet, à chaque événement (tcp.rs, `MEMOIRE`),
-///     sans avance, et ailleurs (AF_UNIX, ping et les sockets brutes ne
-///     comptent pas leur mémoire par pages chez Linux : pas de
-///     `memory_allocated` à leur protocole) ;
+///     `inet::reserve`) : ce qui reste des pages prises pour TCP et UDP ; 0
+///     ailleurs (AF_UNIX, ping et les sockets brutes ne comptent pas leur
+///     mémoire par pages chez Linux : pas de `memory_allocated` à leur
+///     protocole) ;
 ///   - WMEM_QUEUED : la file d'envoi de TCP (0 ailleurs) ;
 ///   - OPTMEM : la mémoire des options (`sk_omem_alloc`) : les adhésions à des
 ///     groupes et leurs listes de sources, les avis de MSG_ZEROCOPY ;
 ///   - BACKLOG : la file `backlog` de TCP ;
 ///   - DROPS : ce qui a été jeté en arrivant pour elle (`Socket::pertes`).
-fn memoire_de_la_socket(s: &Socket) -> [usize; 9] {
+fn memoire_de_la_socket(s: &Socket) -> [i64; 9] {
     let (reception, envoyes, file_envoi, backlog, avance) = match s.protocole {
         Protocole::Tcp => {
             // La réception du flux, et la file d'erreurs : un seul `sk_rmem_alloc`.
-            let [r, e, f, b] = tcp::memoire(s);
-            (r + s.reception.verrouiller().octets, e, f, b, 0)
+            let ([r, e, f, b], avance) = tcp::memoire(s);
+            (r + s.reception.verrouiller().octets, e, f, b, avance)
         }
         Protocole::Unix => (0, unix::envoyes(s), 0, 0, 0),
-        // (L'avance d'UDP : sa réserve, udp.rs, jamais négative ; celle de ping reste à 0.)
+        // (L'avance d'UDP : sa réserve, udp.rs ; celle de ping reste à 0.)
         _ => {
             let r = s.reception.verrouiller();
-            (r.octets, s.envois.as_ref().map_or(0, |e| e.octets()), 0, 0, r.reserve.avance() as usize)
+            (r.octets, s.envois.as_ref().map_or(0, |e| e.octets()), 0, 0, r.reserve.avance())
         }
     };
     let (rcvbuf, sndbuf) = match s.protocole {
@@ -3558,7 +3558,9 @@ fn memoire_de_la_socket(s: &Socket) -> [usize; 9] {
         _ => (s.rcvbuf.load(Ordering::Relaxed), s.sndbuf.load(Ordering::Relaxed)),
     };
     let options = s.memoire_des_options();
-    [reception, rcvbuf as usize, envoyes, sndbuf as usize, avance, file_envoi, options, backlog, s.pertes.load(Ordering::Relaxed) as usize]
+    let mut m = [reception, rcvbuf as usize, envoyes, sndbuf as usize, 0, file_envoi, options, backlog, s.pertes.load(Ordering::Relaxed) as usize].map(|v| v as i64);
+    m[4] = avance;
+    m
 }
 
 /// La valeur d'une option de SOL_SOCKET, et sa longueur (un entier, sauf

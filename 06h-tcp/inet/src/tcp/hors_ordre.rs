@@ -24,8 +24,15 @@
 //! jette rien (les octets en double restent), là où nous retirons la charge
 //! recouverte. Le compte suit ce que chacun jette, chaque `sk_buff` pour ses
 //! segments (`sk_drops_skbadd` : un `sk_buff` fondu en porte plusieurs).
+//!
+//! La mémoire suit Linux pas à pas (`r`, la réserve de la connexion, reserve.rs) :
+//! un `sk_buff` rangé est chargé (`skb_set_owner_r`), après qu'ont été rendus ceux
+//! qu'il recouvre ; une fusion charge ce qu'elle ajoute ; un `sk_buff` jeté est
+//! déchargé (`tcp_drop_reason`, `sock_rfree`). Ce qui passe dans la file de lecture
+//! reste chargé : la connexion le reprend (`suivante`).
 
 use super::{Charge, Recu, apres, avant};
+use crate::reserve::Reserve;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -94,7 +101,7 @@ impl<P: Charge> HorsOrdre<P> {
     /// (`tcp_ooo_try_coalesce`, tcp/recus.rs : avec `ooo_last_skb`, ou celle que trouve
     /// la descente dans l'arbre), mais pas si nous en avons retiré un début déjà là :
     /// chez Linux, elle commencerait encore avant la fin de la précédente.
-    pub fn ranger(&mut self, mut seq: u32, charge: impl Into<Recu<P>>) -> Result<Option<(u32, u32)>, ()> {
+    pub fn ranger(&mut self, mut seq: u32, charge: impl Into<Recu<P>>, r: &mut Reserve) -> Result<Option<(u32, u32)>, ()> {
         let mut charge = charge.into();
         let debut = seq;
         let fin_charge = seq.wrapping_add(charge.longueur() as u32);
@@ -137,6 +144,7 @@ impl<P: Charge> HorsOrdre<P> {
             match precedente.1.fondre(charge) {
                 Ok(delta) => {
                     self.taille_vraie += delta;
+                    r.charger(delta);
                     return Ok(doublon);
                 }
                 Err(c) => charge = c,
@@ -150,6 +158,7 @@ impl<P: Charge> HorsOrdre<P> {
                 etendre_doublon(&mut doublon, d, f);
                 if let Some((_, p)) = self.file.remove(i) {
                     self.taille_vraie = self.taille_vraie.saturating_sub(p.taille_vraie());
+                    r.decharger(p.taille_vraie());
                     self.jeter(&p);
                 }
                 continue;
@@ -164,6 +173,7 @@ impl<P: Charge> HorsOrdre<P> {
             break;
         }
         self.taille_vraie += charge.taille_vraie();
+        r.charger(charge.taille_vraie());
         // La place est prise plus haut.
         self.file.insert(i, (seq, charge));
         Ok(doublon)
@@ -173,8 +183,10 @@ impl<P: Charge> HorsOrdre<P> {
     /// comblé), sans ce qui précède `rcv_nxt`, et s'il en avait (alors il ne se fondra
     /// pas à la file de lecture : chez Linux, il commence avant sa fin) ; None : il
     /// reste un trou, ou la file est vide. Ce qu'il a de commun avec ce qui était déjà
-    /// reçu, avant `dsack_haut`, va dans `doublon` (`tcp_ofo_queue`).
-    pub fn suivante(&mut self, rcv_nxt: u32, dsack_haut: u32, doublon: &mut Option<(u32, u32)>) -> Option<(Recu<P>, bool)> {
+    /// reçu, avant `dsack_haut`, va dans `doublon` (`tcp_ofo_queue`). Il reste chargé
+    /// (à l'appelant d'en décharger ce que sa fusion rend) ; un `sk_buff` déjà reçu
+    /// en entier, jeté, est déchargé.
+    pub fn suivante(&mut self, rcv_nxt: u32, dsack_haut: u32, doublon: &mut Option<(u32, u32)>, r: &mut Reserve) -> Option<(Recu<P>, bool)> {
         loop {
             let e = self.file.front()?;
             if apres(e.0, rcv_nxt) {
@@ -190,6 +202,7 @@ impl<P: Charge> HorsOrdre<P> {
             if deja >= p.longueur() {
                 // Déjà reçue tout entière (par une retransmission plus
                 // grande) : jetée (TCP_OFO_DROP).
+                r.decharger(p.taille_vraie());
                 self.jeter(&p);
                 continue;
             }
@@ -208,13 +221,14 @@ impl<P: Charge> HorsOrdre<P> {
     }
 
     /// Jette la charge la plus lointaine, pour faire de la place à ce qui
-    /// arrive dans l'ordre (`tcp_prune_ofo_queue`) ; rend sa taille vraie (0 :
-    /// il n'y avait rien).
-    pub fn jeter_la_derniere(&mut self) -> usize {
+    /// arrive dans l'ordre (`tcp_prune_ofo_queue`), déchargée ; rend sa taille
+    /// vraie (0 : il n'y avait rien).
+    pub fn jeter_la_derniere(&mut self, r: &mut Reserve) -> usize {
         match self.file.pop_back() {
             Some((_, p)) => {
                 let v = p.taille_vraie();
                 self.taille_vraie = self.taille_vraie.saturating_sub(v);
+                r.decharger(v);
                 self.jeter(&p);
                 v
             }
@@ -226,7 +240,7 @@ impl<P: Charge> HorsOrdre<P> {
     /// de `taille` octets, à partir de son premier paquet de mauvais rendement (d'après
     /// `ratio`). Une suite d'un seul petit paquet n'y gagnerait rien, et s'il y en a
     /// beaucoup (plus de `limite` en taille vraie), la mémoire n'est pas là : on s'arrête.
-    pub fn fondre(&mut self, taille: usize, limite: usize, ratio: u8) {
+    pub fn fondre(&mut self, taille: usize, limite: usize, ratio: u8, r: &mut Reserve) {
         let mut petits = 0;
         let mut i = 0;
         while i < self.file.len() {
@@ -248,7 +262,7 @@ impl<P: Charge> HorsOrdre<P> {
             }
             if j > i + 1 || bout.wrapping_sub(debut) as usize >= taille {
                 let avant_ = self.file.len();
-                self.recopier(i, j, bout, taille, ratio);
+                self.recopier(i, j, bout, taille, ratio, r);
                 // Toute la suite occupe maintenant moins, ou autant, de places.
                 i = (j + self.file.len()).saturating_sub(avant_);
             } else {
@@ -268,7 +282,10 @@ impl<P: Charge> HorsOrdre<P> {
     /// déjà recopiés ne le sont pas une seconde fois, sinon le flux en porterait deux
     /// exemplaires. Une entrée sans rien de neuf est rendue (`tcp_collapse_one`, pas une
     /// perte), sauf après le dernier octet recopié : elle attend, `suivante` la jettera.
-    fn recopier(&mut self, i: usize, mut j: usize, bout: u32, taille: usize, ratio: u8) {
+    ///
+    /// La mémoire, dans l'ordre de `tcp_collapse` : chaque paquet neuf est chargé
+    /// (`skb_set_owner_r`), puis les anciens qu'il a fini de recopier sont rendus.
+    fn recopier(&mut self, i: usize, mut j: usize, bout: u32, taille: usize, ratio: u8, r: &mut Reserve) {
         let gaspille = |p: &Recu<P>| ((p.taille_vraie() as i64 * ratio as i64) >> 8) > p.longueur() as i64;
         // Le premier numéro à recopier, et l'entrée où il est.
         let mut debut = self.file[i].0;
@@ -282,6 +299,7 @@ impl<P: Charge> HorsOrdre<P> {
             if !avant(debut, apres_elle) {
                 if let Some((_, p)) = self.file.remove(premier) {
                     self.taille_vraie = self.taille_vraie.saturating_sub(p.taille_vraie());
+                    r.decharger(p.taille_vraie());
                 }
                 j -= 1;
                 continue;
@@ -327,6 +345,7 @@ impl<P: Charge> HorsOrdre<P> {
         for neuve in &neuves {
             let v = neuve.1.taille_vraie();
             self.taille_vraie += v;
+            r.charger(v);
             while avant(vu, fin(neuve)) {
                 let Some(e) = self.file.get(premier) else { break };
                 let f = fin(e);
@@ -337,6 +356,7 @@ impl<P: Charge> HorsOrdre<P> {
                     && let Some((_, p)) = self.file.remove(premier)
                 {
                     self.taille_vraie = self.taille_vraie.saturating_sub(p.taille_vraie());
+                    r.decharger(p.taille_vraie());
                 }
             }
         }
@@ -347,9 +367,10 @@ impl<P: Charge> HorsOrdre<P> {
         }
     }
 
-    /// Jette tout (la connexion se ferme ; pas des pertes : `tcp_done` purge sans
-    /// `sk_drops`).
-    pub fn vider(&mut self) {
+    /// Jette tout, déchargé (la connexion se ferme ; pas des pertes : `tcp_done`
+    /// purge sans `sk_drops`).
+    pub fn vider(&mut self, r: &mut Reserve) {
+        r.decharger(self.taille_vraie);
         self.file.clear();
         self.taille_vraie = 0;
     }
@@ -359,6 +380,7 @@ impl<P: Charge> HorsOrdre<P> {
 mod tests {
     use super::super::essais::{octets, Octets};
     use super::*;
+    use crate::reserve::Reserve;
     use alloc::vec;
 
     fn charge(n: usize) -> Octets {
@@ -377,26 +399,28 @@ mod tests {
     /// `tcp_data_queue_ofo` : ce qui est déjà là, et ce qui le chevauche.
     #[test]
     fn ranger_() {
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        assert_eq!(h.ranger(100, charge(10)), Ok(None));
+        assert_eq!(h.ranger(100, charge(10), &mut r), Ok(None));
         assert_eq!(h.taille_vraie, 20);
         // Entièrement couvert : le doublon, rien de plus.
-        assert_eq!(h.ranger(102, charge(4)), Ok(Some((102, 106))));
-        assert_eq!(h.ranger(100, charge(10)), Ok(Some((100, 110))));
+        assert_eq!(h.ranger(102, charge(4), &mut r), Ok(Some((102, 106))));
+        assert_eq!(h.ranger(100, charge(10), &mut r), Ok(Some((100, 110))));
         assert_eq!(h.file.len(), 1);
         // Son début est déjà là : retiré, et dit.
-        assert_eq!(h.ranger(105, charge(10)), Ok(Some((105, 110))));
+        assert_eq!(h.ranger(105, charge(10), &mut r), Ok(Some((105, 110))));
         assert_eq!(h.file.len(), 2);
         assert_eq!(h.file[1].0, 110);
         assert_eq!(h.file[1].1.longueur(), 5);
         // Il couvre tout un autre : celui-là disparaît, et sa taille avec lui.
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(100, charge(5)).unwrap();
-        assert_eq!(h.ranger(90, charge(30)), Ok(Some((100, 105))));
+        h.ranger(100, charge(5), &mut r).unwrap();
+        assert_eq!(h.ranger(90, charge(30), &mut r), Ok(Some((100, 105))));
         assert_eq!(h.file.len(), 1);
         assert_eq!(h.taille_vraie, 60);
         // Vide : rien.
-        assert_eq!(h.ranger(500, charge(0)), Ok(None));
+        assert_eq!(h.ranger(500, charge(0), &mut r), Ok(None));
         assert_eq!(h.file.len(), 1);
     }
 
@@ -404,21 +428,22 @@ mod tests {
     /// volée : 256 rendus) ; pas ce qui le précède, ni ce dont un début était déjà là.
     #[test]
     fn fondre_a_l_arrivee() {
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(100, octets(10, 1000)).unwrap();
-        h.ranger(110, octets(10, 1000)).unwrap();
+        h.ranger(100, octets(10, 1000), &mut r).unwrap();
+        h.ranger(110, octets(10, 1000), &mut r).unwrap();
         assert_eq!((h.file.len(), h.taille_vraie), (1, 2000 - 256));
         assert_eq!((h.file[0].1.longueur(), h.file[0].1.segments()), (20, 2));
         // Devant : rangé à part.
-        h.ranger(90, octets(10, 1000)).unwrap();
+        h.ranger(90, octets(10, 1000), &mut r).unwrap();
         assert_eq!(h.file.len(), 2);
         // Un début déjà là (120..125) : rogné, rangé à part.
-        h.ranger(115, octets(10, 1000)).unwrap();
+        h.ranger(115, octets(10, 1000), &mut r).unwrap();
         assert_eq!((h.file.len(), h.taille_vraie), (3, 4000 - 256));
         // Jetée, une `sk_buff` fondue compte ses segments.
         assert_eq!(h.prendre_jetees(), 0);
-        h.jeter_la_derniere();
-        h.jeter_la_derniere();
+        h.jeter_la_derniere(&mut r);
+        h.jeter_la_derniere(&mut r);
         assert_eq!(h.prendre_jetees(), 3);
     }
 
@@ -426,17 +451,19 @@ mod tests {
     /// n'en dit aucun doublon (`coalesce_done` saute `merge_right`, `tcp_data_queue_ofo`).
     #[test]
     fn fondue_elle_ne_retire_pas_les_suivantes() {
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(100, octets(10, 1000)).unwrap();
-        h.ranger(130, octets(10, 1000)).unwrap();
-        assert_eq!(h.ranger(110, octets(30, 1000)), Ok(None));
+        h.ranger(100, octets(10, 1000), &mut r).unwrap();
+        h.ranger(130, octets(10, 1000), &mut r).unwrap();
+        assert_eq!(h.ranger(110, octets(30, 1000), &mut r), Ok(None));
         assert_eq!((h.file.len(), h.file[0].0, h.file[0].1.longueur()), (2, 100, 40));
         assert_eq!((h.file[1].0, h.file[1].1.longueur()), (130, 10));
         // Non fondue (la précédente ne finit pas là), elle retire ce qu'elle couvre, et le dit.
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(100, octets(10, 1000)).unwrap();
-        h.ranger(130, octets(10, 1000)).unwrap();
-        assert_eq!(h.ranger(120, octets(30, 1000)), Ok(Some((130, 140))));
+        h.ranger(100, octets(10, 1000), &mut r).unwrap();
+        h.ranger(130, octets(10, 1000), &mut r).unwrap();
+        assert_eq!(h.ranger(120, octets(30, 1000), &mut r), Ok(Some((130, 140))));
         assert_eq!(h.file.len(), 2);
     }
 
@@ -447,9 +474,9 @@ mod tests {
     }
 
     /// Le flux que rend la file à partir de `rcv_nxt`, jusqu'au premier trou.
-    fn relire(h: &mut HorsOrdre<Octets>, mut rcv_nxt: u32) -> Vec<u8> {
+    fn relire(h: &mut HorsOrdre<Octets>, mut rcv_nxt: u32, r: &mut Reserve) -> Vec<u8> {
         let mut lu = Vec::new();
-        while let Some((p, _)) = h.suivante(rcv_nxt, rcv_nxt, &mut None) {
+        while let Some((p, _)) = h.suivante(rcv_nxt, rcv_nxt, &mut None, r) {
             rcv_nxt += p.longueur() as u32;
             p.morceaux().for_each(|o| lu.extend_from_slice(o));
         }
@@ -464,27 +491,29 @@ mod tests {
         // (la suivante, jusqu'où va le flux) : recouverte en entier, puis à moitié.
         for (suivante, fin) in [((130, 10), 140), ((130, 30), 160)] {
             for taille in [7, 25, 4096] {
+                let mut r = Reserve::new();
                 let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-                h.ranger(100, du_flux(100, 10, 1000)).unwrap();
-                h.ranger(suivante.0, du_flux(suivante.0, suivante.1, 1000)).unwrap();
-                h.ranger(110, du_flux(110, 30, 1000)).unwrap();
+                h.ranger(100, du_flux(100, 10, 1000), &mut r).unwrap();
+                h.ranger(suivante.0, du_flux(suivante.0, suivante.1, 1000), &mut r).unwrap();
+                h.ranger(110, du_flux(110, 30, 1000), &mut r).unwrap();
                 assert_eq!(h.file.len(), 2, "la suivante reste");
-                h.fondre(taille, 1 << 20, 128);
+                h.fondre(taille, 1 << 20, 128, &mut r);
                 let vraie: usize = h.file.iter().map(|e| e.1.taille_vraie()).sum();
                 assert_eq!(h.taille_vraie, vraie);
-                assert_eq!(relire(&mut h, 100), flux(100, fin), "recopie par {taille}, le flux jusqu'a {fin}");
+                assert_eq!(relire(&mut h, 100, &mut r), flux(100, fin), "recopie par {taille}, le flux jusqu'a {fin}");
             }
         }
     }
 
     #[test]
     fn fondre_une_suite() {
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
         // Deux suites : 100..300 (mauvais rendement), 500..600 (seule, petite).
-        h.ranger(100, octets(100, 1000)).unwrap();
-        h.ranger(200, octets(100, 1000)).unwrap();
-        h.ranger(500, octets(100, 1000)).unwrap();
-        h.fondre(150, 1 << 20, 128);
+        h.ranger(100, octets(100, 1000), &mut r).unwrap();
+        h.ranger(200, octets(100, 1000), &mut r).unwrap();
+        h.ranger(500, octets(100, 1000), &mut r).unwrap();
+        h.fondre(150, 1 << 20, 128, &mut r);
         // 100..300, recopié par 150 ; le reste, tel quel.
         assert_eq!(h.file.len(), 3);
         assert_eq!((h.file[0].0, h.file[0].1.longueur()), (100, 150));
@@ -493,14 +522,16 @@ mod tests {
         let vraie: usize = h.file.iter().map(|e| e.1.taille_vraie()).sum();
         assert_eq!(h.taille_vraie, vraie);
         // Une seule entrée, assez grande pour la taille : recopiée aussi.
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(100, octets(100, 1000)).unwrap();
-        h.fondre(100, 1 << 20, 128);
+        h.ranger(100, octets(100, 1000), &mut r).unwrap();
+        h.fondre(100, 1 << 20, 128, &mut r);
         assert_ne!(h.file[0].1.taille_vraie(), 1000);
         // Une de plus petite que la taille : non.
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(100, octets(100, 1000)).unwrap();
-        h.fondre(101, 1 << 20, 128);
+        h.ranger(100, octets(100, 1000), &mut r).unwrap();
+        h.fondre(101, 1 << 20, 128, &mut r);
         assert_eq!(h.file[0].1.taille_vraie(), 1000);
     }
 
@@ -509,21 +540,22 @@ mod tests {
     #[test]
     fn fondre_s_arrete_a_la_limite() {
         let prete = || {
+            let mut r = Reserve::new();
             let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-            h.ranger(100, octets(10, 1000)).unwrap();
-            h.ranger(200, octets(10, 1000)).unwrap();
+            h.ranger(100, octets(10, 1000), &mut r).unwrap();
+            h.ranger(200, octets(10, 1000), &mut r).unwrap();
             // (Le second d'abord : rangé ensuite devant lui, le premier ne s'y fond pas.)
-            h.ranger(310, octets(10, 1000)).unwrap();
-            h.ranger(300, octets(10, 1000)).unwrap();
-            h
+            h.ranger(310, octets(10, 1000), &mut r).unwrap();
+            h.ranger(300, octets(10, 1000), &mut r).unwrap();
+            (h, r)
         };
         // Au-delà de la limite : la dernière suite n'est pas vue.
-        let mut h = prete();
-        h.fondre(3000, 1999, 128);
+        let (mut h, mut r) = prete();
+        h.fondre(3000, 1999, 128, &mut r);
         assert_eq!(h.file.len(), 4);
         // Tout juste à la limite : on continue.
-        let mut h = prete();
-        h.fondre(3000, 2000, 128);
+        let (mut h, mut r) = prete();
+        h.fondre(3000, 2000, 128, &mut r);
         assert_eq!(h.file.len(), 3);
     }
 
@@ -532,15 +564,17 @@ mod tests {
     fn recopier_le_mauvais_rendement() {
         // Rendement : (vraie × ratio) >> 8 > longueur.
         // (Le second d'abord, pour qu'ils ne se fondent pas à l'arrivée.)
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(200, octets(100, 200)).unwrap();
-        h.ranger(100, octets(100, 200)).unwrap();
-        h.fondre(1000, 1 << 20, 128);
+        h.ranger(200, octets(100, 200), &mut r).unwrap();
+        h.ranger(100, octets(100, 200), &mut r).unwrap();
+        h.fondre(1000, 1 << 20, 128, &mut r);
         assert_eq!(h.file.len(), 2, "tout juste bon : (200 × 128) >> 8 = 100");
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(200, octets(100, 202)).unwrap();
-        h.ranger(100, octets(100, 200)).unwrap();
-        h.fondre(1000, 1 << 20, 128);
+        h.ranger(200, octets(100, 202), &mut r).unwrap();
+        h.ranger(100, octets(100, 200), &mut r).unwrap();
+        h.fondre(1000, 1 << 20, 128, &mut r);
         assert_eq!(h.file.len(), 2, "le premier reste, le second recopié");
         assert_eq!(h.file[0].1.taille_vraie(), 200);
         assert_ne!(h.file[1].1.taille_vraie(), 202);
@@ -549,23 +583,25 @@ mod tests {
     /// Ce que la file jette lui compte, élaguée comprise ; pas ce que vide la fin.
     #[test]
     fn les_jetees() {
+        let mut r = Reserve::new();
         let mut h = HorsOrdre::new();
-        h.ranger(1000, charge(100)).unwrap();
-        h.ranger(2000, charge(100)).unwrap();
+        h.ranger(1000, charge(100), &mut r).unwrap();
+        h.ranger(2000, charge(100), &mut r).unwrap();
         assert_eq!(h.prendre_jetees(), 0);
-        assert!(h.jeter_la_derniere() > 0);
+        assert!(h.jeter_la_derniere(&mut r) > 0);
         assert_eq!(h.prendre_jetees(), 1);
         assert_eq!(h.prendre_jetees(), 0);
-        h.vider();
+        h.vider(&mut r);
         assert_eq!(h.prendre_jetees(), 0);
     }
 
     /// La connexion se ferme : tout s'en va.
     #[test]
     fn vider_() {
+        let mut r = Reserve::new();
         let mut h: HorsOrdre<Octets> = HorsOrdre::new();
-        h.ranger(1000, octets(100, 200)).unwrap();
-        h.vider();
+        h.ranger(1000, octets(100, 200), &mut r).unwrap();
+        h.vider(&mut r);
         assert!(h.vide());
         assert_eq!(h.taille_vraie, 0);
     }

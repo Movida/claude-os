@@ -222,7 +222,7 @@ fn les_ack_comprimes() {
         c.ack.rapides = 0;
         c.ack.rcv_mss = 1000;
         c.rcv_wup = c.rcv_nxt;
-        c.hors_ordre.ranger(c.rcv_nxt + 100, octets(1, 600)).ok();
+        c.hors_ordre.ranger(c.rcv_nxt + 100, octets(1, 600), &mut c.reserve).ok();
         c.comprime_rcv_nxt = c.rcv_nxt;
         c.ack_dupliques = TCP_REORDERING;
         if srtt != 0 {

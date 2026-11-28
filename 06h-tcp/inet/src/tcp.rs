@@ -87,6 +87,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use formats::reseau::tcp::{self, Tcp};
+use crate::reserve::Reserve;
 use crate::snmp::{self, Mib};
 
 pub mod attente;
@@ -219,6 +220,9 @@ pub const SNDBUF_MAX: usize = 4 << 20;
 pub const RCVBUF_MAX: usize = 32 << 20;
 /// La mémoire garantie à une socket au-delà de sa juste part (`tcp_wmem[0]`).
 const WMEM0: usize = 4096;
+/// Le plus petit SO_SNDBUF (`SOCK_MIN_SNDBUF` : deux `sk_buff` de 2 Kio et leurs
+/// structures), où la mémoire de TCP qui manque peut le ramener.
+pub const SNDBUF_MIN: usize = 4608;
 
 /// Le plus grand degré de réordonnancement qu'on estime (`tcp_max_reordering`).
 const TCP_MAX_REORDERING: u32 = 300;
@@ -1226,6 +1230,10 @@ pub struct Tcb<P: Charge> {
     /// voient. La file est au noyau, pas au moteur : il en pose ici la
     /// mémoire chaque fois qu'il prend la connexion (`Possede::descendre`).
     pub memoire_erreurs: usize,
+    /// La réserve de mémoire de la connexion (`sk_forward_alloc`, reserve.rs) :
+    /// ses files d'envoi et de réception y chargent leurs `sk_buff`, aux mêmes
+    /// endroits que Linux, et le noyau compte ses pages dans celles de TCP.
+    pub reserve: Reserve,
     /// Le numéro du FIN de l'autre, arrivé après un trou, et la taille vraie de son
     /// paquet s'il est seul (un `sk_buff` vide : il compte dans la file hors d'ordre, et
     /// s'y range comme les autres).
@@ -1509,6 +1517,7 @@ impl<P: Charge> Tcb<P> {
             segments_recus: 1,
             hors_ordre: HorsOrdre::new(),
             memoire_erreurs: 0,
+            reserve: Reserve::new(),
             fin_hors_ordre: None,
             rcv_lu: 0,
             urgents_annonces: 0,
@@ -2116,7 +2125,10 @@ impl<P: Charge> Tcb<P> {
         }
         match self.fin_en_file {
             FinEnFile::Seul(_) if !place => return,
-            FinEnFile::Seul(v) => self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(v),
+            FinEnFile::Seul(v) => {
+                self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(v);
+                self.reserve.decharger(v);
+            }
             FinEnFile::AvecLeDernier | FinEnFile::Aucun => {}
         }
         self.fin_en_file = FinEnFile::Aucun;
@@ -2257,6 +2269,7 @@ impl<P: Charge> Tcb<P> {
                 && let Some(p) = self.reception.pop_front()
             {
                 self.taille_vraie_reception = self.taille_vraie_reception.saturating_sub(p.taille_vraie());
+                self.reserve.decharger(p.taille_vraie());
             }
         }
     }
@@ -2324,14 +2337,74 @@ impl<P: Charge> Tcb<P> {
         }
     }
 
-    /// La mémoire que garde la connexion, en octets : la réception du flux
-    /// et la file d'envoi, en taille vraie (sans les pages de pur MSG_ZEROCOPY,
-    /// que Linux n'y charge pas) : le compte de `tcp_mem`, sans la file
-    /// d'erreurs de la socket, que Linux n'y charge pas non plus
-    /// (`sock_queue_err_skb`). (La juste part d'une socket sous pression, elle,
-    /// la compte : `sk_rmem_alloc`, le noyau l'ajoute.)
+    /// Ce que la connexion a chargé dans sa réserve (`sk_mem_charge`), en octets :
+    /// la réception du flux et la file d'envoi, en taille vraie, sans les pages de
+    /// pur MSG_ZEROCOPY ni la file d'erreurs de la socket, que Linux n'y charge pas
+    /// (`skb_zcopy_pure`, `sock_queue_err_skb`). Avec l'avance, ce sont les pages
+    /// prises (`memoire_tenue`), que le noyau compte dans celles de TCP.
     pub fn memoire(&self) -> usize {
         self.memoire_du_flux() + self.memoire_envoi_chargee()
+    }
+
+    /// Ce que regarde la juste part d'une socket sous pression
+    /// (`__sk_mem_raise_allocated` : `sk_wmem_queued`, `sk_rmem_alloc` et l'avance) :
+    /// toute la file d'envoi, la réception avec la file d'erreurs, l'avance.
+    pub fn memoire_de_la_part(&self) -> usize {
+        (self.memoire_envoi() as i64 + self.memoire_reception() as i64 + self.reserve.avance()).max(0) as usize
+    }
+
+    /// L'invariant de la réserve : ce qui est chargé, plus l'avance, vaut les pages
+    /// prises. (Les essais le vérifient après chaque pas : un chemin qui changerait
+    /// une file sans le dire à la réserve le romprait.)
+    pub fn memoire_tenue(&self) -> bool {
+        self.memoire() as i64 + self.reserve.avance() == self.reserve.prises() as i64
+    }
+
+    /// `sk_wmem_schedule` (`envoi`) et `sk_rmem_schedule` : `n` octets vont être
+    /// chargés ; ce que l'avance ne couvre pas est demandé en pages
+    /// (`__sk_mem_schedule`). Faux : refusé, rien n'est pris.
+    pub(super) fn prevoir(&mut self, n: usize, envoi: bool) -> bool {
+        let manque = self.reserve.manque(n);
+        if manque == 0 {
+            return true;
+        }
+        if self.pages_accordees(self.reserve.ecart(n), envoi) {
+            self.reserve.prendre(manque);
+            return true;
+        }
+        false
+    }
+
+    /// `__sk_mem_raise_allocated`, pour `ecart` octets, au niveau de la mémoire de TCP
+    /// que le noyau a posé (`memoire`). Sous le premier seuil, sans la pression, ou
+    /// sous la pression avec moins que sa juste part : accordé. Au-delà de la juste
+    /// part : seulement sous le minimum (`tcp_wmem[0]`, `tcp_rmem[0]`). Au-delà de la
+    /// limite, pas même cela. Refusé, un ENVOI passe quand même si la socket est au
+    /// moins à son SO_SNDBUF, une fois celui-ci ramené à la moitié de sa file
+    /// (`sk_stream_moderate_sndbuf`) : ce `sk_buff`-ci avance, et SO_SNDBUF réduit
+    /// retient les suivants ; une socket sous son SO_SNDBUF, elle, attend (ou passe
+    /// par le minimum : `tcp_wmem_schedule`).
+    fn pages_accordees(&mut self, ecart: usize, envoi: bool) -> bool {
+        let minimum = if envoi { self.file_envoi < WMEM0 } else { self.memoire_reception() < reception::RMEM0 };
+        match self.memoire {
+            Memoire::Libre | Memoire::Souple | Memoire::Pression => return true,
+            Memoire::Excedent if minimum => return true,
+            Memoire::Excedent | Memoire::Limite => {}
+        }
+        if envoi {
+            self.moderer_sndbuf();
+            return self.file_envoi + ecart >= self.sndbuf;
+        }
+        false
+    }
+
+    /// `sk_stream_moderate_sndbuf` : la mémoire de TCP refuse un envoi, SO_SNDBUF
+    /// tombe à la moitié de la file d'envoi (pas sous `SNDBUF_MIN`), sauf si le
+    /// programme l'a fixé.
+    fn moderer_sndbuf(&mut self) {
+        if !self.sndbuf_fixe {
+            self.sndbuf = self.sndbuf.min(self.file_envoi / 2).max(SNDBUF_MIN);
+        }
     }
 
     /// Le numéro qui suit tout ce que le programme a écrit, FIN compris
@@ -2624,8 +2697,8 @@ impl<P: Charge> Tcb<P> {
             self.ack.t = None;
             self.t_comprime = None;
             self.t_rythme = None;
-            self.hors_ordre.vider();
-            self.fin_hors_ordre = None;
+            self.hors_ordre.vider(&mut self.reserve);
+            self.oublier_fin_hors_ordre();
             self.nb_blocs = 0;
             self.dsack = None;
         }
@@ -3226,10 +3299,11 @@ impl<P: Charge> Tcb<P> {
         {
             // Le trou est comblé : un ACK sans attendre, comme pour la file hors d'ordre
             // (le FIN y serait, chez Linux : `tcp_ofo_queue`), et son `sk_buff` passe dans
-            // la file de lecture : seul, ou avec les octets qu'il portait.
+            // la file de lecture (chargé) : seul, ou avec les octets qu'il portait.
             self.ack.urgent = true;
+            self.fin_hors_ordre = None;
             if seul > 0 {
-                self.ranger_fin_seule(seul);
+                self.ranger_fin_seule(seul, true);
             } else {
                 self.fin_en_file = FinEnFile::AvecLeDernier;
             }
@@ -3770,8 +3844,9 @@ impl<P: Charge> Tcb<P> {
         let (vraie, taille_segments) = (charge.taille_vraie(), charge.taille_des_segments());
         // La mémoire (reception.rs) : malgré tout ce qu'on sait faire, pas de place :
         // une fenêtre nulle, tout de suite ; le segment n'est gardé que s'il ne reste
-        // rien à lire, ou qu'il ne porte rien : la connexion doit pouvoir avancer.
-        if !self.reserver_reception(seq) {
+        // rien à lire, ou qu'il ne porte rien : la connexion doit pouvoir avancer, sa
+        // mémoire prise de force (`sk_forced_mem_schedule`).
+        if !self.reserver_reception(seq, vraie) {
             self.ack.sans_memoire = true;
             self.ack.urgent = true;
             self.ack.programme = true;
@@ -3780,10 +3855,11 @@ impl<P: Charge> Tcb<P> {
                 self.compter_perte();
                 return;
             }
+            self.reserve.forcer(vraie);
         }
         if !charge.est_vide() {
             // (Une place de la file qui manque au noyau : jeté aussi, une perte.)
-            if !self.ajouter_recu(charge, rogne) {
+            if !self.ajouter_recu(charge, rogne, false) {
                 self.ack_maintenant = true;
                 self.compter_perte();
                 return;
@@ -3794,7 +3870,7 @@ impl<P: Charge> Tcb<P> {
                 self.fin_en_file = FinEnFile::AvecLeDernier;
             }
         } else if fin {
-            self.ranger_fin_seule(vraie);
+            self.ranger_fin_seule(vraie, false);
         }
         if fin {
             self.recevoir_fin(e);
@@ -3802,9 +3878,9 @@ impl<P: Charge> Tcb<P> {
         if !self.hors_ordre.vide() {
             let haut = self.rcv_nxt;
             let mut doublon = self.dsack;
-            while let Some((p, rogne)) = self.hors_ordre.suivante(self.rcv_nxt, haut, &mut doublon) {
+            while let Some((p, rogne)) = self.hors_ordre.suivante(self.rcv_nxt, haut, &mut doublon, &mut self.reserve) {
                 let segments = p.segments();
-                if !self.ajouter_recu(p, rogne) {
+                if !self.ajouter_recu(p, rogne, true) {
                     self.compter_pertes(segments);
                     break;
                 }
@@ -3828,18 +3904,18 @@ impl<P: Charge> Tcb<P> {
     /// dupliqués, que la fenêtre qui bouge empêcherait de compter.
     fn recevoir_hors_ordre(&mut self, t: &Tcp, seq: u32, charge: Recu<P>, fin: bool, fin_seq: u32) {
         let n = charge.longueur() as u32;
-        if !self.reserver_reception(seq) {
+        let vraie = charge.taille_vraie();
+        if !self.reserver_reception(seq, vraie) {
             self.compter_perte();
             return;
         }
-        let vraie = charge.taille_vraie();
         self.mesurer_rcv_mss(n, charge.taille_des_segments(), vraie, t);
         self.ack.programme = true;
         self.mesures.hors_ordre += 1;
         let premier = self.hors_ordre.vide();
         // Plus de mémoire : jeté, et surtout pas annoncé : l'émetteur le croirait arrivé.
         // (Ce que `ranger` jette compte dans ses pertes, `prendre_jetees`.)
-        let Ok(doublon) = self.hors_ordre.ranger(seq, charge) else {
+        let Ok(doublon) = self.hors_ordre.ranger(seq, charge, &mut self.reserve) else {
             self.compter_perte();
             return;
         };
@@ -3859,8 +3935,26 @@ impl<P: Charge> Tcb<P> {
             self.rcvbuf_suit(self.espace.octets);
         }
         if fin {
-            // Seul, son `sk_buff` vide attend dans la file hors d'ordre, et y compte.
-            self.fin_hors_ordre = Some((fin_seq.wrapping_sub(1), if n == 0 { vraie } else { 0 }));
+            // Seul, son `sk_buff` vide attend dans la file hors d'ordre, et y compte
+            // (chargé). Le même FIN seul, déjà là, n'apporte rien : jeté sans être
+            // chargé ; un FIN qui arrive avec des octets recouvre le FIN seul d'avant,
+            // qui est rendu.
+            let (f, v) = (fin_seq.wrapping_sub(1), if n == 0 { vraie } else { 0 });
+            if !self.fin_hors_ordre.is_some_and(|(g, w)| g == f && w > 0 && v > 0) {
+                self.oublier_fin_hors_ordre();
+                self.reserve.charger(v);
+                self.fin_hors_ordre = Some((f, v));
+            }
+        }
+    }
+
+    /// Le FIN qui attendait dans la file hors d'ordre n'y est plus : seul, son
+    /// `sk_buff` est rendu à la réserve.
+    fn oublier_fin_hors_ordre(&mut self) {
+        if let Some((_, v)) = self.fin_hors_ordre.take()
+            && v > 0
+        {
+            self.reserve.decharger(v);
         }
     }
 
@@ -3879,16 +3973,23 @@ impl<P: Charge> Tcb<P> {
     /// Ajoute un `sk_buff` qui commence à RCV.NXT à la file de réception (`tcp_queue_rcv`) :
     /// fondu au dernier s'il le peut (`tcp_try_coalesce`, tcp/recus.rs ; pas s'il a été
     /// `rogne` de ce qui était déjà reçu), sinon derrière lui ; faux si la mémoire manque
-    /// (il est jeté).
-    fn ajouter_recu(&mut self, charge: Recu<P>, rogne: bool) -> bool {
+    /// (il est jeté). La réserve : la fusion charge ce qu'elle ajoute ; un `sk_buff` neuf
+    /// est chargé (`skb_set_owner_r`) ; un `sk_buff` qui vient de la file hors d'ordre
+    /// (`chargee`) l'est déjà, et fondu, il est rendu (`kfree_skb_partial` : `sock_rfree`).
+    fn ajouter_recu(&mut self, charge: Recu<P>, rogne: bool, chargee: bool) -> bool {
         let n = charge.longueur();
         if n == 0 {
             return true;
         }
+        let vraie = charge.taille_vraie();
         let charge = match self.reception.back_mut() {
             Some(dernier) if !rogne => match dernier.fondre(charge) {
                 Ok(delta) => {
                     self.taille_vraie_reception += delta;
+                    self.reserve.charger(delta);
+                    if chargee {
+                        self.reserve.decharger(vraie);
+                    }
                     None
                 }
                 Err(c) => Some(c),
@@ -3897,9 +3998,15 @@ impl<P: Charge> Tcb<P> {
         };
         if let Some(c) = charge {
             if self.reception.try_reserve(1).is_err() {
+                if chargee {
+                    self.reserve.decharger(vraie);
+                }
                 return false;
             }
             self.taille_vraie_reception += c.taille_vraie();
+            if !chargee {
+                self.reserve.charger(c.taille_vraie());
+            }
             self.reception.push_back(c);
         }
         self.octets_reception += n;
@@ -3911,12 +4018,21 @@ impl<P: Charge> Tcb<P> {
     /// Un FIN sans octets, à son tour, dont le `sk_buff` a cette taille vraie
     /// (`tcp_queue_rcv` d'un `sk_buff` vide) : fondu au dernier de la file de lecture si
     /// celui-ci ne partage pas sa tête (sans octets, il tient toujours dans sa place
-    /// libre : `skb_try_coalesce`) ; sinon seul derrière lui, et il compte.
-    fn ranger_fin_seule(&mut self, taille_vraie: usize) {
+    /// libre : `skb_try_coalesce`) ; sinon seul derrière lui, et il compte. Venu de la
+    /// file hors d'ordre (`chargee`), il est déjà chargé, et rendu s'il se fond.
+    fn ranger_fin_seule(&mut self, taille_vraie: usize, chargee: bool) {
         match self.reception.back() {
-            Some(dernier) if !dernier.tete().clonee() => self.fin_en_file = FinEnFile::AvecLeDernier,
+            Some(dernier) if !dernier.tete().clonee() => {
+                self.fin_en_file = FinEnFile::AvecLeDernier;
+                if chargee {
+                    self.reserve.decharger(taille_vraie);
+                }
+            }
             _ => {
                 self.taille_vraie_reception += taille_vraie;
+                if !chargee {
+                    self.reserve.charger(taille_vraie);
+                }
                 self.fin_en_file = FinEnFile::Seul(taille_vraie);
             }
         }
@@ -3924,7 +4040,7 @@ impl<P: Charge> Tcb<P> {
 
     /// Le FIN de l'autre, à son tour (`tcp_fin`).
     fn recevoir_fin(&mut self, e: &mut Effets) {
-        self.fin_hors_ordre = None;
+        self.oublier_fin_hors_ordre();
         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         self.mesures.octets_recus += 1;
         self.fin_recue = true;
@@ -3951,7 +4067,7 @@ impl<P: Charge> Tcb<P> {
             _ => {}
         }
         // Ce qui serait hors d'ordre après le FIN ne viendra jamais : jeté.
-        self.hors_ordre.vider();
+        self.hors_ordre.vider(&mut self.reserve);
         self.nb_blocs = 0;
     }
 

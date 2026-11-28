@@ -1113,7 +1113,7 @@ mod tests {
     fn retirer_les_blocs() {
         let mut c = etablie(true);
         let base = c.rcv_nxt;
-        c.hors_ordre.ranger(base + 1000, octets(100, 200)).unwrap();
+        c.hors_ordre.ranger(base + 1000, octets(100, 200), &mut c.reserve).unwrap();
         c.blocs[0] = (base + 1000, base + 1100);
         c.blocs[1] = (base.wrapping_sub(500), base);
         c.blocs[2] = (base + 3000, base + 3100);

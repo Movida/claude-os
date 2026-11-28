@@ -414,26 +414,19 @@ impl<P: Charge> Tcb<P> {
         self.file_envoi < self.sndbuf
     }
 
-    /// `sk_wmem_schedule(n)` : la mémoire de TCP permet-elle d'en garder `n` de
-    /// plus ? Non au-delà de la limite (`tcp_mem[2]`) ; au-delà de sa juste part,
-    /// seulement sous `tcp_wmem[0]` (`__sk_mem_raise_allocated`).
-    fn memoire_permet(&self) -> bool {
-        match self.memoire {
-            Memoire::Limite => false,
-            Memoire::Excedent => self.file_envoi < WMEM0,
-            _ => true,
+    /// `tcp_wmem_schedule` : ce que la réserve laisse copier de `n` octets
+    /// (`Tcb::prevoir`). Refusée, la file prend de force ce qui reste sous
+    /// `tcp_wmem[0]`, pour que la connexion avance quand même
+    /// (`sk_forced_mem_schedule`), et la copie s'arrête à l'avance. (Une avance
+    /// négative, que Linux rendrait telle quelle, ne copie rien : il attendra.)
+    fn copie_prevue(&mut self, n: usize) -> usize {
+        if self.prevoir(n, true) {
+            return n;
         }
-    }
-
-    /// `tcp_wmem_schedule` : ce que la mémoire de TCP laisse copier de `n`
-    /// octets ; refusée, ce qui reste sous `tcp_wmem[0]`, pour que la
-    /// connexion avance quand même (`sk_forced_mem_schedule`).
-    fn copie_permise(&self, n: usize) -> usize {
-        if self.memoire_permet() {
-            n
-        } else {
-            n.min(WMEM0.saturating_sub(self.file_envoi))
+        if WMEM0 > self.file_envoi {
+            self.reserve.forcer(n.min(WMEM0 - self.file_envoi));
         }
+        n.min(self.reserve.avance().max(0) as usize)
     }
 
     /// L'avis de MSG_ZEROCOPY que tient la tranche en queue, si rien n'en est
@@ -652,16 +645,14 @@ impl<P: Charge> Tcb<P> {
 
     // --- L'écriture ---
 
-    /// `tcp_skb_entail` : une tranche neuve en queue, sa tête comptée ; la
-    /// poussée une fois faite ne vaut plus (TCP_NAGLE_PUSH), et une connexion
-    /// muette depuis plus d'un RTO repart de sa fenêtre de départ
-    /// (`tcp_slow_start_after_idle_check`).
-    fn ajouter_tranche(&mut self, maintenant: u64) -> bool {
-        if self.tranches.try_reserve(1).is_err() {
-            return false;
-        }
+    /// `tcp_skb_entail` : une tranche neuve en queue (sa place déjà prise), sa
+    /// tête comptée et chargée ; la poussée une fois faite ne vaut plus
+    /// (TCP_NAGLE_PUSH), et une connexion muette depuis plus d'un RTO repart de
+    /// sa fenêtre de départ (`tcp_slow_start_after_idle_check`).
+    fn ajouter_tranche(&mut self, maintenant: u64) {
         self.tranches.push_back(Tranche::neuve(self.fin_des_donnees()));
         self.file_envoi += TETE;
+        self.reserve.charger(TETE);
         self.pousser = false;
         if self.file.is_empty() {
             let silence = maintenant.saturating_sub(self.dernier_envoi);
@@ -669,10 +660,10 @@ impl<P: Charge> Tcb<P> {
                 self.cc.redemarrer(silence, self.rto, maintenant);
             }
         }
-        true
     }
 
-    /// `tcp_remove_empty_skb` : la tranche neuve en queue où rien n'a été écrit.
+    /// `tcp_remove_empty_skb` : la tranche neuve en queue où rien n'a été écrit
+    /// (`tcp_wmem_free_skb` : sa tête rendue à la réserve).
     fn retirer_tranche_vide(&mut self) {
         if let Some(i) = self.queue_non_partie()
             && self.tranches[i].longueur() == 0
@@ -684,6 +675,9 @@ impl<P: Charge> Tcb<P> {
             self.file_envoi -= taille_vraie;
             if pure {
                 self.pages_pures -= taille_vraie - TETE;
+                self.reserve.decharger(TETE);
+            } else {
+                self.reserve.decharger(taille_vraie);
             }
         }
     }
@@ -769,12 +763,21 @@ impl<P: Charge> Tcb<P> {
                     attendre = true;
                     break;
                 }
-                // Le premier `sk_buff` d'une connexion dont rien n'attend son ACK passe
-                // toujours (`tcp_rtx_and_write_queues_empty`, `sk_forced_mem_schedule`).
-                if (!self.tranches.is_empty() && !self.memoire_permet()) || !self.ajouter_tranche(maintenant) {
+                // Sa tête est demandée à la réserve (`tcp_stream_alloc_skb`), sauf pour
+                // le premier `sk_buff` d'une connexion dont rien n'attend son ACK, qui
+                // passe toujours (`tcp_rtx_and_write_queues_empty`,
+                // `sk_forced_mem_schedule`).
+                if self.tranches.try_reserve(1).is_err() {
                     attendre = true;
                     break;
                 }
+                if self.tranches.is_empty() {
+                    self.reserve.forcer(TETE);
+                } else if !self.prevoir(TETE, true) {
+                    attendre = true;
+                    break;
+                }
+                self.ajouter_tranche(maintenant);
                 copie = but as isize;
             }
             let i = self.tranches.len() - 1;
@@ -866,14 +869,15 @@ impl<P: Charge> Tcb<P> {
         }
         let copie = copie.min((PAGE_DES_COPIES - decalage) as usize);
         // Un `sk_buff` de pur MSG_ZEROCOPY qui reçoit une copie : ses pages
-        // comptent désormais dans la mémoire de TCP (`tcp_downgrade_zcopy_pure`).
+        // comptent désormais dans la mémoire de TCP, prévues puis chargées
+        // (`tcp_downgrade_zcopy_pure`).
         if self.tranches[i].pure {
-            if !self.memoire_permet() {
+            if !self.prevoir(self.tranches[i].taille_vraie - TETE, true) {
                 return Err(Ok(()));
             }
             self.rendre_pure(i);
         }
-        let copie = self.copie_permise(copie);
+        let copie = self.copie_prevue(copie);
         if copie == 0 {
             return Err(Ok(()));
         }
@@ -882,6 +886,7 @@ impl<P: Charge> Tcb<P> {
         t.ajouter(page, decalage, copie as u32);
         t.taille_vraie += copie;
         self.file_envoi += copie;
+        self.reserve.charger(copie);
         if let Some(pc) = &mut self.page_copies {
             pc.decalage += copie as u32;
             if !fond {
@@ -902,7 +907,7 @@ impl<P: Charge> Tcb<P> {
         if self.tranches[i].longueur() == 0 && self.tranches[i].avis.is_none() {
             self.tranches[i].pure = true;
         }
-        let copie = if self.tranches[i].pure { copie } else { self.copie_permise(copie) };
+        let copie = if self.tranches[i].pure { copie } else { self.copie_prevue(copie) };
         if copie == 0 {
             return Err(Ok(()));
         }
@@ -960,8 +965,13 @@ impl<P: Charge> Tcb<P> {
             t.taille_vraie += epinglees as usize;
             t.avis = Some(z.avis);
             self.file_envoi += epinglees as usize;
+            // Les pages d'un `sk_buff` qui n'est pas pur sont chargées telles quelles,
+            // sans prévision au-delà de la copie (`__zerocopy_sg_from_iter`) : l'avance
+            // peut devenir négative (mesuré : -1060).
             if t.pure {
                 self.pages_pures += epinglees as usize;
+            } else {
+                self.reserve.charger(epinglees as usize);
             }
             pris += n;
         }
@@ -992,12 +1002,14 @@ impl<P: Charge> Tcb<P> {
         t.fin = fin;
     }
 
-    /// Les pages d'une tranche de pur MSG_ZEROCOPY passent dans la mémoire de TCP.
+    /// Les pages d'une tranche de pur MSG_ZEROCOPY passent dans la mémoire de TCP
+    /// (chargées : l'appelant les a prévues).
     fn rendre_pure(&mut self, i: usize) {
         let t = &mut self.tranches[i];
         if t.pure {
             t.pure = false;
             self.pages_pures -= t.taille_vraie - TETE;
+            self.reserve.charger(t.taille_vraie - TETE);
         }
     }
 
@@ -1005,7 +1017,8 @@ impl<P: Charge> Tcb<P> {
 
     /// Coupe la tranche `i` après `n` octets (`tso_fragment` dans la file
     /// d'émission, `tcp_fragment` ailleurs) : la seconde est une tranche neuve, sa
-    /// tête comptée (toujours permise : `tcp_stream_alloc_skb(..., true)`), et
+    /// tête comptée et chargée (toujours permise : `tcp_stream_alloc_skb(..., true)`,
+    /// `sk_forced_mem_schedule`), et
     /// emporte ce qui suit : ses octets, leur taille vraie, PSH, FIN et EOR (la
     /// première les perd) ; un fragment coupé en deux est tenu par les deux.
     /// Faux si la mémoire manque.
@@ -1069,6 +1082,8 @@ impl<P: Charge> Tcb<P> {
             self.tenir_fragment(page);
         }
         self.file_envoi += TETE;
+        self.reserve.forcer(TETE);
+        self.reserve.charger(TETE);
         self.tranches.insert(i + 1, suite);
         true
     }
@@ -1103,6 +1118,7 @@ impl<P: Charge> Tcb<P> {
             t.eor = s.eor;
             t.absorber_horodatage(&s);
             self.file_envoi -= s.taille_vraie;
+            self.reserve.decharger(s.taille_vraie);
         }
     }
 
@@ -1177,6 +1193,8 @@ impl<P: Charge> Tcb<P> {
         if self.tranches.try_reserve(1).is_ok() {
             self.tranches.push_back(t);
             self.file_envoi += TETE;
+            self.reserve.forcer(TETE);
+            self.reserve.charger(TETE);
         }
     }
 
@@ -1207,6 +1225,8 @@ impl<P: Charge> Tcb<P> {
         if self.tranches.try_reserve(1).is_ok() {
             self.tranches.push_back(t);
             self.file_envoi += TETE;
+            self.reserve.forcer(TETE);
+            self.reserve.charger(TETE);
         }
         true
     }
@@ -1228,11 +1248,16 @@ impl<P: Charge> Tcb<P> {
         }
     }
 
-    /// Ce qu'une tranche rendue tenait : sa taille vraie, ses pages.
+    /// Ce qu'une tranche rendue tenait : sa taille vraie, ses pages ; ce qui en
+    /// était chargé revient à la réserve (`tcp_wmem_free_skb` : la tête seule, pour
+    /// un `sk_buff` de pur MSG_ZEROCOPY).
     fn rendre_tranche(&mut self, t: &Tranche) {
         self.file_envoi -= t.taille_vraie;
         if t.pure {
             self.pages_pures -= t.taille_vraie - TETE;
+            self.reserve.decharger(TETE);
+        } else {
+            self.reserve.decharger(t.taille_vraie);
         }
         for f in t.fragments() {
             self.lacher_fragment(f.page);
@@ -1271,11 +1296,15 @@ impl<P: Charge> Tcb<P> {
         self.file_envoi -= n;
         if pure {
             self.pages_pures -= n;
+        } else {
+            self.reserve.decharger(n);
         }
     }
 
-    /// Les files jetées (`tcp_write_queue_purge`) : plus rien n'est compté.
+    /// Les files jetées (`tcp_write_queue_purge`) : plus rien n'est compté, et ce
+    /// qui était chargé revient à la réserve.
     pub(super) fn jeter_les_tranches(&mut self) {
+        self.reserve.decharger(self.memoire_envoi_chargee());
         self.tranches.clear();
         self.file_envoi = 0;
         self.pages_pures = 0;
@@ -1340,6 +1369,7 @@ impl<P: Charge> Tcb<P> {
         t.absorber_horodatage(&s);
         t.segments = 1;
         self.file_envoi -= s.taille_vraie;
+        self.reserve.decharger(s.taille_vraie);
         true
     }
 

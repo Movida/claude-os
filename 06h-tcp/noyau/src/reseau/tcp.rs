@@ -215,9 +215,11 @@ fn hachage_du_flux(locale: [u8; 4], port: u16, distante: [u8; 4], port_distant: 
 }
 
 /// La mémoire de TCP de toute la machine (le `tcp_memory_allocated` de
-/// Linux), en octets : ce que gardent les connexions, en réception (taille
-/// vraie) et en attente d'acquittement. Chaque socket y compte la sienne
-/// après chaque événement (`Partie::compter`), et la rend en disparaissant.
+/// Linux), en octets : les pages que les connexions ont prises dans leur
+/// réserve (`inet::reserve`), pour ce qu'elles gardent en réception (taille
+/// vraie) et en attente d'acquittement, et leur avance. Chaque socket y
+/// compte les siennes après chaque événement (`Partie::compter`), et les
+/// rend en disparaissant.
 /// Sans elle, chaque socket est bornée seule, mais pas leur somme : un
 /// programme ordinaire, ouvrant des connexions qu'il ne lit pas, ferait
 /// garder toute la mémoire de la machine au noyau.
@@ -1131,22 +1133,24 @@ impl Partie {
         }
     }
 
-    /// La mémoire de la socket, comptée dans `MEMOIRE` (la différence avec
-    /// ce qu'elle y avait déjà) : sans sa file d'erreurs (`Tcb::memoire`) ;
-    /// sa juste part, elle, la compte (`__sk_mem_raise_allocated` lit
-    /// `sk_rmem_alloc`).
+    /// Les pages que la socket a prises (la réserve de chaque connexion,
+    /// `Tcb::reserve`), comptées dans `MEMOIRE` (la différence avec ce
+    /// qu'elle y avait déjà) ; et pour chaque connexion, le niveau de la
+    /// mémoire de TCP, que sa réserve consultera quand son avance ne suffira
+    /// plus : sa juste part compte toute sa mémoire, file d'erreurs et avance
+    /// comprises (`Tcb::memoire_de_la_part`).
     fn compter(&mut self) {
         let niveau = niveau_memoire();
         let m = match &mut self.mode {
             Mode::Connexion(t) => {
-                t.memoire = niveau_pour(niveau, t.memoire() + t.memoire_erreurs);
-                t.memoire()
+                t.memoire = niveau_pour(niveau, t.memoire_de_la_part());
+                t.reserve.prises()
             }
             Mode::Ecoute { filles, .. } => filles
                 .iter_mut()
                 .map(|f| {
-                    f.tcb.memoire = niveau_pour(niveau, f.tcb.memoire() + f.tcb.memoire_erreurs);
-                    f.tcb.memoire()
+                    f.tcb.memoire = niveau_pour(niveau, f.tcb.memoire_de_la_part());
+                    f.tcb.reserve.prises()
                 })
                 .sum(),
             Mode::Neuve => 0,
@@ -4471,17 +4475,19 @@ pub fn sndbuf(s: &Socket) -> u32 {
 /// file d'erreurs, que compte l'appelant, le `sk_rmem_alloc`) ; ce que la
 /// carte n'a pas fini d'envoyer (`sk_wmem_alloc`, la `Retenue`) ; la file
 /// d'envoi (`sk_wmem_queued`, `Tcb::memoire_envoi`) ; la file `backlog`
-/// (`sk_backlog.len`), lue avant de posséder la socket, qui la viderait. Une
-/// écoute ne garde rien : ses filles sont à elles.
-pub fn memoire(s: &Socket) -> [usize; 4] {
+/// (`sk_backlog.len`), lue avant de posséder la socket, qui la viderait ;
+/// l'avance de sa réserve (`sk_forward_alloc`, négative quand des pages de
+/// MSG_ZEROCOPY ont été chargées sans prévision). Une écoute ne garde rien :
+/// ses filles sont à elles.
+pub fn memoire(s: &Socket) -> ([usize; 4], i64) {
     let backlog = s.flux.as_ref().map_or(0, |f| f.taille_backlog());
     let mut g = flux(s).posseder();
     let p = g.donnee();
-    let (reception, envoi) = match &p.mode {
-        Mode::Connexion(t) => (t.memoire_du_flux(), t.memoire_envoi()),
-        _ => (0, 0),
+    let (reception, envoi, avance) = match &p.mode {
+        Mode::Connexion(t) => (t.memoire_du_flux(), t.memoire_envoi(), t.reserve.avance()),
+        _ => (0, 0, 0),
     };
-    [reception, p.retenue.octets(), envoi, backlog]
+    ([reception, p.retenue.octets(), envoi, backlog], avance)
 }
 
 /// Pour l'auto-test : la source et le port, SND.UNA et SND.NXT d'une connexion.

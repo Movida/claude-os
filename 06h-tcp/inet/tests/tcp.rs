@@ -1442,8 +1442,9 @@ fn fenetre_nulle_quand_la_memoire_manque() {
     f.recevoir(&Tcp { seq: bord.wrapping_add(100), ..modele }, Octets(vec![1; 100], 0), maintenant());
     assert_eq!(f.lisibles(), 100);
     assert!(sortants(&mut f)[0].0.fenetre > 0);
-    // Il y a de quoi lire : le suivant est jeté, et de nouveau une fenêtre nulle.
-    f.recevoir(&Tcp { seq: bord.wrapping_add(100), ..modele }, Octets(vec![1; 100], 0), maintenant());
+    // Il y a de quoi lire : le suivant, que l'avance de la page prise de force ne couvre
+    // pas, est jeté, et de nouveau une fenêtre nulle.
+    f.recevoir(&Tcp { seq: bord.wrapping_add(100), ..modele }, Octets(vec![1; 2000], 0), maintenant());
     assert_eq!(f.lisibles(), 100);
     assert_eq!(sortants(&mut f)[0].0.fenetre, 0);
     // La mémoire revient, le programme lit : la fenêtre se rouvre.
@@ -3098,14 +3099,29 @@ fn memoire_de_toute_la_machine() {
     let mut f = Connexion::depuis_syn(&MIB, &syn, 7000, MSS, 131_072, 16_384, ECHELLE);
     calmer(&mut c, &mut f);
     assert_eq!(c.sndbuf, depart);
-    // Limite : un envoi dans une file vide passe ; puis seulement ce qui reste sous
-    // `tcp_wmem[0]` (`tcp_wmem_schedule`).
+    // Limite : un envoi dans une file vide passe (sa page prise de force) ; ensuite, SO_SNDBUF
+    // fixé, seulement ce qui reste sous `tcp_wmem[0]`, que l'avance couvre tout juste
+    // (`tcp_wmem_schedule`).
     c.memoire = t::Memoire::Limite;
+    c.sndbuf_fixe = true;
     assert_eq!(ecrire(&mut c, b"abc"), 3);
+    assert_eq!((c.reserve.avance(), c.reserve.prises()), (4096 - t::TETE as i64 - 3, 4096));
     assert_eq!(ecrire(&mut c, &[7; 5000]), 4096 - t::TETE - 3);
     assert_eq!(ecrire(&mut c, b"def"), 0);
-    // Limite : un segment dans l'ordre gardé (la file vide), le suivant
-    // jeté ; hors d'ordre, rien.
+    assert!(c.memoire_tenue());
+    // SO_SNDBUF libre : la même copie s'arrête d'abord à `tcp_wmem[0]` ; la suite, refusée,
+    // ramène SO_SNDBUF à la moitié de la file (pas sous 4608), et la file, qui l'atteint,
+    // garde ce qu'elle demande (`sk_stream_moderate_sndbuf`) ; une tranche neuve, elle,
+    // n'aurait plus de place.
+    let (mut d, _g) = paire();
+    d.memoire = t::Memoire::Limite;
+    assert_eq!(ecrire(&mut d, b"abc"), 3);
+    assert_eq!(ecrire(&mut d, &[7; 5000]), 5000);
+    assert_eq!(d.sndbuf, t::SNDBUF_MIN);
+    assert!(d.memoire_tenue());
+    // Limite : un segment dans l'ordre gardé (la file vide, sa page prise de force) ;
+    // le suivant aussi si l'avance de cette page le couvre, jeté sinon ; hors d'ordre,
+    // sans avance, rien.
     f.memoire = t::Memoire::Limite;
     let bord = bord(&f);
     let modele = Tcp { drapeaux: tcp::ACK, ack: f.numeros().0, fenetre: 65_535, ..Tcp::default() };
@@ -3113,11 +3129,14 @@ fn memoire_de_toute_la_machine() {
     assert_eq!(f.memoire_reception(), 0);
     f.recevoir(&Tcp { seq: bord, ..modele }, Octets(vec![1; 5], 0), maintenant());
     f.recevoir(&Tcp { seq: bord.wrapping_add(5), ..modele }, Octets(vec![2; 5], 0), maintenant());
-    assert_eq!(f.lisibles(), 5);
+    assert_eq!(f.lisibles(), 10);
+    f.recevoir(&Tcp { seq: bord.wrapping_add(10), ..modele }, Octets(vec![3; 2000], 0), maintenant());
+    assert_eq!(f.lisibles(), 10);
+    assert!(f.memoire_tenue());
     // Revenue libre : la suite est reprise (l'autre l'aurait retransmise).
     f.memoire = t::Memoire::Libre;
-    f.recevoir(&Tcp { seq: bord.wrapping_add(5), ..modele }, Octets(vec![2; 5], 0), maintenant());
-    assert_eq!(f.lisibles(), 10);
+    f.recevoir(&Tcp { seq: bord.wrapping_add(10), ..modele }, Octets(vec![3; 2000], 0), maintenant());
+    assert_eq!(f.lisibles(), 2010);
 }
 
 /// `tcp_sequence` : un segment à cheval sur le bord droit n'entre que si la

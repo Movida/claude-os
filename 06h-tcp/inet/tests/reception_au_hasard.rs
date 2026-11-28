@@ -152,6 +152,8 @@ fn essai(graine: u64) {
         }
         let nxt = f.numeros().2;
         assert_eq!(f.lisibles() as u32, nxt.wrapping_sub(base.wrapping_add(lu)), "graine {graine} pas {pas} : lisibles et RCV.NXT");
+        // La réserve (`sk_forward_alloc`) : ce qui est chargé, plus l'avance, vaut les pages prises.
+        assert!(f.memoire_tenue(), "graine {graine} pas {pas} : la réserve ({:?}) ne tient plus la mémoire ({})", f.reserve, f.memoire());
         // La mémoire ne dépasse SO_RCVBUF que de quoi loger un paquet (une file vide en prend
         // toujours un).
         let plafond = f.rcvbuf + 1460 + 54 + SURCOUT + 1460;

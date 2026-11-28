@@ -48,6 +48,15 @@ pub(super) const ISS: u32 = 7000;
 pub(super) const HEURE: u64 = 7_000_000_000;
 pub(super) const MS: u64 = 1_000_000;
 
+/// Après ce qu'un essai a posé à la main dans les files, la réserve qui le couvre :
+/// les pages prises, l'avance qui en reste (l'invariant de `Tcb::memoire_tenue`).
+pub(super) fn reserve_tenue(c: &mut C) {
+    let m = c.memoire();
+    c.reserve = crate::reserve::Reserve::new();
+    c.reserve.prendre(m.div_ceil(crate::reserve::PAGE) * crate::reserve::PAGE);
+    c.reserve.charger(m);
+}
+
 /// Une connexion établie, sans horodatages ni échelle, la fenêtre de l'autre large, la cwnd large.
 pub(super) fn etablie(sack: bool) -> C {
     let syn = Tcp {

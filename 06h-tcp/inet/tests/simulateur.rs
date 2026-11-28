@@ -252,6 +252,7 @@ impl Simulation {
         // jamais ce qui est en file. (Un compte retombé sous zéro y ferait un
         // très grand nombre.)
         let i = c.info(heure);
+        assert!(c.memoire_tenue(), "graine {} : la réserve ({:?}) ne tient plus la mémoire ({})", self.graine, c.reserve, c.memoire());
         assert!(i.sackes + i.perdus <= i.non_acquittes && i.retransmis <= i.non_acquittes && i.cwnd >= 1,
                 "graine {} : en file {}, arrivés {}, perdus {}, renvoyés {}, cwnd {}", self.graine, i.non_acquittes, i.sackes, i.perdus, i.retransmis, i.cwnd);
         let mut segments = core::mem::take(&mut cote.a_emettre);
@@ -374,6 +375,7 @@ impl Simulation {
         match cote.tcb.as_mut() {
             Some(c) => {
                 c.recevoir(&s.entete, Octets(s.charge, 0), heure);
+                assert!(c.memoire_tenue(), "graine {} : à l'arrivée, la réserve ({:?}) ne tient plus la mémoire ({})", self.graine, c.reserve, c.memoire());
             }
             None => {
                 // B n'existe qu'au premier SYN (la fille d'une écoute).
