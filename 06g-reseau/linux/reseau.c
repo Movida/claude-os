@@ -140,6 +140,9 @@ static struct sockaddr_in adresse(uint32_t ip, uint16_t port)
 
 /* MSG_PROBE : chercher la route sans rien envoyer (Linux, 0x10 ; la glibc
  * ne le nomme que pour _GNU_SOURCE). */
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
 #ifndef MSG_PROBE
 #define MSG_PROBE 0x10
 #endif
@@ -4082,6 +4085,18 @@ static void reuseport_udp(void)
     close(f[1]);
 }
 
+/* Un envoi d'une socket connectée vers le port 9 de la passerelle de slirp, refait tant qu'il rend
+ * ECONNREFUSED : slirp relaie ce port à l'hôte, où personne n'écoute, et l'ICMP « port injoignable »
+ * qu'il en renvoie peut arriver entre deux envois ; la socket connectée le rend à l'appel suivant
+ * (`sk_err`), qui n'envoie rien et ne prend aucun identifiant IP : c'est celui-là qui se refait. */
+static ssize_t envoyer_refait(int s, const void *b, size_t n)
+{
+    ssize_t k;
+    for (int i = 0; (k = send(s, b, n, 0)) < 0 && errno == ECONNREFUSED && i < 8; i++)
+        ;
+    return k;
+}
+
 /* Ce que l'hôte envoie à la machine, par la carte (make tests-qemu,
  * test-carte : `hostfwd` de slirp vers le port 4000) : la somme d'UDP
  * (IP_CHECKSUM) d'un datagramme venu par une carte. 1 000 octets tiennent
@@ -4180,6 +4195,50 @@ static int carte(void)
     ok = ok && sendto(nc, "avec somme", 10, 0, (struct sockaddr *)&nd, sizeof nd) == 10;
     verifier(ok, "carte, SO_NO_CHECK : un datagramme envoye sans somme, puis un avec");
     close(nc);
+    /* UDP_SEGMENT par la carte : 2500 octets en segments de 1000 vers la passerelle, port 9
+     * (comme SO_NO_CHECK), de deux sockets. La carte ne sait pas finir la somme :
+     * chaque segment part avec la sienne, entiere, et son en-tete IP de sa longueur, d'un
+     * identifiant de plus. Avec IP_PMTUDISC_DO (port 4005) : DF, des identifiants 0, 1, 2
+     * (`ip_select_ident_segs` : 0 sous DF sans socket connectee, `inet_gso_segment` : +1 par
+     * segment). Par defaut (port 4006) : le `sk_buff` entier depasse la MTU de la route, pas de DF
+     * (`__ip_make_skb`) ; les identifiants se suivent, du hasard. Le Makefile les lit dans
+     * l'enregistrement de la carte (outils/udp.awk). Un segment que la MTU du chemin ne laisse pas
+     * passer (1473 octets et les 28 des en-tetes depassent 1500) : EMSGSIZE, rien ne part. */
+    for (int k = 0; k < 2; k++) {
+        int g = udp(0);
+        struct sockaddr_in ga = adresse(0, 4005 + k);
+        int do_mtu = 2 /* IP_PMTUDISC_DO */, segment = 1000, trop = 1473;
+        char gros[2500];
+        memset(gros, 'g', sizeof gros);
+        ok = bind(g, (struct sockaddr *)&ga, sizeof ga) == 0 && (k == 1 || setsockopt(g, IPPROTO_IP, IP_MTU_DISCOVER, &do_mtu, sizeof do_mtu) == 0);
+        ok = ok && setsockopt(g, SOL_UDP, UDP_SEGMENT, &trop, sizeof trop) == 0;
+        ok = ok && sendto(g, gros, sizeof gros, 0, (struct sockaddr *)&nd, sizeof nd) == -1 && errno == EMSGSIZE;
+        ok = ok && setsockopt(g, SOL_UDP, UDP_SEGMENT, &segment, sizeof segment) == 0;
+        ok = ok && sendto(g, gros, sizeof gros, 0, (struct sockaddr *)&nd, sizeof nd) == (ssize_t)sizeof gros;
+        verifier(ok, k == 0 ? "carte, UDP_SEGMENT avec IP_PMTUDISC_DO : un segment trop gros, EMSGSIZE ; 2500 octets en 3 datagrammes"
+                            : "carte, UDP_SEGMENT par defaut : un segment trop gros, EMSGSIZE ; 2500 octets en 3 datagrammes");
+        close(g);
+    }
+    /* Une socket connectée (port 4007) : son identifiant avance d'UN par datagramme, même pour un
+     * `sk_buff` GSO, et même pour un envoi qu'UDP_SEGMENT refuse (`__ip_make_skb` le prend par
+     * `ip_select_ident`, un seul, avant les vérifications d'`udp_send_skb` ; avancer du nombre de
+     * segments, `ip_select_ident_segs`, n'est que pour TCP), puis les segments prennent les suivants
+     * (`inet_gso_segment`), que reprennent les datagrammes d'après. Mesuré sous 6.18.33 (une socket
+     * AF_PACKET) : un datagramme (+0), un segment trop gros (EMSGSIZE, +1 pris), 2500 octets en
+     * segments de 1000 (+2, +3, +4), un datagramme (+3). */
+    int gc = udp(0);
+    struct sockaddr_in gca = adresse(0, 4007);
+    int segment = 1000, trop = 1473, sans = 0;
+    char gros[2500];
+    memset(gros, 'c', sizeof gros);
+    ok = bind(gc, (struct sockaddr *)&gca, sizeof gca) == 0 && connect(gc, (struct sockaddr *)&nd, sizeof nd) == 0;
+    ok = ok && envoyer_refait(gc, "avant", 5) == 5;
+    ok = ok && setsockopt(gc, SOL_UDP, UDP_SEGMENT, &trop, sizeof trop) == 0 && envoyer_refait(gc, gros, sizeof gros) == -1 && errno == EMSGSIZE;
+    ok = ok && setsockopt(gc, SOL_UDP, UDP_SEGMENT, &segment, sizeof segment) == 0
+         && envoyer_refait(gc, gros, sizeof gros) == (ssize_t)sizeof gros;
+    ok = ok && setsockopt(gc, SOL_UDP, UDP_SEGMENT, &sans, sizeof sans) == 0 && envoyer_refait(gc, "apres", 5) == 5;
+    verifier(ok, "carte, UDP_SEGMENT d'une socket connectee : un datagramme, un segment trop gros (EMSGSIZE), 2500 octets en 3 datagrammes, un datagramme");
+    close(gc);
     char proc_igmp[1024];
     contenu("/proc/net/igmp", proc_igmp, sizeof proc_igmp);
     int ok_mc = strstr(proc_igmp, "eth0      :     2      V3\n\t\t\t\t030201EF     1 0:00000000\t\t0\n") != NULL;

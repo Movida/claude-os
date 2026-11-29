@@ -114,6 +114,17 @@ pub fn segment_gso(entete: usize, donnees: usize) -> usize {
     tete(entete + 8 + EXTRA) + donnees
 }
 
+/// La taille vraie d'un segment que GSO fait pour une carte SANS fragments de pages
+/// (`skb_segment` sans NETIF_F_SG, comme notre virtio-net : voir `Assemblage::new`) :
+/// la tête du segment est allouée pour tout, sa place de liaison (`doffset` : l'en-tête de
+/// liaison poussé par le voisin, plus ce qui reste de la place de départ : 16 octets en
+/// tout), les en-têtes IP (`entete`) et UDP, et ses `donnees` octets (`hsize = len` sans
+/// SG). 1000 octets : 2304, au lieu de 960 et 1000 par lo (lu dans `skb_segment` de 6.18 :
+/// la tête de `segment_gso` ne vaut que pour une carte qui sait les fragments de pages).
+pub fn segment_sans_sg(entete: usize, donnees: usize) -> usize {
+    tete(LIAISON + entete + 8 + donnees)
+}
+
 /// Un datagramme en cours d'assemblage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Assemblage {
@@ -403,6 +414,9 @@ mod tests {
         // (l'appelant les refuse avant, EMSGSIZE) et la MTU n'y compte pas.
         assert_eq!(segment_gso(20, 1000), 1960);
         assert_eq!(segment_gso(60, 500), 1460);
+        // Par une carte sans fragments de pages : une tête assez grande pour tout.
+        assert_eq!(segment_sans_sg(20, 1000), 2304);
+        assert_eq!(segment_sans_sg(20, 0), 960);
         // Bouché : les envois suivants s'ajoutent aux fragments de pages, à l'octet.
         let mut a = Assemblage::paginee(20, true);
         a.ajouter(1508, 8, false, |_| true).unwrap();

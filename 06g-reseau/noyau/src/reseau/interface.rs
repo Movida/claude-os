@@ -129,11 +129,36 @@ impl Interface {
     /// Émet la trame `p` (le `dev_queue_xmit` de Linux), dans le contexte
     /// de qui l'envoie. Lien coupé, ou file d'émission pleine : jetée, et
     /// comptée.
+    ///
+    /// Un datagramme d'UDP de plusieurs segments (UDP_SEGMENT) arrive ici ENTIER
+    /// (IP et la file des voisins l'ont gardé d'un seul tenant) : l'interface qui
+    /// ne le prend pas tel quel le découpe (`validate_xmit_skb`,
+    /// `udp::decouper_gso`), tout ou rien, et ses segments partent l'un après l'autre.
+    /// Notre carte ne sait ni la somme, ni les fragments de pages, ni la
+    /// segmentation (mesuré : les fonctionnalités de la virtio-net de Linux sous
+    /// le réseau utilisateur de QEMU, dont l'hôte n'a pas d'en-tête virtio-net : sans
+    /// lui QEMU retire CSUM et GSO) : jamais entier. Lo le prend entier tant que sa
+    /// trame reste sous ce qu'elle prend d'un coup (`gso_features_check` : `boucle::GSO_MAX`) ;
+    /// au-delà, GSO le découpe avant lo (mesuré : 65 494 octets de données).
     pub fn emettre(&self, p: Paquet) {
         if !self.lien.load(Ordering::Relaxed) {
             Compteurs::compter(&self.compteurs.jetes_emission, 1);
             return;
         }
+        if p.contexte().segments > 1 && est_udp(&p) && !(self.boucle() && p.longueur() < super::boucle::GSO_MAX) {
+            let Some(segments) = super::udp::decouper_gso(p, self.boucle()) else {
+                return Compteurs::compter(&self.compteurs.jetes_emission, 1);
+            };
+            for s in segments {
+                self.partir(s);
+            }
+            return;
+        }
+        self.partir(p);
+    }
+
+    /// La trame `p` au matériel (le `dev_hard_start_xmit`).
+    fn partir(&self, p: Paquet) {
         let longueur = p.longueur() as u64;
         let parti = match self.materiel {
             // lo compte elle-même (boucle.rs : ses deux sens à la fois).
@@ -171,4 +196,10 @@ pub fn decrire(i: &Interface) -> impl core::fmt::Display + '_ {
         }
     }
     D(i)
+}
+
+/// La trame `p` (de la liaison au bout) est-elle d'UDP ? Seuls les datagrammes d'UDP font de
+/// plusieurs segments un `sk_buff` que l'interface découpe.
+fn est_udp(p: &Paquet) -> bool {
+    p.donnees().get(formats::reseau::ethernet::ENTETE + 9) == Some(&formats::reseau::ipv4::UDP)
 }

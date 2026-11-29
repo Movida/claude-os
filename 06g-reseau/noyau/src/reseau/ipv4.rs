@@ -428,6 +428,7 @@ fn livrer(i: &'static Interface, h: ipv4::Ipv4, mut p: Paquet, compilees: ipv4::
 
 /// Ce que précise l'envoi d'un paquet (le `flowi4` et l'`ipcm_cookie` de
 /// Linux) : les adresses, le protocole, et les champs de l'en-tête.
+#[derive(Clone, Copy)]
 pub struct Envoi {
     pub source: [u8; 4],
     pub destination: [u8; 4],

@@ -7,6 +7,10 @@
 # Une ligne par datagramme : ses adresses et ses ports, sa longueur, puis
 # sa somme : nulle (0 : pas de somme, SO_NO_CHECK), juste ou fausse (sur
 # le pseudo-en-tête et tout le datagramme, RFC 768).
+#   -v sport=4005   seulement ceux de ce port source ;
+#   -v detail=1     et le bit DF de l'en-tête IP et son identifiant ;
+#   -v detail=2     de même, l'identifiant compté depuis celui du premier datagramme
+#                   (le premier d'une socket non connectée est au hasard).
 { for (i = 1; i <= NF; i++) o[n++] = $i + 0 }
 function adresse(k) { return o[k] "." o[k + 1] "." o[k + 2] "." o[k + 3] }
 function mot(k) { return o[k] * 256 + o[k + 1] }
@@ -28,8 +32,15 @@ END {
                 s += o[i] * 256 + (i + 1 < u + longueur ? o[i + 1] : 0)
             while (s >= 65536)
                 s = s % 65536 + int(s / 65536)
-            printf "%s:%d>%s:%d longueur %d somme %s\n", adresse(ip + 12), mot(u), adresse(ip + 16), mot(u + 2), longueur,
-                   mot(u + 6) == 0 ? "nulle" : s == 65535 ? "juste" : "fausse"
+            if (sport == "" || mot(u) == sport + 0) {
+                if (premier == "")
+                    premier = mot(ip + 4)
+                df = int(o[ip + 6] / 64) % 2
+                detail_ip = detail == 1 ? sprintf(" df %d id %d", df, mot(ip + 4)) \
+                          : detail == 2 ? sprintf(" df %d id +%d", df, (mot(ip + 4) - premier + 65536) % 65536) : ""
+                printf "%s:%d>%s:%d longueur %d somme %s%s\n", adresse(ip + 12), mot(u), adresse(ip + 16), mot(u + 2), longueur,
+                       mot(u + 6) == 0 ? "nulle" : s == 65535 ? "juste" : "fausse", detail_ip
+            }
         }
         k = f + l
     }

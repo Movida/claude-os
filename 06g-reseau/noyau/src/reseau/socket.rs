@@ -250,6 +250,11 @@ pub struct Datagramme {
     /// (ping, un paquet d'une carte, une copie d'une diffusion : partagée,
     /// elle ne se condense pas).
     pub condensee: usize,
+    /// La taille des segments d'un datagramme que lo a gardé entier pour une socket qui a
+    /// UDP_GRO (`skb_shinfo(skb)->gso_size` : il tient tous ses segments à la suite, que
+    /// rend un seul `recvmsg`, avec cette taille en message de contrôle) ; 0 : un
+    /// datagramme ordinaire, ou un seul segment.
+    pub gso: u16,
 }
 
 impl ErreurEnFile {
@@ -375,6 +380,10 @@ pub struct Options {
     pub pmtudisc: u8,
     /// UDP_CORK : tout envoi bouche la socket (udp.rs, `Bouchon`).
     pub udp_cork: bool,
+    /// UDP_SEGMENT (`up->gso_size`) : la taille des segments dont l'envoi d'un datagramme
+    /// plus grand est fait (udp.rs) ; 0 : aucune segmentation. Un message de contrôle de
+    /// l'envoi la remplace pour lui (`Controle::gso`).
+    pub gso_size: u16,
     /// Les drapeaux de SOL_IP qui demandent un message de contrôle à la
     /// réception (IP_RECVTTL, IP_RECVTOS, IP_RECVOPTS, IP_RETOPTS,
     /// IP_PASSSEC, IP_RECVORIGDSTADDR, IP_CHECKSUM, IP_RECVFRAGSIZE), et
@@ -452,7 +461,7 @@ impl Options {
         reuseaddr: false, reuseport: false, broadcast: false, keepalive: false, debug: false, dontroute: false,
         oobinline: false, no_check: false, priority: 0, linger: (false, 0), rcvlowat: 1,
         rcvtimeo: None, sndtimeo: None, tos: 0, ttl: None, pktinfo: false, unicast_if: 0, interface: 0, recverr: false, pmtudisc: 1,
-        udp_cork: false, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
+        udp_cork: false, gso_size: 0, recvttl: false, recvtos: false, recvopts: false, retopts: false, passsec: false,
         origdstaddr: false, checksum: false, recvfragsize: false, rfc4884: false, freebind: false, transparent: false,
         bind_no_port: false, minttl: 0, local_port_range: 0, mc_ttl: 1, mc_index: 0, mc_addr: [0; 4], mc_loop: true,
         ip_options: formats::reseau::ipv4::OptionsSortantes::AUCUNE, lock_filter: false,
@@ -523,6 +532,11 @@ pub struct Socket {
     /// qu'il fait préparer (`ipv4_pktinfo_prepare`, un bit de Linux lu à ce
     /// moment-là : posé ensuite, il ne vaut que pour les suivants, mesuré).
     pub pktinfo: AtomicBool,
+    /// UDP_GRO (`ACCEPT_L4`, `gro_enabled`), lu par la tâche du réseau à l'arrivée d'un
+    /// datagramme que lo a gardé entier (UDP_SEGMENT) : la socket le veut entier, avec
+    /// la taille de ses segments pour message de contrôle ; sinon, un datagramme par
+    /// segment (udp.rs, `deposer_gso`).
+    pub gro: AtomicBool,
     /// IP_MULTICAST_ALL (`MC_ALL`, 1), lu par la tâche du réseau à la
     /// livraison d'un datagramme pour un groupe : sans adhésion à ce groupe,
     /// la socket le reçoit-elle (multidiffusion.rs, `permet`) ?
@@ -581,6 +595,7 @@ impl Socket {
             pmtudisc: AtomicU8::new(Options::DEFAUT.pmtudisc),
             rfc4884: AtomicBool::new(false),
             pktinfo: AtomicBool::new(false),
+            gro: AtomicBool::new(false),
             mc_all: AtomicBool::new(true),
             adhesions: Verrou::new(inet::multidiffusion::Adhesions::new()),
             hachage: AtomicU32::new(0),
@@ -816,6 +831,9 @@ pub struct Recu {
     /// L'interface et l'adresse locale d'IP_PKTINFO (`Datagramme::pktinfo`).
     pub pktinfo: (u32, [u8; 4]),
     pub coupe: bool,
+    /// La taille des segments du datagramme lu, s'il est entier pour une socket qui a
+    /// UDP_GRO (`Datagramme::gso`) : son message de contrôle SOL_UDP/UDP_GRO.
+    pub gso: u16,
     pub ip: Option<ControleIp>,
 }
 
@@ -823,7 +841,7 @@ impl Recu {
     /// Rien de reçu (la lecture arrêtée) : ni émetteur, ni messages de
     /// contrôle IP.
     pub fn sans_emetteur(longueur: usize, coupe: bool) -> Recu {
-        Recu { vide: true, longueur, source: [0; 4], port: 0, destination: [0; 4], pktinfo: (0, [0; 4]), coupe, ip: None }
+        Recu { vide: true, longueur, source: [0; 4], port: 0, destination: [0; 4], pktinfo: (0, [0; 4]), coupe, gso: 0, ip: None }
     }
 }
 
@@ -873,7 +891,7 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                 r.lecteur = r.file.len();
             }
             if let Some(premier) = r.file.front() {
-                let (source, port, destination, pktinfo) = (premier.source, premier.port, premier.destination, premier.pktinfo);
+                let (source, port, destination, pktinfo, gso) = (premier.source, premier.port, premier.destination, premier.pktinfo, premier.gso);
                 let total = premier.paquet.longueur();
                 let regarder = drapeaux & MSG_PEEK != 0;
                 // La somme que rendra IP_CHECKSUM : seulement si elle est demandée, et pas
@@ -917,7 +935,7 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                 return Ok(Recu {
                     vide: false,
                     longueur: if vraie && drapeaux & MSG_TRUNC != 0 { total } else { copie },
-                    source, port, destination, pktinfo, coupe: copie < total, ip: Some(ip),
+                    source, port, destination, pktinfo, coupe: copie < total, gso, ip: Some(ip),
                 });
             }
         }

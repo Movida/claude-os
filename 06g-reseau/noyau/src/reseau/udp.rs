@@ -61,8 +61,9 @@ use crate::aleatoire;
 use crate::attente::GardeMutex;
 use crate::verrou::Verrou;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use formats::reseau::{Erreur, ipv4 as format_ipv4, somme_linux, somme_linux_moins, udp};
+use formats::reseau::{Erreur, ethernet, ipv4 as format_ipv4, ipv4::Ipv4, somme_linux, somme_linux_moins, udp};
 use inet::assemblage::{self, Assemblage};
 use inet::groupes::{Choix, Refus as RefusDeGroupe};
 use inet::ports::{Lien, Refus, Table};
@@ -402,7 +403,7 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
     }
     drop(inet);
     let (p, _) = datagramme::faire_paquet(s, &d, false, udp::ENTETE + longueur, non_bloquant, delai, copier)?;
-    emettre(&mut s.appels.verrouiller(), &d, port, p, false);
+    emettre(&mut s.appels.verrouiller(), &d, port, p, false)?;
     Ok(longueur)
 }
 
@@ -429,7 +430,7 @@ fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bo
     const ENOMEM: i64 = 12;
     if sonde {
         if !bouche {
-            pousser(inet);
+            pousser(inet)?;
         }
         return Ok(longueur);
     }
@@ -460,17 +461,20 @@ fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bo
     if r.is_err() {
         inet.bouchon = None;
     } else if !bouche {
-        pousser(inet);
+        // Ce que le départ refuse (`udp_send_skb`) sort de l'envoi qui pousse.
+        pousser(inet)?;
     }
     r
 }
 
 /// Le bouchon de la socket part, s'il y en a un (`udp_push_pending_frames`) :
 /// la fin d'un envoi sans MSG_MORE ni UDP_CORK, ou UDP_CORK retiré. Sous le
-/// `Mutex`.
-fn pousser(inet: &mut Inet) {
-    if let Some(b) = inet.bouchon.take() {
-        emettre(inet, &b.depart, b.port, b.paquet, true);
+/// `Mutex`. Rend ce que refuse son départ (`emettre`) ; UDP_CORK retiré ne le
+/// dit à personne.
+fn pousser(inet: &mut Inet) -> Result<(), i64> {
+    match inet.bouchon.take() {
+        Some(b) => emettre(inet, &b.depart, b.port, b.paquet, true),
+        None => Ok(()),
     }
 }
 
@@ -487,20 +491,63 @@ fn pousser(inet: &mut Inet) {
 /// somme à la carte que pour un datagramme fait d'un seul envoi sans
 /// MSG_MORE, qui tient dans la MTU (celle de lo, 65 536, laisse passer tout
 /// paquet IPv4, et ne change pas ici).
-fn emettre(inet: &mut Inet, d: &Depart, port: u16, mut p: Paquet, bouche: bool) {
-    let envoi = d.envoi(inet, format_ipv4::UDP);
+///
+/// UDP_SEGMENT (`d.gso`, `cork->gso_size` ; mesuré sous 6.18.33 par lo, et sur le fil
+/// par une socket AF_PACKET). Le datagramme est un seul `sk_buff` « paginé » (inet::assemblage),
+/// que le noyau découpe plus loin en segments de `gso` octets, le dernier ce qui reste.
+/// `udp_send_skb` vérifie avant tout, dans cet ordre, et sans rien compter (aucun
+/// OutDiscards, `kfree_skb`), pour tout datagramme avec UDP_SEGMENT, même s'il tient en un
+/// segment : un segment trop gros pour la MTU du chemin : EMSGSIZE ; plus de
+/// `UDP_MAX_SEGMENTS` (128) segments : EINVAL ; SO_NO_CHECK : EINVAL. L'identifiant de
+/// l'en-tête IP est pris avant (`__ip_make_skb` précède `udp_send_skb`), même pour ce
+/// qui est refusé. Plus d'un segment : la somme laissée est celle de CHECKSUM_PARTIAL, du
+/// seul pseudo-en-tête de la longueur TOTALE (`udp4_hwcsum`), par lo comme par une carte
+/// (la découpe de l'interface refait celle de chaque segment, `Interface::emettre`) ; un seul : celle de tout
+/// datagramme, sauf que par lo même un datagramme bouché garde la partielle
+/// (`__ip_append_data` : `!(flags & MSG_MORE) || cork->gso_size`). Le contexte du paquet
+/// dit ses segments et leur taille, pour l'interface qui le découpe ou le garde entier (lo) et pour la réception.
+fn emettre(inet: &mut Inet, d: &Depart, port: u16, mut p: Paquet, bouche: bool) -> Result<(), i64> {
+    let envoi = d.envoi(inet, p.longueur(), format_ipv4::UDP);
+    let donnees = p.longueur() - udp::ENTETE;
+    let gso = usize::from(d.gso);
+    if gso != 0 {
+        verifier_les_segments(d, donnees, gso, inet.options.no_check)?;
+    }
+    let segments = if gso != 0 && donnees > gso { donnees.div_ceil(gso) } else { 1 };
     let u = udp::Udp { source: inet.port, destination: port };
     if inet.options.no_check {
         udp::ecrire_sans_somme(p.donnees_mut(), &u);
-    } else if !bouche && ipv4::par_lo(&d.chemin) {
+    } else if segments > 1 || (ipv4::par_lo(&d.chemin) && (!bouche || gso != 0)) {
         udp::ecrire_partielle(p.donnees_mut(), &u, envoi.source, envoi.destination);
     } else {
         udp::ecrire(p.donnees_mut(), &u, envoi.source, envoi.destination);
         p.poser_contexte(Contexte { somme_faite: true, ..p.contexte() });
     }
+    if segments > 1 {
+        p.poser_contexte(Contexte { segments: segments as u16, taille_segments: d.gso, ..p.contexte() });
+    }
     ipv4::emettre(d.chemin, &envoi, p);
     MIB.udp(Compteur::OutDatagrams);
+    Ok(())
 }
+
+/// Ce que vérifie `udp_send_skb` d'un datagramme de `donnees` octets d'UDP envoyé avec
+/// UDP_SEGMENT de `gso` octets (`emettre`) : un segment, avec les en-têtes IP et UDP, qui ne
+/// passe pas la MTU du chemin (`cork->fragsize`) : EMSGSIZE, sans l'erreur locale en file
+/// de IP_RECVERR (Linux ne la pose que pour une taille refusée à l'assemblage) ; plus de
+/// 128 segments : EINVAL ; SO_NO_CHECK (`no_check`) : EINVAL, même pour un seul segment.
+fn verifier_les_segments(d: &Depart, donnees: usize, gso: usize, no_check: bool) -> Result<(), i64> {
+    if d.entete() + udp::ENTETE + donnees.min(gso) > d.mtu as usize {
+        return Err(-EMSGSIZE);
+    }
+    if donnees > gso * MAX_SEGMENTS || no_check {
+        return Err(-EINVAL);
+    }
+    Ok(())
+}
+
+/// `UDP_MAX_SEGMENTS` (linux/udp.h) : le plus de segments d'un seul envoi.
+const MAX_SEGMENTS: usize = 128;
 
 /// UDP_CORK (`udp_lib_setsockopt`) : posé, tout envoi bouche ; retiré, le
 /// bouchon part, s'il y en a un (son erreur n'est pas rendue).
@@ -508,7 +555,8 @@ pub fn boucher(s: &Socket, oui: bool) {
     let mut inet = s.appels.verrouiller();
     inet.options.udp_cork = oui;
     if !oui {
-        pousser(&mut inet);
+        // (Son erreur n'est rendue à personne : `udp_lib_setsockopt`.)
+        let _ = pousser(&mut inet);
     }
 }
 
@@ -590,7 +638,10 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
     };
     let longueur = charge.len();
     let segment = &p.donnees()[..udp::ENTETE + longueur];
-    let somme = if !a_verifier || segment[6..8] == [0, 0] {
+    // Un datagramme que lo a gardé entier (UDP_SEGMENT, `Contexte::segments`) n'a que la
+    // somme partielle de l'émetteur (chaque socket le découpe : `deposer_gso`).
+    let gso = p.contexte().segments > 1;
+    let somme = if gso || !a_verifier || segment[6..8] == [0, 0] {
         Somme::Aucune
     } else if segment.len() <= 76 {
         Somme::Calculee(somme_linux_moins(somme_linux(segment), somme_linux(&segment[..udp::ENTETE])))
@@ -625,13 +676,16 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
                     return;
                 }
                 sockets += 1;
+                if gso {
+                    return deposer_gso(s, &p, &arrivee, lieu.carte);
+                }
                 // La copie d'abord, puis le filtre de la socket, sur l'original :
                 // la copie n'a que la charge, sans les en-têtes qu'il peut lire.
                 match Paquet::copie(p.donnees()) {
                     Some(mut copie) => match filtrer(s, &p, lieu.carte, arrivee.somme) {
                         Some((n, somme)) => {
                             copie.couper(n);
-                            deposer(s, copie, &Arrivee { somme, ..arrivee })
+                            deposer(s, copie, &Arrivee { somme, ..arrivee }, 0)
                         }
                         None => jete_par_le_filtre(),
                     },
@@ -649,11 +703,15 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
     }
     let s = trouver(&p, source, u.source, destination, u.destination, lieu);
     match s {
+        Some(s) if gso => {
+            deposer_gso(&s, &p, &arrivee, lieu.carte);
+            Ok(())
+        }
         Some(s) => {
             match filtrer(&s, &p, lieu.carte, arrivee.somme) {
                 Some((n, somme)) => {
                     p.couper(n);
-                    deposer(&s, p, &Arrivee { somme, ..arrivee });
+                    deposer(&s, p, &Arrivee { somme, ..arrivee }, 0);
                 }
                 None => jete_par_le_filtre(),
             }
@@ -730,8 +788,10 @@ struct Arrivee {
 
 /// Le datagramme `p` dans la file de la socket `s`, IP_PKTINFO préparé si
 /// elle l'a à cet instant (`udp_queue_rcv_one_skb`, `ipv4_pktinfo_prepare` :
-/// posé plus tard, la lecture dira l'interface 0 et l'adresse 0.0.0.0).
-fn deposer(s: &Socket, p: Paquet, a: &Arrivee) {
+/// posé plus tard, la lecture dira l'interface 0 et l'adresse 0.0.0.0). `gso` : la taille
+/// des segments d'un datagramme que lo a gardé entier pour une socket qui a UDP_GRO (0 :
+/// un datagramme ordinaire, ou un segment seul).
+fn deposer(s: &Socket, p: Paquet, a: &Arrivee, gso: u16) {
     let taille = p.taille_vraie();
     // S'il se condense (socket.rs, `deposer`) : ce qu'il garde après le filtre de la
     // socket, de l'en-tête IP au bout. Coupé par ce filtre, il l'a déjà fait, même dans une
@@ -749,7 +809,7 @@ fn deposer(s: &Socket, p: Paquet, a: &Arrivee) {
     let pktinfo = if s.pktinfo.load(Ordering::Relaxed) { (a.lieu.interface, a.lieu.reponse) } else { (0, format_ipv4::AUCUNE) };
     let d = Datagramme {
         paquet: p, source: a.source, port: a.port, destination: a.destination, pktinfo, entete: a.entete,
-        port_destination: a.port_destination, somme: a.somme, taille, condensee,
+        port_destination: a.port_destination, somme: a.somme, taille, condensee, gso,
     };
     // `__udp_queue_rcv_skb` : la file pleine (RcvbufErrors) ou notre manque de mémoire
     // (MemErrors), avec InErrors ; la mémoire de la machine qui refuse n'en compte aucun
@@ -762,6 +822,169 @@ fn deposer(s: &Socket, p: Paquet, a: &Arrivee) {
         }
         MIB.udp(Compteur::InErrors);
     }
+}
+
+/// Un `sk_buff` GSO d'UDP (UDP_SEGMENT : lo l'a gardé entier, `p` ; sa charge visible, ses
+/// en-têtes IP et UDP derrière, sa taille de segment dans son contexte) arrive à la socket `s`
+/// (`udp_queue_rcv_skb`). La somme et la recherche de la socket se sont faites une fois, sur
+/// le tout (`__udp4_lib_rcv`) ; le reste est par socket :
+///   - sans UDP_GRO (`udp_unexpected_gso`), `udp_rcv_segment` le découpe : un datagramme
+///     par segment (le dernier ce qui reste), chacun un `sk_buff` neuf (`skb_segment` : une
+///     tête de 960 octets avec ses en-têtes, `inet::assemblage::segment_gso`, ses octets en
+///     pages) à l'en-tête IP de sa longueur et d'un identifiant de plus, qui passe le filtre
+///     de la socket, la file de la réception, et compte ses InDatagrams à sa lecture ;
+///   - avec UDP_GRO, il reste entier : un seul datagramme, de tous ses octets, que lit un
+///     seul `recvmsg`, avec la taille des segments en message de contrôle
+///     (`Datagramme::gso`) ; son filtre ne passe qu'une fois, sur le tout.
+/// La mémoire manque pour une copie. Découpé (`udp_rcv_segment`), Linux fait tous les
+/// segments d'un coup (`__skb_gso_segment`) : s'il n'y arrive pas, il jette le `sk_buff`
+/// entier et compte autant d'InErrors (et de pertes de la socket, `sk_drops`, que nous
+/// n'avons pas) qu'il avait de segments (`gso_segs`), sans RcvbufErrors (la file n'est pas pleine) ; nous de même, toutes les
+/// copies d'abord, aucun segment déposé tant que la dernière n'est pas faite. Gardé
+/// entier (UDP_GRO), Linux n'a rien à copier : la copie qui manque de place est notre
+/// manque de mémoire à nous, et se compte comme celui de `deposer` (MemErrors, InErrors).
+/// (Rien dans nos essais ne fait manquer la mémoire à cet endroit : comme pour la coupe d'une
+/// tranche de TCP, il y faudrait une injection de panne d'allocation.)
+fn deposer_gso(s: &Socket, p: &Paquet, a: &Arrivee, carte: inet::filtre::Carte) {
+    let c = p.contexte();
+    let gso = usize::from(c.taille_segments).max(1);
+    let charge = p.longueur();
+    if s.gro.load(Ordering::Relaxed) {
+        let Some(mut entier) = copie_avec_en_tetes(p, 0, charge, 0) else {
+            MIB.udp(Compteur::MemErrors);
+            MIB.udp(Compteur::InErrors);
+            return;
+        };
+        // La taille vraie de l'émetteur (960 et tous les octets, `inet::assemblage`), la classe de
+        // sa tête, et ses segments : ce que garde le `sk_buff` que lo a livré.
+        entier.poser_contexte(c);
+        match filtrer(s, &entier, carte, Somme::Aucune) {
+            Some((n, somme)) => {
+                entier.couper(n);
+                deposer(s, entier, &Arrivee { somme, ..*a }, gso as u16);
+            }
+            None => jete_par_le_filtre(),
+        }
+        return;
+    }
+    // La taille de l'en-tête IP, options comprises : de l'en-tête de réseau noté à celui d'UDP.
+    let ip = p.pour_filtre(udp::ENTETE).map_or(0, |(_, d, r, _)| d - r);
+    let n = charge.div_ceil(gso);
+    // Toutes les copies d'abord (la place du tableau, puis chaque segment) : un échec rend
+    // les segments déjà faits avec le tableau, et le `sk_buff` est perdu en entier.
+    let perdus = || MIB.udp_de(Compteur::InErrors, n as u64);
+    let mut segments: Vec<Paquet> = Vec::new();
+    if segments.try_reserve_exact(n).is_err() {
+        return perdus();
+    }
+    for k in 0..n {
+        let debut = k * gso;
+        let Some(mut segment) = copie_avec_en_tetes(p, debut, (debut + gso).min(charge), k as u16) else { return perdus() };
+        segment.poser_contexte(Contexte { segments: 0, taille_segments: 0, tete: 1, ..c });
+        segment.poser_taille_vraie(assemblage::segment_gso(ip, segment.longueur()));
+        // Dans la place réservée plus haut : `push` n'alloue pas.
+        segments.push(segment);
+    }
+    for mut segment in segments {
+        let ici = Arrivee { longueur_ip: ip + udp::ENTETE + segment.longueur(), seul: true, ..*a };
+        match filtrer(s, &segment, carte, Somme::Aucune) {
+            Some((n, somme)) => {
+                segment.couper(n);
+                deposer(s, segment, &Arrivee { somme, ..ici }, 0);
+            }
+            None => jete_par_le_filtre(),
+        }
+    }
+}
+
+/// Une copie du datagramme `p` (sa charge visible, ses en-têtes IP et UDP derrière, comme
+/// `recevoir` les laisse) réduite aux octets [`debut`, `fin`) de sa charge : un `sk_buff` neuf,
+/// ses en-têtes IP et UDP devant, notés (un filtre les voit, `Paquet::pour_filtre`), sa charge
+/// seule visible. L'en-tête IP a la longueur de la copie, l'identifiant de l'original plus `k`
+/// (le `id++` d'`inet_gso_segment`), et sa somme ; celui d'UDP, la longueur de la copie. None :
+/// plus de mémoire.
+fn copie_avec_en_tetes(p: &Paquet, debut: usize, fin: usize, k: u16) -> Option<Paquet> {
+    let (o, d, r, _) = p.pour_filtre(udp::ENTETE)?;
+    let ip = o.get(r..d)?;
+    let udp_entete = o.get(d..d + udp::ENTETE)?;
+    let charge = p.donnees().get(debut..fin)?;
+    let total = ip.len() + udp::ENTETE + charge.len();
+    let mut s = Paquet::vide(total)?;
+    let t = s.ajouter_fin(total)?;
+    let (t_ip, reste) = t.split_at_mut(ip.len());
+    t_ip.copy_from_slice(ip);
+    reste[..udp::ENTETE].copy_from_slice(udp_entete);
+    reste[udp::ENTETE..].copy_from_slice(charge);
+    reste[4..6].copy_from_slice(&((udp::ENTETE + charge.len()) as u16).to_be_bytes());
+    let mut h = format_ipv4::lire_cite(t_ip).ok()?;
+    h.longueur = total as u16;
+    h.identifiant = h.identifiant.wrapping_add(k);
+    format_ipv4::ecrire(t_ip, &h);
+    s.noter_reseau();
+    s.retirer_entete(ip.len())?;
+    s.retirer_entete(udp::ENTETE)?;
+    Some(s)
+}
+
+/// Le `sk_buff` GSO d'UDP `p` (UDP_SEGMENT : une TRAME, l'en-tête de liaison, l'en-tête IP, celui
+/// d'UDP, puis ses octets, avec `Contexte::segments` et `taille_segments`) découpé en une trame par
+/// segment, comme `validate_xmit_skb` le fait au départ d'une interface qui ne le prend pas entier
+/// (`skb_gso_segment`, `__udp_gso_segment`, `skb_segment`). Chaque segment garde les en-têtes de `p` :
+/// la liaison telle quelle, IP à la longueur du segment avec un identifiant de plus que le précédent
+/// (`inet_gso_segment` sans `fixedid` ; la somme de l'en-tête refaite), UDP à la longueur du segment
+/// avec sa somme, la partielle de CHECKSUM_PARTIAL par lo (que personne ne vérifie : `gso_reset_checksum`)
+/// ou l'entière, refaite sur ses seuls octets, par une carte qui n'en sait pas faire
+/// (`gso_make_checksum`) ; puis ses octets (le dernier segment porte ce qui reste). `par_lo` dit aussi
+/// la forme de leur taille vraie : lo sait les fragments de pages (960 et les octets), une carte non
+/// (une tête pour tout : `assemblage::segment_sans_sg`).
+///
+/// Ce que `p` portait à part ses octets : la retenue de SO_SNDBUF va à chaque segment (la somme
+/// de leurs tailles vraies, `sum_truesize` ; celle du paquet entier est rendue avec lui, `p` est
+/// consommé). Comme Linux (la liste est faite avant que le pilote en prenne un), tout ou rien : None, plus de
+/// mémoire pour un segment, le paquet est perdu.
+pub fn decouper_gso(p: Paquet, par_lo: bool) -> Option<Vec<Paquet>> {
+    let c = p.contexte();
+    let gso = usize::from(c.taille_segments).max(1);
+    let o = p.donnees();
+    let h = format_ipv4::lire_cite(o.get(ethernet::ENTETE..)?).ok()?;
+    let udp_debut = ethernet::ENTETE + h.longueur_entete;
+    let debut_charge = udp_debut + udp::ENTETE;
+    let charge = o.get(debut_charge..)?;
+    let u = udp::Udp { source: u16::from_be_bytes([o[udp_debut], o[udp_debut + 1]]), destination: u16::from_be_bytes([o[udp_debut + 2], o[udp_debut + 3]]) };
+    let n = charge.len().div_ceil(gso);
+    let mut segments: Vec<Paquet> = Vec::new();
+    segments.try_reserve_exact(n).ok()?;
+    for k in 0..n {
+        let morceau = &charge[k * gso..];
+        let morceau = &morceau[..morceau.len().min(gso)];
+        let total = debut_charge + morceau.len();
+        let mut s = Paquet::vide(total)?;
+        let t = s.ajouter_fin(total)?;
+        t[..debut_charge].copy_from_slice(&o[..debut_charge]);
+        t[debut_charge..].copy_from_slice(morceau);
+        let (avant, udp_segment) = t.split_at_mut(udp_debut);
+        if par_lo {
+            udp::ecrire_partielle(udp_segment, &u, h.source, h.destination);
+        } else {
+            udp::ecrire(udp_segment, &u, h.source, h.destination);
+        }
+        let ip = Ipv4 { longueur: (h.longueur_entete + udp::ENTETE + morceau.len()) as u16, identifiant: h.identifiant.wrapping_add(k as u16), ..h };
+        format_ipv4::ecrire(&mut avant[ethernet::ENTETE..], &ip);
+        s.poser_contexte(Contexte { segments: 0, taille_segments: 0, ..c });
+        s.poser_taille_vraie(if par_lo {
+            assemblage::segment_gso(h.longueur_entete, morceau.len())
+        } else {
+            assemblage::segment_sans_sg(h.longueur_entete, morceau.len())
+        });
+        // Dans la place réservée plus haut : `push` n'alloue pas.
+        segments.push(s);
+    }
+    if let Some(r) = p.retenue() {
+        for s in &mut segments {
+            s.attacher(r);
+        }
+    }
+    Some(segments)
 }
 
 /// Ce que veut dire une erreur ICMP pour une socket (l'`icmp_err_convert`

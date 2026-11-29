@@ -91,6 +91,9 @@ wait
 /bin/reseau
 # Les compteurs de /proc/net/snmp (6g), sur lo.
 /bin/snmp
+# UDP_SEGMENT et UDP_GRO (6g) : un envoi de plusieurs segments, découpé par lo
+# ou à la réception.
+/bin/udp-segment
 # Le réseau (6g), tel que l'a configuré le DHCP du démarrage : /proc/net,
 # /etc/resolv.conf, un datagramme vers la passerelle.
 /bin/passerelle

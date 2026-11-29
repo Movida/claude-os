@@ -82,6 +82,10 @@ const SOL_IP: i32 = 0;
 const SOL_SOCKET: i32 = 1;
 const SOL_UDP: i32 = 17;
 const UDP_CORK: i32 = 1;
+// UDP_SEGMENT et UDP_GRO (include/uapi/linux/udp.h) : l'envoi par segments, et la réception de
+// tous les segments d'un coup.
+const UDP_SEGMENT: i32 = 103;
+const UDP_GRO: i32 = 104;
 const SO_DEBUG: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
 const SO_TYPE: i32 = 3;
@@ -545,7 +549,7 @@ fn recevoir(o: &FichierTenu, morceaux: &[(u64, u64)], drapeaux: u64) -> Result<R
         let copie = copier_vers_morceaux(morceaux, e.donnees.donnees())?;
         let recu = socket::Recu {
             vide: false, longueur: copie, source: e.adresse, port: e.port, destination: e.arrivee, pktinfo: (e.interface, [0; 4]),
-            coupe: copie < total, ip: e.controle(),
+            coupe: copie < total, gso: 0, ip: e.controle(),
         };
         let d = if recu.coupe { MSG_TRUNC } else { 0 } | MSG_ERRQUEUE as u32;
         return Ok(Reception { recu, drapeaux: d, erreur: Some(e) });
@@ -630,6 +634,27 @@ fn aligner(n: usize) -> usize {
     (n + 7) & !7
 }
 
+/// La première passe d'un envoi UDP, celle d'`udp_cmsg_send` : la forme de chaque message
+/// (`CMSG_OK`), puis chaque message de SOL_UDP (UDP_SEGMENT, un `u16`; tout autre : EINVAL), avant
+/// que `ip_cmsg_send` ne lise ceux de SOL_IP et de SOL_SOCKET : un message de SOL_UDP faux
+/// donne son EINVAL avant tout autre refus, quelle que soit sa place.
+fn controle_de_udp(c: &[u8]) -> Result<(), i64> {
+    let mut i = 0;
+    while c.len() >= i + CMSG_ENTETE {
+        let longueur = u64::from_le_bytes(c[i..i + 8].try_into().unwrap_or([0; 8])) as usize;
+        if longueur < CMSG_ENTETE || longueur > c.len() - i {
+            return Err(-EINVAL);
+        }
+        let niveau = i32::from_le_bytes(c[i + 8..i + 12].try_into().unwrap_or([0; 4]));
+        let sorte = i32::from_le_bytes(c[i + 12..i + 16].try_into().unwrap_or([0; 4]));
+        if niveau == SOL_UDP && !(sorte == UDP_SEGMENT && longueur - CMSG_ENTETE == 2) {
+            return Err(-EINVAL);
+        }
+        i += aligner(longueur);
+    }
+    Ok(())
+}
+
 /// Les messages de contrôle d'un envoi (`ip_cmsg_send`, et
 /// `__sock_cmsg_send` pour SOL_SOCKET), déjà copiés : chacun doit tenir
 /// (`CMSG_OK` : EINVAL) ; SOL_IP : IP_RETOPTS (les options de cet envoi :
@@ -640,13 +665,16 @@ fn aligner(n: usize) -> usize {
 /// sert qu'aux sockets brutes), un autre : EINVAL ;
 /// SOL_SOCKET : SCM_RIGHTS et SCM_CREDENTIALS ignorés (ceux d'AF_UNIX), un
 /// autre : EINVAL (un écart pour SO_MARK, SO_PRIORITY, l'horodatage :
-/// Linux les prend) ; SOL_UDP : EINVAL (UDP_SEGMENT : un écart) ; un autre
+/// Linux les prend) ; SOL_UDP : UDP_SEGMENT, un `u16`, sinon EINVAL ; un autre
 /// niveau est ignoré. Selon qui lit (`protocole`), comme chez Linux : UDP
 /// lit SOL_UDP (`udp_cmsg_send`), puis SOL_IP et SOL_SOCKET
 /// (`ip_cmsg_send`) ; ping, seulement ces deux-là (SOL_UDP est sauté) : un
 /// message d'un autre niveau, même faux, ne compte pas (mesuré).
 fn lire_controle(c: &[u8], root: bool, protocole: Protocole) -> Result<Controle, i64> {
     let mut r = Controle::default();
+    if protocole == Protocole::Udp {
+        controle_de_udp(c)?;
+    }
     let mut i = 0;
     while c.len() >= i + CMSG_ENTETE {
         let longueur = u64::from_le_bytes(c[i..i + 8].try_into().unwrap_or([0; 8])) as usize;
@@ -704,6 +732,9 @@ fn lire_controle(c: &[u8], root: bool, protocole: Protocole) -> Result<Controle,
                 }
                 r.tos = Some(v as u8);
             }
+            // UDP_SEGMENT : un `u16` (`__udp_cmsg_send` : `cmsg_len` de CMSG_LEN(2)) ; il remplace
+            // l'option de la socket pour cet envoi, 0 compris. Tout autre message de SOL_UDP : EINVAL.
+            (SOL_UDP, UDP_SEGMENT) if d.len() == 2 => r.gso = Some(u16::from_le_bytes([d[0], d[1]])),
             (SOL_IP, _) | (SOL_UDP, _) => return Err(-EINVAL),
             (SOL_SOCKET, SCM_RIGHTS | SCM_CREDENTIALS) => {}
             (SOL_SOCKET, _) => return Err(-EINVAL),
@@ -892,6 +923,11 @@ fn recevoir_message(o: &FichierTenu, adresse: u64, m: &Message, drapeaux: u64) -
     // MSG_CMSG_CLOEXEC demandé revient dans msg_flags (`____sys_recvmsg`).
     r.drapeaux |= (drapeaux & MSG_CMSG_CLOEXEC) as u32;
     let mut c = ControleSortant { adresse: m.controle, place: m.longueur_controle, utilise: 0 };
+    // UDP_GRO : la taille des segments d'un datagramme que lo a gardé entier, si la socket
+    // l'a encore à la lecture (`udp_cmsg_recv`, `udp_recvmsg`, avant ceux d'IP).
+    if r.recu.gso != 0 && o.socket().gro.load(Ordering::Relaxed) {
+        c.ecrire(SOL_UDP, UDP_GRO, &i32::from(r.recu.gso).to_le_bytes(), &mut r.drapeaux);
+    }
     // Les messages de contrôle IP (`ip_cmsg_recv_offset`), dans l'ordre de
     // Linux : pour un datagramme ; pour une erreur, seulement si elle vient
     // d'ICMP (`ipv4_datagram_support_cmsg`), ceux de son message.
@@ -1111,8 +1147,8 @@ fn priorite_du_tos(tos: u8) -> u32 {
 /// setsockopt(fd, niveau, option, valeur, longueur) (`do_sock_setsockopt`) :
 /// une longueur négative : EINVAL ; SOL_SOCKET (`sk_setsockopt`) ; SOL_UDP
 /// (`udp_lib_setsockopt` : moins de 4 octets, EINVAL ; UDP_CORK, le
-/// bouchon d'udp.rs ; ENOPROTOOPT pour les autres, un écart pour
-/// UDP_SEGMENT et ses voisines) ; SOL_IP (`do_ip_setsockopt`) ; un autre
+/// bouchon d'udp.rs ; UDP_SEGMENT, la taille des segments d'un envoi ;
+/// UDP_GRO ; ENOPROTOOPT pour les autres) ; SOL_IP (`do_ip_setsockopt`) ; un autre
 /// niveau : ENOPROTOOPT.
 pub fn setsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64) -> i64 {
     let (niveau, option, longueur) = (niveau as i32, option as i32, longueur as i32);
@@ -1129,6 +1165,20 @@ pub fn setsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
             SOL_UDP if s.protocole == Protocole::Udp => match (option, entier(valeur, longueur)?) {
                 (UDP_CORK, v) => {
                     udp::boucher(s, v != 0);
+                    Ok(())
+                }
+                // `udp_lib_setsockopt` : une valeur entre 0 et 65 535 (la valeur reste après
+                // un refus) ; UDP_GRO, toute valeur non nulle (le drapeau est lu par la tâche
+                // du réseau à l'arrivée d'un datagramme que lo garde entier, udp.rs).
+                (UDP_SEGMENT, v) => {
+                    if !(0..=0xFFFF).contains(&v) {
+                        return Err(-EINVAL);
+                    }
+                    s.appels.verrouiller().options.gso_size = v as u16;
+                    Ok(())
+                }
+                (UDP_GRO, v) => {
+                    s.gro.store(v != 0, Ordering::Relaxed);
                     Ok(())
                 }
                 _ => Err(-ENOPROTOOPT),
@@ -1894,6 +1944,8 @@ pub fn getsockopt(fd: u64, niveau: u64, option: u64, valeur: u64, longueur: u64)
                 let place = lire_longueur(&mut l)?;
                 let v = match option {
                     UDP_CORK => s.appels.verrouiller().options.udp_cork as i32,
+                    UDP_SEGMENT => i32::from(s.appels.verrouiller().options.gso_size),
+                    UDP_GRO => s.gro.load(Ordering::Relaxed) as i32,
                     _ => return Err(-ENOPROTOOPT),
                 };
                 let n = (place as usize).min(4);

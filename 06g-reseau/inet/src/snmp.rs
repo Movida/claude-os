@@ -152,6 +152,12 @@ impl Mib {
         plus(&self.udp[c as usize]);
     }
 
+    /// Le compteur UDP `c` monte de `n` d'un coup (`SNMP_ADD_STATS` : `udp_rcv_segment`
+    /// compte `gso_segs` InErrors pour un `sk_buff` GSO qu'il ne peut pas découper).
+    pub fn udp_de(&self, c: Udp, n: u64) {
+        self.udp[c as usize].fetch_add(n, Ordering::Relaxed);
+    }
+
     /// Les valeurs, une à une (les tests).
     pub fn valeur_ip(&self, c: Ip) -> u64 {
         lire(&self.ip[c as usize])

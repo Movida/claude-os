@@ -174,7 +174,7 @@ pub struct Paquet {
     contexte: Contexte,
 }
 
-/// Ce qu'un paquet porte avec lui, hors de ses octets (cinq champs du
+/// Ce qu'un paquet porte avec lui, hors de ses octets (sept champs du
 /// `sk_buff`) :
 ///   - `hachage` : le hachage de son flux (`hash`), celui que pose la socket
 ///     qui l'envoie (`skb_set_hash_from_sk` : son `sk_txhash`, celui d'une
@@ -186,6 +186,10 @@ pub struct Paquet {
 ///     (DIFFUSEE), à un groupe (GROUPE), ou la copie d'une diffusion que nous
 ///     avons envoyée (BOUCLE, `dev_loopback_xmit`). Seul un filtre le lit
 ///     (SKF_AD_PKTTYPE) : IP et UDP trient par l'adresse, pas par la trame ;
+///   - `segments`, `taille_segments` : les segments qu'il porte et leur taille
+///     (`gso_segs`, `gso_size`), pour un datagramme d'UDP de plusieurs segments
+///     (UDP_SEGMENT, udp.rs) qui passe entier par IP, et par lo tant qu'il y
+///     tient ; 0 sinon (un seul) ;
 ///   - `taille_vraie` : sa taille vraie à l'émetteur (`truesize`), que lo garde
 ///     jusqu'à la socket qui le reçoit (le même `sk_buff`), pour un datagramme
 ///     d'UDP, un écho de ping, une réponse ou une erreur d'ICMP (les `sk_buff`
@@ -203,6 +207,8 @@ pub struct Paquet {
 pub struct Contexte {
     pub hachage: u32,
     pub genre: u8,
+    pub segments: u16,
+    pub taille_segments: u16,
     pub taille_vraie: u32,
     pub tete: u8,
     pub somme_faite: bool,
@@ -385,6 +391,12 @@ impl Paquet {
             p.retenue.octets.fetch_add(n, Ordering::Relaxed);
             p.taille += n;
         }
+    }
+
+    /// La socket qu'il tient, s'il en tient une (pour les segments d'un datagramme
+    /// d'UDP_SEGMENT, udp::decouper_gso).
+    pub fn retenue(&self) -> Option<&Arc<Retenue>> {
+        self.proprietaire.as_ref().map(|p| &p.retenue)
     }
 
     /// `skb_orphan` : sa place rendue dès maintenant (lo).

@@ -394,6 +394,10 @@ $(LINUX)/snmp: linux/snmp.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
+$(LINUX)/udp-segment: linux/udp-segment.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
 $(LINUX)/passerelle: linux/passerelle.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) $(CFLAGS_LINUX) $< -o $@
@@ -784,7 +788,7 @@ $(CLAUDE):
 # programmes.rs) ; la seconde, claude et le vrai /etc/demarrage, qui doit
 # remplacer l'autre : le même fichier, vidé puis réécrit (ce qui resterait
 # de bonjour-c le rendrait trop grand pour être lu).
-programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/snmp $(LINUX)/passerelle \
+programmes.cpio: $(CLAUDE) archive.sh archive.txt racine/etc/bonjour.txt racine/etc/demarrage racine/etc/ld.so.conf $(GLIBC)/.copiee $(LINUX)/bonjour-asm $(LINUX)/pile $(LINUX)/sse $(LINUX)/bonjour-c $(LINUX)/bonjour-c-pie $(LINUX)/bonjour-c-dynamique $(LINUX)/dynamique $(LINUX)/libessai.so $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/arbre $(LINUX)/segments $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/partage $(LINUX)/ajout $(LINUX)/clone $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/passerelle \
               racine/etc/hosts racine/etc/nsswitch.conf FORCE
 	echo "$(CLAUDE_SHA256)  $(CLAUDE)" | sha256sum -c --quiet
 	cd bonjour && cargo build --release
@@ -949,7 +953,7 @@ SHELL = /bin/bash
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
             $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
-            $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/snmp
+            $(LINUX)/fils $(LINUX)/courses $(LINUX)/reseau $(LINUX)/snmp $(LINUX)/udp-segment
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -993,6 +997,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	./$(LINUX)/courses | tee /dev/stderr | (! grep -q ECHEC)
 	timeout 60 ./$(LINUX)/reseau | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/snmp | tee /dev/stderr | grep -q "snmp : toutes les verifications : ok"
+	timeout 60 ./$(LINUX)/udp-segment | tee /dev/stderr | grep -q "udp-segment : toutes les verifications : ok"
 	rm -rf /tmp/ajout; \
 	  ./$(LINUX)/ajout ecrire a 500 & a=$$!; ./$(LINUX)/ajout ecrire b 500 & b=$$!; \
 	  ./$(LINUX)/ajout verifier 500 | tee /dev/stderr | (! grep -q ECHEC); r=$$?; wait $$a $$b; exit $$r
@@ -1169,7 +1174,10 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	      grep -qE "reseau carte : (ECHEC|toutes les verifications : ok)" test-carte.log && { fin=1; break; }; sleep 0.1; done; \
 	    [ -n "$$fin" ] && for i in $$(seq $$(( $(DUREE) * 10 ))); do \
 	      grep -qF "[noyau] reseau : termine" test-carte.log && { igmp=$$(od -An -v -tu1 test-carte.pcap | awk -f outils/igmp.awk); \
-	        udp=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -f outils/udp.awk); break; }; \
+	        udp=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4004 -f outils/udp.awk); \
+	        gso_do=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4005 -v detail=1 -f outils/udp.awk); \
+	        gso_defaut=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4006 -v detail=2 -f outils/udp.awk); \
+	        gso_connectee=$$(od -An -v -tu1 test-carte.pcap | awk -v vers=10.0.2.2 -v sport=4007 -v detail=2 -f outils/udp.awk); break; }; \
 	      sleep 0.1; done; }; \
 	  kill $$q 2>/dev/null; wait $$q 2>/dev/null; break; \
 	done; \
@@ -1183,7 +1191,18 @@ tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin vide.bin c
 	attendu="10.0.2.15:4004>10.0.2.2:9 longueur 18 somme nulle|10.0.2.15:4004>10.0.2.2:9 longueur 18 somme juste"; \
 	[ "$$(echo "$$udp" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes UDP de la carte :"; echo "$$udp"; \
 	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, SO_NO_CHECK : ECHEC"; exit 1; }; \
-	echo "la carte, SO_NO_CHECK (un datagramme sans somme, puis un avec) : ok"
+	echo "la carte, SO_NO_CHECK (un datagramme sans somme, puis un avec) : ok"; \
+	attendu="10.0.2.15:4005>10.0.2.2:9 longueur 1008 somme juste df 1 id 0|10.0.2.15:4005>10.0.2.2:9 longueur 1008 somme juste df 1 id 1|10.0.2.15:4005>10.0.2.2:9 longueur 508 somme juste df 1 id 2"; \
+	[ "$$(echo "$$gso_do" | tr '\n' '|')" = "$$attendu|" ] || { echo "les segments d'UDP_SEGMENT de la carte (IP_PMTUDISC_DO) :"; echo "$$gso_do"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT, DO : ECHEC"; exit 1; }; \
+	attendu="10.0.2.15:4006>10.0.2.2:9 longueur 1008 somme juste df 0 id +0|10.0.2.15:4006>10.0.2.2:9 longueur 1008 somme juste df 0 id +1|10.0.2.15:4006>10.0.2.2:9 longueur 508 somme juste df 0 id +2"; \
+	[ "$$(echo "$$gso_defaut" | tr '\n' '|')" = "$$attendu|" ] || { echo "les segments d'UDP_SEGMENT de la carte :"; echo "$$gso_defaut"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT : ECHEC"; exit 1; }; \
+	c="10.0.2.15:4007>10.0.2.2:9 longueur"; \
+	attendu="$$c 13 somme juste df 1 id +0|$$c 1008 somme juste df 0 id +2|$$c 1008 somme juste df 0 id +3|$$c 508 somme juste df 0 id +4|$$c 13 somme juste df 1 id +3"; \
+	[ "$$(echo "$$gso_connectee" | tr '\n' '|')" = "$$attendu|" ] || { echo "les datagrammes de la socket connectee de la carte :"; echo "$$gso_connectee"; \
+	  echo "attendu :"; echo "$$attendu" | tr '|' '\n'; echo "la carte, UDP_SEGMENT, socket connectee : ECHEC"; exit 1; }; \
+	echo "la carte, UDP_SEGMENT (un datagramme par segment : sa longueur, sa somme entiere, DF et des identifiants qui se suivent comme Linux, d'un seul par envoi pour une socket connectee) : ok"
 	rm -f test-lien.log $(MON_TESTS); \
 	$(QEMU_TEST) $(QEMU_RESEAU) -drive format=raw,file=vide.bin -serial file:test-lien.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-lien.log 2>/dev/null && return 0; \

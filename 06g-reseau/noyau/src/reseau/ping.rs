@@ -193,7 +193,7 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
         icmp::ecrire(m, &Icmp { genre, code: 0, reste: icmp::reste_echo(ident, numero) });
         Ok(())
     })?;
-    let envoi = d.envoi(&mut s.appels.verrouiller(), format_ipv4::ICMP);
+    let envoi = d.envoi(&mut s.appels.verrouiller(), p.longueur(), format_ipv4::ICMP);
     // Un message ICMP qui part (`icmp_out_count`, dans `__ip_make_skb`).
     MIB.icmp_sortie(genre);
     ipv4::emettre(d.chemin, &envoi, p);
@@ -230,7 +230,7 @@ pub fn recevoir(i: &Interface, iif: u32, source: [u8; 4], destination: [u8; 4], 
     }
     let d = Datagramme {
         paquet: p, source, port: 0, destination, pktinfo: (interface, [0; 4]), entete: *entete, port_destination,
-        somme: socket::Somme::Calculee(somme), taille, condensee: taille,
+        somme: socket::Somme::Calculee(somme), taille, condensee: taille, gso: 0,
     };
     if s.deposer(d, Admission::Ordinaire).is_err() {
         FILE_PLEINE.fetch_add(1, Ordering::Relaxed);
