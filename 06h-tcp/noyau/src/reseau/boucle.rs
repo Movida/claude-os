@@ -200,6 +200,23 @@ fn livrer_bientot() {
     }
 }
 
+/// Pour l'auto-test (autotest.rs) : la prochaine trame que `lo` allait
+/// livrer, retirée de la file sans être reçue : ce que la machine s'envoie
+/// à elle-même, lu au lieu d'être livré. Dans le contexte réseau, où
+/// l'émission ne fait que déposer (`livrer_bientot`) : sinon la file est
+/// déjà vidée quand l'appel qui émet rend la main. Les copies de diffusion,
+/// les entrées d'horodatage et les avis qui la précèdent sont jetés avec
+/// elle.
+pub fn retirer_la_prochaine_trame() -> Option<Paquet> {
+    loop {
+        // Prise sous le verrou, jetée sans lui (comme `vider_sans_preemption`).
+        let t = FILE.verrouiller().pop_front()?;
+        if let Trame::Emise(p) = t {
+            return Some(p);
+        }
+    }
+}
+
 /// Livre ce qui attend dans la file de `lo`, s'il y a quelque chose (à la
 /// fin du contexte réseau, ou d'un envoi hors de lui), `MAX` trames au
 /// plus ; s'il en reste, la tâche du réseau finira (voir l'en-tête).

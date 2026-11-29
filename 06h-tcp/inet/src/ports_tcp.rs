@@ -581,6 +581,17 @@ impl<T: Clone, P> Table<T, P> {
         self.groupes.attacher_programme(numero, programme, hachee, reuseport, processeur >= 0)
     }
 
+    /// Un cookie vient de partir d'une écoute `numero` (`tcp_synq_overflow`) : le groupe SO_REUSEPORT
+    /// en prend la note, que ses membres se partagent ; faux sans groupe : la note est celle de l'écoute.
+    pub fn noter_debordement(&mut self, numero: u64, maintenant: u64) -> bool {
+        self.groupes.noter_debordement(numero, maintenant)
+    }
+
+    /// La note de son groupe (`tcp_synq_no_recent_overflow`) ; None sans groupe.
+    pub fn debordement(&self, numero: u64) -> Option<crate::cookies::Debordement> {
+        self.groupes.debordement(numero)
+    }
+
     /// SO_DETACH_REUSEPORT_BPF (groupes.rs, `detacher_programme`).
     pub fn detacher_programme(&mut self, numero: u64, reuseport: bool) -> Result<P, RefusDeGroupe> {
         self.groupes.detacher_programme(numero, reuseport)

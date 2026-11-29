@@ -224,10 +224,11 @@ use Dossier::{Core, Ipv4, Route};
 /// Linux 6.18 montre sans plus s'en servir, de même chez nous (`tcp_adv_win_scale`, posé, jamais lu ;
 /// `ipfrag_low_thresh`, qui ne borne que `ipfrag_high_thresh`). Rien n'y change (écrire demande
 /// root, qu'aucun de nos programmes n'est). Écarté : montrer ce que nous n'avons pas (`tcp_ecn`,
-/// `tcp_fastopen`, `tcp_syncookies`...) : un programme y croirait. Les valeurs, celles d'un Linux 6.18
-/// (lues par `sysctl` sur l'hôte) ; ce qui en diffère, la mémoire de la machine, et
-/// `tcp_max_tw_buckets`, notre table de TIME_WAIT.
-pub const REGLAGES: [Reglage; 61] = [
+/// `tcp_fastopen`...) : un programme y croirait. (`tcp_syncookies` est là depuis les SYN cookies : il
+/// vaut 1, et ce noyau le respecte.) Les valeurs, celles d'un Linux 6.18 (lues par `sysctl` sur
+/// l'hôte) ; ce qui en diffère, la mémoire de la machine, et `tcp_max_tw_buckets`, notre table de
+/// TIME_WAIT.
+pub const REGLAGES: [Reglage; 62] = [
     entier(Core, b"rmem_default", super::socket::TAMPON_DEFAUT as i64),
     entier(Core, b"rmem_max", super::socket::TAMPON_MAX as i64),
     entier(Core, b"somaxconn", super::tcp::SOMAXCONN as i64),
@@ -280,6 +281,7 @@ pub const REGLAGES: [Reglage; 61] = [
     entier(Ipv4, b"tcp_stdurg", 0),
     entier(Ipv4, b"tcp_syn_retries", inet::tcp::SYN_ESSAIS as i64),
     entier(Ipv4, b"tcp_synack_retries", inet::tcp::SYNACK_ESSAIS as i64),
+    entier(Ipv4, b"tcp_syncookies", super::tcp::SYNCOOKIES as i64),
     entier(Ipv4, b"tcp_timestamps", 1),
     entier(Ipv4, b"tcp_tw_reuse", 2),
     entier(Ipv4, b"tcp_window_scaling", 1),

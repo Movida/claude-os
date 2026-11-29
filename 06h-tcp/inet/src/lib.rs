@@ -17,7 +17,8 @@
 //! et leurs filtres de sources (multidiffusion.rs) ; les filtres des
 //! sockets, le BPF classique de SO_ATTACH_FILTER (filtre.rs) ; les groupes
 //! SO_REUSEPORT qui se partagent un port (groupes.rs) ; la réserve de
-//! mémoire d'une socket, et la règle d'UDP qui l'accorde (reserve.rs). Rien
+//! mémoire d'une socket, et la règle d'UDP qui l'accorde (reserve.rs) ; les
+//! SYN cookies (cookies.rs). Rien
 //! ici ne lit l'horloge ni ne tire au hasard : l'heure (en nanosecondes) et
 //! le hasard sont des arguments, si bien qu'un test peut faire passer 45
 //! secondes en une ligne, et rejouer exactement un cas.
@@ -30,6 +31,7 @@
 extern crate alloc;
 
 pub mod assemblage;
+pub mod cookies;
 pub mod dhcp;
 pub mod echeances;
 pub mod en_vol;

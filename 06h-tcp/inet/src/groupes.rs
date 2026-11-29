@@ -50,6 +50,7 @@
 //! limite de Linux, 32 768 sockets par groupe (`reuseport_grow`, des index de
 //! 16 bits), est au-delà de celle de nos tables.
 
+use crate::cookies::{self, Debordement};
 use alloc::vec::Vec;
 
 /// Un groupe : ses sockets, dans l'ordre de Linux, et ce qu'il garde.
@@ -69,6 +70,11 @@ pub struct Groupe<P> {
     /// sous 0 (un `u16` qui tourne, comme celui de Linux) ; le choix le suit quand même
     /// (mesuré).
     processeurs: u16,
+    /// La note du dernier cookie envoyé par une écoute du groupe (`synq_overflow_ts` : TCP seulement) :
+    /// le dernier ACK d'un cookie peut tomber sur une autre membre que son SYN (une qui entre ou sort
+    /// du groupe entre les deux), qui doit croire le cookie quand même ; sans groupe, la note est celle
+    /// de l'écoute (cookies.rs, `Debordement`).
+    debordement: Debordement,
 }
 
 /// Les groupes d'un protocole.
@@ -157,7 +163,7 @@ impl<P> Groupes<P> {
         }
         let mut membres = Vec::new();
         ajouter(&mut membres, numero)?;
-        ajouter(&mut self.groupes, Groupe { membres, programme: None, connexions: false, processeurs: dit as u16 })
+        ajouter(&mut self.groupes, Groupe { membres, programme: None, connexions: false, processeurs: dit as u16, debordement: None })
     }
 
     /// `reuseport_add_sock` : `numero` entre dans le groupe d'`autre` (fait
@@ -221,6 +227,19 @@ impl<P> Groupes<P> {
             let g = &mut self.groupes[i];
             g.processeurs = g.processeurs.wrapping_add(nouveau as u16).wrapping_sub(ancien as u16);
         }
+    }
+
+    /// `tcp_synq_overflow` d'une écoute qui a un groupe (`reuse->synq_overflow_ts`) : un cookie
+    /// vient de partir, à l'heure `maintenant`. Rend faux sans groupe : la note est celle de l'écoute.
+    pub fn noter_debordement(&mut self, numero: u64, maintenant: u64) -> bool {
+        let Some(i) = self.ou(numero) else { return false };
+        cookies::noter_debordement(&mut self.groupes[i].debordement, maintenant);
+        true
+    }
+
+    /// `tcp_synq_no_recent_overflow` d'une écoute qui a un groupe : sa note ; None sans groupe.
+    pub fn debordement(&self, numero: u64) -> Option<Debordement> {
+        self.ou(numero).map(|i| self.groupes[i].debordement)
     }
 
     /// `reuseport_has_conns_set` : une membre du groupe de `numero` se

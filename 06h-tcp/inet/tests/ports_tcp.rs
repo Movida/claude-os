@@ -459,3 +459,31 @@ fn groupe_d_ecoutes() {
     t.detruire(4);
     assert_eq!(t.attacher_programme(4, 0, true, -1), Ok(None), "detruite : un groupe neuf");
 }
+
+/// La note du dernier cookie envoyé (`synq_overflow_ts`) : celle du groupe, que toutes ses membres se
+/// partagent (l'ACK d'un cookie peut tomber sur une autre que son SYN) ; sans groupe, celle de
+/// l'écoute, que garde le noyau (faux ici : rien à noter).
+#[test]
+fn le_groupe_partage_sa_note_de_debordement() {
+    const S: u64 = 1_000_000_000;
+    let mut t = table();
+    let p = Lien { reuseport: true, ..lien(LO, 95) };
+    for k in 1..=2 {
+        t.lier(k, p, 10 * k as u32, 0).unwrap();
+        t.ecouter(k).unwrap();
+    }
+    assert_eq!((t.debordement(1), t.debordement(2)), (Some(None), Some(None)), "un groupe, sans cookie encore");
+    assert!(t.noter_debordement(1, 5 * S));
+    assert_eq!(t.debordement(2), Some(Some(5 * S)), "la 2 lit ce que la 1 a noté");
+    // Une écoute sans SO_REUSEPORT n'a pas de groupe : la note est la sienne.
+    t.lier(3, lien(LO, 96), 30, 0).unwrap();
+    t.ecouter(3).unwrap();
+    assert_eq!(t.debordement(3), None);
+    assert!(!t.noter_debordement(3, 6 * S));
+    // Une membre qui entre prend la note du groupe, une qui part la laisse.
+    t.lier(4, p, 40, 0).unwrap();
+    t.ecouter(4).unwrap();
+    assert_eq!(t.debordement(4), Some(Some(5 * S)));
+    t.retirer(1);
+    assert_eq!(t.debordement(2), Some(Some(5 * S)));
+}

@@ -16,3 +16,5 @@ edition = "2024"
 
 [dependencies]
 formats = { path = "../formats" }
+# Le haché des SYN cookies (SipHash, cookies.rs) : la clé secrète est un argument, tirée par le noyau.
+crypto = { path = "../crypto" }

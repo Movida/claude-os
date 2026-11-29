@@ -19,8 +19,17 @@
 //! forger de segment : le noyau donne à TCP des segments à la somme fausse comme reçus par la
 //! carte (`tcp::recevoir`, après IPv4 : des adresses de `lo` ne passeraient pas sa vérification
 //! des sources), pour une connexion de `lo`.
+//!
+//! Les SYN cookies, de même (`syn_cookies`) : `linux/syncookies.c` fait naître des cookies de vrais
+//! clients, qui ont toujours des options ; ce qu'il faut forger, c'est un SYN sans option, ou sans
+//! horodatage, un faux cookie, un ACK sans cookie. Le noyau donne à TCP les segments d'un client
+//! (`tcp::recevoir`), et lit ce que sa réponse allait envoyer par `lo` (`boucle`) au lieu de le
+//! livrer : le SYN-ACK du cookie, sa fenêtre et ses options, ou le RST. Les valeurs attendues sont
+//! celles que Linux 6.18.33 donne à une socket brute.
 
 use super::boucle;
+use super::contexte;
+use super::interface::Interface;
 use super::paquet::Paquet;
 use super::socket::{Protocole, Socket};
 use super::snmp::MIB;
@@ -351,6 +360,313 @@ fn somme_tcp() -> Result<(), &'static str> {
     r
 }
 
+/// Donne à TCP, comme reçu par la carte `carte`, un segment de `de` vers `vers` (adresse, port) :
+/// `drapeaux`, de numéros `seq` et `ack`, aux options `options`, de `charge` octets nuls, d'une somme juste.
+#[allow(clippy::too_many_arguments)]
+fn segment(carte: &Interface, de: ([u8; 4], u16), vers: ([u8; 4], u16), seq: u32, ack: u32, drapeaux: u8, options: ftcp::Options, charge: usize)
+           -> Option<()> {
+    let entete = ftcp::longueur_entete(&options);
+    let n = entete + charge;
+    let mut p = Paquet::vide(n)?;
+    let o = p.ajouter_fin(n)?;
+    let t = ftcp::Tcp { source: de.1, destination: vers.1, seq, ack, drapeaux, fenetre: 65535, options, ..ftcp::Tcp::default() };
+    o[entete..].fill(0);
+    ftcp::ecrire(o, &t, de.0, vers.0, true);
+    let h = fipv4::Ipv4 {
+        tos: 0, longueur: (fipv4::ENTETE + n) as u16, identifiant: 5, ne_pas_fragmenter: true, fragments_suivants: false,
+        decalage: 0, ttl: 64, protocole: fipv4::TCP, source: de.0, destination: vers.0, longueur_entete: fipv4::ENTETE,
+    };
+    let recu = super::ipv4::EnteteRecu::de(&h, &[], fipv4::Options::AUCUNES, 0);
+    // Comme une trame arrivée par `lo` : dans le softirq, sur la pile des softirqs (`vider_ici`,
+    // boucle.rs), et pas sur celle de la tâche du démarrage, que le chemin de réception le plus profond de
+    // TCP (la fille d'un cookie) ferait passer pour la mesure d'une pile de tâche.
+    let mut p = Some(p);
+    crate::interruptions::comme_un_softirq(crate::statistiques::Softirq::NetRx, &mut || {
+        if let Some(p) = p.take() {
+            tcp::recevoir(&h, &recu, carte, carte.index, false, p);
+        }
+    });
+    Some(())
+}
+
+/// Le segment TCP que la machine allait envoyer par `lo` (il n'est pas livré), s'il y en a un.
+fn sortie_de_lo() -> Option<ftcp::Tcp> {
+    let p = boucle::retirer_la_prochaine_trame()?;
+    let (_, ip) = formats::reseau::ethernet::lire(p.donnees()).ok()?;
+    let (h, segment) = fipv4::lire(ip).ok()?;
+    ftcp::lire(segment, h.source, h.destination, false).ok().map(|(t, _)| t)
+}
+
+/// Jette ce que la machine allait envoyer par `lo` : un SYN-ACK que personne ne lira.
+fn vider_lo() {
+    while boucle::retirer_la_prochaine_trame().is_some() {}
+}
+
+/// `f` (donner à TCP les segments d'un client, lire ce que `lo` allait livrer) dans le contexte réseau, où
+/// l'émission ne fait que déposer, et sans préemption, comme un vidage de `lo` (boucle.rs) : la file de `lo`
+/// est celle de toute la machine, et la tâche du réseau, si elle passait entre un segment et la lecture de sa
+/// réponse, la viderait (le SYN-ACK livré à un client forgé, que rien n'écoute : son RST ferait disparaître
+/// la demande).
+fn en_contexte<R>(f: impl FnOnce() -> R) -> R {
+    crate::ordonnanceur::sans_preemption(|| {
+        let _contexte = contexte::entrer();
+        f()
+    })
+}
+
+/// Les options d'un SYN complet, d'un client ordinaire (Linux sur `lo`) : son MSS, SACK, ses
+/// horodatages, une échelle.
+fn options_completes() -> ftcp::Options {
+    ftcp::Options { mss: Some(65_483), echelle: Some(7), horodatage: Some((500, 0)), sack_permis: true, ..ftcp::Options::default() }
+}
+
+const CLIENT: [u8; 4] = [127, 0, 0, 1];
+const SERVEUR: [u8; 4] = [127, 0, 0, 80];
+
+/// Une écoute de `SERVEUR`:`port`, de backlog 0, dont la file des demandes est déjà pleine : un SYN
+/// forgé du port 50000, resté une demande. Le prochain SYN reçoit donc un cookie.
+fn ecoute_a_file_pleine(carte: &Interface, port: u16) -> Result<Arc<Socket>, &'static str> {
+    const ETAPE: &str = "la mise en place";
+    let l = creer(Protocole::Tcp, SOCK_STREAM, 6).ok_or(ETAPE)?;
+    tcp::lier(&l, &adresse(SERVEUR, port)).map_err(|_| ETAPE)?;
+    tcp::ecouter(&l, 0).map_err(|_| ETAPE)?;
+    en_contexte(|| {
+        segment(carte, (CLIENT, 50_000), (SERVEUR, port), 999, 0, ftcp::SYN, options_completes(), 0)?;
+        vider_lo();
+        Some(())
+    })
+    .ok_or(ETAPE)?;
+    Ok(l)
+}
+
+/// Un SYN du port `port_client` vers l'écoute (une file pleine : un cookie) : son SYN-ACK. Le segment
+/// qu'il a fait envoyer, ou rien (jeté).
+fn syn_de(carte: &Interface, port_client: u16, port: u16, seq: u32, options: ftcp::Options) -> Option<ftcp::Tcp> {
+    en_contexte(|| {
+        segment(carte, (CLIENT, port_client), (SERVEUR, port), seq, 0, ftcp::SYN, options, 0)?;
+        let r = sortie_de_lo();
+        vider_lo();
+        r
+    })
+}
+
+/// L'ACK du port `port_client` qui rend `ack`, avec `charge` octets : le segment que la machine répond, s'il
+/// y en a un.
+fn ack_avec(carte: &Interface, port_client: u16, port: u16, seq: u32, ack: u32, charge: usize) -> Option<ftcp::Tcp> {
+    en_contexte(|| {
+        segment(carte, (CLIENT, port_client), (SERVEUR, port), seq, ack, ftcp::ACK, ftcp::Options::default(), charge)?;
+        let r = sortie_de_lo();
+        vider_lo();
+        r
+    })
+}
+
+fn ack_de(carte: &Interface, port_client: u16, port: u16, seq: u32, ack: u32) -> Option<ftcp::Tcp> {
+    ack_avec(carte, port_client, port, seq, ack, 0)
+}
+
+/// Ce que dit d'elle une fille que rend `accept` : TCP_MAXSEG, les options en service
+/// (TCPI_OPT_*), et `tcpi_rcv_space`. (Pas l'`Info` entière, 500 octets : le cadre de l'auto-test, sur la
+/// pile d'`init`, passerait pour une mesure de la pile de TCP.)
+struct Vue {
+    mss: u16,
+    options: u8,
+    rcv_space: u32,
+    octets_recus: u64,
+}
+
+/// La fille que rend `accept`, et ce qu'elle dit d'elle.
+#[inline(never)]
+fn fille_de(l: &Arc<Socket>) -> Option<(Arc<Socket>, Vue)> {
+    let (c, _, _) = tcp::accepter(l, true).ok()?;
+    let (mss, info) = tcp::mss_et_info(&c)?;
+    Some((c, Vue { mss, options: info.options, rcv_space: info.rcv_space, octets_recus: info.octets_recus }))
+}
+
+/// Ferme l'écoute `l` et sa fille `c` (s'il y en a une).
+fn fermer(l: &Arc<Socket>, c: Option<&Arc<Socket>>) {
+    if let Some(c) = c {
+        tcp::fermer(c);
+    }
+    tcp::fermer(l);
+}
+
+/// Cas B : un SYN sans option. Le cookie dit 536 (le MSS sans option, la première entrée de la table) ; son
+/// SYN-ACK n'a que notre MSS, sans échelle ni SACK ni horodatage, et sa fenêtre est un MSS plein (65 495) ;
+/// la fille : MSS 536, aucune option, une fenêtre de 122 x 536 = 65 392.
+#[inline(never)]
+fn cookie_sans_option(carte: &Interface) -> Result<(), &'static str> {
+    let sans_option = ftcp::Options::default();
+    let l = ecoute_a_file_pleine(carte, 40_081)?;
+    let r = syn_de(carte, 50_001, 40_081, 2000, sans_option).ok_or("B : le SYN-ACK du cookie")?;
+    if r.drapeaux != ftcp::SYN | ftcp::ACK || r.fenetre != 65_495 || r.options != (ftcp::Options { mss: Some(65_495), ..sans_option }) {
+        return Err("B : le SYN-ACK : MSS seul, fenetre de 65495");
+    }
+    // Rien n'est gardé : la seule demande de la file est celle du SYN forgé qui l'a remplie.
+    if tcp::demandes_de(&l) != Some(1) {
+        return Err("B : le SYN-ACK d'un cookie ne garde rien : une seule demande dans la file");
+    }
+    if ack_de(carte, 50_001, 40_081, 2001, r.seq.wrapping_add(1)).is_some() {
+        return Err("B : l'ACK du cookie ne doit rien faire repondre");
+    }
+    let (c, v) = fille_de(&l).ok_or("B : la fille du cookie")?;
+    fermer(&l, Some(&c));
+    if v.mss != 536 || v.options != 0 || v.rcv_space != 65_392 {
+        return Err("B : la fille : MSS 536, aucune option, fenetre de 65392");
+    }
+    Ok(())
+}
+
+/// Cas C : un SYN de MSS 1300, avec SACK et échelle, sans horodatage. Le cookie n'a pas où cacher l'échelle
+/// et SACK, le SYN-ACK ne les offre pas, et la fille les ignore ; elle garde le MSS.
+#[inline(never)]
+fn cookie_sans_horodatage(carte: &Interface) -> Result<(), &'static str> {
+    let sans_option = ftcp::Options::default();
+    let l = ecoute_a_file_pleine(carte, 40_082)?;
+    let sans_ts = ftcp::Options { mss: Some(1300), echelle: Some(7), sack_permis: true, ..sans_option };
+    let r = syn_de(carte, 50_002, 40_082, 3000, sans_ts).ok_or("C : le SYN-ACK du cookie")?;
+    if r.fenetre != 65_495 || r.options != (ftcp::Options { mss: Some(65_495), ..sans_option }) {
+        return Err("C : le SYN-ACK : MSS seul, sans echelle ni SACK");
+    }
+    ack_de(carte, 50_002, 40_082, 3001, r.seq.wrapping_add(1));
+    let (c, v) = fille_de(&l).ok_or("C : la fille du cookie")?;
+    fermer(&l, Some(&c));
+    if v.mss != 1300 || v.options != 0 || v.rcv_space != 65_000 {
+        return Err("C : la fille : MSS 1300, aucune option, fenetre de 65000");
+    }
+    Ok(())
+}
+
+/// Cas D : un ACK qui ne rend pas notre cookie : RST de fenêtre 0, et pas de fille. (Pas « le cookie plus
+/// un » : le cookie ne porte que deux bits d'indice du MSS, et le suivant dans la table est valable, chez
+/// Linux comme chez nous ; on change le temps qu'il porte, ses 8 bits hauts : cinq minutes de trop.)
+#[inline(never)]
+fn faux_cookie(carte: &Interface) -> Result<(), &'static str> {
+    let l = ecoute_a_file_pleine(carte, 40_083)?;
+    let r = syn_de(carte, 50_003, 40_083, 4000, ftcp::Options::default()).ok_or("D : le SYN-ACK du cookie")?;
+    let faux = ack_de(carte, 50_003, 40_083, 4001, r.seq.wrapping_add(1).wrapping_add(5 << 24)).ok_or("D : un faux cookie : un RST")?;
+    let sans_fille = tcp::accepter(&l, true).is_err();
+    fermer(&l, None);
+    if faux.drapeaux & ftcp::RST == 0 || faux.fenetre != 0 || !sans_fille {
+        return Err("D : un faux cookie : RST de fenetre 0, pas de fille");
+    }
+    Ok(())
+}
+
+/// Cas E : un ACK pour une écoute qui n'a jamais envoyé de cookie (aucun débordement) : RST.
+#[inline(never)]
+fn ack_sans_cookie(carte: &Interface) -> Result<(), &'static str> {
+    const ETAPE: &str = "E : la mise en place";
+    let l = creer(Protocole::Tcp, SOCK_STREAM, 6).ok_or(ETAPE)?;
+    tcp::lier(&l, &adresse(SERVEUR, 40_084)).map_err(|_| ETAPE)?;
+    tcp::ecouter(&l, 5).map_err(|_| ETAPE)?;
+    let sans = ack_de(carte, 50_004, 40_084, 5001, 123_457).ok_or("E : sans debordement : un RST")?;
+    let sans_fille = tcp::accepter(&l, true).is_err();
+    fermer(&l, None);
+    if sans.drapeaux & ftcp::RST == 0 || sans.fenetre != 0 || !sans_fille {
+        return Err("E : un ACK sans cookie envoye : RST de fenetre 0, pas de fille");
+    }
+    Ok(())
+}
+
+/// Cas F : la file d'acceptation pleine. Deux cookies envoyés d'une file de demandes pleine ; le premier ACK
+/// fait naître sa fille (une fille prête, c'est plus que le backlog de 0) ; le second est jeté sans un mot
+/// (`ListenOverflows`, pas de RST), et un nouveau SYN aussi : même quand un cookie était voulu.
+#[inline(never)]
+fn file_d_acceptation_pleine(carte: &Interface) -> Result<(), &'static str> {
+    let sans_option = ftcp::Options::default();
+    let l = ecoute_a_file_pleine(carte, 40_085)?;
+    let r1 = syn_de(carte, 50_005, 40_085, 6000, sans_option).ok_or("F : le premier cookie")?;
+    let r2 = syn_de(carte, 50_006, 40_085, 7000, sans_option).ok_or("F : le second cookie")?;
+    ack_de(carte, 50_005, 40_085, 6001, r1.seq.wrapping_add(1));
+    if ack_de(carte, 50_006, 40_085, 7001, r2.seq.wrapping_add(1)).is_some() {
+        return Err("F : la file d'acceptation pleine : l'ACK du second cookie est jete sans RST");
+    }
+    if syn_de(carte, 50_007, 40_085, 8000, sans_option).is_some() {
+        return Err("F : la file d'acceptation pleine : un SYN de plus est jete");
+    }
+    let (c, _) = fille_de(&l).ok_or("F : la fille du premier cookie")?;
+    let une_seule = tcp::accepter(&l, true).is_err();
+    fermer(&l, Some(&c));
+    if !une_seule {
+        return Err("F : une seule fille : celle du premier cookie");
+    }
+    Ok(())
+}
+
+/// Cas G : l'ACK d'un cookie qui porte déjà des données (un client qui écrit tout de suite) : la fille naît
+/// de lui, et les reçoit. Les octets comptent (`tcpi_bytes_received`).
+#[inline(never)]
+fn cookie_avec_donnees(carte: &Interface) -> Result<(), &'static str> {
+    let l = ecoute_a_file_pleine(carte, 40_086)?;
+    let r = syn_de(carte, 50_008, 40_086, 9000, ftcp::Options::default()).ok_or("G : le cookie")?;
+    ack_avec(carte, 50_008, 40_086, 9001, r.seq.wrapping_add(1), 100);
+    let nee = fille_de(&l);
+    fermer(&l, nee.as_ref().map(|(c, _)| c));
+    match nee {
+        Some((_, v)) if v.octets_recus == 100 => Ok(()),
+        Some(_) => Err("G : l'ACK du cookie porte 100 octets : la fille les a recus"),
+        None => Err("G : l'ACK du cookie porte des donnees : la fille naitrait de lui"),
+    }
+}
+
+/// Cas H : l'ACK du cookie et le premier segment de données du client, arrivés tous deux pendant qu'un
+/// appel tient l'écoute (`accept`) : ils attendent ensemble dans sa file `backlog`, et portent tous deux
+/// le cookie. Une seule fille, qui a reçu les octets ; pas deux, l'une muette, l'autre sans son début. De
+/// même un SYN dupliqué en route : une seule demande. (Une écoute de Linux n'a pas de file `backlog` : le
+/// second segment y trouve toujours la fille du premier.)
+#[inline(never)]
+fn deux_segments_dans_le_backlog(carte: &Interface) -> Result<(), &'static str> {
+    let l = ecoute_a_file_pleine(carte, 40_087)?;
+    let r = syn_de(carte, 50_009, 40_087, 9500, options_completes()).ok_or("H : le cookie")?;
+    // De la place : qu'une seconde fille ne soit pas jetée faute de file.
+    tcp::ecouter(&l, 8).map_err(|_| "H : la file agrandie")?;
+    let demandes = tcp::demandes_de(&l);
+    // Deux segments d'horodatages différents : égaux, la file les fondrait en un seul (`tcp_add_backlog`).
+    let en_attente = |port_client: u16, seq: u32, ack: u32, drapeaux: u8, ecr: u32, charges: [(u32, usize); 2]| {
+        let _contexte = contexte::entrer();
+        tcp::avec_options(&l, |_, _| {
+            for (ts, charge) in charges {
+                let options = ftcp::Options { horodatage: Some((ts, ecr)), ..ftcp::Options::default() };
+                segment(carte, (CLIENT, port_client), (SERVEUR, 40_087), seq, ack, drapeaux, options, charge);
+            }
+        });
+        vider_lo();
+    };
+    let ecr = r.options.horodatage.map_or(0, |(val, _)| val);
+    en_attente(50_009, 9501, r.seq.wrapping_add(1), ftcp::ACK, ecr, [(501, 0), (502, 100)]);
+    en_attente(50_010, 9600, 0, ftcp::SYN, 0, [(501, 0), (502, 0)]);
+    let une_demande = tcp::demandes_de(&l) == demandes.map(|n| n + 1);
+    let nee = fille_de(&l);
+    let seconde = tcp::accepter(&l, true).ok();
+    if let Some((c, _, _)) = &seconde {
+        tcp::fermer(c);
+    }
+    fermer(&l, nee.as_ref().map(|(c, _)| c));
+    match nee {
+        Some((_, v)) if seconde.is_none() && v.octets_recus == 100 => {}
+        _ => return Err("H : l'ACK du cookie et les donnees qui le suivent, dans la file de l'ecoute : une seule fille, qui les a"),
+    }
+    if !une_demande {
+        return Err("H : un SYN recu deux fois dans la file de l'ecoute : une seule demande");
+    }
+    Ok(())
+}
+
+/// Les SYN cookies (voir l'en-tête du module) : sans option, sans horodatage, un faux cookie, un ACK sans
+/// cookie, la file d'acceptation pleine, un ACK qui porte des données, deux segments dans la file `backlog`.
+fn syn_cookies() -> Result<(), &'static str> {
+    // Sans carte (une machine sans réseau), rien à recevoir par elle.
+    let Some(carte) = super::interface::premiere_carte() else { return Ok(()) };
+    cookie_sans_option(carte)?;
+    cookie_sans_horodatage(carte)?;
+    faux_cookie(carte)?;
+    ack_sans_cookie(carte)?;
+    file_d_acceptation_pleine(carte)?;
+    cookie_avec_donnees(carte)?;
+    deux_segments_dans_le_backlog(carte)
+}
+
 /// Tout, avant les programmes.
 pub fn lancer() {
     match udp().and_then(|()| tcp_mtu()) {
@@ -368,5 +684,9 @@ pub fn lancer() {
     match somme_tcp() {
         Ok(()) => afficherln!("[reseau] la somme TCP d'un long segment, vue par sa socket : ok."),
         Err(e) => afficherln!("[reseau] la somme TCP d'un long segment : {} : ECHEC", e),
+    }
+    match syn_cookies() {
+        Ok(()) => afficherln!("[reseau] les SYN cookies : sans option, sans horodatage, un faux cookie, la file pleine : ok."),
+        Err(e) => afficherln!("[reseau] les SYN cookies : {} : ECHEC", e),
     }
 }

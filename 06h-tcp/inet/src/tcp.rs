@@ -87,6 +87,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use formats::reseau::tcp::{self, Tcp};
+use crate::cookies;
 use crate::reserve::Reserve;
 use crate::snmp::{self, Mib};
 
@@ -99,6 +100,8 @@ mod debit;
 mod essais;
 #[cfg(test)]
 mod essais_api;
+#[cfg(test)]
+mod essais_cookies;
 #[cfg(test)]
 mod essais_segments;
 #[cfg(test)]
@@ -1165,6 +1168,10 @@ pub struct Tcb<P: Charge> {
     ts_recu: Option<(u32, u32)>,
     heure: u64,
     ts_synack: Option<(u32, u32)>,
+    /// Ce SYN-ACK est celui d'un cookie (`poser_cookie_syn`) : son TSval porte les options du SYN
+    /// (`cookies::tsval`), et la connexion qu'il décrit ne sera pas gardée : elle naîtra du dernier
+    /// ACK (`depuis_cookie`).
+    cookie_syn: bool,
     /// La mesure du RTT par le récepteur (`rcv_rtt_est`) : RTT × 8, le numéro
     /// et l'heure de la fenêtre chronométrée ; et le dernier TSecr regardé
     /// (`rcv_rtt_last_tsecr`).
@@ -1485,6 +1492,7 @@ impl<P: Charge> Tcb<P> {
             ts_recu: None,
             heure: 0,
             ts_synack: None,
+            cookie_syn: false,
             rcv_rtt8: 0,
             rcv_rtt_seq: 0,
             rcv_rtt_debut: 0,
@@ -1662,12 +1670,13 @@ impl<P: Charge> Tcb<P> {
     /// La première moitié de `depuis_syn` : le bloc de la fille, sans rien du SYN encore (ni
     /// état ni numéros). Le noyau l'écrit dans sa place du tas, puis y fait `naitre_du_syn` :
     /// la `Tcb` pèse plus d'un Kio, et la rendre par valeur de `depuis_syn` la ferait passer
-    /// deux fois par la pile où naît une fille (celle de la tâche du réseau, ou la pile des
-    /// softirqs pour ce qui vient par `lo`) : une fois dans `depuis_syn`, une fois chez qui
-    /// l'appelle, avant la copie dans le tas. Écarté : une fonction qui écrit champ par champ
-    /// dans une `MaybeUninit` (`addr_of_mut!`) : `unsafe`, et une centaine de champs à tenir
-    /// à jour ici. Celle-ci est `#[inline]`, mais la valeur de `vide` passe encore une fois
-    /// par la pile de qui l'appelle : Rust ne promet pas de l'écrire à sa place.
+    /// deux fois par la pile où naît une fille (le SYN, ou l'ACK d'un cookie ; celle de la
+    /// tâche du réseau, ou la pile des softirqs pour ce qui vient par `lo`) : une fois dans
+    /// `depuis_syn`, une fois chez qui l'appelle, avant la copie dans le tas. Écarté : une
+    /// fonction qui écrit champ par champ dans une `MaybeUninit` (`addr_of_mut!`) : `unsafe`,
+    /// et une centaine de champs à tenir à jour ici. Celle-ci est `#[inline]`, mais la valeur
+    /// de `vide` passe encore une fois par la pile de qui l'appelle : Rust ne promet pas de
+    /// l'écrire à sa place.
     #[inline]
     pub fn fille_vide(mib: &'static Mib, syn: &Tcp, iss: u32, mss_local: u16, rcvbuf: usize, sndbuf: usize) -> Tcb<P> {
         Tcb::vide(mib, syn.destination, syn.source, iss, mss_local, rcvbuf, sndbuf)
@@ -1692,6 +1701,93 @@ impl<P: Charge> Tcb<P> {
         self.synchroniser_mss();
         self.rcv_wup = self.rcv_nxt;
         self.syn_du = true;
+    }
+
+    /// Le SYN-ACK de cette fille est celui d'un cookie (`tcp_conn_request`, `want_cookie`) : la
+    /// demande n'est pas gardée, son SYN-ACK part d'une `Tcb` éphémère (le même code que celui
+    /// d'une demande : MSS, fenêtre, échelle, horodatages, SACK : rien à dupliquer, rien qui
+    /// dérive) que le noyau jette ensuite, et c'est l'ACK qui la fera renaître
+    /// (`depuis_cookie`). Deux différences avec une demande ordinaire :
+    ///
+    /// - son TSval n'est pas l'horloge, il porte l'échelle et SACK du SYN (`cookies::tsval`,
+    ///   à l'émission) : c'est le seul endroit où le client nous les rend ;
+    /// - sans horodatage dans le SYN, il n'y a rien où les cacher, et le SYN-ACK ne les offre pas
+    ///   (`tcp_clear_options` : mesuré, le MSS seul). À poser avant l'émission : la fenêtre
+    ///   annoncée dépend de l'échelle.
+    pub fn poser_cookie_syn(&mut self) {
+        self.cookie_syn = true;
+        if self.ts.is_none() {
+            self.accepter_echelle(None);
+            self.sack_ok = false;
+        }
+    }
+
+    /// La connexion qu'un ACK fait naître d'un cookie (`cookie_v4_check`, `tcp_get_cookie_sock`) :
+    /// celle de `depuis_syn`, mais pour un SYN reconstitué. `ack` est le segment qui rend le
+    /// cookie, `mss` l'entrée de la table qu'il portait, `options` ce que son TSecr redisait des
+    /// options du SYN (`cookies::options_cachees`, notre décalage déjà retiré ; sans horodatage
+    /// dans l'ACK, elles sont perdues : `cookie_timestamp_decode`, `tcp_clear_options`) ;
+    /// `mss_local`, `rcvbuf`, `sndbuf` et `echelle`, comme pour `depuis_syn`. Le numéro de notre
+    /// SYN-ACK est celui que rend l'ACK, moins un : c'est le cookie. Le noyau lui pose ensuite
+    /// ce que son écoute lui donne, puis `syn_ack_parti` la met à l'état de sa demande, dont le
+    /// SYN-ACK vient de partir.
+    ///
+    /// Choix de conception : elle naît en SYN_RECEIVED, avec les mêmes champs que la fille d'une
+    /// demande, et reçoit ensuite cet ACK comme n'importe quel segment (`recevoir_fille` : PAWS,
+    /// numéros, fenêtre, ESTABLISHED, RTT, établissement). Un seul chemin d'établissement pour
+    /// les deux sortes de filles ; Linux fait de même : `cookie_v4_check` fabrique une
+    /// `request_sock` d'après l'ACK, en tire la socket fille (`tcp_get_cookie_sock`), et
+    /// `tcp_child_process` lui donne ce même ACK (`tcp_rcv_state_process`, SYN_RECV). Écarté :
+    /// la faire naître déjà établie, ce qui aurait dupliqué ce que l'établissement fait
+    /// (compteurs, héritage, `espace_initial`, ACK différé) et laissé chaque évolution de l'un
+    /// défaire l'autre.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn depuis_cookie(mib: &'static Mib, ack: &Tcp, mss: u16, options: cookies::OptionsCachees, mss_local: u16, rcvbuf: usize,
+                         sndbuf: usize, echelle: u8) -> Tcb<P> {
+        let syn = Tcb::<P>::syn_de_cookie(ack, mss, options);
+        Tcb::depuis_syn(mib, &syn, ack.ack.wrapping_sub(1), mss_local, rcvbuf, sndbuf, echelle)
+    }
+
+    /// Le SYN que reconstitue l'ACK d'un cookie (`depuis_cookie`), pour `fille_vide` et
+    /// `naitre_du_syn` quand le noyau fait naître la fille dans sa place.
+    pub fn syn_de_cookie(ack: &Tcp, mss: u16, options: cookies::OptionsCachees) -> Tcp {
+        // Sans horodatage dans l'ACK, ni échelle ni SACK : le SYN-ACK ne les offrait pas non plus
+        // (`poser_cookie_syn`), le client ne s'en sert pas, et la connexion les ignore.
+        let ts = ack.options.horodatage;
+        let options = if ts.is_some() { options } else { cookies::OptionsCachees::default() };
+        Tcp {
+            source: ack.source,
+            destination: ack.destination,
+            seq: ack.seq.wrapping_sub(1),
+            ack: 0,
+            drapeaux: tcp::SYN,
+            fenetre: ack.fenetre,
+            urgent: 0,
+            options: tcp::Options { mss: Some(mss), echelle: options.echelle, horodatage: ts, sack_permis: options.sack, ..tcp::Options::default() },
+        }
+    }
+
+    /// Le SYN-ACK de cette fille de cookie est parti (`depuis_cookie`) : à appeler une fois ce que
+    /// son écoute lui donne posé (TCP_WINDOW_CLAMP, SO_RCVBUF, TCP_MAXSEG...), comme `emettre`
+    /// choisit la fenêtre d'une demande au moment du SYN-ACK, pas avant. Ce que ce départ a fait
+    /// à une demande, sans qu'un SYN-ACK soit parti d'elle : SND.NXT après lui, l'ACK qu'il
+    /// portait envoyé, la fenêtre posée. Ni minuteur ni heure d'envoi (`syn_envoi`) : rien n'a
+    /// été gardé qui puisse renvoyer ou chronométrer ce SYN-ACK ; ni `ts_synack`, qui juge le
+    /// TSecr de l'ACK (le nôtre est un cookie, que l'ACK prouve déjà).
+    ///
+    /// La fenêtre s'arrondit sur le MSS du cookie, celui de la table (l'offre reconstituée du
+    /// SYN), sans la place des horodatages : `cookie_v4_check` appelle
+    /// `tcp_select_initial_window(..., req->mss, ...)`, pas sur notre MSS comme une demande
+    /// (mesuré : 64 240 octets, 44 x 1460, au lieu de 65 483). Le RTT, lui, viendra du TSecr de
+    /// l'ACK, notre TSval arrondi à 64 ms par le bas : 0 à 63 ms de trop, comme chez Linux.
+    pub fn syn_ack_parti(&mut self) {
+        self.syn_du = false;
+        self.snd_nxt = self.iss.wrapping_add(1);
+        self.fenetre_posee = true;
+        self.mss_local = self.mss_annonce();
+        self.fenetre_initiale(self.mss_offre.unwrap_or(MSS_ENVOI_MIN) as u32);
+        self.ack_envoye();
     }
 
     /// Le hachage du flux, tiré au hasard par le noyau à la naissance de la connexion
@@ -4783,11 +4879,21 @@ impl<P: Charge> Tcb<P> {
             h.options.mss = Some(self.mss_annonce());
             h.options.sack_permis = self.sack_ok;
             // Le TSval de nos SYN-ACK (`tcp_synack_options`) : jamais nul le
-            // premier, et l'intervalle d'une réponse valide.
+            // premier, et l'intervalle d'une réponse valide. Celui d'un cookie n'est pas
+            // l'horloge : ses 6 bits bas redisent l'échelle et SACK du SYN (`cookie_init_timestamp`),
+            // puis notre décalage s'y ajoute comme à tout TSval ; l'ACK nous le rendra.
             if let Some((val, ecr)) = h.options.horodatage
                 && self.fille
             {
-                let val = if self.ts_synack.is_none() && val == 0 { u32::MAX } else { val };
+                let val = if self.cookie_syn {
+                    let cachees = cookies::OptionsCachees { echelle: self.echelle_ok.then_some(self.echelle_envoi), sack: self.sack_ok, ecn: false };
+                    let decalage = self.ts.map_or(0, |t| t.decalage);
+                    cookies::tsval(cachees, horloge_ts(maintenant)).wrapping_add(decalage)
+                } else if self.ts_synack.is_none() && val == 0 {
+                    u32::MAX
+                } else {
+                    val
+                };
                 h.options.horodatage = Some((val, ecr));
                 self.ts_synack = Some((self.ts_synack.map_or(val, |(premier, _)| premier), val));
             }

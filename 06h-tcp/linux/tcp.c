@@ -1950,7 +1950,7 @@ static void reglages(void)
         {"ipv4/tcp_timestamps", "1\n"}, {"ipv4/tcp_sack", "1\n"}, {"ipv4/tcp_dsack", "1\n"}, {"ipv4/tcp_window_scaling", "1\n"},
         {"ipv4/tcp_congestion_control", "cubic\n"}, {"ipv4/tcp_available_congestion_control", "reno cubic\n"},
         {"ipv4/tcp_allowed_congestion_control", "reno cubic\n"}, {"ipv4/tcp_fin_timeout", "60\n"}, {"ipv4/tcp_keepalive_time", "7200\n"},
-        {"ipv4/tcp_keepalive_intvl", "75\n"}, {"ipv4/tcp_keepalive_probes", "9\n"}, {"ipv4/tcp_syn_retries", "6\n"}, {"ipv4/tcp_synack_retries", "5\n"},
+        {"ipv4/tcp_keepalive_intvl", "75\n"}, {"ipv4/tcp_keepalive_probes", "9\n"}, {"ipv4/tcp_syn_retries", "6\n"}, {"ipv4/tcp_synack_retries", "5\n"}, {"ipv4/tcp_syncookies", "1\n"},
         {"ipv4/tcp_retries2", "15\n"}, {"ipv4/tcp_orphan_retries", "0\n"}, {"ipv4/tcp_tw_reuse", "2\n"}, {"ipv4/tcp_recovery", "1\n"},
         {"ipv4/tcp_early_retrans", "3\n"}, {"ipv4/tcp_frto", "2\n"}, {"ipv4/tcp_moderate_rcvbuf", "1\n"}, {"ipv4/tcp_autocorking", "1\n"},
         {"ipv4/tcp_comp_sack_nr", "44\n"}, {"ipv4/tcp_comp_sack_delay_ns", "1000000\n"}, {"ipv4/tcp_comp_sack_slack_ns", "100000\n"},

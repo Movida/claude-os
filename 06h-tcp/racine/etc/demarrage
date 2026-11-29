@@ -112,6 +112,9 @@ wait
 /bin/unix
 # Les options de SOL_SOCKET (6h), de toutes les sortes de sockets.
 /bin/options-socket
+# Les SYN cookies (6h) : une écoute dont la file des demandes est pleine
+# répond sans rien garder, et la fille naît du dernier ACK.
+/bin/syncookies
 # Les sockets de WASI (6h) : un serveur WebAssembly sur une écoute que le
 # lanceur lui ouvre, et un client Linux ; ils se parlent par lo.
 --tcplisten=127.0.0.1:8080 /bin/bonjour-tcp.wasm &

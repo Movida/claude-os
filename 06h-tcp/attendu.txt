@@ -51,7 +51,7 @@
 [reseau] eth0 : virtio-net 52:54:00:12:34:56, mtu 1500, lien actif.
 [noyau] Ordonnanceur EEVDF : tranche de 0.70 ms, preemption du noyau.
 [noyau] Ordonnanceur : deux taches du noyau qui calculent 20 ms chacune se partagent le processeur : ok (… bascules).
-[noyau] TSC affine contre le PM timer de l'ACPI : 
+[noyau] TSC affine contre le PM timer de l'ACPI : …
 [reseau] eth0 : 10.0.2.15/24, passerelle 10.0.2.2, DNS 10.0.2.3 (DHCP de 10.0.2.2, … ms).
 [reseau] eth0 : voisin 10.0.2.2 : 52:55:0a:00:02:02, joignable (ARP).
 [reseau] eth0 : voisin 10.0.2.3 : 52:55:0a:00:02:03, joignable (ARP).
@@ -60,11 +60,12 @@
 [reseau] les options IP d'un paquet recu, comme Linux : ok.
 [reseau] la memoire d'UDP de la machine refuse un datagramme, comme Linux 6.18 : une perte, aucune erreur : ok.
 [reseau] la somme TCP d'un long segment, vue par sa socket : ok.
+[reseau] les SYN cookies : sans option, sans horodatage, un faux cookie, la file pleine : ok.
 [noyau] Archive de programmes : … octets a ….
 [noyau] procfs monte sur /proc.
 [noyau] sysfs monte sur /sys.
-[noyau] Archive deballee : dossiers 12, fichiers 60, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
-[noyau] Lancement : /etc/demarrage, 67 commandes.
+[noyau] Archive deballee : dossiers 12, fichiers 61, liens symboliques 6, liens physiques 1 ; archive rendue (… Kio).
+[noyau] Lancement : /etc/demarrage, 68 commandes.
 [noyau] bonjour.wasm : programme WebAssembly, 2943 octets, decode et valide.
 [wasm] Bonjour depuis WebAssembly !
 [wasm] Nombres premiers : 2 3 5 7 11 13 17 19 23 29
@@ -195,8 +196,8 @@
 [linux] proc : son dossier garde ouvert, une fois recueilli : le meme mode et les memes dates, a root : ok
 [linux] proc autre : toutes les verifications : ok
 [linux] proc parti : toutes les verifications : ok
-[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] partage a : temps reel / temps de calcul entre 1,6 et 2,6 : ok
+[linux] partage b : temps reel / temps de calcul entre 1,6 et 2,6 : ok
 ~ [linux] ajout a : 300 lignes ecrites : ok
 ~ [linux] ajout b : 300 lignes ecrites : ok
 [linux] ajout : 300 lignes de chacun, entieres et dans l'ordre : ok
@@ -224,6 +225,8 @@
 [noyau] unix : termine, code de sortie 0 ; memoire rendue : ok.
 [linux] options-socket : toutes les verifications : ok
 [noyau] options-socket : termine, code de sortie 0 ; memoire rendue : ok.
+[linux] syncookies : toutes les verifications : ok
+[noyau] syncookies : termine, code de sortie 0 ; memoire rendue : ok.
 ~ [wasm] bonjour-tcp : ecoute pre-ouverte en 3 : SOCKET_STREAM, non bloquante, pas un dossier : ok
 ~ [wasm] bonjour-tcp : connexion 1 (poll_oneoff, sock_recv, sock_send, sock_shutdown) : recu 'bonjour', rendu 'ruojnob', puis 'merci' apres sock_shutdown : ok
 [linux] client-tcp : echange 1 avec bonjour-tcp.wasm : envoye 'bonjour', recu 'ruojnob' : ok

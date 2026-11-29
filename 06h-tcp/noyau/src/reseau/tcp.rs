@@ -25,9 +25,13 @@
 //! (poll de l'écoute, accept, un RST, une erreur ICMP) passe par l'écoute
 //! (`Fille::prete`, `ranger_filles`). La table des ports la désigne par
 //! « l'écoute, et sa fille de tel numéro » ; `accept4`, dans l'appel
-//! système, la sort de la file et lui fait sa socket. La file : au plus
-//! `backlog + 1` filles en tout, un SYN jeté quand les filles prêtes
-//! dépassent `backlog` (`sk_acceptq_is_full`, mesuré).
+//! système, la sort de la file et lui fait sa socket. Deux files, deux
+//! bornes (`tcp_conn_request`, mesurées) : la file des demandes (les filles
+//! encore en SYN_RECEIVED) est pleine quand elle en compte plus que `backlog` ;
+//! un SYN reçoit alors un cookie (inet::cookies, `tcp_syncookies` : 1) au lieu
+//! d'une demande, et rien n'est gardé, la fille naissant du dernier ACK ; la file
+//! d'acceptation (les prêtes) est pleine quand elle en compte plus que `backlog`
+//! (`sk_acceptq_is_full`) : le SYN, ou l'ACK d'un cookie, est jeté.
 //!
 //! LA FIN. Le dernier `close` (différé, socket.rs) envoie FIN, ou RST s'il
 //! reste des données non lues (RFC 2525, mesuré) ; la socket devient
@@ -59,7 +63,7 @@ use super::paquet::{self, Contexte, Paquet, Retenue};
 use super::snmp::MIB;
 use super::zerocopie::{self, Avis};
 use super::socket::{self, Protocole, Socket};
-use crate::attente::{FileAttente, Possede, Possession, Sommeil};
+use crate::attente::{FileAttente, Garde, Possede, Possession, Sommeil};
 use crate::faillible::{self, FileFaillible, VecFaillible};
 use crate::partage::{Arc, ArcVide, Weak};
 use crate::sondage::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDNORM, POLLWRNORM};
@@ -74,6 +78,7 @@ use formats::reseau::ethernet as fethernet;
 use formats::reseau::ipv4 as fipv4;
 use formats::reseau::Erreur;
 use formats::reseau::tcp::{self as ftcp, Tcp};
+use inet::cookies::{self, Debordement, OptionsCachees, Quadruplet, Sort};
 use inet::groupes::{Choix, Refus as RefusDeGroupe};
 use inet::ports_tcp::{self, Destinataire, Lien, Sorte};
 use inet::routes::Portee;
@@ -108,6 +113,11 @@ pub const RCVBUF_DEFAUT: u32 = 131_072;
 pub const SNDBUF_DEFAUT: u32 = 16_384;
 /// La plus longue file d'écoute (`somaxconn`).
 pub const SOMAXCONN: usize = 4096;
+/// `tcp_syncookies` : 1, comme Linux 6.18 : un SYN que la file des demandes ne peut plus garder reçoit
+/// un cookie (inet::cookies). Ni 0 (jeter) ni 2 (toujours) : rien ne change ce réglage ici (écrire
+/// dans /proc/sys demande root, qu'aucun de nos programmes n'est), mais le tri d'un SYN
+/// (`cookies::sort_du_syn`) sait les trois.
+pub const SYNCOOKIES: u8 = 1;
 /// Le temps en TIME_WAIT (TCP_TIMEWAIT_LEN, 60 s), et celui d'une orpheline
 /// en FIN_WAIT_2 sans TCP_LINGER2 (`tcp_fin_timeout`, 60 s aussi).
 pub const TEMPS_ATTENTE: u64 = 60_000_000_000;
@@ -601,6 +611,10 @@ pub enum EtatSocket {
 pub struct Ecoute {
     backlog: usize,
     miroir: socket::Options,
+    /// L'heure du dernier cookie qu'elle a envoyé (`ts_recent_stamp`, `tcp_synq_overflow`) : un ACK
+    /// n'est pris pour un cookie que dans les deux minutes qui suivent (`debordement_recent`). Celle
+    /// de son groupe SO_REUSEPORT, s'il y en a un, la remplace (la table des ports la garde).
+    debordement: Debordement,
 }
 
 /// Ce qu'est la socket.
@@ -2439,7 +2453,7 @@ impl Partie {
     #[inline(never)]
     fn traiter_ecoute(&mut self, mut s: Segment) {
         let ip = Ip::de(&self.options);
-        let defer = self.options.defer_accept;
+        let mut defer = self.options.defer_accept;
         let numero_ecoute = self.numero;
         let hachage_ecoute = self.options.hors_connexion.hachage;
         let Mode::Ecoute { filles, ecoute: e } = &mut self.mode else { return };
@@ -2447,6 +2461,40 @@ impl Partie {
         // Sa connexion est peut-être née depuis que la table l'a donné à l'écoute.
         if s.fille.is_none() {
             s.fille = nee_depuis(&s);
+        }
+        // Sa fille naît de ce segment, qui est un cookie : le filtre de l'écoute l'a déjà jugé
+        // (`vers_la_socket`), elle ne le rejuge pas (plus bas).
+        let mut de_cookie = false;
+        // L'ACK qui rend un cookie (`tcp_v4_cookie_check`) fait naître sa fille, puis suit le chemin
+        // de tout segment pour sa fille (plus bas), comme chez Linux, où `tcp_child_process` lui donne
+        // ce même ACK : PAWS, numéros, fenêtre, ESTABLISHED, RTT, tout y est. Elle naît toujours de ce
+        // premier segment : il commence à RCV.NXT (le cookie lie son numéro à celui du SYN), que
+        // `dans_la_fenetre` accepte quelle que soit sa longueur, et ses horodatages sont ceux
+        // qu'elle a reconstitués. Sans TCP_DEFER_ACCEPT, que `cookie_v4_check` ne regarde pas. Un cookie que la file d'acceptation pleine
+        // n'accueille pas est jeté en silence (`tcp_v4_syn_recv_sock` : ListenOverflows, pas de RST).
+        if s.fille.is_none()
+            && !s.somme_fausse
+            && !s.diffusion
+            && s.entete.drapeaux & (ftcp::ACK | ftcp::RST | ftcp::SYN) == ftcp::ACK
+            && let Some((mss, options)) =
+                cookie_rendu(numero_ecoute, e.debordement, &s.entete, s.destination, s.source, maintenant())
+        {
+            if filles.iter().filter(|f| f.prete()).count() > backlog {
+                perte(numero_ecoute, s.segments());
+                return;
+            }
+            let naissance = Naissance::Cookie { mss, options };
+            match creer_fille(filles, &self.options, numero_ecoute, miroir, &s, naissance) {
+                Ok(Creee::Fille(numero)) => {
+                    s.fille = Some(numero);
+                    de_cookie = true;
+                    defer = 0;
+                }
+                _ => {
+                    perte(numero_ecoute, s.segments());
+                    return;
+                }
+            }
         }
         if let Some(n) = s.fille {
             if let Some(f) = filles.iter_mut().find(|f| f.numero == n) {
@@ -2483,6 +2531,7 @@ impl Partie {
                 let ecoute = if en_poignee { par_numero(numero_ecoute) } else { None };
                 let filtre = ecoute.as_ref().and_then(|e| filtre::de(e));
                 if let Some(filtre) = &filtre
+                    && !de_cookie
                     && !filtrer(filtre, &mut s)
                 {
                     perte(numero_ecoute, s.segments());
@@ -2594,111 +2643,312 @@ impl Partie {
             perdu();
             return;
         }
-        // Un SYN : jeté si la file d'acceptation est pleine, ou s'il y a
-        // déjà backlog + 1 filles (`tcp_conn_request`).
+        // Un SYN. La file des demandes est pleine quand elle en compte PLUS que `backlog` (mesuré :
+        // `inet_csk_reqsk_queue_is_full`, `>` et pas `>=` : un backlog de 3 garde quatre demandes) ; alors
+        // `tcp_syncookies` décide : un cookie (le cas de Linux 6.18) ou rien. La file d'acceptation est
+        // pleine quand ses filles prêtes dépassent `backlog` (`sk_acceptq_is_full`) : le SYN est jeté,
+        // même quand un cookie était voulu (mesuré : ListenOverflows compte après les cookies). Les
+        // demandes ne comptent pas dans la file d'acceptation, ni l'inverse : deux files, deux bornes.
         let pretes = filles.iter().filter(|f| f.prete()).count();
-        if pretes > backlog || filles.len() > backlog || filles.try_reserve(1).is_err() {
+        // Un SYN qui reprend une entrée de TIME_WAIT (`s.isn`, `tcp_tw_isn`) fait toujours une demande,
+        // file des demandes pleine ou non, cookies à 2 ou non (`tcp_conn_request` : « TW buckets are
+        // converted to open requests without limitations, they conserve resources and peer is evidently
+        // real one », `if (!isn)`) ; seule la file d'acceptation pleine le jette (`pretes`, plus bas).
+        let sort = if s.isn.is_some() { Sort::Demande } else { cookies::sort_du_syn(SYNCOOKIES, filles.len() - pretes > backlog) };
+        if sort == Sort::Jeter || pretes > backlog {
             perdu();
             return;
         }
-        // La place de sa connexion, et celle de ce que sa socket prendra de l'écoute à sa
-        // naissance (`Heritage`).
-        let (Ok(place), Ok(place_heritage)) = (faillible::boite_vide(), faillible::boite_vide()) else {
-            perdu();
-            return;
-        };
-        let numero = socket::nouveau_numero();
-        let iss = s.isn.unwrap_or_else(|| numero_initial(s.destination, s.source, h.destination, h.source));
-        // L'écho des options du SYN (`tcp_v4_save_options` : impossible, aucune) :
-        // celles du SYN-ACK et de la fille, qui leur laisse leur place dans son MSS
-        // (`tcp_v4_syn_recv_sock`) ; avec une route source, la route va à sa
-        // première étape (`inet_csk_route_req`).
-        let options = fipv4::options_echo(s.ip.options(), &s.ip.compilees, s.source, &ipv4::unicast)
-            .unwrap_or(fipv4::OptionsSortantes::AUCUNE);
-        let ip_fille = Ip { options, ..ip };
-        // La route du SYN-ACK d'abord (`tcp_conn_request` : `route_req`,
-        // `inet_csk_route_req`) : celle de ses segments, par la liaison de
-        // l'écoute, de l'adresse visée, sa route source stricte comprise ;
-        // sans elle, pas de demande, le SYN est jeté (OutNoRoutes ; et
-        // ListenDrops, un compteur que nous n'avons pas). Ainsi une adresse
-        // d'ailleurs, livrée ici par lo, n'a pas de fille, sauf pour une
-        // écoute IP_TRANSPARENT.
-        if route_de_segment(&ip_fille, s.destination, s.source, false).is_none() {
-            MIB.ip(CompteurIp::OutNoRoutes);
-            perdu();
-            return;
-        }
-        let vers = ip_fille.vers(s.source);
-        let mss = mss_vers(vers, ip.oif, ip.portee);
-        let Some(moi) = par_numero(self.numero) else { return };
-        // Une fille hérite des tampons de son écoute, et de SO_SNDBUF fixé
-        // (`sk_clone_lock` : `sk_sndbuf`, `sk_rcvbuf`, `sk_userlocks`) :
-        // c'est ainsi qu'un serveur règle ses connexions, et la fenêtre que
-        // la fille annonce (son échelle est choisie ici, au SYN).
-        let rcvbuf = moi.rcvbuf.load(Ordering::Relaxed) as usize;
-        let echelle = itcp::echelle(rcvbuf, self.options.rcvbuf_fixe, reception_max(), self.options.window_clamp);
-        let mut tcb = tcb_de_syn(place, &h, iss, mss, rcvbuf, moi.sndbuf.load(Ordering::Relaxed) as usize, echelle);
-        // Ce que l'écoute garde d'une connexion passée, s'il y en a eu une (`sk_clone_lock`
-        // copie sa `tcp_sock`, et la naissance n'en remet qu'une part).
-        tcb.naitre_de(&self.options.hors_connexion);
-        tcb.poser_mss_utilisateur(self.options.maxseg);
-        tcb.poser_options_ip(options.longueur);
-        tcb.window_clamp = self.options.window_clamp;
-        tcb.rcvbuf_fixe = self.options.rcvbuf_fixe;
-        tcb.rcvbuf_max = RECEPTION_MAX.load(Ordering::Relaxed);
-        tcb.rcvlowat = self.options.rcvlowat;
-        // Pas de programme encore : `accept` la lui donnera.
-        tcb.attachee = false;
-        tcb.decalage_horodatages(decalage_horodatages(s.destination, s.source, h.destination, h.source));
-        tcb.reglages = self.options.reglages(false);
-        tcb.sndbuf_fixe = self.options.sndbuf_fixe;
-        tcb.txrehash = self.options.txrehash;
-        tcb.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
-        tcb.memoire = niveau_memoire();
-        tcb.poser_controle(self.options.controle);
-        tcb.poser_rythme(moi.rythme_max.load(Ordering::Relaxed), self.options.rythme_interne);
-        tcb.sans_file = sans_carte(vers, ip.oif, ip.portee);
-        // Elle hérite de ce que l'écoute permet (`sk_clone_lock`) : un serveur SO_REUSEADDR doit
-        // pouvoir redémarrer tant que vivent ses connexions, et jusqu'en TIME_WAIT (`tw_reuse`) ;
-        // et de sa liaison à une interface.
-        let ajoutee = TABLE.verrouiller().as_mut().is_some_and(|t| {
-            let (reuseaddr, reuseport, uid, plage) =
-                t.lien(numero_ecoute).map_or((false, false, 0, 0), |l| (l.reuseaddr, l.reuseport, l.uid, l.plage));
-            let lien = Lien {
-                sorte: Sorte::Connectee, adresse: s.destination, port: h.destination, distante: s.source, port_distant: h.source,
-                reuseaddr, reuseport, uid, par_connect: false, plage, interface: ip.oif,
+        let naissance = if sort == Sort::Cookie {
+            // Le MSS du SYN, borné par TCP_MAXSEG de l'écoute (`tcp_parse_options`, `user_mss`) ; sans
+            // MSS (ou 0), 536 (`mss_clamp` de départ) : la première entrée de la table.
+            let maxseg = self.options.maxseg;
+            let mss_du_syn = match h.options.mss {
+                Some(m) if m != 0 => if maxseg != 0 && maxseg < m { maxseg } else { m },
+                _ => 536,
             };
-            t.ajouter_fille(numero, lien, Cible::Fille(moi, numero)).is_ok()
-        });
-        if !ajoutee {
-            perdu();
-            return;
-        }
-        let mut f = Fille {
-            numero, tcb, locale: s.destination, distante: s.source, identifiant: crate::aleatoire::u32() as u16, etablie: false,
-            arrivee: (0, 0, 0), options, interface: ip.oif, transparent: ip.transparent, processeur: -1, horodatage: 0,
-            filtre: None, marque: miroir.mark, heritage: heritage_avant(place_heritage),
+            Naissance::SynAck { indice: cookies::arrondir_mss(mss_du_syn).0 }
+        } else {
+            Naissance::Demande
         };
-        f.emettre(ip, None, hachage_ecoute);
-        // La place est prise plus haut, avant tout changement.
-        filles.ajouter_derriere_dans_la_place(f);
+        // Ce qui part, part d'ici, une fois `creer_fille` rendue : son cadre ne reste pas sous `emettre_tcb`
+        // (1 Kio), sur le chemin le plus profond du réseau.
+        match creer_fille(filles, &self.options, numero_ecoute, miroir, &s, naissance) {
+            // Une demande envoie son SYN-ACK ; elle est la dernière de la file.
+            Ok(Creee::Fille(_)) => {
+                if let Some(f) = filles.back_mut() {
+                    f.emettre(ip, None, hachage_ecoute);
+                }
+            }
+            // Le SYN-ACK d'un cookie part, et c'est tout : ni file, ni table, ni minuteur. La `Tcb` s'en va avec
+            // ce cadre (`reqsk_free` après `send_synack`). La note du débordement : un ACK qui vient n'est cru
+            // que dans les deux minutes qui suivent.
+            Ok(Creee::SansEtat(mut tcb, ip_fille)) => {
+                let mut identifiant = crate::aleatoire::u32() as u16;
+                emettre_tcb(&mut tcb, s.destination, s.source, &mut identifiant, ip_fille, None, None, None, None);
+                noter_debordement(numero_ecoute, &mut e.debordement, maintenant());
+            }
+            Err(()) => perdu(),
+        }
+    }
+}
+
+/// De quoi naît la fille d'un segment que l'écoute reçoit sans en avoir une (`traiter_ecoute`).
+///
+/// Choix de conception : une seule fabrication pour les trois, `creer_fille`, qui ne se distingue
+/// que là où Linux se distingue (le numéro de séquence, le SYN-ACK, ce qui part ou reste). Le SYN-ACK
+/// d'un cookie est fait par la `Tcb` d'une demande qu'on jette ensuite, et la fille qui naît de
+/// l'ACK, par celle d'une demande dont le SYN-ACK est parti : aucun second code pour choisir le MSS,
+/// la fenêtre, l'échelle, les horodatages, SACK, qui dériverait du premier (Linux fait de même :
+/// `cookie_v4_check` refait la `request_sock` que `tcp_conn_request` avait faite). Écarté : un SYN-ACK
+/// fabriqué à la main d'après le SYN, qui dupliquerait ces choix.
+#[derive(Clone, Copy)]
+enum Naissance {
+    /// Un SYN que la file garde : une demande (`tcp_conn_request`), son SYN-ACK part avec elle.
+    Demande,
+    /// Un SYN que la file ne garde pas (`want_cookie`) : son SYN-ACK part, de numéro le cookie (le MSS
+    /// de la table que porte `indice`), et rien n'est gardé : la `Tcb` qui l'a fait est jetée.
+    SynAck { indice: u32 },
+    /// L'ACK qui rend un cookie (`cookie_v4_check`) : sa fille naît, avec le MSS qu'il portait
+    /// et les options que son TSecr redisait.
+    Cookie { mss: u16, options: OptionsCachees },
+}
+
+/// Ce que `creer_fille` a fait d'un segment.
+enum Creee {
+    /// La fille est la dernière de la file de l'écoute, sous ce numéro. Une demande doit encore envoyer son
+    /// SYN-ACK ; celle d'un cookie, née de l'ACK, n'a rien à envoyer.
+    Fille(u64),
+    /// Le SYN-ACK d'un cookie : la `Tcb` éphémère qui doit l'envoyer, et l'`Ip` de ses segments. Rien n'est
+    /// gardé (ni file, ni table) ; elle est jetée une fois le SYN-ACK parti.
+    SansEtat(Box<Tcb<Paquet>>, Ip),
+}
+
+/// Fait la fille de `s` selon sa `naissance`, et lui donne ce que lui donne son écoute (`options`,
+/// `miroir`). `Err` quand elle ne peut pas naître : pas de route, de place, de numéro. Sans rien envoyer :
+/// l'appelant émet une fois ce cadre rendu, qui ne reste pas sous l'émission.
+///
+/// Choix de conception : en trois temps, chacun une fonction à part (`preparer_fille`, `tcb_de_fille`,
+/// `inscrire_fille`), pour que le cadre de celle-ci ne garde que ce qu'ils se passent (`Pour`). Un seul
+/// bloc gardait tout ce que demandent les trois sous la `Tcb` de la fille (`tcb_de_fille` : plus d'un Kio
+/// et demi, deux fois) : sur la pile des softirqs, où se vide `lo`, la création d'une fille est, avec
+/// l'émission d'un segment, le chemin le plus long de TCP (mesuré : 10 664 octets de 12 288 permis).
+#[inline(never)]
+fn creer_fille(filles: &mut VecDeque<Fille>, options: &OptionsTcp, numero_ecoute: u64, miroir: &socket::Options,
+               s: &Segment, naissance: Naissance) -> Result<Creee, ()> {
+    // La place de sa connexion d'abord (une demande sans place est jetée, comme chez Linux).
+    let place = faillible::boite_vide().map_err(|_| ())?;
+    let pour = preparer_fille(options, numero_ecoute, s, naissance)?;
+    let tcb = tcb_de_fille(place, &pour);
+    if let Naissance::SynAck { .. } = naissance {
+        return Ok(Creee::SansEtat(tcb, pour.ip_fille));
+    }
+    inscrire_fille(filles, tcb, &pour, numero_ecoute, miroir, s).map(Creee::Fille)
+}
+
+/// Ce qu'il faut savoir pour faire la `Tcb` d'une fille, et l'inscrire : décidé une fois par
+/// `preparer_fille`, passé aux deux temps suivants.
+struct Pour<'a> {
+    h: &'a Tcp,
+    iss: u32,
+    mss: u16,
+    rcvbuf: usize,
+    sndbuf: usize,
+    echelle: u8,
+    options: &'a OptionsTcp,
+    moi: Arc<Socket>,
+    /// L'`Ip` de ses segments : celle de l'écoute, et l'écho des options du SYN.
+    ip_fille: Ip,
+    locale: [u8; 4],
+    distante: [u8; 4],
+    sans_file: bool,
+    naissance: Naissance,
+}
+
+/// Premier temps : ce que le segment et l'écoute disent de la fille à faire, ou pourquoi elle ne naîtra pas.
+#[inline(never)]
+fn preparer_fille<'a>(options: &'a OptionsTcp, numero_ecoute: u64, s: &'a Segment, naissance: Naissance) -> Result<Pour<'a>, ()> {
+    let ip = Ip::de(options);
+    let h = &s.entete;
+    // L'écho des options du SYN (`tcp_v4_save_options` : impossible, aucune) : celles du SYN-ACK et de la
+    // fille, qui leur laisse leur place dans son MSS (`tcp_v4_syn_recv_sock`) ; avec une route source, la
+    // route va à sa première étape (`inet_csk_route_req`). Pour un cookie, celles de l'ACK : Linux espère
+    // qu'il porte les mêmes (`cookie_v4_check`).
+    let echo = fipv4::options_echo(s.ip.options(), &s.ip.compilees, s.source, &ipv4::unicast).unwrap_or(fipv4::OptionsSortantes::AUCUNE);
+    let ip_fille = Ip { options: echo, ..ip };
+    // La route du SYN-ACK d'abord (`tcp_conn_request` : `route_req`, `inet_csk_route_req`) : celle de ses
+    // segments, par la liaison de l'écoute, de l'adresse visée, sa route source stricte comprise ; sans
+    // elle, pas de demande, le SYN est jeté (OutNoRoutes ; et ListenDrops, un compteur que nous n'avons
+    // pas). Ainsi une adresse d'ailleurs, livrée ici par lo, n'a pas de fille, sauf pour une écoute
+    // IP_TRANSPARENT. L'ACK d'un cookie a la sienne (`cookie_v4_check` : `ip_route_output_key`), qui ne
+    // compte rien quand elle manque.
+    if route_de_segment(&ip_fille, s.destination, s.source, false).is_none() {
+        if !matches!(naissance, Naissance::Cookie { .. }) {
+            MIB.ip(CompteurIp::OutNoRoutes);
+        }
+        return Err(());
+    }
+    let vers = ip_fille.vers(s.source);
+    let mss = mss_vers(vers, ip.oif, ip.portee);
+    let moi = par_numero(numero_ecoute).ok_or(())?;
+    let iss = match naissance {
+        Naissance::Demande => s.isn.unwrap_or_else(|| numero_initial(s.destination, s.source, h.destination, h.source)),
+        // Le cookie : sa demande, que seul quelqu'un qui reçoit notre SYN-ACK peut redire.
+        Naissance::SynAck { indice } => cookies::numero(&cle_cookies(), &quadruplet(s), h.seq, indice, maintenant()),
+        // Son ACK rend notre numéro plus un.
+        Naissance::Cookie { .. } => h.ack.wrapping_sub(1),
+    };
+    // Une fille hérite des tampons de son écoute, et de SO_SNDBUF fixé (`sk_clone_lock` : `sk_sndbuf`,
+    // `sk_rcvbuf`, `sk_userlocks`) : c'est ainsi qu'un serveur règle ses connexions, et la fenêtre que la
+    // fille annonce (son échelle est choisie ici, au SYN).
+    let rcvbuf = moi.rcvbuf.load(Ordering::Relaxed) as usize;
+    let sndbuf = moi.sndbuf.load(Ordering::Relaxed) as usize;
+    let echelle = itcp::echelle(rcvbuf, options.rcvbuf_fixe, reception_max(), options.window_clamp);
+    Ok(Pour {
+        h, iss, mss, rcvbuf, sndbuf, echelle, options, moi, ip_fille, locale: s.destination, distante: s.source,
+        sans_file: sans_carte(vers, ip.oif, ip.portee), naissance,
+    })
+}
+
+/// Troisième temps, pour une fille qui reste (pas le SYN-ACK d'un cookie) : sa place dans la table des ports
+/// et dans la file de l'écoute, son numéro.
+#[inline(never)]
+fn inscrire_fille(filles: &mut VecDeque<Fille>, tcb: Box<Tcb<Paquet>>, p: &Pour, numero_ecoute: u64, miroir: &socket::Options,
+                  s: &Segment) -> Result<u64, ()> {
+    let h = &s.entete;
+    // La place de ce que sa socket prendra de l'écoute à sa naissance (`Heritage`), et celle de la file :
+    // avant tout changement de la table, comme un SYN sans place est jeté.
+    let place_heritage = faillible::boite_vide().map_err(|_| ())?;
+    filles.try_reserve(1).map_err(|_| ())?;
+    let numero = socket::nouveau_numero();
+    // Elle hérite de ce que l'écoute permet (`sk_clone_lock`) : un serveur SO_REUSEADDR doit pouvoir
+    // redémarrer tant que vivent ses connexions, et jusqu'en TIME_WAIT (`tw_reuse`) ; et de sa liaison à
+    // une interface.
+    let ajoutee = TABLE.verrouiller().as_mut().is_some_and(|t| {
+        let (reuseaddr, reuseport, uid, plage) =
+            t.lien(numero_ecoute).map_or((false, false, 0, 0), |l| (l.reuseaddr, l.reuseport, l.uid, l.plage));
+        let lien = Lien {
+            sorte: Sorte::Connectee, adresse: s.destination, port: h.destination, distante: s.source, port_distant: h.source,
+            reuseaddr, reuseport, uid, par_connect: false, plage, interface: p.options.interface,
+        };
+        t.ajouter_fille(numero, lien, Cible::Fille(p.moi.clone(), numero)).is_ok()
+    });
+    if !ajoutee {
+        return Err(());
+    }
+    let f = Fille {
+        numero, tcb, locale: s.destination, distante: s.source, identifiant: crate::aleatoire::u32() as u16, etablie: false,
+        arrivee: (0, 0, 0), options: p.ip_fille.options, interface: p.ip_fille.oif, transparent: p.ip_fille.transparent, processeur: -1,
+        horodatage: 0, filtre: None, marque: miroir.mark, heritage: heritage_avant(place_heritage),
+    };
+    // La place est prise plus haut, avant tout changement.
+    filles.ajouter_derriere_dans_la_place(f);
+    Ok(numero)
+}
+
+/// La `Tcb` d'une fille, avec ce que son écoute lui donne : à part, comme `tcb_de_syn` (plus d'un Kio
+/// qui ne doit pas rester sur la pile de qui l'appelle).
+#[inline(never)]
+fn tcb_de_fille(place: Box<MaybeUninit<Tcb<Paquet>>>, p: &Pour) -> Box<Tcb<Paquet>> {
+    let mut tcb = match p.naissance {
+        Naissance::Cookie { mss, options } => tcb_de_cookie(place, p, mss, options),
+        _ => tcb_de_syn(place, p.h, p.iss, p.mss, p.rcvbuf, p.sndbuf, p.echelle),
+    };
+    // Ce que l'écoute garde d'une connexion passée, s'il y en a eu une (`sk_clone_lock` copie sa
+    // `tcp_sock`, et la naissance n'en remet qu'une part).
+    tcb.naitre_de(&p.options.hors_connexion);
+    tcb.poser_mss_utilisateur(p.options.maxseg);
+    tcb.poser_options_ip(p.ip_fille.options.longueur);
+    tcb.window_clamp = p.options.window_clamp;
+    tcb.rcvbuf_fixe = p.options.rcvbuf_fixe;
+    tcb.rcvbuf_max = RECEPTION_MAX.load(Ordering::Relaxed);
+    tcb.rcvlowat = p.options.rcvlowat;
+    // Pas de programme encore : `accept` la lui donnera.
+    tcb.attachee = false;
+    tcb.decalage_horodatages(decalage_horodatages(p.locale, p.distante, p.h.destination, p.h.source));
+    tcb.reglages = p.options.reglages(false);
+    tcb.sndbuf_fixe = p.options.sndbuf_fixe;
+    tcb.txrehash = p.options.txrehash;
+    tcb.sndbuf_max = ENVOI_MAX.load(Ordering::Relaxed);
+    tcb.memoire = niveau_memoire();
+    tcb.poser_controle(p.options.controle);
+    tcb.poser_rythme(p.moi.rythme_max.load(Ordering::Relaxed), p.options.rythme_interne);
+    tcb.sans_file = p.sans_file;
+    // En dernier : ce qui dépend de tout ce que l'écoute vient de lui donner (la fenêtre annoncée,
+    // l'échelle, le MSS).
+    match p.naissance {
+        Naissance::Demande => {}
+        Naissance::SynAck { .. } => tcb.poser_cookie_syn(),
+        Naissance::Cookie { .. } => tcb.syn_ack_parti(),
+    }
+    tcb
+}
+
+/// Le quadruplet d'un segment que nous recevons, vu de notre côté (inet::cookies).
+fn quadruplet(s: &Segment) -> Quadruplet {
+    Quadruplet { distante: s.source, locale: s.destination, port_distant: s.entete.source, port_local: s.entete.destination }
+}
+
+/// Les deux clés des SYN cookies (`syncookie_secret` : deux clés de SipHash, l'une pour le quadruplet et
+/// le numéro du client, l'autre pour le temps), tirées au premier usage, comme `cle_secrete`.
+fn cle_cookies() -> [crypto::siphash::Cle; 2] {
+    static CLES: Verrou<Option<[crypto::siphash::Cle; 2]>> = Verrou::new(None);
+    if let Some(c) = *CLES.verrouiller() {
+        return c;
+    }
+    let c = [[crate::aleatoire::u64(), crate::aleatoire::u64()], [crate::aleatoire::u64(), crate::aleatoire::u64()]];
+    *CLES.verrouiller().get_or_insert(c)
+}
+
+/// Un cookie vient de partir d'une écoute (`tcp_synq_overflow`) : l'heure de son groupe SO_REUSEPORT s'il
+/// en a un (que ses membres se partagent), la sienne (`propre`) sinon.
+fn noter_debordement(numero_ecoute: u64, propre: &mut Debordement, maintenant: u64) {
+    let dans_le_groupe = TABLE.verrouiller().as_mut().is_some_and(|t| t.noter_debordement(numero_ecoute, maintenant));
+    if !dans_le_groupe {
+        cookies::noter_debordement(propre, maintenant);
     }
 }
 
 /// La connexion du segment `s`, que la table a donné à une écoute, est-elle née depuis ? Il a pu
 /// attendre dans la file `backlog` de l'écoute (un appel la tenait : `accept`), ou derrière un autre
-/// processeur, pendant que le SYN qu'il répète faisait naître sa fille. Rend son numéro.
+/// processeur, pendant que le SYN ou l'ACK qu'il suit faisait naître sa fille. Rend son numéro.
 ///
 /// Linux n'a pas cette attente : une écoute n'a pas de file `backlog` (`tcp_v4_rcv` la sert sans
 /// `lock_sock`), et deux segments servis ensemble par deux processeurs se départagent à
 /// l'insertion (`inet_ehash_insert`, notre `ajouter_fille`) : le perdant est jeté. Sans ce
-/// regard, un SYN dupliqué en route faisait une seconde fille du même client. Écarté : l'insertion
-/// qui refuse, seule : juste, mais le segment jeté ne reviendrait qu'à la retransmission, alors
-/// qu'il est là, et que sa fille sait quoi en faire (un SYN répété : son SYN-ACK de nouveau). À
-/// part : `traiter_ecoute` est sur le chemin le plus profond du réseau.
+/// regard, un SYN dupliqué en route faisait une seconde fille du même client ; et l'ACK et le
+/// premier segment de données d'un client à cookie, qui portent tous deux le cookie, faisaient
+/// chacun la leur : deux connexions pour un `connect`, l'une sans ses premiers octets, l'autre qui
+/// n'en reçoit plus, et un client acquitté qui attend sa réponse. Écarté : l'insertion qui
+/// refuse, seule : juste, mais le segment jeté ne reviendrait qu'à la retransmission, alors qu'il
+/// est là, et que sa fille sait quoi en faire (un SYN répété : son SYN-ACK de nouveau). À part :
+/// `traiter_ecoute` est sur le chemin le plus profond du réseau.
 #[inline(never)]
 fn nee_depuis(s: &Segment) -> Option<u64> {
     TABLE.verrouiller().as_ref().and_then(|t| t.connexion(s.source, s.entete.source, s.destination, s.entete.destination, s.interface))
+}
+
+/// Un ACK pour une écoute qui n'a pas sa fille : rend-il un cookie valide (`tcp_v4_cookie_check`,
+/// `cookie_v4_check`) ? Rend le MSS de la table que le cookie portait, et les options du SYN que
+/// son TSecr redisait (notre décalage retiré : seulement d'un TSecr non nul, comme Linux ; sans
+/// horodatage, elles sont perdues, `Tcb::depuis_cookie`). Rien : `tcp_syncookies` à 0, un ACK sans
+/// cookie envoyé depuis deux minutes (`tcp_synq_no_recent_overflow` : le seul débordement est
+/// celui de l'écoute, ou de son groupe), un faux cookie, un vieux : l'appelant répond RST. Pas
+/// d'aléa non plus : un ACK vide d'un client qui ne sait rien de nous ne passe qu'une fois sur 2^22.
+#[inline(never)]
+fn cookie_rendu(numero_ecoute: u64, propre: Debordement, h: &Tcp, locale: [u8; 4], distante: [u8; 4], maintenant: u64)
+                -> Option<(u16, OptionsCachees)> {
+    if SYNCOOKIES == 0 {
+        return None;
+    }
+    let note = TABLE.verrouiller().as_ref().and_then(|t| t.debordement(numero_ecoute)).unwrap_or(propre);
+    if !cookies::debordement_recent(note, maintenant) {
+        return None;
+    }
+    let q = Quadruplet { distante, locale, port_distant: h.source, port_local: h.destination };
+    let mss = cookies::verifier(&cle_cookies(), &q, h.ack.wrapping_sub(1), h.seq.wrapping_sub(1), maintenant)?;
+    let options = cookies::options_de_l_ack(h.options.horodatage, decalage_horodatages(locale, distante, h.destination, h.source));
+    Some((mss, options))
 }
 
 /// Écrit dans sa place du tas le bloc d'une fille, à part : `Tcb::depuis_syn` le rend par
@@ -2710,6 +2960,18 @@ fn tcb_de_syn(place: Box<MaybeUninit<Tcb<Paquet>>>, h: &Tcp, iss: u32, mss: u16,
     let mut t = Box::write(place, Tcb::fille_vide(&MIB, h, iss, mss, rcvbuf, sndbuf));
     t.naitre_du_syn(h, echelle);
     // Le hachage de son flux, celui de sa demande (`tcp_conn_request` : `net_tx_rndhash`).
+    t.poser_hachage(crate::aleatoire::u32());
+    t
+}
+
+/// De même pour la fille que fait naître l'ACK d'un cookie (`Tcb::depuis_cookie`) : `mss` et `options`,
+/// ce que le cookie portait du SYN ; le reste, de `p`. Son hachage est neuf, comme celui de la
+/// demande que `cookie_v4_check` refait (`tcp_create_openreq_child` : `sk_set_txhash`).
+#[inline(never)]
+fn tcb_de_cookie(place: Box<MaybeUninit<Tcb<Paquet>>>, p: &Pour, mss: u16, options: OptionsCachees) -> Box<Tcb<Paquet>> {
+    let syn = Tcb::<Paquet>::syn_de_cookie(p.h, mss, options);
+    let mut t = Box::write(place, Tcb::fille_vide(&MIB, &syn, p.h.ack.wrapping_sub(1), p.mss, p.rcvbuf, p.sndbuf));
+    t.naitre_du_syn(&syn, p.echelle);
     t.poser_hachage(crate::aleatoire::u32());
     t
 }
@@ -3263,7 +3525,7 @@ pub fn ecouter(s: &Arc<Socket>, backlog: i32) -> Result<(), i64> {
     // avant tout changement : sans mémoire, ENOMEM. Le miroir est lu sous la possession, comme
     // à chaque changement qui le suivra (`options_changees`) : aucun ne peut passer entre deux.
     let op = s.appels.verrouiller().options;
-    let Ok(ecoute) = faillible::boite(Ecoute { backlog, miroir: op }) else { return Err(-ENOMEM) };
+    let Ok(ecoute) = faillible::boite(Ecoute { backlog, miroir: op, debordement: None }) else { return Err(-ENOMEM) };
     let p = g.donnee();
     if !p.adresses.lie {
         // L'adresse d'un `bind` sans port (IP_BIND_ADDRESS_NO_PORT), s'il y en a eu un.
@@ -3543,87 +3805,8 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
     let uid = crate::processus::essayer_avec(|p| p.identite.uid).unwrap_or(s.uid);
     let mut g = flux(s).posseder();
     loop {
-        let p = g.donnee();
-        let Mode::Ecoute { filles, .. } = &mut p.mode else { return Err(-EINVAL) };
-        if let Some(i) = filles.iter().position(|f| f.prete()) {
-            // La place de la socket neuve d'abord : sans mémoire, la fille
-            // reste dans la file, pour un prochain accept (ENFILE, comme le
-            // `sock_alloc` de `do_accept`).
-            let (Ok(place_flux), Ok(place_socket), Ok(retenue), Ok(compte), Some(enfant)) =
-                (faillible::boite_vide(), ArcVide::new(), Arc::new(Retenue::new(filles[i].numero)), Arc::new(CompteReception::new()),
-                 Socket::new(Protocole::Tcp, SOCK_STREAM as u16, IPPROTO_TCP as u16, uid))
-            else { return Err(-ENFILE) };
-            let f = filles.remove(i).expect("la fille");
-            let (port, distante, port_distant, locale) = (f.tcb.port_local, f.distante, f.tcb.port_distant, f.locale);
-            let (numero, mut h, processeur, horodatage) = (f.numero, f.heritage, f.processeur, f.horodatage);
-            let filtre = f.filtre;
-            let enfant = enfant.avec_numero(numero);
-            // Une fille fermée avant l'accept (un RST) a déjà quitté la
-            // table, et rendu son port : sa lecture dira son erreur.
-            let hors_table = f.tcb.etat() == Etat::Fermee;
-            let mut tcb = f.tcb;
-            tcb.attachee = true;
-            // Son plafond et son rythme interne : ceux de l'écoute à sa naissance (`sk_clone_lock`),
-            // pas ceux d'aujourd'hui (mesuré : posé sur l'écoute entre la poignée de main et
-            // l'accept, il ne vaut que pour les suivantes).
-            let (rythme_max, rythme_interne) = tcb.rythme();
-            // Ce qu'elle a jeté depuis sa naissance est à elle (`sk_clone_lock` remet
-            // `sk_drops` à zéro, puis la socket fille compte les siennes).
-            let pertes = tcb.prendre_pertes();
-            SOCKETS.fetch_add(1, Ordering::Relaxed);
-            let partie = Partie {
-                numero, mode: Mode::Connexion(tcb),
-                // Ses verrous de `bind` sont ceux de son écoute (`sk_userlocks`, recopié), sauf
-                // celui du port (`sk_clone_lock` : `& ~SOCK_BINDPORT_LOCK`) : déconnectée (AF_UNSPEC,
-                // un RST, la fin), elle garde l'adresse que `bind` a nommée, mais rend le port,
-                // que l'écoute tient (mesuré : l'écoute fermée, un `bind` de ce port est permis,
-                // la fille ouverte). Écarté : le lui laisser tenir : un serveur relancé ne
-                // retrouverait pas son port tant qu'une connexion finie garde son descripteur.
-                adresses: Adresses { lie: !hors_table, port, distante, port_distant, source: locale, port_choisi: false, ..p.adresses },
-                identifiant: f.identifiant, orpheline: false, hors_table,
-                // Celles de son écoute à sa naissance (`Heritage`, `Fille::naitre`).
-                options: OptionsTcp { rythme_interne, ..h.tcp },
-                etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, erreur_seule: 0, retenue,
-                compte: compte.clone(), route_oubliee: false, horodatage, horodatee: None, avis: VecDeque::new(),
-            };
-            let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
-            let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));
-            let enfant = place_socket.remplir(enfant.avec_flux(flux, compte));
-            // Une copie de l'écoute à sa naissance (`sk_clone_lock`) : ses tampons, SO_PEEK_OFF,
-            // ses drapeaux de réception et d'horodatage, avec la part de la clé que la fille
-            // compte depuis, et les copies de ses options que lit le réseau ; le processeur de
-            // son dernier segment (SO_INCOMING_CPU).
-            enfant.rcvbuf.store(h.rcvbuf, Ordering::Relaxed);
-            enfant.sndbuf.store(h.sndbuf, Ordering::Relaxed);
-            enfant.pertes.store(pertes, Ordering::Relaxed);
-            enfant.recverr.store(h.socket.recverr, Ordering::Relaxed);
-            enfant.pmtudisc.store(h.socket.pmtudisc, Ordering::Relaxed);
-            enfant.rfc4884.store(h.socket.rfc4884, Ordering::Relaxed);
-            enfant.pktinfo.store(h.socket.pktinfo, Ordering::Relaxed);
-            enfant.peek_off.store(h.peek_off, Ordering::Relaxed);
-            enfant.mc_all.store(h.mc_all, Ordering::Relaxed);
-            enfant.heriter(h.drapeaux, h.tsflags, h.cle_emission, &mut h.part);
-            enfant.processeur.store(processeur, Ordering::Relaxed);
-            // Le filtre de l'écoute à sa naissance, compté dans sa mémoire des options
-            // (`sk_clone_lock` : `sk_filter_charge`, qui passe toujours : la socket neuve
-            // n'y compte rien encore, et l'écoute l'a déjà fait tenir sous OPTMEM_MAX).
-            *enfant.filtre.verrouiller() = filtre;
-            enfant.rythme_max.store(rythme_max, Ordering::Relaxed);
-            enfant.appels.verrouiller().options = h.socket;
-            if let Some(t) = TABLE.verrouiller().as_mut() {
-                t.changer_objet(numero, Cible::Socket(enfant.clone()));
-            }
-            // Ses minuteurs et sa mémoire : à sa socket maintenant, sous son
-            // numéro ; ceux de l'écoute, recalculés sans elle.
-            p.compter();
-            if let Some(f) = enfant.flux.as_ref() {
-                let mut g = f.posseder();
-                g.donnee().armer();
-                g.donnee().compter();
-            }
-            p.armer();
-            g.publier(|p, c| p.rafraichir(c));
-            return Ok((enfant, distante, port_distant));
+        if let Some(r) = sortir_une_fille(&mut g, uid) {
+            return r;
         }
         if non_bloquant {
             return Err(-EAGAIN);
@@ -3634,6 +3817,96 @@ pub fn accepter(s: &Arc<Socket>, non_bloquant: bool) -> Result<(Arc<Socket>, [u8
             Reveil::Signal => return Err(if delai.is_some() { -EINTR } else { -crate::reprise::ERESTARTSYS }),
         }
     }
+}
+
+/// La première fille prête de l'écoute que possède `g`, devenue une socket de l'utilisateur `uid` ;
+/// None : aucune (EINVAL : ce n'est plus une écoute). À part d'`accepter`, que ses copies grossiraient de plus de 3 Kio : c'est
+/// son cadre qui reste sous la possession rendue (à la fin, ou pour attendre), et rendre celle d'une écoute
+/// traite ce qui attendait dans sa file `backlog`, sur la pile de l'appel : un SYN, l'ACK d'un cookie, ce
+/// qu'ils font envoyer (mesuré, quatre clients à cookies : 12 936 octets de pile, au-delà des trois quarts).
+#[inline(never)]
+fn sortir_une_fille(g: &mut Garde<'_, Partie>, uid: u32) -> Option<Result<(Arc<Socket>, [u8; 4], u16), i64>> {
+    let p = g.donnee();
+    let Mode::Ecoute { filles, .. } = &mut p.mode else { return Some(Err(-EINVAL)) };
+    let i = filles.iter().position(|f| f.prete())?;
+    // La place de la socket neuve d'abord : sans mémoire, la fille
+    // reste dans la file, pour un prochain accept (ENFILE, comme le
+    // `sock_alloc` de `do_accept`).
+    let (Ok(place_flux), Ok(place_socket), Ok(retenue), Ok(compte), Some(enfant)) =
+        (faillible::boite_vide(), ArcVide::new(), Arc::new(Retenue::new(filles[i].numero)), Arc::new(CompteReception::new()),
+         Socket::new(Protocole::Tcp, SOCK_STREAM as u16, IPPROTO_TCP as u16, uid))
+    else { return Some(Err(-ENFILE)) };
+    let f = filles.remove(i).expect("la fille");
+    let (port, distante, port_distant, locale) = (f.tcb.port_local, f.distante, f.tcb.port_distant, f.locale);
+    let (numero, mut h, processeur, horodatage) = (f.numero, f.heritage, f.processeur, f.horodatage);
+    let filtre = f.filtre;
+    let enfant = enfant.avec_numero(numero);
+    // Une fille fermée avant l'accept (un RST) a déjà quitté la
+    // table, et rendu son port : sa lecture dira son erreur.
+    let hors_table = f.tcb.etat() == Etat::Fermee;
+    let mut tcb = f.tcb;
+    tcb.attachee = true;
+    // Son plafond et son rythme interne : ceux de l'écoute à sa naissance (`sk_clone_lock`),
+    // pas ceux d'aujourd'hui (mesuré : posé sur l'écoute entre la poignée de main et
+    // l'accept, il ne vaut que pour les suivantes).
+    let (rythme_max, rythme_interne) = tcb.rythme();
+    // Ce qu'elle a jeté depuis sa naissance est à elle (`sk_clone_lock` remet
+    // `sk_drops` à zéro, puis la socket fille compte les siennes).
+    let pertes = tcb.prendre_pertes();
+    SOCKETS.fetch_add(1, Ordering::Relaxed);
+    let partie = Partie {
+        numero, mode: Mode::Connexion(tcb),
+        // Ses verrous de `bind` sont ceux de son écoute (`sk_userlocks`, recopié), sauf
+        // celui du port (`sk_clone_lock` : `& ~SOCK_BINDPORT_LOCK`) : déconnectée (AF_UNSPEC,
+        // un RST, la fin), elle garde l'adresse que `bind` a nommée, mais rend le port,
+        // que l'écoute tient (mesuré : l'écoute fermée, un `bind` de ce port est permis,
+        // la fille ouverte). Écarté : le lui laisser tenir : un serveur relancé ne
+        // retrouverait pas son port tant qu'une connexion finie garde son descripteur.
+        adresses: Adresses { lie: !hors_table, port, distante, port_distant, source: locale, port_choisi: false, ..p.adresses },
+        identifiant: f.identifiant, orpheline: false, hors_table,
+        // Celles de son écoute à sa naissance (`Heritage`, `Fille::naitre`).
+        options: OptionsTcp { rythme_interne, ..h.tcp },
+        etat_socket: EtatSocket::Connectee, deconnexions: 0, echeance_armee: None, memoire_comptee: 0, erreur_seule: 0, retenue,
+        compte: compte.clone(), route_oubliee: false, horodatage, horodatee: None, avis: VecDeque::new(),
+    };
+    let premier = partie.premier(0, SNDBUF_DEFAUT as usize, RCVBUF_DEFAUT as usize);
+    let flux = alloc::boxed::Box::write(place_flux, Possession::new(partie, premier));
+    let enfant = place_socket.remplir(enfant.avec_flux(flux, compte));
+    // Une copie de l'écoute à sa naissance (`sk_clone_lock`) : ses tampons, SO_PEEK_OFF,
+    // ses drapeaux de réception et d'horodatage, avec la part de la clé que la fille
+    // compte depuis, et les copies de ses options que lit le réseau ; le processeur de
+    // son dernier segment (SO_INCOMING_CPU).
+    enfant.rcvbuf.store(h.rcvbuf, Ordering::Relaxed);
+    enfant.sndbuf.store(h.sndbuf, Ordering::Relaxed);
+    enfant.pertes.store(pertes, Ordering::Relaxed);
+    enfant.recverr.store(h.socket.recverr, Ordering::Relaxed);
+    enfant.pmtudisc.store(h.socket.pmtudisc, Ordering::Relaxed);
+    enfant.rfc4884.store(h.socket.rfc4884, Ordering::Relaxed);
+    enfant.pktinfo.store(h.socket.pktinfo, Ordering::Relaxed);
+    enfant.peek_off.store(h.peek_off, Ordering::Relaxed);
+    enfant.mc_all.store(h.mc_all, Ordering::Relaxed);
+    enfant.heriter(h.drapeaux, h.tsflags, h.cle_emission, &mut h.part);
+    enfant.processeur.store(processeur, Ordering::Relaxed);
+    // Le filtre de l'écoute à sa naissance, compté dans sa mémoire des options
+    // (`sk_clone_lock` : `sk_filter_charge`, qui passe toujours : la socket neuve
+    // n'y compte rien encore, et l'écoute l'a déjà fait tenir sous OPTMEM_MAX).
+    *enfant.filtre.verrouiller() = filtre;
+    enfant.rythme_max.store(rythme_max, Ordering::Relaxed);
+    enfant.appels.verrouiller().options = h.socket;
+    if let Some(t) = TABLE.verrouiller().as_mut() {
+        t.changer_objet(numero, Cible::Socket(enfant.clone()));
+    }
+    // Ses minuteurs et sa mémoire : à sa socket maintenant, sous son
+    // numéro ; ceux de l'écoute, recalculés sans elle.
+    p.compter();
+    if let Some(f) = enfant.flux.as_ref() {
+        let mut g = f.posseder();
+        g.donnee().armer();
+        g.donnee().compter();
+    }
+    p.armer();
+    g.publier(|p, c| p.rafraichir(c));
+    Some(Ok((enfant, distante, port_distant)))
 }
 
 /// L'adresse locale (getsockname : celle où la socket reçoit, et son port,
@@ -4502,6 +4775,19 @@ pub fn numeros_de(s: &Socket) -> Option<([u8; 4], u16, u32, u32)> {
 /// Pour l'auto-test : TCP_MAXSEG et `tcpi_pmtu`.
 pub fn mss_et_pmtu(s: &Socket) -> Option<(u16, u32)> {
     avec_options(s, |_, t| t.map(|t| (t.mss(), t.info(maintenant()).pmtu)))
+}
+
+/// Pour l'auto-test : TCP_MAXSEG et TCP_INFO d'une connexion.
+pub fn mss_et_info(s: &Socket) -> Option<(u16, itcp::Info)> {
+    avec_options(s, |_, t| t.map(|t| (t.mss(), t.info(maintenant()))))
+}
+
+/// Pour l'auto-test : les demandes d'une écoute, ses filles encore en SYN_RECEIVED (celles que la file des
+/// demandes compte).
+pub fn demandes_de(s: &Socket) -> Option<usize> {
+    let mut g = flux(s).posseder();
+    let Mode::Ecoute { filles, .. } = &g.donnee().mode else { return None };
+    Some(filles.iter().filter(|f| !f.prete()).count())
 }
 
 /// Pour l'auto-test : `tcpi_advmss`.
