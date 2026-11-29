@@ -288,7 +288,7 @@ fn repondre(h: &format_ipv4::Ipv4, entete: &ipv4::EnteteRecu, reponse: &Icmp, mo
     };
     // Son `sk_buff` chez Linux (`icmp_push_reply`, par `ip_append_data`) : sa taille
     // vraie, que voit SO_RCVBUF du ping qui la reçoit par lo.
-    p.poser_taille_vraie(taille_vraie(&chemin, &envoi, icmp::ENTETE + longueur));
+    p.poser_assemblage(&assemblage(&chemin, &envoi, icmp::ENTETE + longueur));
     MIB.icmp_sortie(reponse.genre);
     ipv4::emettre(chemin, &envoi, p);
 }
@@ -376,16 +376,19 @@ pub fn envoyer_erreur(genre: u8, code: u8, info: u32, origine: &[u8], options: &
         identifiant: ipv4::identifiant(), ne_pas_fragmenter: false, confirmer: false,
         options: echo, destination_finale: h.source, boucle_mc: true,
     };
-    p.poser_taille_vraie(taille_vraie(&chemin, &envoi, icmp::ENTETE + n));
+    p.poser_assemblage(&assemblage(&chemin, &envoi, icmp::ENTETE + n));
     MIB.icmp_sortie(genre);
     ipv4::emettre(chemin, &envoi, p);
 }
 
-/// La taille vraie d'un message ICMP de `n` octets (son en-tête compris) que
-/// fait la machine, chez Linux : ses `sk_buff` (`icmp_push_reply`, par
-/// `ip_append_data`, inet::assemblage), pour la MTU et les options de son
-/// envoi, et la carte du chemin (lo sait-elle les fragments de pages ?).
-fn taille_vraie(chemin: &inet::routes::Chemin, envoi: &Envoi, n: usize) -> usize {
+/// Les `sk_buff` d'un message ICMP de `n` octets (son en-tête compris) que
+/// fait la machine, chez Linux (`icmp_push_reply`, par `ip_append_data`,
+/// inet::assemblage), pour la MTU et les options de son envoi, et la carte
+/// du chemin (lo sait-elle les fragments de pages ?).
+fn assemblage(chemin: &inet::routes::Chemin, envoi: &Envoi, n: usize) -> Assemblage {
     let entete = format_ipv4::ENTETE + envoi.options.longueur as usize;
-    Assemblage::d_un_coup(ipv4::mtu(chemin) as usize, entete, n, icmp::ENTETE, ipv4::par_lo(chemin))
+    let mut a = Assemblage::new(ipv4::mtu(chemin) as usize, entete, ipv4::par_lo(chemin));
+    // (Sans limite : la socket d'ICMP du noyau n'en a pas qui compte ici.)
+    let _ = a.ajouter(n, icmp::ENTETE, false, |_| true);
+    a
 }

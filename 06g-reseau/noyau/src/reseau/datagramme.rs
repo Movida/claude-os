@@ -566,7 +566,7 @@ pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_blo
     a.ajouter(charge, 8, bouche, |_| true).map_err(|()| jete(-ENOBUFS))?;
     let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
     p.poser_contexte(Contexte { hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
-    p.poser_taille_vraie(a.vraie());
+    p.poser_assemblage(&a);
     p.attacher(&s.envois);
     let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
     remplir(segment).map_err(jete)?;

@@ -174,7 +174,7 @@ pub struct Paquet {
     contexte: Contexte,
 }
 
-/// Ce qu'un paquet porte avec lui, hors de ses octets (quatre champs du
+/// Ce qu'un paquet porte avec lui, hors de ses octets (cinq champs du
 /// `sk_buff`) :
 ///   - `hachage` : le hachage de son flux (`hash`), celui que pose la socket
 ///     qui l'envoie (`skb_set_hash_from_sk` : son `sk_txhash`, celui d'une
@@ -191,6 +191,9 @@ pub struct Paquet {
 ///     d'UDP, un écho de ping, une réponse ou une erreur d'ICMP (les `sk_buff`
 ///     de `__ip_append_data`, inet::assemblage) ; 0 : celle de son tampon
 ///     (`Paquet::taille_vraie`) ;
+///   - `tete` : la classe de la tête du `sk_buff` d'un datagramme assemblé
+///     (`Assemblage::classe`), que lit `skb_condense` à son arrivée dans une
+///     file d'UDP par lo (udp.rs) ; 0 : inconnue (rien ne se condense) ;
 ///   - `somme_faite` : son émetteur a calculé sa somme en entier (`ip_summed`
 ///     à CHECKSUM_NONE), au lieu de la laisser à lo ou à la carte
 ///     (CHECKSUM_PARTIAL) : un datagramme d'UDP bouché. Par lo, c'est le seul
@@ -201,6 +204,7 @@ pub struct Contexte {
     pub hachage: u32,
     pub genre: u8,
     pub taille_vraie: u32,
+    pub tete: u8,
     pub somme_faite: bool,
 }
 
@@ -356,6 +360,13 @@ impl Paquet {
     /// `Contexte`) : à poser avant de l'attacher à sa socket.
     pub fn poser_taille_vraie(&mut self, v: usize) {
         self.contexte.taille_vraie = v.min(u32::MAX as usize) as u32;
+    }
+
+    /// Ce qu'un datagramme assemblé (inet::assemblage) garde de ses `sk_buff` :
+    /// leur taille vraie, et la classe de la tête du premier.
+    pub fn poser_assemblage(&mut self, a: &inet::assemblage::Assemblage) {
+        self.poser_taille_vraie(a.vraie());
+        self.contexte.tete = a.classe();
     }
 
     /// Le paquet compte dans la `Retenue` de sa socket jusqu'à sa

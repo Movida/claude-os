@@ -49,6 +49,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use inet::reserve::Reserve;
 use inet::snmp::Udp;
 
 /// POLLRDHUP : l'autre côté a fermé (ou la lecture est arrêtée).
@@ -157,9 +158,15 @@ pub enum Admission {
 pub enum Rejet {
     /// SO_RCVBUF est plein (l'ENOMEM d'`__udp_enqueue_schedule_skb`).
     Pleine,
-    /// Plus de mémoire pour la file (la mémoire du protocole qui manque, son
-    /// ENOBUFS).
+    /// Plus de mémoire pour la file : notre propre allocation a échoué (Linux n'a pas
+    /// d'échec ici : son `sk_buff` est déjà fait).
     Memoire,
+    /// La mémoire d'UDP de la machine refuse les pages qu'il faudrait (`udp_rmem_schedule`
+    /// échoue, la machine au-delà de `udp_mem` et la socket gardant déjà `udp_rmem_min`) :
+    /// en 6.18, `__udp_enqueue_schedule_skb` le jette (`to_drop`, SKB_DROP_REASON_PROTO_MEM),
+    /// le compte dans les pertes de la socket, et rend 0 (« TODO: update SNMP values ») :
+    /// `__udp_queue_rcv_skb` ne voit aucune erreur, ni MemErrors ni InErrors.
+    Reserve,
 }
 
 // D'où vient une erreur de la file d'erreurs (SO_EE_ORIGIN_*).
@@ -238,6 +245,11 @@ pub struct Datagramme {
     pub port_destination: u16,
     pub somme: Somme,
     pub taille: usize,
+    /// Sa taille vraie s'il se condense en arrivant dans une file d'UDP plus
+    /// qu'à moitié pleine (`skb_condense`, inet::assemblage) ; `taille` sinon
+    /// (ping, un paquet d'une carte, une copie d'une diffusion : partagée,
+    /// elle ne se condense pas).
+    pub condensee: usize,
 }
 
 impl ErreurEnFile {
@@ -292,13 +304,26 @@ pub struct Reception {
     pub erreur: i32,
     /// ARRET_LECTURE, ARRET_ECRITURE.
     pub arret: u8,
+    /// UDP (udp.rs, « LA MÉMOIRE DE LA RÉCEPTION ») : combien de datagrammes,
+    /// en tête de `file`, sont dans la file du lecteur (`reader_queue`) ; les
+    /// suivants sont dans celle de la réception (`sk_receive_queue`).
+    pub lecteur: usize,
+    /// UDP : ce que les lectures ont pris et qui n'est pas encore rendu
+    /// (`forward_deficit`) ; il compte encore dans `octets`.
+    pub deficit: usize,
+    /// UDP : la réserve de la socket (`sk_forward_alloc`, inet::reserve).
+    pub reserve: Reserve,
 }
 
 impl Reception {
-    /// UDP, `first_packet_length` : la somme du premier datagramme vérifiée (déjà, chez
-    /// nous : udp.rs, `recevoir`), qui lui reste (`Somme`) : calculée seulement si une
-    /// lecture la demande.
+    /// UDP, `first_packet_length` : le premier datagramme, cherché dans la file du
+    /// lecteur, remplie de celle de la réception si elle est vide ; et sa somme
+    /// vérifiée (déjà, chez nous : udp.rs, `recevoir`), qui lui reste (`Somme`) :
+    /// calculée seulement si une lecture la demande.
     fn verifier_le_premier(&mut self) {
+        if self.lecteur == 0 {
+            self.lecteur = self.file.len();
+        }
         if let Some(d) = self.file.front_mut()
             && d.somme == Somme::ALaLecture
         {
@@ -535,7 +560,10 @@ impl Socket {
             protocole, sorte, proto, uid,
             envois: Arc::new(Retenue::new(TAMPON_DEFAUT as usize, attente.clone())),
             attente,
-            reception: Verrou::new(Reception { file: VecDeque::new(), erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0 }),
+            reception: Verrou::new(Reception {
+                file: VecDeque::new(), erreurs: VecDeque::new(), octets: 0, erreur: 0, arret: 0, lecteur: 0, deficit: 0,
+                reserve: Reserve::new(),
+            }),
             appels: Mutex::new(Inet {
                 lie: false, adresse: [0; 4], port: 0, port_choisi: false, adresse_choisie: false, connecte: false,
                 distante: [0; 4], port_distant: 0, source: [0; 4], route_gardee: None, identifiant: 0,
@@ -562,9 +590,10 @@ impl Socket {
 
     /// Dépose un datagramme reçu (dans la tâche du réseau), si la règle
     /// `admission` le permet ; puis ceux qui attendent sont réveillés (le
-    /// `sock_def_readable`). Err : jeté, la file pleine (SO_RCVBUF), ou
-    /// plus de mémoire pour elle.
-    pub fn deposer(&self, d: Datagramme, admission: Admission) -> Result<(), Rejet> {
+    /// `sock_def_readable`). Err : jeté, la file pleine (SO_RCVBUF), plus de
+    /// mémoire pour elle, ou la mémoire d'UDP de la machine qui refuse
+    /// (udp.rs).
+    pub fn deposer(&self, mut d: Datagramme, admission: Admission) -> Result<(), Rejet> {
         let rcvbuf = self.rcvbuf.load(Ordering::Relaxed) as usize;
         {
             let mut r = self.reception.verrouiller();
@@ -578,8 +607,22 @@ impl Socket {
             if r.file.try_reserve(1).is_err() {
                 return Err(Rejet::Memoire);
             }
-            r.octets += d.taille;
+            // UDP (`__udp_enqueue_schedule_skb`) : dans une file plus qu'à moitié pleine,
+            // le datagramme se condense s'il le peut (`skb_condense`) ; puis sa mémoire,
+            // prévue dans la réserve (`udp_rmem_schedule` : la limite de la machine,
+            // `udp_mem`), y est chargée.
+            if matches!(admission, Admission::Udp) {
+                if r.octets > rcvbuf >> 1 {
+                    d.taille = d.condensee;
+                }
+                if !super::udp::prevoir(&mut r, d.taille) {
+                    return Err(Rejet::Reserve);
+                }
+                r.reserve.charger(d.taille);
+            }
+            let taille = d.taille;
             r.file.push_back(d);
+            r.octets += taille;
         }
         self.attente.reveiller(POLLIN | POLLRDNORM, 1);
         Ok(())
@@ -824,6 +867,11 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
         {
             let appel = s.appels.verrouiller();
             let mut r = s.reception.verrouiller();
+            // UDP : la lecture prend dans la file du lecteur, remplie de toute celle de
+            // la réception quand elle est vide (`__skb_recv_udp`, MSG_PEEK compris).
+            if s.protocole == Protocole::Udp && r.lecteur == 0 {
+                r.lecteur = r.file.len();
+            }
             if let Some(premier) = r.file.front() {
                 let (source, port, destination, pktinfo) = (premier.source, premier.port, premier.destination, premier.pktinfo);
                 let total = premier.paquet.longueur();
@@ -847,8 +895,15 @@ pub fn prendre(s: &Socket, place: usize, drapeaux: u64, non_bloquant: bool, mut 
                     ip.somme = somme_lue(somme, &v);
                     copier(&v)?
                 } else {
+                    // UDP : la mémoire lue, rendue par lots (`udp_skb_destructor`). Ping la
+                    // rend tout de suite (`sock_rfree`).
                     let d = r.file.pop_front().expect("le premier datagramme");
-                    r.octets = r.octets.saturating_sub(d.taille);
+                    if s.protocole == Protocole::Udp {
+                        r.lecteur -= 1;
+                        super::udp::rendre_lu(&mut r, d.taille, s.rcvbuf.load(Ordering::Relaxed) as usize, true);
+                    } else {
+                        r.octets = r.octets.saturating_sub(d.taille);
+                    }
                     drop(r);
                     ip.somme = somme_lue(somme, d.paquet.donnees());
                     let copie = copier(d.paquet.donnees());
@@ -901,5 +956,13 @@ pub fn fichier_ferme(ferme: &FichierOuvert) {
             Protocole::Udp => super::udp::fermer(s),
             Protocole::Ping => super::ping::fermer(s),
         }
+    }
+}
+
+/// Une socket qui disparaît rend sa réserve d'UDP à la mémoire de la machine
+/// (`udp_destruct_common`).
+impl Drop for Socket {
+    fn drop(&mut self) {
+        super::udp::oublier_reserve(self.reception.verrouiller().reserve.tout_rendre());
     }
 }

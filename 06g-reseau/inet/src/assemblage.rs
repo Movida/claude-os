@@ -60,13 +60,38 @@ const EXTRA: usize = LIAISON + 15;
 /// La taille vraie d'un `sk_buff` dont la tête est allouée pour `n` octets
 /// (`__alloc_skb`, `kmalloc_reserve`, `SKB_TRUESIZE`).
 pub fn tete(n: usize) -> usize {
-    let objet = n.next_multiple_of(64) + PARTAGE;
-    if objet <= PETITE_TETE {
-        return PETITE_TETE + SK_BUFF;
-    }
-    // `kmalloc_size_roundup` : les caches de `kmalloc` au-delà de 512, puis
-    // des pages entières, par puissances de deux.
-    objet.next_power_of_two() + SK_BUFF
+    objet(n) + SK_BUFF
+}
+
+/// L'objet que `kmalloc_reserve` prend pour une tête de `n` octets : le petit
+/// cache, ou (`kmalloc_size_roundup`) un cache de `kmalloc` au-delà de 512,
+/// puis des pages entières, par puissances de deux.
+fn objet(n: usize) -> usize {
+    let o = n.next_multiple_of(64) + PARTAGE;
+    if o <= PETITE_TETE { PETITE_TETE } else { o.next_power_of_two() }
+}
+
+/// `skb_condense`, à l'arrivée dans une file d'UDP plus qu'à moitié pleine :
+/// un `sk_buff` qui n'est pas partagé et dont les fragments de pages tiennent
+/// dans la place libre au bout de sa tête les y recopie, et sa taille vraie
+/// redevient celle de sa tête seule. `vraie` : sa taille vraie ; `classe` :
+/// celle de sa tête (`Assemblage::classe`) ; `longueur` : ce qu'il portait,
+/// de l'en-tête IP au bout ; `gardee` : ce qu'il en reste (un filtre de
+/// socket qui le coupe, `pskb_trim` : il perd ses fragments d'abord). Rend
+/// sa taille vraie après (la même s'il ne se condense pas).
+pub fn condensee(vraie: usize, classe: u8, longueur: usize, gardee: usize) -> usize {
+    let objet = match classe {
+        0 => return vraie,
+        1 => PETITE_TETE,
+        k => 1usize << k,
+    };
+    let tete_seule = objet + SK_BUFF;
+    let en_pages = vraie.saturating_sub(tete_seule);
+    let lineaire = longueur.saturating_sub(en_pages);
+    let (lineaire, en_pages) = if gardee <= lineaire { (gardee, 0) } else { (lineaire, gardee - lineaire) };
+    // Le bout des données dans la tête : la place de la liaison, puis la partie linéaire.
+    let libre = (objet - PARTAGE).saturating_sub(LIAISON + lineaire);
+    if en_pages <= libre { tete_seule } else { vraie }
 }
 
 /// Un datagramme en cours d'assemblage.
@@ -79,9 +104,10 @@ pub struct Assemblage {
     /// La longueur du dernier `sk_buff` (`skb->len`, son en-tête IP compris) ;
     /// 0 : aucun encore.
     dernier: usize,
-    /// La taille vraie de tous, et leur nombre.
+    /// La taille vraie de tous, et leur nombre ; l'objet de la tête du premier.
     vraie: usize,
     nombre: u32,
+    objet: usize,
     /// La carte du chemin sait les fragments de pages (NETIF_F_SG : lo ; PAS notre virtio-net, que
     /// QEMU prive de CSUM et donc de SG quand son réseau est « utilisateur » : mesuré, la virtio-net
     /// de Linux n'y a aucune des trois).
@@ -95,7 +121,7 @@ impl Assemblage {
     /// Un datagramme vide, pour une MTU et un en-tête IP de `entete` octets, vers une carte qui
     /// sait (`sg`) les fragments de pages ou non.
     pub fn new(mtu: usize, entete: usize, sg: bool) -> Assemblage {
-        Assemblage { mtu, entete, dernier: 0, vraie: 0, nombre: 0, sg, utile: 0 }
+        Assemblage { mtu, entete, dernier: 0, vraie: 0, nombre: 0, objet: 0, sg, utile: 0 }
     }
 
     /// La taille vraie de ses `sk_buff`.
@@ -106,6 +132,17 @@ impl Assemblage {
     /// Le nombre de ses `sk_buff`.
     pub fn nombre(&self) -> u32 {
         self.nombre
+    }
+
+    /// La classe de la tête de son premier `sk_buff`, sur un octet (ce qu'en
+    /// garde son paquet, pour `condensee`) : 1 pour le petit cache, k pour un
+    /// objet de 2^k octets ; 0 : aucun encore.
+    pub fn classe(&self) -> u8 {
+        match self.objet {
+            0 => 0,
+            PETITE_TETE => 1,
+            o => o.trailing_zeros() as u8,
+        }
     }
 
     /// `maxfraglen` : la plus grande longueur d'un `sk_buff` qui n'est pas le
@@ -160,7 +197,10 @@ impl Assemblage {
                     return Err(());
                 }
                 self.vraie += tete(alloue + EXTRA);
-                self.utile = tete(alloue + EXTRA) - SK_BUFF - PARTAGE;
+                self.utile = objet(alloue + EXTRA) - PARTAGE;
+                if self.nombre == 0 {
+                    self.objet = objet(alloue + EXTRA);
+                }
                 self.nombre += 1;
                 self.dernier = longueur - en_pages;
                 // `length -= copy + transhdrlen`, avec `copy = datalen - transhdrlen - fraggap -
@@ -232,6 +272,31 @@ mod tests {
         a.ajouter(1008, 8, false, |_| true).unwrap();
         assert_eq!(a.ajouter(100, 0, true, |_| true), Ok(100));
         assert_eq!(a.vraie(), 2404);
+    }
+
+    /// `skb_condense` : un datagramme bouché (sa tête, et 100 octets en pages) se
+    /// condense s'ils tiennent au bout de sa tête ; pas un gros (tout en pages), ni
+    /// un d'un seul envoi (rien en pages : la même taille).
+    #[test]
+    fn condenser() {
+        let mut a = Assemblage::new(65_536, 20, true);
+        a.ajouter(108, 8, false, |_| true).unwrap();
+        a.ajouter(100, 0, true, |_| true).unwrap();
+        assert_eq!((a.vraie(), a.classe()), (1060, 1));
+        assert_eq!(condensee(a.vraie(), a.classe(), 236, 236), 960);
+        // 300 octets en pages ne tiennent pas dans les 384 - 16 - 136 de la tête.
+        let mut b = Assemblage::new(65_536, 20, true);
+        b.ajouter(108, 8, false, |_| true).unwrap();
+        b.ajouter(300, 0, true, |_| true).unwrap();
+        assert_eq!(condensee(b.vraie(), b.classe(), 436, 436), 1260);
+        // Coupé par un filtre aux 136 premiers octets : plus rien en pages.
+        assert_eq!(condensee(b.vraie(), b.classe(), 436, 136), 960);
+        let g = Assemblage::d_un_coup(65_536, 20, 30_008, 8, true);
+        assert_eq!(condensee(g, 1, 30_028, 30_028), g);
+        let mut c = Assemblage::new(65_536, 20, true);
+        c.ajouter(1008, 8, false, |_| true).unwrap();
+        assert_eq!((c.classe(), condensee(c.vraie(), c.classe(), 1028, 1028)), (11, 2304));
+        assert_eq!(condensee(5000, 0, 100, 100), 5000);
     }
 
     /// Par une carte (MTU 1500) : un `sk_buff` par fragment, chacun de la taille de

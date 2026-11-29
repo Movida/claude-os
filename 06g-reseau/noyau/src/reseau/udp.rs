@@ -18,10 +18,37 @@
 //! LES COMPTEURS d'UDP (/proc/net/snmp, snmp.rs), aux places de Linux : à
 //! l'arrivée, un datagramme faux (InErrors, et InCsumErrors pour sa somme),
 //! sans socket (NoPorts), une diffusion que personne n'écoute
-//! (IgnoredMulti), une file pleine (RcvbufErrors) ou sans mémoire
-//! (MemErrors), ces deux-là avec InErrors ; à la lecture, un datagramme lu
-//! (InDatagrams, socket.rs) ; à l'envoi, un datagramme parti (OutDatagrams)
-//! ou qui manque de place (SndbufErrors).
+//! (IgnoredMulti), une file pleine (RcvbufErrors) ou sans mémoire pour
+//! elle (MemErrors : la nôtre, un échec d'allocation), ces deux-là avec
+//! InErrors ; à la lecture, un datagramme lu (InDatagrams, socket.rs) ; à
+//! l'envoi, un datagramme parti (OutDatagrams) ou qui manque de place
+//! (SndbufErrors).
+//!
+//! LA MÉMOIRE DE LA RÉCEPTION (`__udp_enqueue_schedule_skb`,
+//! `udp_rmem_release`, `__skb_recv_udp`, `first_packet_length`). Linux
+//! compte la mémoire d'UDP de la machine par pages (`udp_memory_allocated`,
+//! contre `udp_mem`), prises d'avance par chaque socket (sa réserve,
+//! `sk_forward_alloc` : inet::reserve) : un datagramme que l'avance ne
+//! couvre pas demande les pages qui manquent, accordées sous le premier
+//! seuil, ou sous le dernier à une socket qui garde moins de
+//! `udp_rmem_min` (4096 octets) ; sinon il est jeté sans erreur (ni
+//! MemErrors ni InErrors : `__udp_enqueue_schedule_skb` le rend par
+//! `to_drop`, « TODO: update SNMP values », en 6.18), compté seulement
+//! dans les pertes de la socket (`sk_drops`, que nous n'avons pas). UDP n'a
+//! pas de pression, ni de juste part. Pour toucher moins souvent ce compte
+//! et la file de la réception (que remplit l'arrivée), la lecture prend
+//! dans une file à elle, celle du lecteur, qu'elle remplit d'un coup de
+//! toute la file de la réception quand elle est vide ; et ce qu'elle lit
+//! n'est rendu (à SO_RCVBUF et à la machine) que par lots : au quart de
+//! SO_RCVBUF (`forward_threshold`), ou quand la file du lecteur se vide ;
+//! une page reste alors à la réserve. FIONREAD et `poll` d'un fichier
+//! bloquant remplissent aussi la file du lecteur s'il le faut. D'où, mesuré
+//! sous le Linux de référence : trois datagrammes de 100 octets reçus, un
+//! lu (rendu : FIONREAD avait rempli la file du lecteur, que cette lecture
+//! vide), puis un autre (gardé : la file du lecteur en a encore un), le
+//! dernier rend les deux. Chez nous, une seule file (la `file` de la
+//! socket), dont les `lecteur` premiers datagrammes sont la file du
+//! lecteur : le même ordre, les mêmes moments.
 
 use super::datagramme::{self, Controle, Depart, trop_gros};
 use super::filtre::{self, Filtre, Verdict};
@@ -34,9 +61,9 @@ use crate::aleatoire;
 use crate::attente::GardeMutex;
 use crate::verrou::Verrou;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use formats::reseau::{Erreur, ipv4 as format_ipv4, somme_linux, somme_linux_moins, udp};
-use inet::assemblage::Assemblage;
+use inet::assemblage::{self, Assemblage};
 use inet::groupes::{Choix, Refus as RefusDeGroupe};
 use inet::ports::{Lien, Refus, Table};
 use inet::snmp::Udp as Compteur;
@@ -58,9 +85,72 @@ static PORTS: Verrou<Option<Table<Arc<Socket>, Arc<Filtre>>>> = Verrou::new(None
 /// qui reçoit ses datagrammes.
 static CLE_GROUPES: AtomicU32 = AtomicU32::new(0);
 
+/// La mémoire d'UDP de toute la machine (`udp_memory_allocated`), en octets :
+/// les pages que les sockets d'UDP ont prises dans leur réserve pour ce
+/// qu'elles reçoivent. Exacte, comme celle de TCP (inet::reserve dit pourquoi).
+static MEMOIRE: AtomicUsize = AtomicUsize::new(0);
+/// Ses seuils (`udp_mem`), en octets, posés au démarrage.
+static SEUILS: [AtomicUsize; 3] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX)];
+/// Ce qu'une socket peut toujours garder sous le dernier seuil (`udp_rmem_min`).
+pub const RMEM_MIN: usize = 4096;
+
 pub fn initialiser() {
     *PORTS.verrouiller() = Table::new();
     CLE_GROUPES.store(aleatoire::u32(), Ordering::Relaxed);
+    // `udp_init` : un huitième des pages libres à cet instant (au moins 128) ; les
+    // trois quarts de cela, cela, puis le double du premier.
+    let limite = (crate::pages::libres() / 8).max(128);
+    SEUILS[0].store(limite / 4 * 3 * 4096, Ordering::Relaxed);
+    SEUILS[1].store(limite * 4096, Ordering::Relaxed);
+    SEUILS[2].store(limite / 4 * 3 * 2 * 4096, Ordering::Relaxed);
+}
+
+/// `udp_mem`, en octets.
+pub fn seuils_memoire() -> [usize; 3] {
+    [SEUILS[0].load(Ordering::Relaxed), SEUILS[1].load(Ordering::Relaxed), SEUILS[2].load(Ordering::Relaxed)]
+}
+
+/// `udp_rmem_schedule` : `n` octets reçus vont être chargés dans la réserve de
+/// la file `r` ; ce que l'avance ne couvre pas est demandé en pages à la
+/// machine (`__sk_mem_raise_allocated`, pour UDP : sous le premier seuil,
+/// accordé ; sous le dernier, seulement à une socket qui garde moins de
+/// `RMEM_MIN` ; au-delà, rien). Faux : refusé, rien n'est pris.
+pub fn prevoir(r: &mut socket::Reception, n: usize) -> bool {
+    let manque = r.reserve.manque(n);
+    if manque == 0 {
+        return true;
+    }
+    let apres = MEMOIRE.fetch_add(manque, Ordering::Relaxed) + manque;
+    if inet::reserve::accordee_a_udp(apres, seuils_memoire(), r.octets, RMEM_MIN) {
+        r.reserve.prendre(manque);
+        return true;
+    }
+    MEMOIRE.fetch_sub(manque, Ordering::Relaxed);
+    false
+}
+
+/// `udp_rmem_release` : une lecture a pris `n` octets de la file `r` (de
+/// SO_RCVBUF `rcvbuf`). `garder` (les lectures, `partial`) : ils s'ajoutent à
+/// ce qui attend d'être rendu, et rien ne part tant que cela reste sous le
+/// quart de SO_RCVBUF et que la file du lecteur n'est pas vide ; puis tout,
+/// d'un coup, moins une page pour la réserve. Ce qui est rendu quitte SO_RCVBUF
+/// et la machine, et la file de la réception passe dans celle du lecteur.
+pub fn rendre_lu(r: &mut socket::Reception, n: usize, rcvbuf: usize, garder: bool) {
+    r.deficit += n;
+    if garder && r.deficit < rcvbuf >> 2 && r.lecteur > 0 {
+        return;
+    }
+    let n = core::mem::take(&mut r.deficit);
+    let avant = r.reserve.prises();
+    r.reserve.rendre_par_lot(n, garder);
+    MEMOIRE.fetch_sub(avant - r.reserve.prises(), Ordering::Relaxed);
+    r.octets = r.octets.saturating_sub(n);
+    r.lecteur = r.file.len();
+}
+
+/// Une socket disparaît : les pages de sa réserve reviennent à la machine.
+pub fn oublier_reserve(pages: usize) {
+    MEMOIRE.fetch_sub(pages, Ordering::Relaxed);
 }
 
 /// Le hachage du flux de `distante`:`port_distant` vers `locale`:`port`
@@ -359,7 +449,7 @@ fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bo
                     Err(e) => Err(datagramme::jete(e)),
                     Ok(()) => {
                         b.paquet.retenir_en_plus(vraie);
-                        b.paquet.poser_taille_vraie(a.vraie());
+                        b.paquet.poser_assemblage(&a);
                         b.assemblage = a;
                         Ok(longueur)
                     }
@@ -509,7 +599,9 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
     };
     let _ = p.retirer_entete(udp::ENTETE);
     p.couper(longueur);
-    let arrivee = Arrivee { source, port: u.source, destination, port_destination: u.destination, lieu, entete: *entete, somme };
+    // Ce que portait le `sk_buff`, de l'en-tête IP au bout (`skb_condense`).
+    let longueur_ip = format_ipv4::ENTETE + entete.longueur_options as usize + udp::ENTETE + longueur;
+    let arrivee = Arrivee { source, port: u.source, destination, port_destination: u.destination, lieu, entete: *entete, somme, longueur_ip, seul: true };
     if diffusion {
         // Une copie pour chacune, déposée sous le verrou de la table (son
         // ordre permet de prendre ensuite celui de la file d'une socket) ;
@@ -517,9 +609,17 @@ pub fn recevoir(lieu: ipv4::Lieu, source: [u8; 4], destination: [u8; 4], entete:
         // comptée comme une file pleine. Pour un groupe, seulement celles
         // que leurs adhésions laissent le prendre, de cette source, arrivé
         // par cette interface (`__udp_is_mcast_sock` : `ip_mc_sf_allow`).
-        // Aucune socket : IgnoredMulti.
+        // Aucune socket : IgnoredMulti. Pour plus d'une, Linux leur donne des clones du
+        // `sk_buff`, partagés : aucun ne se condense (`skb_cloned`).
         let mut sockets = 0;
         if let Some(t) = PORTS.verrouiller().as_ref() {
+            let mut prenantes = 0;
+            t.pour_chaque_diffusion(source, u.source, destination, u.destination, lieu.interface, |s| {
+                if super::multidiffusion::permet(s, destination, source, lieu.interface) {
+                    prenantes += 1;
+                }
+            });
+            let arrivee = Arrivee { seul: prenantes == 1, ..arrivee };
             t.pour_chaque_diffusion(source, u.source, destination, u.destination, lieu.interface, |s| {
                 if !super::multidiffusion::permet(s, destination, source, lieu.interface) {
                     return;
@@ -622,6 +722,10 @@ struct Arrivee {
     lieu: ipv4::Lieu,
     entete: ipv4::EnteteRecu,
     somme: Somme,
+    /// Ce que portait le `sk_buff` arrivé, de l'en-tête IP au bout, et s'il va
+    /// à une seule socket (sinon, partagé, il ne se condense pas).
+    longueur_ip: usize,
+    seul: bool,
 }
 
 /// Le datagramme `p` dans la file de la socket `s`, IP_PKTINFO préparé si
@@ -629,14 +733,33 @@ struct Arrivee {
 /// posé plus tard, la lecture dira l'interface 0 et l'adresse 0.0.0.0).
 fn deposer(s: &Socket, p: Paquet, a: &Arrivee) {
     let taille = p.taille_vraie();
+    // S'il se condense (socket.rs, `deposer`) : ce qu'il garde après le filtre de la
+    // socket, de l'en-tête IP au bout. Coupé par ce filtre, il l'a déjà fait, même dans une
+    // file vide (`___pskb_trim` finit par `skb_condense` ; partagé, il a d'abord été
+    // recopié, `pskb_expand_head`).
+    let gardee = format_ipv4::ENTETE + a.entete.longueur_options as usize + udp::ENTETE + p.longueur();
+    let condensee = assemblage::condensee(taille, p.contexte().tete, a.longueur_ip, gardee);
+    let (taille, condensee) = if gardee < a.longueur_ip {
+        (condensee, condensee)
+    } else if a.seul {
+        (taille, condensee)
+    } else {
+        (taille, taille)
+    };
     let pktinfo = if s.pktinfo.load(Ordering::Relaxed) { (a.lieu.interface, a.lieu.reponse) } else { (0, format_ipv4::AUCUNE) };
     let d = Datagramme {
         paquet: p, source: a.source, port: a.port, destination: a.destination, pktinfo, entete: a.entete,
-        port_destination: a.port_destination, somme: a.somme, taille,
+        port_destination: a.port_destination, somme: a.somme, taille, condensee,
     };
-    // `__udp_queue_rcv_skb`.
+    // `__udp_queue_rcv_skb` : la file pleine (RcvbufErrors) ou notre manque de mémoire
+    // (MemErrors), avec InErrors ; la mémoire de la machine qui refuse n'en compte aucun
+    // (`Rejet::Reserve` : 6.18 ne le compte que dans les pertes de la socket).
     if let Err(r) = s.deposer(d, Admission::Udp) {
-        MIB.udp(if r == Rejet::Pleine { Compteur::RcvbufErrors } else { Compteur::MemErrors });
+        match r {
+            Rejet::Pleine => MIB.udp(Compteur::RcvbufErrors),
+            Rejet::Memoire => MIB.udp(Compteur::MemErrors),
+            Rejet::Reserve => return,
+        }
         MIB.udp(Compteur::InErrors);
     }
 }
