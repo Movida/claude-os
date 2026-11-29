@@ -20,6 +20,11 @@
 //! d'arrêter). Écarté : épingler vraiment les pages du programme dans les
 //! paquets (le vrai zéro-copie) : nos paquets ont un tampon à eux du début à
 //! la fin de la pile (paquet.rs), et les cartes de QEMU n'y gagneraient rien.
+//! Ce que cela change pour le programme, nous le gardons pourtant : un envoi UDP par lo, dont Linux
+//! épingle les pages (`zc` d'`__ip_append_data`), pèse à la socket qui le reçoit les pages entières
+//! de chaque morceau de son iovec (SO_MEMINFO : 5056 pour 100 octets), et se refuse au-delà de 17
+//! fragments (EMSGSIZE) ; `datagramme::faire_paquet` compte ces pages (`inet::assemblage::epingler`)
+//! sans les épingler, et copie les octets morceau par morceau, dans l'ordre où Linux les prend.
 //!
 //! QUAND VIENT L'AVIS : quand Linux lâcherait les pages, pas à la fin de
 //! l'envoi (le tampon du programme, copié, est pourtant libre dès là).

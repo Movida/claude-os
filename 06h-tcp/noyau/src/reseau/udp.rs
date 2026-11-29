@@ -50,7 +50,7 @@
 //! socket), dont les `lecteur` premiers datagrammes sont la file du
 //! lecteur : le même ordre, les mêmes moments.
 
-use super::datagramme::{self, Controle, Depart, trop_gros};
+use super::datagramme::{self, Controle, Depart, Zerocopie, trop_gros};
 use super::filtre::{self, Filtre, Verdict};
 use super::ipv4;
 use super::paquet::{Contexte, Paquet};
@@ -70,6 +70,7 @@ use inet::assemblage::{self, Assemblage};
 use inet::groupes::{Choix, Refus as RefusDeGroupe};
 use inet::ports::{Lien, Refus, Table};
 use inet::snmp::Udp as Compteur;
+use inet::tcp::PagesDuProgramme;
 
 const EINVAL: i64 = 22;
 const EDESTADDRREQ: i64 = 89;
@@ -332,7 +333,9 @@ pub struct Bouchon {
 ///   - le paquet (`datagramme::faire_paquet`) : la place dans SO_SNDBUF
 ///     (EAGAIN, ou l'attente), les morceaux au-delà de son double
 ///     (ENOBUFS), le paquet (ENOBUFS), compté dans SO_SNDBUF, la copie
-///     (EFAULT) ;
+///     (EFAULT) ; avec MSG_ZEROCOPY par lo, les pages du programme (`pages`)
+///     que Linux épingle et dont il compte la taille vraie, et son refus
+///     au-delà de 17 fragments (EMSGSIZE) ;
 ///   - avec MSG_MORE ou UDP_CORK (`corkreq`), le bouchon se pose : le
 ///     paquet attend ; sinon, il part.
 ///
@@ -342,7 +345,7 @@ pub struct Bouchon {
 /// SOCK_NOSPACE) : Linux n'a pas d'autre compteur pour dire « la place a
 /// manqué » (son commentaire), même au prix d'en compter trop.
 pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u64, controle: Result<Controle, i64>,
-               remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
+               pages: Option<PagesDuProgramme>, remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const MSG_OOB: u64 = 1;
     const MSG_MORE: u64 = 0x8000;
     let mut inet = s.appels.verrouiller();
@@ -372,7 +375,7 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
             None => return Err(-EDESTADDRREQ),
         };
         let c = controle?;
-        envoyer_vers(s, inet, (adresse, port, nom.is_none()), longueur, drapeaux, bouche, &c, remplir)
+        envoyer_vers(s, inet, (adresse, port, nom.is_none()), longueur, drapeaux, bouche, &c, pages, remplir)
     };
     if let Err(e) = envoye
         && (e == -ENOBUFS || s.place_manquee.load(Ordering::Relaxed))
@@ -389,8 +392,8 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
 /// avec, il est tenu jusqu'à la pose du bouchon (`lock_sock`).
 #[allow(clippy::too_many_arguments)]
 fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port, connectee): ([u8; 4], u16, bool), longueur: usize,
-                drapeaux: u64, bouche: bool, c: &Controle, mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>)
-                -> Result<usize, i64> {
+                drapeaux: u64, bouche: bool, c: &Controle, pages: Option<PagesDuProgramme>,
+                mut remplir: impl FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
     const MSG_DONTWAIT: u64 = 0x40;
     let d = datagramme::preparer(s, &mut inet, adresse, udp::ENTETE + longueur, drapeaux, c, connectee, format_ipv4::UDP)?;
     // MSG_PROBE : la route seulement (`preparer`) ; pas de bouchon non plus
@@ -404,7 +407,7 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
     // L'avis compte l'en-tête UDP d'un datagramme neuf (la `length`
     // d'`__ip_append_data` : mesuré, un envoi de 0 octet prend un numéro,
     // et RLIMIT_MEMLOCK compte ses 8 octets).
-    let zerocopie = if drapeaux & MSG_ZEROCOPY != 0 { udp::ENTETE + longueur } else { 0 };
+    let zerocopie = if drapeaux & MSG_ZEROCOPY != 0 { Zerocopie { avis: udp::ENTETE + longueur, pages } } else { Zerocopie::AUCUN };
     if bouche {
         let (paquet, assemblage) = datagramme::faire_paquet(s, &d, true, udp::ENTETE + longueur, non_bloquant, delai, zerocopie, copier)?;
         inet.bouchon = Some(Bouchon { paquet, assemblage, depart: d, port });

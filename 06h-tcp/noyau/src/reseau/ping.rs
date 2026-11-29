@@ -17,7 +17,7 @@
 //! commun aux sockets de datagrammes (bind, connect, recevoir) est dans
 //! datagramme.rs et socket.rs.
 
-use super::datagramme::{self, Controle};
+use super::datagramme::{self, Controle, Zerocopie};
 use super::filtre::{self, Filtre, Verdict};
 use super::interface::Interface;
 use super::icmp::ErreurRecue;
@@ -189,7 +189,7 @@ pub fn envoyer(s: &Arc<Socket>, nom: Option<&[u8]>, longueur: usize, drapeaux: u
     // MSG_MORE n'y change rien : ping pousse aussitôt ce qu'il a ajouté
     // (`ping_v4_push_pending_frames`).
     let numero = u16::from_be_bytes([entete[6], entete[7]]);
-    let (p, _) = datagramme::faire_paquet(s, &d, false, longueur, drapeaux & MSG_DONTWAIT != 0, delai, 0, |m| {
+    let (p, _) = datagramme::faire_paquet(s, &d, false, longueur, drapeaux & MSG_DONTWAIT != 0, delai, Zerocopie::AUCUN, |m| {
         remplir(icmp::ENTETE, &mut m[icmp::ENTETE..])?;
         icmp::ecrire(m, &Icmp { genre, code: 0, reste: icmp::reste_echo(ident, numero) });
         Ok(())

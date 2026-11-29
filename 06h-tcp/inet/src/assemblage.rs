@@ -46,6 +46,27 @@
 //! un `sk_buff` bouché (MSG_MORE) a une tête de la MTU entière (`alloclen = mtu`), les envois
 //! suivants s'y recopient (rien de plus à la taille vraie) tant qu'ils y tiennent : 100, 100, 1400
 //! et 1400 octets bouchés pèsent 2304, 2304, 4608, 6912, contre 960, 1060, 2460, 3860 par lo.
+//!
+//! MSG_ZEROCOPY PAR LO (`zc` d'`__ip_append_data`). Un premier envoi qui n'est pas bouché (ou l'est
+//! avec UDP_SEGMENT), d'un seul `sk_buff`, vers une carte qui sait la somme ET les fragments de
+//! pages (lo), est « paginé » comme avec UDP_SEGMENT (la tête ne garde que les en-têtes), et
+//! ses octets ne sont pas copiés : `zerocopy_fill_skb_from_iter` épingle les pages du programme,
+//! un appel à `iov_iter_get_pages2` par morceau de l'iovec (jamais deux morceaux d'un coup, même
+//! contigus), et compte à chacun `PAGE_ALIGN(décalage dans la page + longueur)` octets de taille
+//! vraie, même pour 100 octets, même pour une page que le morceau d'avant a déjà épinglée.
+//! Mesuré (6.18.33, par lo, rmem du récepteur) : 100 et 1000 octets, 5056 (960 + 4096) ;
+//! 5000, 9152 ; 100 à cheval sur deux pages, 9152 ; trois morceaux de 100, dans trois pages ou
+//! dans une seule, 13 248 ; 65 507 octets, 66 496 (alignés) ou 70 592 (17 pages). Un `sk_buff`
+//! n'a que 17 fragments (`MAX_SKB_FRAGS`) : un morceau ne prend que les pages qu'il en reste, et
+//! l'appel suivant, quand les 17 sont posés, refuse tout l'envoi (EMSGSIZE, rien de reçu : 18
+//! morceaux de 100 octets dans 18 pages) ; mais un morceau qui prolonge le dernier fragment, dans
+//! la même page, s'y fond sans en prendre un (`skb_frag_size_add`) : 20 morceaux contigus
+//! passent. Bouché sans UDP_SEGMENT, un envoi copie (960, 1060 : la somme est refusée à la
+//! carte) ; avec, le premier est zc et les suivants s'ajoutent à l'octet. Reçu par lo, le `sk_buff`
+//! garde sa taille vraie (`skb_orphan_frags_rx` ne la change pas), sauf dans une file d'UDP à
+//! plus de moitié pleine, où `skb_condense` rend la tête seule (960) si ses octets tiennent au
+//! bout de la tête (100 octets : 960 ; 1000 : 5056) : la même règle que pour tout `sk_buff`
+//! paginé, que ses pages soient comptées à l'octet ou entières (`condensee`).
 
 /// `SKB_SMALL_HEAD_CACHE_SIZE` : le petit cache des têtes (sa taille dépend de
 /// la configuration ; 704 dans le noyau de référence, mesuré).
@@ -86,6 +107,14 @@ fn objet(n: usize) -> usize {
 /// de l'en-tête IP au bout ; `gardee` : ce qu'il en reste (un filtre de
 /// socket qui le coupe, `pskb_trim` : il perd ses fragments d'abord). Rend
 /// sa taille vraie après (la même s'il ne se condense pas).
+///
+/// Ses octets en pages se lisent dans sa taille vraie, au-delà de sa tête, sauf pour un
+/// `sk_buff` de MSG_ZEROCOPY (la taille vraie y compte des pages entières : plus que ses
+/// octets). Cela ne change pas la réponse : `skb_condense` demande que les octets en pages
+/// tiennent dans la place libre au bout de la tête, après les en-têtes (`data_len <=
+/// end - tail`), soit que ce qu'il garde en tout, en-têtes et pages ensemble, y tienne, et
+/// seule `gardee` le dit. (Compter trop de pages ne fait perdre que la part des en-têtes,
+/// que la comparaison reprend.)
 pub fn condensee(vraie: usize, classe: u8, longueur: usize, gardee: usize) -> usize {
     let objet = match classe {
         0 => return vraie,
@@ -100,6 +129,11 @@ pub fn condensee(vraie: usize, classe: u8, longueur: usize, gardee: usize) -> us
     let libre = (objet - PARTAGE).saturating_sub(LIAISON + lineaire);
     if en_pages <= libre { tete_seule } else { vraie }
 }
+
+/// Une page du programme (`PAGE_SIZE`), que MSG_ZEROCOPY épingle et compte entière.
+const PAGE: usize = 4096;
+/// Les fragments de pages d'un `sk_buff` (`MAX_SKB_FRAGS`, mesuré : 17 sous 6.18.33).
+const FRAGMENTS_MAX: usize = 17;
 
 /// `IP_MAX_MTU` : la plus grande longueur que dit un en-tête IPv4, la MTU d'un
 /// datagramme paginé (`__ip_append_data` : `cork->gso_size ? IP_MAX_MTU : fragsize`).
@@ -123,6 +157,50 @@ pub fn segment_gso(entete: usize, donnees: usize) -> usize {
 /// la tête de `segment_gso` ne vaut que pour une carte qui sait les fragments de pages).
 pub fn segment_sans_sg(entete: usize, donnees: usize) -> usize {
     tete(LIAISON + entete + 8 + donnees)
+}
+
+/// Ce que `__zerocopy_sg_from_iter` a épinglé d'un envoi MSG_ZEROCOPY (`epingler`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Epingle {
+    /// Les octets pris, du début de l'envoi. Moins que ce qu'il fallait : l'appel qui aurait
+    /// pris la suite n'a plus de fragment libre, et Linux refuse tout l'envoi (EMSGSIZE) ;
+    /// ce que la faute éventuelle d'un de ces octets (EFAULT) passe avant, comme chez lui.
+    pub octets: usize,
+    /// Leur taille vraie : `PAGE_ALIGN(décalage + longueur)` de chaque appel.
+    pub vraie: usize,
+}
+
+/// Épingle `octets` octets d'un envoi MSG_ZEROCOPY (`zerocopy_fill_skb_from_iter`). `ou(d)` dit où
+/// est l'octet `d` de l'envoi chez le programme : son adresse, et combien d'octets suivent
+/// dans le même morceau de l'iovec (`iov_iter_get_pages2` n'en franchit pas la fin) ; il rend
+/// un morceau non vide tant qu'il reste des octets. Chaque tour prend, d'un morceau, au plus
+/// les pages qu'il reste de fragments (`MAX_SKB_FRAGS` moins ceux déjà posés), compte
+/// `PAGE_ALIGN(décalage + octets pris)` octets de taille vraie, et pose un fragment par
+/// page, sauf que la première s'ajoute au dernier fragment quand elle le prolonge (la même
+/// page, juste après son dernier octet : `skb_frag_size_add`). Quand 17 fragments sont posés
+/// et qu'il reste des octets, il s'arrête sans rien prendre, même si le morceau suivant se
+/// serait fondu (`if (frag == MAX_SKB_FRAGS) return -EMSGSIZE;` vient d'abord) : l'envoi
+/// entier est alors refusé. (Les pages composées, qui fondent des pages voisines, n'existent
+/// pas chez nous : un système sans THP, comme un tampon d'un programme de test chez Linux.)
+pub fn epingler(octets: usize, ou: impl Fn(usize) -> (u64, usize)) -> Epingle {
+    let (mut pris, mut vraie, mut fragments) = (0, 0, 0);
+    let mut fin_precedente = None;
+    while pris < octets && fragments < FRAGMENTS_MAX {
+        let (adresse, morceau) = ou(pris);
+        let debut = (adresse % PAGE as u64) as usize;
+        // Les pages qu'il reste de fragments en comptent les octets, moins ceux avant le début.
+        let n = (octets - pris).min(morceau).min((FRAGMENTS_MAX - fragments) * PAGE - debut);
+        if n == 0 {
+            break;
+        }
+        let pages = (debut + n).div_ceil(PAGE);
+        vraie += pages * PAGE;
+        let fondu = fin_precedente == Some(adresse) && debut != 0;
+        fragments += pages - usize::from(fondu);
+        fin_precedente = Some(adresse + n as u64);
+        pris += n;
+    }
+    Epingle { octets: pris, vraie }
 }
 
 /// Un datagramme en cours d'assemblage.
@@ -162,6 +240,22 @@ impl Assemblage {
     /// segment (`udp_send_skb`).
     pub fn paginee(entete: usize, sg: bool) -> Assemblage {
         Assemblage { paginee: true, ..Assemblage::new(MTU_MAX, entete, sg) }
+    }
+
+    /// Le datagramme d'un premier envoi MSG_ZEROCOPY par lo (`zc`, voir plus haut), dont `e`
+    /// (`epingler`) a épinglé les octets : un seul `sk_buff` paginé, la tête des en-têtes
+    /// (IP, de `entete` octets, et du transport) et ses pages à ce que `e` en compte. L'envoi
+    /// d'UDP_SEGMENT qui suit un bouchon s'y ajoute à l'octet (`ajouter`).
+    pub fn zerocopie(entete: usize, transport: usize, e: Epingle) -> Assemblage {
+        let alloue = entete + transport + EXTRA;
+        Assemblage {
+            dernier: entete + transport + e.octets,
+            vraie: tete(alloue) + e.vraie,
+            nombre: 1,
+            objet: objet(alloue),
+            utile: objet(alloue) - PARTAGE,
+            ..Assemblage::paginee(entete, true)
+        }
     }
 
     /// La taille vraie de ses `sk_buff`.
@@ -423,5 +517,107 @@ mod tests {
         a.ajouter(1500, 0, true, |_| true).unwrap();
         a.ajouter(200, 0, true, |_| true).unwrap();
         assert_eq!((a.vraie(), a.nombre()), (960 + 3200, 1));
+    }
+
+    /// Les morceaux d'un iovec : `(décalage depuis le début d'un tampon aligné sur une page, longueur)`,
+    /// l'octet `d` de l'envoi est dans le morceau qui le contient (ce que dit `appels_reseau::envoyer`).
+    fn iovec(morceaux: &[(u64, usize)]) -> impl Fn(usize) -> (u64, usize) + '_ {
+        move |mut d| {
+            for &(adresse, longueur) in morceaux {
+                if d < longueur {
+                    return (0x7000_0000 + adresse + d as u64, longueur - d);
+                }
+                d -= longueur;
+            }
+            (0, 0)
+        }
+    }
+
+    /// La taille vraie d'un datagramme de ces morceaux, par lo, et les octets qu'`epingler` a pris.
+    fn zc(morceaux: &[(u64, usize)]) -> (usize, usize) {
+        let total = morceaux.iter().map(|m| m.1).sum();
+        let e = epingler(total, iovec(morceaux));
+        (Assemblage::zerocopie(20, 8, e).vraie(), e.octets)
+    }
+
+    /// MSG_ZEROCOPY par lo : ce que compte Linux 6.18.33 (mesuré : rmem du récepteur).
+    #[test]
+    fn zerocopie_comme_linux() {
+        // 100, 1000 octets : 960 et une page ; 5000 : deux ; 100 à cheval sur deux pages : deux.
+        assert_eq!(zc(&[(0, 100)]), (5056, 100));
+        assert_eq!(zc(&[(0, 1000)]), (5056, 1000));
+        assert_eq!(zc(&[(0, 5000)]), (9152, 5000));
+        assert_eq!(zc(&[(4000, 100)]), (9152, 100));
+        // Un appel par morceau : trois morceaux de 100 octets, de trois pages ou d'une seule, trois pages.
+        assert_eq!(zc(&[(0, 100), (4096, 100), (8192, 100)]), (13_248, 300));
+        assert_eq!(zc(&[(0, 100), (100, 100), (200, 100)]), (13_248, 300));
+        assert_eq!(zc(&[(4000, 100), (8000, 100)]), (13_248, 200));
+        // 65 507 octets : 16 pages alignés ou décalés de 1, 17 décalés de 4000 ou de 4095.
+        assert_eq!(zc(&[(0, 65_507)]), (66_496, 65_507));
+        assert_eq!(zc(&[(1, 65_507)]), (66_496, 65_507));
+        assert_eq!(zc(&[(4000, 65_507)]), (70_592, 65_507));
+        assert_eq!(zc(&[(4095, 65_507)]), (70_592, 65_507));
+        assert_eq!(zc(&[(0, 32_000), (32_000, 32_000)]), (70_592, 64_000));
+        // Rien : 960, la tête seule.
+        assert_eq!(zc(&[]), (960, 0));
+    }
+
+    /// 17 fragments au plus : 17 morceaux de pages distinctes passent, un 18e est refusé (les octets
+    /// pris s'arrêtent avant lui) ; des morceaux contigus se fondent et passent (20 morceaux de 100
+    /// octets dans une page : 20 pages comptées, un seul fragment) ; mais quand 17 sont posés, le
+    /// morceau suivant est refusé même s'il se serait fondu ; un gros morceau ne prend que les
+    /// pages qu'il reste.
+    #[test]
+    fn dix_sept_fragments_au_plus() {
+        let pages = |n: u64| (0..n).map(|k| (k * 4096, 100)).collect::<alloc::vec::Vec<_>>();
+        assert_eq!(zc(&pages(17)), (960 + 17 * 4096, 1700));
+        assert_eq!(zc(&pages(18)).1, 1700);
+        assert_eq!(zc(&pages(20)).1, 1700);
+        let contigus = (0..20).map(|k| (k * 100, 100)).collect::<alloc::vec::Vec<_>>();
+        assert_eq!(zc(&contigus), (960 + 20 * 4096, 2000));
+        // Le 18e prolongerait le 17e (même page, juste après) : refusé quand même.
+        let mut p = pages(17);
+        p.push((16 * 4096 + 100, 100));
+        assert_eq!(zc(&p).1, 1700);
+        // 16 morceaux, puis un de trois pages, décalé de 100 : une seule page de ce qu'il reste.
+        let mut p = pages(16);
+        p.push((16 * 4096 + 100, 10_000));
+        assert_eq!(zc(&p), (960 + 17 * 4096, 1600 + 4096 - 100));
+        // Un morceau qui prolonge le dernier fragment s'y fond sans en prendre un : 16 morceaux, un
+        // 17e dans la page du 16e, juste après lui (toujours 16 fragments), puis un 18e dans une
+        // page neuve (le 17e fragment) passent tous, et chaque appel compte sa page entière.
+        let mut p = pages(16);
+        p.push((15 * 4096 + 100, 100));
+        p.push((16 * 4096, 100));
+        assert_eq!(zc(&p), (960 + 18 * 4096, 1800));
+    }
+
+    /// `skb_condense` d'un `sk_buff` de MSG_ZEROCOPY (mesuré, file à demi pleine) : 100 octets
+    /// rendent la tête seule (960), 1000 et 5000 restent aux pages comptées entières. Sa taille
+    /// vraie compte plus que ses octets, ce que la règle n'a pas besoin de savoir (`condensee`).
+    #[test]
+    fn condenser_un_zerocopie() {
+        for (n, avant, apres) in [(100, 5056, 960), (340, 5056, 960), (341, 5056, 5056), (1000, 5056, 5056), (5000, 9152, 9152)] {
+            let e = epingler(n, iovec(&[(0, n)]));
+            let a = Assemblage::zerocopie(20, 8, e);
+            assert_eq!((a.vraie(), a.classe()), (avant, 1), "{n} octets");
+            assert_eq!(condensee(a.vraie(), a.classe(), 28 + n, 28 + n), apres, "{n} octets");
+        }
+        // Un filtre qui le coupe à ses en-têtes : plus rien en pages.
+        assert_eq!(condensee(9152, 1, 5028, 28), 960);
+    }
+
+    /// UDP_SEGMENT bouché : le premier envoi est zc, les suivants s'ajoutent à l'octet.
+    #[test]
+    fn zerocopie_bouche_avec_udp_segment() {
+        let e = epingler(1500, iovec(&[(0, 1500)]));
+        let mut a = Assemblage::zerocopie(20, 8, e);
+        assert_eq!((a.vraie(), a.nombre()), (960 + 4096, 1));
+        a.ajouter(200, 0, true, |_| true).unwrap();
+        assert_eq!((a.vraie(), a.nombre()), (960 + 4096 + 200, 1));
+        // Un envoi de 0 octet : 960, puis les octets ajoutés, à l'octet.
+        let mut a = Assemblage::zerocopie(20, 8, epingler(0, iovec(&[])));
+        a.ajouter(200, 0, true, |_| true).unwrap();
+        assert_eq!(a.vraie(), 1160);
     }
 }

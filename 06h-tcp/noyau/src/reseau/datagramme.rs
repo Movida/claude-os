@@ -11,7 +11,8 @@
 
 use super::ipv4;
 use super::paquet::{Contexte, Paquet};
-use inet::assemblage::Assemblage;
+use inet::assemblage::{self, Assemblage};
+use inet::tcp::PagesDuProgramme;
 use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
@@ -608,6 +609,38 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
     Ok(d)
 }
 
+/// Le MSG_ZEROCOPY d'un envoi : de quoi l'avis (`avis`), et où sont les octets chez le
+/// programme (`pages`) pour ce que Linux fait de ses pages vers une carte qui sait les
+/// lire (`epingle_les_pages`).
+#[derive(Clone, Copy)]
+pub struct Zerocopie<'a> {
+    /// Ce que compte l'avis (la `length` d'`__ip_append_data` : l'en-tête du transport
+    /// compris, même pour 0 octet) ; 0 : l'envoi n'a pas le drapeau.
+    pub avis: usize,
+    /// Où est chaque octet de l'envoi chez le programme ; None : ses octets ne viennent
+    /// pas d'un programme (un `sendfile`), ou rien ne les épingle (ping).
+    pub pages: Option<PagesDuProgramme<'a>>,
+}
+
+impl Zerocopie<'_> {
+    /// Un envoi sans MSG_ZEROCOPY.
+    pub const AUCUN: Zerocopie<'static> = Zerocopie { avis: 0, pages: None };
+}
+
+/// L'en-tête d'UDP et d'ICMP : 8 octets (`transhdrlen`).
+const TRANSPORT: usize = 8;
+
+/// Le premier envoi d'un datagramme épingle-t-il les pages du programme (`zc` d'`__ip_append_data`,
+/// MSG_ZEROCOPY et SO_ZEROCOPY posés) ? Seulement quand lo sait la somme et les fragments de
+/// pages (`sg`) ; que `csummode` est CHECKSUM_PARTIAL, donc que le datagramme n'est pas bouché
+/// (MSG_MORE, UDP_CORK : un seul envoi, sauf avec UDP_SEGMENT) et tient dans un seul `sk_buff`
+/// (`length + fragheaderlen <= mtu`, avec UDP_SEGMENT la MTU d'IPv4). Sinon Linux copie, et
+/// l'avis le dit (zerocopie.rs).
+fn epingle_les_pages(d: &Depart, bouche: bool, charge: usize, sg: bool) -> bool {
+    let mtu = if d.gso != 0 { assemblage::MTU_MAX } else { d.mtu as usize };
+    sg && (!bouche || d.gso != 0) && charge + d.entete() <= mtu
+}
+
 /// Le paquet d'un envoi de `charge` octets vers `d` (sans l'en-tête IPv4 ;
 /// `remplir` y copie ceux du programme), commun à UDP et ping : la place
 /// dans SO_SNDBUF (`attendre_place`), ses `sk_buff` (`Assemblage`, la taille
@@ -616,12 +649,19 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
 /// socket, la copie (EFAULT), puis ce qu'il demande d'horodater, et sa clé.
 /// Chaque refus jette le paquet (OutDiscards). Rend aussi l'assemblage, que
 /// les envois suivants d'un datagramme bouché prolongent (udp.rs).
+///
+/// MSG_ZEROCOPY (`zerocopie`) : nous copions toujours (zerocopie.rs), mais le `sk_buff`
+/// d'un envoi dont Linux épingle les pages (`epingle_les_pages`) a leur taille vraie, qui
+/// compte des pages entières morceau par morceau d'iovec (`inet::assemblage::epingler`), et
+/// le refus d'un envoi qui ne tiendrait pas dans 17 fragments (EMSGSIZE, après une copie
+/// juste : la faute d'un morceau d'avant (EFAULT) passe devant).
 pub fn faire_paquet(s: &Arc<Socket>, d: &Depart, bouche: bool, charge: usize, non_bloquant: bool, delai: Option<u64>,
-                    zerocopie: usize, remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
+                    zerocopie: Zerocopie, remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
     // L'avis de MSG_ZEROCOPY d'abord (`__ip_append_data`) : son ENOBUFS n'est
     // pas un paquet jeté ; une erreur ensuite le rend, et son numéro.
-    let avis = super::zerocopie::preparer(s, zerocopie)?;
-    let r = faire_le_paquet(s, d, bouche, charge, non_bloquant, delai, remplir);
+    let avis = super::zerocopie::preparer(s, zerocopie.avis)?;
+    let pages = zerocopie.pages.filter(|_| avis.is_some());
+    let r = faire_le_paquet(s, d, bouche, charge, non_bloquant, delai, pages, remplir);
     match (r, avis) {
         (Ok((mut p, a)), Some(avis)) => {
             p.poser_avis(avis);
@@ -635,10 +675,13 @@ pub fn faire_paquet(s: &Arc<Socket>, d: &Depart, bouche: bool, charge: usize, no
     }
 }
 
-/// Le paquet de `faire_paquet`, sans son avis.
+/// Le paquet de `faire_paquet`, sans son avis. `pages` : où sont les octets du programme,
+/// pour un envoi MSG_ZEROCOPY dont l'avis est fait.
+#[allow(clippy::too_many_arguments)]
 fn faire_le_paquet(s: &Arc<Socket>, d: &Depart, bouche: bool, charge: usize, non_bloquant: bool, delai: Option<u64>,
-                   remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
+                   pages: Option<PagesDuProgramme>, remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
     const ENOBUFS: i64 = 105;
+    const EMSGSIZE: i64 = 90;
     attendre_place(s, non_bloquant, delai)?;
     // Les `sk_buff` de Linux pour ce datagramme : le premier passe (`sock_alloc_send_skb`
     // a attendu la place), chacun des suivants seulement si la socket, avec ce que
@@ -651,15 +694,33 @@ fn faire_le_paquet(s: &Arc<Socket>, d: &Depart, bouche: bool, charge: usize, non
     // ni GSO : QEMU les retire quand son réseau n'a pas d'en-tête virtio-net). Bouché (MSG_MORE ou
     // UDP_CORK : `bouche`), chaque `sk_buff` prend alors une tête de la MTU (inet::assemblage).
     let sg = ipv4::par_lo(&d.chemin);
-    let mut a = if d.gso != 0 { Assemblage::paginee(d.entete(), sg) } else { Assemblage::new(d.mtu as usize, d.entete(), sg) };
-    let permis = |x: usize| s.envois.as_ref().is_none_or(|r| r.morceau_permis(x));
-    a.ajouter(charge, 8, bouche, permis).map_err(|()| jete(-ENOBUFS))?;
+    let epingle = pages.filter(|_| epingle_les_pages(d, bouche, charge, sg)).map(|p| assemblage::epingler(charge - TRANSPORT, p));
+    let a = match epingle {
+        // MSG_ZEROCOPY par lo : un seul `sk_buff` paginé dont les pages sont celles du programme.
+        Some(e) => Assemblage::zerocopie(d.entete(), TRANSPORT, e),
+        None => {
+            let mut a = if d.gso != 0 { Assemblage::paginee(d.entete(), sg) } else { Assemblage::new(d.mtu as usize, d.entete(), sg) };
+            let permis = |x: usize| s.envois.as_ref().is_none_or(|r| r.morceau_permis(x));
+            a.ajouter(charge, TRANSPORT, bouche, permis).map_err(|()| jete(-ENOBUFS))?;
+            a
+        }
+    };
     let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
     p.poser_contexte(Contexte { marque: d.marque, priorite: d.priorite, hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
     p.poser_assemblage(&a);
     attacher(s, &mut p);
     let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
-    remplir(segment).map_err(jete)?;
+    match epingle {
+        // Les morceaux que Linux a pu épingler d'abord : une faute (EFAULT) y passe devant
+        // le refus du morceau de trop (EMSGSIZE, qui vide l'envoi de la même façon : `error:`).
+        Some(e) => {
+            remplir(&mut segment[..TRANSPORT + e.octets]).map_err(jete)?;
+            if e.octets < charge - TRANSPORT {
+                return Err(jete(-EMSGSIZE));
+            }
+        }
+        None => remplir(segment).map_err(jete)?,
+    }
     super::horodatage::demander_datagramme(s, &mut p, d.horodatage, d.ts_opt_id);
     Ok((p, a))
 }

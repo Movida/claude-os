@@ -93,7 +93,9 @@
  *     fondus en un ; ce qui ne prend pas de numéro (rien d'envoyé, une erreur) ; le
  *     bouchon d'UDP ; l'avis après SND (UDP) ou après ACK (TCP), avant l'erreur ICMP ;
  *     sa mémoire dans celle des options (SO_MEMINFO), la limite (ENOBUFS), et
- *     RLIMIT_MEMLOCK ; la taille du contrôle de sendmsg face à cette mémoire.
+ *     RLIMIT_MEMLOCK ; la taille du contrôle de sendmsg face à cette mémoire ; par lo,
+ *     les pages épinglées de l'envoi (la taille vraie du datagramme chez le récepteur :
+ *     des pages entières par morceau d'iovec, 17 fragments au plus, EMSGSIZE sinon).
  *   - SO_MAX_PACING_RATE : pour toutes les sortes, un entier (-1 : l'infini) ou 8 octets,
  *     relu sur 8 octets s'il y a leur place, sinon sur 4 (au plus ~0U) ; TCP_INFO (le
  *     débit borné aussitôt, le plafond) ; la fille d'une écoute a celui de sa naissance ;
@@ -3250,6 +3252,232 @@ static void zerocopie_udp(void)
     verifier(ok, "MSG_ZEROCOPY : RLIMIT_MEMLOCK a 0, ENOBUFS (sauf avec CAP_IPC_LOCK), retablie, l'envoi passe");
 }
 
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_CORK
+#define UDP_CORK 1
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+
+/* Un tampon aligné sur une page, d'où partent les morceaux de MSG_ZEROCOPY. */
+static char pages_zc[70000 + 3 * 4096] __attribute__((aligned(4096)));
+
+/* Un morceau de l'iovec : `debut`, son décalage dans `pages_zc` (négatif : l'adresse -debut, que
+ * rien ne projette), `longueur` octets. */
+struct morceau {
+    int debut, longueur;
+};
+
+/* Envoie les `n` morceaux d'un coup (sendmsg) avec MSG_ZEROCOPY et `drapeaux`, puis rend ce qu'il a
+ * rendu (-errno sinon) ; `*rmem` : ce que garde ensuite le récepteur `r`, qui ne lit rien (un
+ * datagramme qui arrive : on attend jusqu'à 2 s qu'il soit là ; rien qui doive arriver : 30 ms), et
+ * les deux files sont vidées. */
+static long envoi_zc(int e, int r, const struct morceau *m, int n, int drapeaux, unsigned *rmem)
+{
+    struct iovec v[40];
+    for (int i = 0; i < n; i++)
+        v[i] = (struct iovec){m[i].debut < 0 ? (void *)(long)-m[i].debut : pages_zc + m[i].debut, m[i].longueur};
+    struct msghdr h = {.msg_iov = v, .msg_iovlen = n};
+    long k = sendmsg(e, &h, MSG_ZEROCOPY | drapeaux);
+    int err = errno;
+    if (k >= 0 && !(drapeaux & MSG_MORE)) {
+        for (int t = 0; t < 2000 && (*rmem = compteur(r, RMEM)) == 0; t++)
+            attendre_ms(1);
+    } else {
+        attendre_ms(30);
+        *rmem = compteur(r, RMEM);
+    }
+    vider(r);
+    vider_entrees(e);
+    return k < 0 ? -err : k;
+}
+
+/* Un envoi de `n` morceaux : ce qu'il rend et ce que garde le récepteur, comme attendu ; sinon dit
+ * le cas. */
+static int cas_zc(const char *nom, int e, int r, const struct morceau *m, int n, int drapeaux, long attendu, unsigned rmem_attendu)
+{
+    unsigned rmem;
+    long k = envoi_zc(e, r, m, n, drapeaux, &rmem);
+    int ok = k == attendu && rmem == rmem_attendu;
+    if (!ok)
+        printf("[linux] options-socket : MSG_ZEROCOPY par pages, %s : envoi %ld (attendu %ld), rmem %u (attendu %u)\n", nom, k, attendu, rmem,
+               rmem_attendu);
+    return ok;
+}
+
+/* `n` morceaux de `longueur` octets, de `pas` en `pas` à partir de `debut`. */
+static void morceaux(struct morceau *m, int n, int debut, int pas, int longueur)
+{
+    for (int i = 0; i < n; i++)
+        m[i] = (struct morceau){debut + i * pas, longueur};
+}
+
+/* MSG_ZEROCOPY par lo (`zc` d'`__ip_append_data`, mesuré sous 6.18.33) :
+ * un premier envoi qui n'est pas bouché épingle les pages du programme, et la taille vraie du
+ * datagramme que garde le récepteur (SO_MEMINFO, rmem) est celle de sa tête (960) et, pour chaque
+ * morceau de l'iovec, des pages entières qu'il touche (`PAGE_ALIGN(décalage dans la page +
+ * longueur)`), même si le morceau d'avant a déjà épinglé la page. Plus de 17 fragments : EMSGSIZE. */
+static void zerocopie_udp_pages(void)
+{
+    struct sockaddr_in a, b;
+    struct entree en[4];
+    int r = udp_lie(&a), grand = 1 << 20;
+    int e = udp_lie(&b);
+    setsockopt(r, SOL_SOCKET, SO_RCVBUF, &grand, sizeof grand);
+    poser(e, SO_ZEROCOPY, 1);
+    connect(e, (void *)&a, sizeof a);
+    memset(pages_zc, 'z', sizeof pages_zc);
+    /* Les pages épinglées comptent à RLIMIT_MEMLOCK (sans CAP_IPC_LOCK) : le plus haut qu'on peut. */
+    struct rlimit avant_rl, rl;
+    getrlimit(RLIMIT_MEMLOCK, &avant_rl);
+    rl = avant_rl, rl.rlim_cur = rl.rlim_max;
+    setrlimit(RLIMIT_MEMLOCK, &rl);
+    unsigned rmem;
+    if (envoi_zc(e, r, (struct morceau[]){{0, 65507}}, 1, 0, &rmem) == -ENOBUFS) {
+        printf("[linux] options-socket : MSG_ZEROCOPY par pages saute : RLIMIT_MEMLOCK trop basse pour 65 507 octets\n");
+        setrlimit(RLIMIT_MEMLOCK, &avant_rl);
+        close(e), close(r);
+        return;
+    }
+    struct morceau m[40];
+    int ok = 1;
+    /* 100 et 1000 octets : une page ; 5000 : deux ; 100 à cheval sur deux pages : deux ; un appel par
+     * morceau, contigus ou non (jamais deux morceaux d'un coup). */
+    ok &= cas_zc("100", e, r, (struct morceau[]){{0, 100}}, 1, 0, 100, 960 + 4096);
+    ok &= cas_zc("1000", e, r, (struct morceau[]){{0, 1000}}, 1, 0, 1000, 960 + 4096);
+    ok &= cas_zc("5000", e, r, (struct morceau[]){{0, 5000}}, 1, 0, 5000, 960 + 8192);
+    ok &= cas_zc("100 a cheval", e, r, (struct morceau[]){{4000, 100}}, 1, 0, 100, 960 + 8192);
+    ok &= cas_zc("trois morceaux, trois pages", e, r, (struct morceau[]){{0, 100}, {4096, 100}, {8192, 100}}, 3, 0, 300, 960 + 3 * 4096);
+    ok &= cas_zc("trois morceaux contigus", e, r, (struct morceau[]){{0, 100}, {100, 100}, {200, 100}}, 3, 0, 300, 960 + 3 * 4096);
+    ok &= cas_zc("deux morceaux a cheval", e, r, (struct morceau[]){{4000, 100}, {8000, 100}}, 2, 0, 200, 960 + 3 * 4096);
+    ok &= cas_zc("0 octet", e, r, (struct morceau[]){{0, 0}}, 1, 0, 0, 960);
+    verifier(ok, "MSG_ZEROCOPY UDP par lo : 960 et, par morceau de l'iovec, les pages entieres qu'il touche (100 octets : 5056, 5000 : 9152, "
+                 "trois morceaux : 13248, meme contigus)");
+    /* Le plus grand datagramme : 16 pages alignées ou décalées de 1, 17 décalées de 4000 ou 4095 ; deux morceaux. */
+    ok = cas_zc("65507", e, r, (struct morceau[]){{0, 65507}}, 1, 0, 65507, 960 + 16 * 4096);
+    ok &= cas_zc("65507 decale de 1", e, r, (struct morceau[]){{1, 65507}}, 1, 0, 65507, 960 + 16 * 4096);
+    ok &= cas_zc("65507 decale de 4000", e, r, (struct morceau[]){{4000, 65507}}, 1, 0, 65507, 960 + 17 * 4096);
+    ok &= cas_zc("65507 decale de 4095", e, r, (struct morceau[]){{4095, 65507}}, 1, 0, 65507, 960 + 17 * 4096);
+    ok &= cas_zc("deux morceaux de 32000", e, r, (struct morceau[]){{0, 32000}, {32000, 32000}}, 2, 0, 64000, 960 + 17 * 4096);
+    verifier(ok, "MSG_ZEROCOPY UDP par lo : 65507 octets, 16 ou 17 pages selon le decalage");
+    /* 17 fragments au plus. 17 morceaux dans 17 pages passent ; un 18e, ou 20 morceaux dans 20 pages :
+     * EMSGSIZE, rien n'arrive. Des morceaux contigus se fondent (20 passent, 20 pages comptees). Mais quand
+     * les 17 sont posés, le suivant est refusé même s'il se serait fondu ; et un morceau ne prend que
+     * les pages qu'il reste. */
+    long oc = snmp("Ip", "OutDiscards");
+    morceaux(m, 17, 0, 4096, 100);
+    ok = cas_zc("17 pages", e, r, m, 17, 0, 1700, 960 + 17 * 4096);
+    morceaux(m, 18, 0, 4096, 100);
+    ok &= cas_zc("18 pages", e, r, m, 18, 0, -EMSGSIZE, 0);
+    morceaux(m, 20, 0, 4096, 100);
+    ok &= cas_zc("20 pages", e, r, m, 20, 0, -EMSGSIZE, 0);
+    morceaux(m, 20, 0, 100, 100);
+    ok &= cas_zc("20 contigus", e, r, m, 20, 0, 2000, 960 + 20 * 4096);
+    morceaux(m, 17, 0, 4096, 100);
+    m[17] = (struct morceau){16 * 4096 + 100, 100};
+    ok &= cas_zc("le 18e prolonge le 17e", e, r, m, 18, 0, -EMSGSIZE, 0);
+    morceaux(m, 16, 0, 4096, 100);
+    m[16] = (struct morceau){15 * 4096 + 100, 100};
+    m[17] = (struct morceau){16 * 4096, 100};
+    ok &= cas_zc("un fondu, puis un 17e fragment", e, r, m, 18, 0, 1800, 960 + 18 * 4096);
+    morceaux(m, 16, 0, 4096, 100);
+    m[16] = (struct morceau){16 * 4096 + 100, 10000};
+    ok &= cas_zc("un gros morceau de trop", e, r, m, 17, 0, -EMSGSIZE, 0);
+    verifier(ok && snmp("Ip", "OutDiscards") == oc + 4,
+             "MSG_ZEROCOPY UDP par lo : 17 fragments, EMSGSIZE au 18e meme prolongeant le 17e, les morceaux contigus se fondent, OutDiscards");
+    /* Une faute (EFAULT) d'un des 17 premiers morceaux passe devant le refus du 18e ; au 18e, c'est EMSGSIZE. Un
+     * refus ne prend pas de numéro : le suivant a le sien (0 puis 1, un seul avis). */
+    morceaux(m, 18, 0, 4096, 100);
+    m[3].debut = -8;
+    ok = cas_zc("faute au 4e de 18", e, r, m, 18, 0, -EFAULT, 0);
+    morceaux(m, 18, 0, 4096, 100);
+    m[17].debut = -8;
+    ok &= cas_zc("faute au 18e de 18", e, r, m, 18, 0, -EMSGSIZE, 0);
+    close(e);
+    e = udp_lie(&b);
+    poser(e, SO_ZEROCOPY, 1);
+    connect(e, (void *)&a, sizeof a);
+    morceaux(m, 18, 0, 4096, 100);
+    struct iovec v[18];
+    for (int i = 0; i < 18; i++)
+        v[i] = (struct iovec){pages_zc + m[i].debut, m[i].longueur};
+    struct msghdr refuse = {.msg_iov = v, .msg_iovlen = 18};
+    ok &= send(e, "a", 1, MSG_ZEROCOPY) == 1;
+    ok &= sendmsg(e, &refuse, MSG_ZEROCOPY) < 0 && errno == EMSGSIZE;
+    ok &= send(e, "b", 1, MSG_ZEROCOPY) == 1 && entrees(e, en, 1) && avis_ok(&en[0], 0, 1);
+    vider(r);
+    verifier(ok, "MSG_ZEROCOPY UDP par lo : une faute (EFAULT) passe devant le refus d'un morceau de trop (EMSGSIZE) ; ce refus ne prend aucun numero");
+    /* Bouché : le premier envoi copie (960, puis 1060 pour 100 et 100) ; UDP_CORK de même. */
+    ok = cas_zc("MSG_MORE puis zc", e, r, (struct morceau[]){{0, 100}}, 1, MSG_MORE, 100, 0);
+    unsigned plus;
+    long k = envoi_zc(e, r, (struct morceau[]){{0, 100}}, 1, 0, &plus);
+    ok &= k == 100 && plus == 960 + 100;
+    int un = 1, zero = 0;
+    setsockopt(e, SOL_UDP, UDP_CORK, &un, sizeof un);
+    k = envoi_zc(e, r, (struct morceau[]){{0, 100}}, 1, 0, &plus);
+    setsockopt(e, SOL_UDP, UDP_CORK, &zero, sizeof zero);
+    attendre_ms(30);
+    unsigned cork = compteur(r, RMEM);
+    vider(r);
+    ok &= k == 100 && cork == 960;
+    verifier(ok, "MSG_ZEROCOPY UDP par lo : bouche (MSG_MORE, UDP_CORK), l'envoi copie : 960, 1060 pour 100 et 100");
+    /* UDP_SEGMENT : le premier envoi est zc, même bouché. Un récepteur ordinaire en fait 3 segments (960 et
+     * leurs octets : 5380), un avec UDP_GRO garde le tout (960 et une page). */
+    int g = 1000;
+    setsockopt(e, SOL_UDP, UDP_SEGMENT, &g, sizeof g);
+    ok = cas_zc("UDP_SEGMENT, recepteur ordinaire", e, r, (struct morceau[]){{0, 2500}}, 1, 0, 2500, 3 * 960 + 2500);
+    setsockopt(r, SOL_UDP, UDP_GRO, &un, sizeof un);
+    ok &= cas_zc("UDP_SEGMENT, recepteur UDP_GRO", e, r, (struct morceau[]){{0, 2500}}, 1, 0, 2500, 960 + 4096);
+    setsockopt(r, SOL_UDP, UDP_GRO, &zero, sizeof zero);
+    setsockopt(e, SOL_UDP, UDP_SEGMENT, &zero, sizeof zero);
+    verifier(ok, "MSG_ZEROCOPY UDP par lo : avec UDP_SEGMENT, 960 et une page pour le recepteur UDP_GRO, 5380 pour les segments");
+    close(e), close(r);
+    /* `skb_condense` : dans une file à plus de moitié pleine, un datagramme zc dont les octets tiennent au bout de sa
+     * tête (au plus 340) n'y garde que la tête (960) ; les autres gardent leurs pages entières. */
+    static const struct {
+        int taille;
+        unsigned delta;
+    } condense[] = {{100, 960}, {340, 960}, {341, 960 + 4096}, {1000, 960 + 4096}, {5000, 960 + 8192}};
+    ok = 1;
+    for (unsigned i = 0; i < sizeof condense / sizeof condense[0]; i++) {
+        int petit = 20000, rcvbuf;
+        socklen_t l = sizeof rcvbuf;
+        r = udp_lie(&a);
+        e = udp_lie(&b);
+        poser(e, SO_ZEROCOPY, 1);
+        connect(e, (void *)&a, sizeof a);
+        setsockopt(r, SOL_SOCKET, SO_RCVBUF, &petit, sizeof petit);
+        getsockopt(r, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &l);
+        int envoyes = 0;
+        unsigned avant = 0;
+        while (avant <= (unsigned)rcvbuf / 2 && envoyes < 200) {
+            send(e, pages_zc, 100, 0);
+            envoyes++;
+            for (int t = 0; t < 2000 && compteur(r, RMEM) == avant; t++)
+                attendre_ms(1);
+            avant = compteur(r, RMEM);
+        }
+        unsigned apres = 0;
+        k = send(e, pages_zc, condense[i].taille, MSG_ZEROCOPY);
+        for (int t = 0; t < 2000 && (apres = compteur(r, RMEM)) == avant; t++)
+            attendre_ms(1);
+        if (k != condense[i].taille || apres - avant != condense[i].delta) {
+            printf("[linux] options-socket : MSG_ZEROCOPY par pages, file a demi pleine + %d octets : envoi %ld, delta %d (attendu %u)\n",
+                   condense[i].taille, k, (int)(apres - avant), condense[i].delta);
+            ok = 0;
+        }
+        close(e), close(r);
+    }
+    verifier(ok, "MSG_ZEROCOPY UDP par lo : dans une file a plus de moitie pleine, skb_condense rend la tete seule (960) si ses octets y tiennent (340 au plus)");
+    setrlimit(RLIMIT_MEMLOCK, &avant_rl);
+}
+
 static void zerocopie_tcp(void)
 {
     struct entree e[4];
@@ -4544,6 +4772,7 @@ int main(void)
     horodatages_stats_tcp();
     zerocopie_option();
     zerocopie_udp();
+    zerocopie_udp_pages();
     zerocopie_tcp();
     rythme_max();
     controle_tcp();

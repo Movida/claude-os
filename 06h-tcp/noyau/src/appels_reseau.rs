@@ -833,7 +833,7 @@ fn envoyer(o: &FichierTenu, nom: Option<&[u8]>, morceaux: &[(u64, u64)], mut dra
         (0, 0)
     };
     let r = match o.socket().protocole {
-        Protocole::Udp => udp::envoyer(o.socket(), nom, longueur, drapeaux, controle, remplir),
+        Protocole::Udp => udp::envoyer(o.socket(), nom, longueur, drapeaux, controle, Some(&pages), remplir),
         Protocole::Ping => ping::envoyer(o.socket(), nom, longueur, drapeaux, controle, remplir),
         // TCP : l'adresse donnée est ignorée (mesuré) ; EPIPE envoie aussi
         // SIGPIPE, sauf MSG_NOSIGNAL (`sk_stream_error`). Un message de
