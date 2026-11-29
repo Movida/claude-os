@@ -20,10 +20,17 @@
 //! l'octet) si la carte les sait (lo), sinon (notre virtio-net : voir plus bas) par la queue de sa
 //! tête, qui a alors la MTU entière dès son premier envoi, puis en fait un neuf ; chacun de ces `sk_buff` de plus ne se
 //! fait que si la socket, avec ce que cet envoi a déjà pris, reste sous le
-//! double de SO_SNDBUF. Mesuré (sous 6.18.33, par lo) :
+//! double de SO_SNDBUF. Un envoi avec UDP_SEGMENT (`cork->gso_size`) est
+//! « paginé » : sa MTU est celle de n'importe quel paquet IPv4 (IP_MAX_MTU, il
+//! n'est jamais fragmenté : GSO le découpe en datagrammes de la taille du
+//! segment, après IP), et son seul `sk_buff` ne garde dans sa tête que les
+//! en-têtes, tout le reste en fragments de pages, quelle que soit sa taille
+//! (`paged`). Mesuré (sous 6.18.33, par lo) :
 //! 0 à 325 octets d'UDP, 960 ; 326 à 645, 1280 ; puis 2304, 4352, 8448,
 //! 16 640 ; 16 005 octets, 16 965 (960 et les données) ; 100 octets bouchés,
-//! puis 1 et 100 : 1061 ; un écho de ping de 1000 octets, 2304.
+//! puis 1 et 100 : 1061 ; un écho de ping de 1000 octets, 2304 ; avec UDP_SEGMENT,
+//! 960 et les données, de 0 à 65 507 octets (960, 961, 1960...,
+//! 66 467), et chaque segment qu'en fait GSO, 960 et ses octets.
 //!
 //! CE QUE NOUS FAISONS. Le même assemblage, compté sans les octets : la
 //! longueur du dernier `sk_buff` et la taille vraie de tous. Nos paquets
@@ -94,6 +101,19 @@ pub fn condensee(vraie: usize, classe: u8, longueur: usize, gardee: usize) -> us
     if en_pages <= libre { tete_seule } else { vraie }
 }
 
+/// `IP_MAX_MTU` : la plus grande longueur que dit un en-tête IPv4, la MTU d'un
+/// datagramme paginé (`__ip_append_data` : `cork->gso_size ? IP_MAX_MTU : fragsize`).
+pub const MTU_MAX: usize = 0xFFFF;
+
+/// La taille vraie d'un segment que GSO fait d'un datagramme paginé
+/// (`skb_segment` : un `sk_buff` neuf dont la tête, assez grande pour les en-têtes
+/// IP et UDP et la place de la liaison, est celle du petit cache, et les `donnees`
+/// octets du segment, en fragments de pages, comptés à l'octet). Mesuré : 960
+/// et les octets, avec ou sans options IP (jusqu'à 40 octets : la même tête).
+pub fn segment_gso(entete: usize, donnees: usize) -> usize {
+    tete(entete + 8 + EXTRA) + donnees
+}
+
 /// Un datagramme en cours d'assemblage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Assemblage {
@@ -108,6 +128,8 @@ pub struct Assemblage {
     vraie: usize,
     nombre: u32,
     objet: usize,
+    /// UDP_SEGMENT (`paged`) : la tête ne garde que les en-têtes.
+    paginee: bool,
     /// La carte du chemin sait les fragments de pages (NETIF_F_SG : lo ; PAS notre virtio-net, que
     /// QEMU prive de CSUM et donc de SG quand son réseau est « utilisateur » : mesuré, la virtio-net
     /// de Linux n'y a aucune des trois).
@@ -121,7 +143,14 @@ impl Assemblage {
     /// Un datagramme vide, pour une MTU et un en-tête IP de `entete` octets, vers une carte qui
     /// sait (`sg`) les fragments de pages ou non.
     pub fn new(mtu: usize, entete: usize, sg: bool) -> Assemblage {
-        Assemblage { mtu, entete, dernier: 0, vraie: 0, nombre: 0, objet: 0, sg, utile: 0 }
+        Assemblage { mtu, entete, dernier: 0, vraie: 0, nombre: 0, objet: 0, paginee: false, sg, utile: 0 }
+    }
+
+    /// Un datagramme vide d'un envoi avec UDP_SEGMENT : paginé, sans autre MTU que celle
+    /// d'IPv4 (`MTU_MAX`). La MTU du chemin n'y est regardée qu'à l'envoi, segment par
+    /// segment (`udp_send_skb`).
+    pub fn paginee(entete: usize, sg: bool) -> Assemblage {
+        Assemblage { paginee: true, ..Assemblage::new(MTU_MAX, entete, sg) }
     }
 
     /// La taille vraie de ses `sk_buff`.
@@ -184,11 +213,11 @@ impl Assemblage {
                 }
                 let longueur = donnees + self.entete;
                 // `alloclen` de `__ip_append_data`, dans l'ordre de ses tests : bouché sans SG, la MTU ;
-                // sinon tout en tête quand elle tient (ou sans SG, quelle que soit sa taille) ; sinon la
-                // tête ne garde que les en-têtes et le reste est en pages.
+                // sinon, hors UDP_SEGMENT, tout en tête quand elle tient (ou sans SG, quelle que soit sa
+                // taille) ; sinon la tête ne garde que les en-têtes et le reste est en pages.
                 let (alloue, en_pages) = if plus && !self.sg {
                     (mtu, 0)
-                } else if !self.sg || longueur + EXTRA < MAX_ALLOC {
+                } else if !self.paginee && (!self.sg || longueur + EXTRA < MAX_ALLOC) {
                     (longueur, 0)
                 } else {
                     (self.entete + transport, donnees - transport)
@@ -358,5 +387,27 @@ mod tests {
                 assert!(a.vraie() >= avant + 100_000, "MTU {mtu} : les octets sont comptes");
             }
         }
+    }
+
+    /// Avec UDP_SEGMENT : la tête ne garde que les en-têtes, tout le reste est en pages, à
+    /// l'octet, jusqu'à la plus grande taille d'IPv4 ; chaque segment de GSO, 960 et
+    /// ses octets.
+    #[test]
+    fn paginee_comme_linux() {
+        for (n, vraie) in [(0, 960), (1, 961), (999, 1959), (1000, 1960), (2500, 3460), (16_000, 16_960), (65_507, 66_467)] {
+            let mut a = Assemblage::paginee(20, true);
+            assert_eq!(a.ajouter(8 + n, 8, false, |_| true), Ok(vraie), "{n} octets d'UDP");
+            assert_eq!((a.vraie(), a.nombre()), (vraie, 1));
+        }
+        // Rien de plus qu'IPv4 n'en dit : 65 508 octets ne tiennent pas dans un seul `sk_buff`
+        // (l'appelant les refuse avant, EMSGSIZE) et la MTU n'y compte pas.
+        assert_eq!(segment_gso(20, 1000), 1960);
+        assert_eq!(segment_gso(60, 500), 1460);
+        // Bouché : les envois suivants s'ajoutent aux fragments de pages, à l'octet.
+        let mut a = Assemblage::paginee(20, true);
+        a.ajouter(1508, 8, false, |_| true).unwrap();
+        a.ajouter(1500, 0, true, |_| true).unwrap();
+        a.ajouter(200, 0, true, |_| true).unwrap();
+        assert_eq!((a.vraie(), a.nombre()), (960 + 3200, 1));
     }
 }
