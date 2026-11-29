@@ -242,12 +242,13 @@ pub struct Datagramme {
 
 impl ErreurEnFile {
     /// Une erreur « locale » (`ip_local_error`) : vue par l'envoi lui-même,
-    /// sans message ICMP ni données. None : plus de mémoire.
+    /// sans message ICMP ni données : son `sk_buff` n'a que la place d'un en-tête
+    /// IP. None : plus de mémoire.
     pub fn locale(errno: i32, info: u32, adresse: [u8; 4], port: u16) -> Option<ErreurEnFile> {
         let donnees = Paquet::vide(0)?;
         Some(ErreurEnFile {
             errno, origine: ORIGINE_LOCALE, genre: 0, code: 0, info, ee_data: 0, adresse, port, emetteur: [0; 4], interface: 0,
-            arrivee: [0; 4], entete: EnteteRecu::AUCUN, somme: 0, taille: donnees.taille_vraie(), donnees,
+            arrivee: [0; 4], entete: EnteteRecu::AUCUN, somme: 0, taille: inet::assemblage::tete(formats::reseau::ipv4::ENTETE), donnees,
         })
     }
 

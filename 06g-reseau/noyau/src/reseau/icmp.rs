@@ -55,6 +55,7 @@ use crate::verrou::Verrou;
 use formats::reseau::Erreur;
 use formats::reseau::icmp::{self, Icmp, Interne};
 use formats::reseau::ipv4 as format_ipv4;
+use inet::assemblage::Assemblage;
 use inet::pairs::Pairs;
 use inet::routes::Portee;
 use inet::snmp::{Icmp as Compteur, Ip};
@@ -285,6 +286,9 @@ fn repondre(h: &format_ipv4::Ipv4, entete: &ipv4::EnteteRecu, reponse: &Icmp, mo
         identifiant: ipv4::identifiant(), ne_pas_fragmenter: false, confirmer: false,
         options, destination_finale: h.source, boucle_mc: true,
     };
+    // Son `sk_buff` chez Linux (`icmp_push_reply`, par `ip_append_data`) : sa taille
+    // vraie, que voit SO_RCVBUF du ping qui la reçoit par lo.
+    p.poser_taille_vraie(taille_vraie(&chemin, &envoi, icmp::ENTETE + longueur));
     MIB.icmp_sortie(reponse.genre);
     ipv4::emettre(chemin, &envoi, p);
 }
@@ -372,6 +376,16 @@ pub fn envoyer_erreur(genre: u8, code: u8, info: u32, origine: &[u8], options: &
         identifiant: ipv4::identifiant(), ne_pas_fragmenter: false, confirmer: false,
         options: echo, destination_finale: h.source, boucle_mc: true,
     };
+    p.poser_taille_vraie(taille_vraie(&chemin, &envoi, icmp::ENTETE + n));
     MIB.icmp_sortie(genre);
     ipv4::emettre(chemin, &envoi, p);
+}
+
+/// La taille vraie d'un message ICMP de `n` octets (son en-tête compris) que
+/// fait la machine, chez Linux : ses `sk_buff` (`icmp_push_reply`, par
+/// `ip_append_data`, inet::assemblage), pour la MTU et les options de son
+/// envoi, et la carte du chemin (lo sait-elle les fragments de pages ?).
+fn taille_vraie(chemin: &inet::routes::Chemin, envoi: &Envoi, n: usize) -> usize {
+    let entete = format_ipv4::ENTETE + envoi.options.longueur as usize;
+    Assemblage::d_un_coup(ipv4::mtu(chemin) as usize, entete, n, icmp::ENTETE, ipv4::par_lo(chemin))
 }

@@ -1527,6 +1527,30 @@ static uint16_t port_local(int s, uint32_t *ip)
     return ntohs(a.sin_port);
 }
 
+/* POLLOUT : moins que la moitié de SO_SNDBUF en route, à un octet près
+ * (`sock_writeable` compare `sk_wmem_alloc`, qui naît à 1). 960 pour la
+ * tête du premier envoi, puis un octet par octet : 2 302, POLLOUT ; 2 303,
+ * plus. */
+static void demi_tampon(void)
+{
+    static char o[2000];
+    int s = udp(0), v = 2304, q1 = -1, q2 = -1;
+    uint16_t port;
+    int r = liee(&port);
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &v, sizeof v);
+    struct pollfd p = { .fd = s, .events = POLLOUT };
+    envoyer_drapeaux(s, o, 100, MSG_MORE, port);
+    envoyer_drapeaux(s, o, 1342, MSG_MORE, port);
+    ioctl(s, SIOCOUTQ, &q1);
+    int avant = poll(&p, 1, 0);
+    envoyer_drapeaux(s, o, 1, MSG_MORE, port);
+    ioctl(s, SIOCOUTQ, &q2);
+    int apres = poll(&p, 1, 0);
+    verifier(q1 == 2302 && avant == 1 && q2 == 2303 && apres == 0, "POLLOUT : 2 302 octets en route sur 4 608, oui ; 2 303, non");
+    close(s);
+    close(r);
+}
+
 /* Les options de SOL_IP (`do_ip_setsockopt` et `do_ip_getsockopt` de Linux
  * 6.18, mesurés option par option, UDP et ping ensemble), puis leurs effets :
  * IP_FREEBIND et la source qui n'est pas à nous, IP_BIND_ADDRESS_NO_PORT,
@@ -4194,6 +4218,7 @@ int main(int argc, char **argv)
     diffusion_de_la_carte();
     sndbuf_attend();
     bouchon();
+    demi_tampon();
     sol_ip();
     sommes_par_lo();
     controles();

@@ -174,7 +174,7 @@ pub struct Paquet {
     contexte: Contexte,
 }
 
-/// Ce qu'un paquet porte avec lui, hors de ses octets (trois champs du
+/// Ce qu'un paquet porte avec lui, hors de ses octets (quatre champs du
 /// `sk_buff`) :
 ///   - `hachage` : le hachage de son flux (`hash`), celui que pose la socket
 ///     qui l'envoie (`skb_set_hash_from_sk` : son `sk_txhash`, celui d'une
@@ -186,6 +186,11 @@ pub struct Paquet {
 ///     (DIFFUSEE), à un groupe (GROUPE), ou la copie d'une diffusion que nous
 ///     avons envoyée (BOUCLE, `dev_loopback_xmit`). Seul un filtre le lit
 ///     (SKF_AD_PKTTYPE) : IP et UDP trient par l'adresse, pas par la trame ;
+///   - `taille_vraie` : sa taille vraie à l'émetteur (`truesize`), que lo garde
+///     jusqu'à la socket qui le reçoit (le même `sk_buff`), pour un datagramme
+///     d'UDP, un écho de ping, une réponse ou une erreur d'ICMP (les `sk_buff`
+///     de `__ip_append_data`, inet::assemblage) ; 0 : celle de son tampon
+///     (`Paquet::taille_vraie`) ;
 ///   - `somme_faite` : son émetteur a calculé sa somme en entier (`ip_summed`
 ///     à CHECKSUM_NONE), au lieu de la laisser à lo ou à la carte
 ///     (CHECKSUM_PARTIAL) : un datagramme d'UDP bouché. Par lo, c'est le seul
@@ -195,6 +200,7 @@ pub struct Paquet {
 pub struct Contexte {
     pub hachage: u32,
     pub genre: u8,
+    pub taille_vraie: u32,
     pub somme_faite: bool,
 }
 
@@ -281,9 +287,13 @@ impl Paquet {
 
     /// La taille vraie du paquet (le `truesize` de Linux) : son tampon, plus
     /// ce que coûtent ses structures chez Linux, pour que les limites des
-    /// files comptent à peu près comme les siennes.
+    /// files comptent à peu près comme les siennes ; celle qu'avait à son
+    /// émetteur un datagramme que la machine a assemblé (`Contexte::taille_vraie`).
     pub fn taille_vraie(&self) -> usize {
-        self.tampon.capacity() + SURCOUT
+        match self.contexte.taille_vraie {
+            0 => self.tampon.capacity() + SURCOUT,
+            v => v as usize,
+        }
     }
 
     /// Retire les `n` premiers octets des données (le `skb_pull`), et les
@@ -331,7 +341,7 @@ impl Paquet {
         Some((octets, donnees - premier, reseau - premier, liaison.map(|l| l - premier)))
     }
 
-    /// Son contexte : son hachage, son genre.
+    /// Son contexte : son hachage, son genre, sa taille vraie.
     pub fn contexte(&self) -> Contexte {
         self.contexte
     }
@@ -340,6 +350,12 @@ impl Paquet {
     /// d'une copie, ou de son arrivée (son genre).
     pub fn poser_contexte(&mut self, c: Contexte) {
         self.contexte = c;
+    }
+
+    /// Sa taille vraie chez Linux, quand ce n'est pas celle de son tampon (voir
+    /// `Contexte`) : à poser avant de l'attacher à sa socket.
+    pub fn poser_taille_vraie(&mut self, v: usize) {
+        self.contexte.taille_vraie = v.min(u32::MAX as usize) as u32;
     }
 
     /// Le paquet compte dans la `Retenue` de sa socket jusqu'à sa

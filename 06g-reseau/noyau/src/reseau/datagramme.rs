@@ -11,6 +11,7 @@
 
 use super::ipv4;
 use super::paquet::{Contexte, Paquet};
+use inet::assemblage::Assemblage;
 use super::snmp::MIB;
 use super::socket::{self, AF_INET, AF_UNSPEC, Inet, Protocole, Socket};
 use crate::attente::{self, Sommeil};
@@ -542,20 +543,34 @@ pub fn preparer(s: &Socket, inet: &mut Inet, destination: [u8; 4], charge: usize
     Ok(d)
 }
 
-/// Le paquet d'un envoi de `charge` octets (sans l'en-tête IPv4 ;
+/// Le paquet d'un envoi de `charge` octets vers `d` (sans l'en-tête IPv4 ;
 /// `remplir` y copie ceux du programme), commun à UDP et ping : la place
-/// dans SO_SNDBUF (`attendre_place`), le paquet (ENOBUFS) attaché à la
-/// socket, la copie (EFAULT). Chaque refus jette le paquet (OutDiscards).
-pub fn faire_paquet(s: &Socket, charge: usize, non_bloquant: bool, delai: Option<u64>,
-                    remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<Paquet, i64> {
+/// dans SO_SNDBUF (`attendre_place`), son `sk_buff` (`Assemblage`, la taille
+/// vraie qu'il aura chez Linux), le paquet (ENOBUFS) attaché à la socket, la
+/// copie (EFAULT). Chaque refus jette le paquet (OutDiscards). Rend aussi
+/// l'assemblage, que les envois suivants d'un datagramme bouché (`bouche`)
+/// prolongent (udp.rs).
+pub fn faire_paquet(s: &Socket, d: &Depart, bouche: bool, charge: usize, non_bloquant: bool, delai: Option<u64>,
+                    remplir: impl FnOnce(&mut [u8]) -> Result<(), i64>) -> Result<(Paquet, Assemblage), i64> {
     const ENOBUFS: i64 = 105;
     attendre_place(s, non_bloquant, delai)?;
+    // Le `sk_buff` de Linux pour ce datagramme : un seul, puisqu'il tient dans la MTU
+    // (`preparer`), et le premier passe toujours (`sock_alloc_send_skb` a attendu la place) :
+    // `permis`, que Linux regarde avant chacun des suivants (le double de SO_SNDBUF), n'a rien
+    // à refuser. (L'en-tête du transport : UDP et ICMP en ont un de 8 octets.)
+    // La carte du chemin sait-elle les fragments de pages ? lo, oui ; notre virtio-net, non (mesuré :
+    // `ethtool` de la virtio-net de Linux sur le réseau utilisateur de QEMU n'annonce ni somme, ni SG,
+    // ni GSO : QEMU les retire quand son réseau n'a pas d'en-tête virtio-net). Bouché (MSG_MORE ou
+    // UDP_CORK : `bouche`), le `sk_buff` prend alors une tête de la MTU (inet::assemblage).
+    let mut a = Assemblage::new(d.mtu as usize, d.entete(), ipv4::par_lo(&d.chemin));
+    a.ajouter(charge, 8, bouche, |_| true).map_err(|()| jete(-ENOBUFS))?;
     let Some(mut p) = Paquet::vide(charge) else { return Err(jete(-ENOBUFS)) };
     p.poser_contexte(Contexte { hachage: s.hachage.load(Ordering::Relaxed), ..Contexte::default() });
+    p.poser_taille_vraie(a.vraie());
     p.attacher(&s.envois);
     let Some(segment) = p.ajouter_fin(charge) else { return Err(jete(-ENOBUFS)) };
     remplir(segment).map_err(jete)?;
-    Ok(p)
+    Ok((p, a))
 }
 
 /// Attend qu'un envoi de la socket `s` ait de la place dans SO_SNDBUF

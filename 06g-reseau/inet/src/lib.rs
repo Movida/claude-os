@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+pub mod assemblage;
 pub mod dhcp;
 pub mod filtre;
 pub mod groupes;

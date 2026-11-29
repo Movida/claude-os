@@ -36,6 +36,7 @@ use crate::verrou::Verrou;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 use formats::reseau::{Erreur, ipv4 as format_ipv4, somme_linux, somme_linux_moins, udp};
+use inet::assemblage::Assemblage;
 use inet::groupes::{Choix, Refus as RefusDeGroupe};
 use inet::ports::{Lien, Refus, Table};
 use inet::snmp::Udp as Compteur;
@@ -204,8 +205,10 @@ pub fn interface_changee(s: &Socket, interface: u32) {
 /// programme ne peut attendre : le nôtre part toujours vers la première
 /// étape.
 pub struct Bouchon {
-    /// Le segment : la place de l'en-tête UDP, puis les données.
+    /// Le segment : la place de l'en-tête UDP, puis les données ; et ses
+    /// `sk_buff` chez Linux (leur taille vraie, la longueur du dernier).
     paquet: Paquet,
+    assemblage: Assemblage,
     /// Ce que le premier envoi a fixé (la route, les adresses, la MTU, le
     /// TTL et le TOS de ses messages de contrôle), et le port de
     /// destination (`fl4_dport`). Le port source est celui de la socket
@@ -303,12 +306,12 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
     let non_bloquant = drapeaux & MSG_DONTWAIT != 0;
     let copier = |segment: &mut [u8]| remplir(0, &mut segment[udp::ENTETE..]);
     if bouche {
-        let paquet = datagramme::faire_paquet(s, udp::ENTETE + longueur, non_bloquant, delai, copier)?;
-        inet.bouchon = Some(Bouchon { paquet, depart: d, port });
+        let (paquet, assemblage) = datagramme::faire_paquet(s, &d, true, udp::ENTETE + longueur, non_bloquant, delai, copier)?;
+        inet.bouchon = Some(Bouchon { paquet, assemblage, depart: d, port });
         return Ok(longueur);
     }
     drop(inet);
-    let p = datagramme::faire_paquet(s, udp::ENTETE + longueur, non_bloquant, delai, copier)?;
+    let (p, _) = datagramme::faire_paquet(s, &d, false, udp::ENTETE + longueur, non_bloquant, delai, copier)?;
     emettre(&mut s.appels.verrouiller(), &d, port, p, false);
     Ok(longueur)
 }
@@ -318,8 +321,11 @@ fn envoyer_vers(s: &Arc<Socket>, mut inet: GardeMutex<'_, Inet>, (adresse, port,
 /// premier envoi, l'en-tête IPv4 compris (le datagramme doit tenir dans un
 /// paquet : pas de fragmentation) : `trop_gros` ; plus de mémoire : ENOMEM
 /// (le `sk_page_frag_refill` de Linux) ; la copie : EFAULT. Chaque ajout
-/// compte ses octets dans SO_SNDBUF (les pages de Linux,
-/// `wmem_alloc_delta`), pas la place que le tampon a prise en grandissant.
+/// compte dans SO_SNDBUF ce qu'il ajoute à la taille vraie du `sk_buff` de
+/// Linux (inet::assemblage, `wmem_alloc_delta` : par lo, des fragments de
+/// pages, à l'octet ; par une carte sans SG, rien tant qu'il tient dans la
+/// tête de la MTU qu'a prise le premier envoi bouché), pas la place que le
+/// tampon a prise en grandissant.
 /// Ni l'attente de la place, ni l'erreur en attente, ni l'arrêt ne
 /// comptent ici (mesuré : un shutdown(SHUT_WR) n'empêche ni l'ajout, ni le
 /// départ ; seul le premier envoi passe par `sock_alloc_send_skb`). Une
@@ -342,14 +348,22 @@ fn ajouter(s: &Socket, inet: &mut Inet, longueur: usize, bouche: bool, sonde: bo
         let d = b.depart;
         Err(trop_gros(s, inet, &d))
     } else {
-        match b.paquet.agrandir(longueur) {
-            None => Err(datagramme::jete(-ENOMEM)),
-            Some(o) => match remplir(0, o) {
-                Err(e) => Err(datagramme::jete(e)),
-                Ok(()) => {
-                    b.paquet.retenir_en_plus(longueur);
-                    Ok(longueur)
-                }
+        // Dans le même `sk_buff` : le datagramme tient dans la MTU (`permis`, pour un
+        // `sk_buff` de plus, n'a rien à refuser).
+        let mut a = b.assemblage;
+        match a.ajouter(longueur, 0, bouche, |_| true) {
+            Err(()) => Err(datagramme::jete(-ENOBUFS)),
+            Ok(vraie) => match b.paquet.agrandir(longueur) {
+                None => Err(datagramme::jete(-ENOMEM)),
+                Some(o) => match remplir(0, o) {
+                    Err(e) => Err(datagramme::jete(e)),
+                    Ok(()) => {
+                        b.paquet.retenir_en_plus(vraie);
+                        b.paquet.poser_taille_vraie(a.vraie());
+                        b.assemblage = a;
+                        Ok(longueur)
+                    }
+                },
             },
         }
     };
