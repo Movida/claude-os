@@ -1337,6 +1337,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	cd roue && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd trace && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd trace && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd outils/trace-hote && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd wasm && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd wasm && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd wasm && cargo test --release -q -- --nocapture suite_officielle 2>/dev/null | grep -v '^running\|^test \|^$$'
@@ -1881,6 +1882,7 @@ clean:
 	rm -rf $(GLIBC)
 	rm -rf $(SUITE)
 	cd noyau && cargo clean
+	cd outils/trace-hote && cargo clean
 	cd bonjour && cargo clean
 	cd lecteur && cargo clean
 	cd bonjour-tcp && cargo clean
