@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use trace_hote::chronologie::{chronologie, liste_des_appels, tableau};
 use trace_hote::copie::{self, Copie, DESCRIPTEUR};
 use trace_hote::elf::Elf;
+use trace_hote::flamme::{MARQUES_MAX, Marque, flamme, sous_titres};
 use trace_hote::noms::{self, Nommeur};
 use trace_hote::perfetto::perfetto;
 use trace_hote::profil::Profil;
@@ -26,7 +27,8 @@ moniteur de QEMU. D'abord DOSSIER/descripteur.bin, puis ce que dit `regions`.
   tableau      par appel systeme : nombre, total, mediane, 99e centile, maximum
   perfetto     du JSON pour ui.perfetto.dev
   plie         les piles, `tache;fonction;...;fonction nombre` : pour grep,
-               diff, speedscope.app (demande --noyau)
+               diff, speedscope.app
+  flamme       les piles en un dessin (SVG) ; plie et flamme demandent --noyau
 
   --noyau ELF        le noyau de la trace (verifie par son build-id), et
   --symboles FICHIER ses symboles, la sortie de `nm -C -S ELF` : pour nommer
@@ -34,6 +36,10 @@ moniteur de QEMU. D'abord DOSSIER/descripteur.bin, puis ce que dit `regions`.
   --appels FICHIER   les noms des appels systeme, une ligne `numero nom` chacun
   --tache QUI        sauf perfetto : cette tache seulement, par son nom, son
                      tid, ou #n, son numero dans la trace
+  --titre TEXTE      flamme : le titre du dessin
+  --marquer NOM=MOTIF
+                     flamme : une couleur pour les fonctions dont le nom
+                     contient MOTIF, et leur part ; trois fois au plus
 ";
 
 /// Pourquoi l'outil s'arrête : un message, et son code de sortie.
@@ -70,23 +76,30 @@ struct Options<'a> {
     symboles: Option<&'a str>,
     appels: Option<&'a str>,
     tache: Option<&'a str>,
+    titre: Option<&'a str>,
+    marques: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Options<'a> {
     fn lire(mut arguments: &'a [String]) -> Option<Options<'a>> {
         let mut o = Options::default();
         while let [nom, valeur, reste @ ..] = arguments {
+            arguments = reste;
+            if nom == "--marquer" {
+                o.marques.push(valeur.split_once('=').filter(|(nom, motif)| !nom.is_empty() && !motif.is_empty())?);
+                continue;
+            }
             let option = match nom.as_str() {
                 "--noyau" => &mut o.noyau,
                 "--symboles" => &mut o.symboles,
                 "--appels" => &mut o.appels,
                 "--tache" => &mut o.tache,
+                "--titre" => &mut o.titre,
                 _ => return None,
             };
             *option = Some(valeur);
-            arguments = reste;
         }
-        arguments.is_empty().then_some(o)
+        (arguments.is_empty() && o.marques.len() <= MARQUES_MAX).then_some(o)
     }
 
     /// Les noms qu'elles donnent, une fois l'ELF reconnu comme celui de la
@@ -131,8 +144,12 @@ fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
     };
     let options = Options::lire(options).ok_or_else(usage)?;
     // Une option que la commande ignorerait est une faute, pas un détail.
-    let sans_noms = matches!(commande.as_str(), "regions" | "verifier");
-    if sans_noms && options != Options::default() || commande == "perfetto" && options.tache.is_some() {
+    let inutile = match commande.as_str() {
+        "regions" | "verifier" => options != Options::default(),
+        "flamme" => false,
+        autre => options.titre.is_some() || !options.marques.is_empty() || autre == "perfetto" && options.tache.is_some(),
+    };
+    if inutile {
         return Err(usage());
     }
     let chemin = Path::new(dossier);
@@ -167,6 +184,15 @@ fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
             // À part : une ligne de plus, et le format n'est plus le même.
             etat(&copie, &Horloge::new(&copie.entete)).iter().for_each(|l| eprintln!("# {l}"));
             profil.plier(sortie)?;
+            return Ok(0);
+        }
+        "flamme" => {
+            let copie = Copie::charger(chemin)?;
+            let profil = options.profil(&copie)?;
+            let marques: Vec<_> =
+                options.marques.iter().map(|(nom, motif)| Marque { nom: nom.to_string(), motif: motif.to_string() }).collect();
+            let titre = options.titre.unwrap_or("Ou passe le temps du noyau");
+            flamme(&profil, &marques, titre, &sous_titres(&copie, &profil), sortie)?;
             return Ok(0);
         }
         _ => return Err(usage()),

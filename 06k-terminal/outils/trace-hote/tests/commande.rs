@@ -101,7 +101,7 @@ fn les_noms_en_option() {
     assert_eq!((code, erreur.as_str()), (2, "trace-hote : --noyau et --symboles vont ensemble\n"));
 }
 
-/// D'une copie à un profil, avec le noyau qui porte le bon build-id.
+/// D'une copie à un dessin, avec le noyau qui porte le bon build-id.
 #[test]
 fn le_profil() {
     let mut f = courte().avec_piles(997);
@@ -115,13 +115,23 @@ fn le_profil() {
     let (code, sortie, erreur) = lancer(&d, &[&["plie", "."], &noms[..]].concat());
     assert_eq!((code, sortie.as_str()), (0, "claude;entree_syscall 1\n"), "{erreur}");
     assert!(erreur.starts_with("# noyau c1a0de05"), "l'etat de la trace, a part : {erreur}");
+    let options = ["--titre", "Essai", "--marquer", "entrees=entree_", "--marquer", "rien=:: = ::"];
+    let (code, sortie, _) = lancer(&d, &[&["flamme", "."], &noms[..], &options].concat());
+    assert_eq!(code, 0);
+    assert!(sortie.contains(">Essai<") && sortie.contains(">entrees : 100.0 %<") && sortie.contains(">rien : 0.0 %<"));
 
     // Des adresses sans noms ne font pas un profil ; et il faut des piles.
     let (code, _, erreur) = lancer(&d, &["plie", "."]);
     assert_eq!((code, erreur.contains("--noyau")), (2, true), "{erreur}");
     let sans = dossier("sans-piles", courte().fichiers());
-    let (code, _, erreur) = lancer(&sans, &["plie", "."]);
+    let (code, _, erreur) = lancer(&sans, &["flamme", "."]);
     assert_eq!((code, erreur.as_str()), (2, "trace-hote : cette trace n'a pas de piles\n"));
+    for faute in [&["plie", ".", "--titre", "x"][..], &["plie", ".", "--marquer", "a=b"], &["flamme", ".", "--marquer", "x"], &["flamme", ".", "--marquer", "=x"]] {
+        let (code, _, erreur) = lancer(&d, faute);
+        assert_eq!((code, erreur.contains("usage : ")), (2, true), "{faute:?}");
+    }
+    let (code, ..) = lancer(&d, &[&["flamme", "."], &["--marquer", "a=b"].repeat(4)[..]].concat());
+    assert_eq!(code, 2, "quatre marques");
 }
 
 /// `trace-hote chronologie ... | head -1` : pas un message d'erreur.

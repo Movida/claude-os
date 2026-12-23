@@ -217,7 +217,7 @@ pub fn etat(copie: &Copie, horloge: &Horloge) -> Vec<String> {
 
 /// Ce que valent les piles : combien sont entières, et si l'échantillonneur
 /// a tenu son rythme.
-fn etat_des_piles(copie: &Copie, horloge: &Horloge) -> Vec<String> {
+pub fn etat_des_piles(copie: &Copie, horloge: &Horloge) -> Vec<String> {
     let Some(reglages) = copie.entete.piles else { return vec![] };
     let toutes = || copie.piles.iter().flat_map(|a| &a.lus);
     let combien = |e: Etat| toutes().filter(|p| p.etat() == e).count();

@@ -125,3 +125,23 @@ pub fn lire_appels(texte: &str) -> Result<HashMap<u32, String>, String> {
     }
     Ok(noms)
 }
+
+/// Sépare un chemin de Rust après son premier module : `reseau::tcp::Tcb`
+/// donne `reseau` et `tcp::Tcb`. Pas à l'intérieur d'une parenthèse, ni juste
+/// avant une fermeture (`{closure#0}`), qui n'a de sens qu'avec le nom de sa
+/// fonction. `None` : il n'y a plus rien à séparer.
+pub fn separer(chemin: &str) -> Option<(&str, &str)> {
+    let mut profondeur = 0;
+    for (i, c) in chemin.char_indices() {
+        match c {
+            '<' | '(' | '[' | '{' => profondeur += 1,
+            '>' | ')' | ']' | '}' => profondeur -= 1,
+            ':' if profondeur == 0 && chemin[i..].starts_with("::") => {
+                let suite = &chemin[i + 2..];
+                return (!suite.starts_with('{') && !suite.is_empty()).then_some((&chemin[..i], suite));
+            }
+            _ => {}
+        }
+    }
+    None
+}
