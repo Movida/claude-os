@@ -10,7 +10,8 @@
 //!     adresses ;
 //!   - `chronologie` : la trace en texte, les appels système un par un, puis
 //!     en tableau ;
-//!   - `perfetto` : la trace pour une visionneuse.
+//!   - `perfetto` : la trace pour une visionneuse ;
+//!   - `profil` : les piles regroupées, le format plié.
 //!
 //! Il lit des octets qui viennent d'une machine peut-être figée au pire
 //! moment : rien n'est cru avant d'être vérifié, et une trace abîmée donne
@@ -24,6 +25,7 @@ pub mod copie;
 pub mod elf;
 pub mod noms;
 pub mod perfetto;
+pub mod profil;
 pub mod symboles;
 pub mod temps;
 pub mod verifier;

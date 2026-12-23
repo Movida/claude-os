@@ -41,6 +41,14 @@ impl<'a> Nommeur<'a> {
         }
     }
 
+    /// La fonction du noyau où tombe `adresse`, ou l'adresse.
+    pub fn fonction(&self, adresse: u64) -> String {
+        match self.noyau.as_ref().and_then(|(_, s)| s.chercher(adresse)) {
+            Some((nom, _)) => nom_court(nom),
+            None => format!("{adresse:#x}"),
+        }
+    }
+
     pub fn genre(&self, tache: u32) -> Option<Genre> {
         self.taches.get(&tache).map(|i| i.genre)
     }

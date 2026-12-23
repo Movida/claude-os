@@ -232,6 +232,28 @@ fn echantillon(h: &mut Hasard, tsc: u64, tache: u32, processeurs: usize) -> Pile
     }
 }
 
+/// Le plus petit ELF x86_64 qui porte un build-id : de quoi être reconnu
+/// comme le noyau d'une trace.
+pub fn elf(build_id: &[u8]) -> Vec<u8> {
+    let mut o = vec![0; 64 + 56];
+    o[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    let mut mettre = |ou: usize, quoi: &[u8]| o[ou..ou + quoi.len()].copy_from_slice(quoi);
+    let note = 16 + build_id.len() as u64;
+    mettre(18, &[62]); // x86_64
+    mettre(32, &[64]); // les segments suivent l'en-tete,
+    mettre(54, &[56]); // 56 octets chacun,
+    mettre(56, &[1]); // un seul :
+    mettre(64, &[4]); // une note,
+    mettre(64 + 8, &[120]); // juste apres.
+    mettre(64 + 32, &note.to_le_bytes());
+    for champ in [4, build_id.len() as u32, 3] {
+        o.extend(champ.to_le_bytes());
+    }
+    o.extend(b"GNU\0");
+    o.extend(build_id);
+    o
+}
+
 pub fn relire(fichiers: &HashMap<String, Vec<u8>>) -> Result<Copie, Erreur> {
     Copie::lire(&mut |nom| fichiers.get(nom).cloned().ok_or(io::ErrorKind::NotFound.into()))
 }

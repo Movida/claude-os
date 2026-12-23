@@ -8,6 +8,7 @@ use trace_hote::copie::{self, Copie, DESCRIPTEUR};
 use trace_hote::elf::Elf;
 use trace_hote::noms::{self, Nommeur};
 use trace_hote::perfetto::perfetto;
+use trace_hote::profil::Profil;
 use trace_hote::symboles::Symboles;
 use trace_hote::temps::Horloge;
 use trace_hote::verifier::{etat, verifier};
@@ -24,13 +25,15 @@ moniteur de QEMU. D'abord DOSSIER/descripteur.bin, puis ce que dit `regions`.
   appels       une ligne par appel systeme : resultat et duree
   tableau      par appel systeme : nombre, total, mediane, 99e centile, maximum
   perfetto     du JSON pour ui.perfetto.dev
+  plie         les piles, `tache;fonction;...;fonction nombre` : pour grep,
+               diff, speedscope.app (demande --noyau)
 
   --noyau ELF        le noyau de la trace (verifie par son build-id), et
   --symboles FICHIER ses symboles, la sortie de `nm -C -S ELF` : pour nommer
                      les verrous et les endroits du code
   --appels FICHIER   les noms des appels systeme, une ligne `numero nom` chacun
-  --tache QUI        chronologie, appels, tableau : cette tache seulement, par
-                     son nom, son tid, ou #n, son numero dans la trace
+  --tache QUI        sauf perfetto : cette tache seulement, par son nom, son
+                     tid, ou #n, son numero dans la trace
 ";
 
 /// Pourquoi l'outil s'arrête : un message, et son code de sortie.
@@ -108,6 +111,17 @@ impl<'a> Options<'a> {
         };
         Ok(noms)
     }
+
+    /// Le profil qu'elles demandent.
+    fn profil(&self, copie: &Copie) -> Result<Profil, Arret> {
+        if copie.entete.piles.is_none() {
+            return Err(Arret("cette trace n'a pas de piles".into(), 2));
+        }
+        if self.noyau.is_none() {
+            return Err(Arret("sans --noyau et --symboles, une pile n'est qu'une suite de nombres".into(), 2));
+        }
+        Ok(Profil::new(copie, &self.nommeur(copie)?, self.tache))
+    }
 }
 
 fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
@@ -145,6 +159,14 @@ fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
             let copie = Copie::charger(chemin)?;
             let etat = etat(&copie, &Horloge::new(&copie.entete));
             perfetto(&copie, &options.nommeur(&copie)?, &etat, sortie)?;
+            return Ok(0);
+        }
+        "plie" => {
+            let copie = Copie::charger(chemin)?;
+            let profil = options.profil(&copie)?;
+            // À part : une ligne de plus, et le format n'est plus le même.
+            etat(&copie, &Horloge::new(&copie.entete)).iter().for_each(|l| eprintln!("# {l}"));
+            profil.plier(sortie)?;
             return Ok(0);
         }
         _ => return Err(usage()),

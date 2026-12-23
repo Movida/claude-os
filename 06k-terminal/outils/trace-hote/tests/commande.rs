@@ -3,10 +3,11 @@
 
 mod commun;
 
-use commun::courte;
+use commun::{courte, elf};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use trace::evenement::Fait;
+use trace::pile::Pile;
 
 /// Un dossier à cet essai, où ranger `fichiers`.
 fn dossier(nom: &str, fichiers: impl IntoIterator<Item = (String, Vec<u8>)>) -> PathBuf {
@@ -98,6 +99,29 @@ fn les_noms_en_option() {
     assert_eq!((code, erreur.as_str()), (2, "trace-hote : symboles : pas un ELF x86_64\n"));
     let (code, _, erreur) = lancer(&d, &["chronologie", ".", "--noyau", outil]);
     assert_eq!((code, erreur.as_str()), (2, "trace-hote : --noyau et --symboles vont ensemble\n"));
+}
+
+/// D'une copie à un profil, avec le noyau qui porte le bon build-id.
+#[test]
+fn le_profil() {
+    let mut f = courte().avec_piles(997);
+    let mut p = Pile::noyau(f.tsc, 11, 0x8010_0010);
+    p.racine();
+    f.empiler(0, p);
+    let d = dossier("profil", f.fichiers());
+    std::fs::write(d.join("noyau"), elf(f.entete.build_id.octets())).unwrap();
+    std::fs::write(d.join("symboles"), "ffffffff80100000 0000000000000100 T entree_syscall\n").unwrap();
+    let noms = ["--noyau", "noyau", "--symboles", "symboles"];
+    let (code, sortie, erreur) = lancer(&d, &[&["plie", "."], &noms[..]].concat());
+    assert_eq!((code, sortie.as_str()), (0, "claude;entree_syscall 1\n"), "{erreur}");
+    assert!(erreur.starts_with("# noyau c1a0de05"), "l'etat de la trace, a part : {erreur}");
+
+    // Des adresses sans noms ne font pas un profil ; et il faut des piles.
+    let (code, _, erreur) = lancer(&d, &["plie", "."]);
+    assert_eq!((code, erreur.contains("--noyau")), (2, true), "{erreur}");
+    let sans = dossier("sans-piles", courte().fichiers());
+    let (code, _, erreur) = lancer(&sans, &["plie", "."]);
+    assert_eq!((code, erreur.as_str()), (2, "trace-hote : cette trace n'a pas de piles\n"));
 }
 
 /// `trace-hote chronologie ... | head -1` : pas un message d'erreur.
