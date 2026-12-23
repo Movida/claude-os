@@ -38,6 +38,7 @@ Plus tard :
 - [Le début](historique/debut.md) : d'où vient le projet, l'architecture hybride, le choix de Rust, la façon de travailler.
 - [Tous les choix de conception](DECISIONS.md), étape par étape, une ligne chacun.
 - [La relecture globale](historique/relecture-globale.md) (2 novembre 2026) : le projet face à ses volontés de départ, pendant 6h.
+- [Les soldes](historique/soldes.md) (novembre 2026) : tout ce qui avait été mis de côté, réglé avant 6k ; puis [la refonte](plans/refonte/plan.md) (décembre 2026), qui a remis chaque correction dans son étape.
 - [Les plans et les relectures](plans/LISEZMOI.md), écrits avant et après chaque étape.
 
 ## Ce qui reste à faire
@@ -46,8 +47,8 @@ Plus tard :
 
 ## Questions ouvertes
 
-- Aucune pour l'instant.
+- **L'essai Fable 5.1** (`historique/06j.md`) : garder Fable 5.1 pour la suite, ou revenir à Opus 5.5. La recommandation des soldes : refaire l'essai sur 6k, avec le contexte standard, pour comparer à armes égales (6h et 6i manquent aussi au journal de pilotage).
 
 ## Prochaine étape
 
-Sous-étape 6k : le port série devient un vrai terminal (termios, `/dev/tty`) : un pilote à interruptions et une file d'attente pour la console (la dette de 6k), les signaux du terminal (SIGINT, SIGTSTP et SIGCONT, le contrôle des tâches), ce que Claude Code demande à son terminal (`ioctl` TCGETS et TCSETS, TIOCGWINSZ, le mode brut). Son plan sera écrit et relu au début de son fil, avec ce que 6j a appris (`plans/06a-memoire/plan.md` pour le découpage).
+La sous-étape 6k : le port série devient un vrai terminal (termios, `/dev/tty`) : un pilote à interruptions et une file d'attente pour la console (la dette de 6k), les signaux du terminal (SIGINT, SIGTSTP et SIGCONT, le contrôle des tâches), ce que Claude Code demande à son terminal (`ioctl` TCGETS et TCSETS, TIOCGWINSZ, le mode brut). Son plan sera écrit et relu au début de son fil, avec ce que 6j a appris (`plans/06a-memoire/plan.md` pour le découpage).
