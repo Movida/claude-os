@@ -17,9 +17,10 @@ pub mod json;
 use std::collections::HashMap;
 use std::io;
 use trace::anneau::{Geometrie, OCTETS_PAR_BLOC, Plein};
-use trace::descripteur::{self, Ancre, Anneau, BuildId, Entete};
+use trace::descripteur::{self, Ancre, Anneau, BuildId, Entete, Piles, Processeur};
 use trace::evenement::{self, Attente, Depart, Evenement, Fait, Famille};
 use trace::noms::{self, Genre, Identite};
+use trace::pile::{self, Pile};
 use trace_hote::copie::{Copie, DESCRIPTEUR, Erreur};
 
 /// xorshift : au hasard, mais pareil à chaque lancement.
@@ -52,8 +53,17 @@ pub struct Fabrique {
     pub tetes: Vec<u64>,
     /// Les blocs de chaque processeur, en mots.
     pub blocs: Vec<Vec<Vec<u64>>>,
+    /// De même pour les piles.
+    pub tetes_des_piles: Vec<u64>,
+    pub blocs_des_piles: Vec<Vec<Vec<u64>>>,
     pub noms: Vec<u64>,
     pub tsc: u64,
+    /// La tâche que chaque processeur exécute, d'après ses bascules.
+    pub en_cours: Vec<u32>,
+    /// Quand le prochain échantillon sera pris (au plus tôt), et ce qu'il
+    /// trouvera.
+    prochain: u64,
+    hasard_des_piles: Hasard,
 }
 
 impl Fabrique {
@@ -69,6 +79,7 @@ impl Fabrique {
                 masque: Famille::MASQUE,
                 processeurs,
                 blocs,
+                piles: None,
                 noms: 0x40_0000,
                 places_de_noms,
                 allumage: Ancre { tsc: ALLUMAGE, ns: 5_000 },
@@ -76,8 +87,50 @@ impl Fabrique {
             },
             tetes: vec![0; processeurs],
             blocs: vec![vec![vec![0; OCTETS_PAR_BLOC as usize / 8]; blocs]; processeurs],
+            tetes_des_piles: vec![0; processeurs],
+            blocs_des_piles: vec![vec![]; processeurs],
             noms: vec![0; places_de_noms * noms::MOTS],
             tsc: ALLUMAGE,
+            en_cours: (1..=processeurs as u32).collect(),
+            prochain: u64::MAX,
+            hasard_des_piles: Hasard(1),
+        }
+    }
+
+    /// Allume l'échantillonneur : `hz` piles par seconde et par processeur.
+    pub fn avec_piles(mut self, hz: u32) -> Fabrique {
+        self.entete.piles = Some(Piles { blocs: 1, hz });
+        self.blocs_des_piles.fill(vec![vec![0; OCTETS_PAR_BLOC as usize / 8]]);
+        self.prochain = self.tsc + self.periode();
+        self
+    }
+
+    /// Les cycles entre deux échantillons.
+    fn periode(&self) -> u64 {
+        KHZ * 1000 / self.entete.piles.unwrap().hz as u64
+    }
+
+    /// Fait passer le temps, et tomber les NMI de l'échantillonneur.
+    pub fn avancer(&mut self, cycles: u64) {
+        let arrivee = self.tsc + cycles;
+        while self.prochain <= arrivee {
+            self.tsc = self.prochain;
+            self.prochain += self.periode();
+            for p in 0..self.entete.processeurs {
+                let pile = echantillon(&mut self.hasard_des_piles, self.tsc, self.en_cours[p], self.entete.processeurs);
+                self.empiler(p, pile);
+            }
+        }
+        self.tsc = arrivee;
+    }
+
+    /// Écrit une pile dans l'anneau de `p`.
+    pub fn empiler(&mut self, p: usize, pile: Pile) {
+        let g = Geometrie::new(pile::MOTS, self.blocs_des_piles[p].len(), self.entete.plein).unwrap();
+        let e = g.place(self.tetes_des_piles[p]);
+        self.tetes_des_piles[p] += 1;
+        if let Some(e) = e {
+            self.blocs_des_piles[p][e.bloc][e.mot..e.mot + pile::MOTS].copy_from_slice(&pile.coder(e.tour));
         }
     }
 
@@ -99,15 +152,26 @@ impl Fabrique {
 
     /// Écrit la place `n`, réservée plus tôt, à l'heure qu'il est.
     pub fn remplir(&mut self, p: usize, n: u64, tache: u32, fait: Fait) {
+        if let Fait::Bascule { vers, .. } = fait {
+            self.en_cours[p] = vers;
+        }
         let e = Evenement { tsc: self.tsc, tache, fait };
         if let Some((place, tour)) = self.place(p, n) {
             place.copy_from_slice(&e.coder(tour));
+        }
+        // Un NMI juste après une bascule notée, avant que le noyau change de
+        // tâche : il trouve encore l'ancienne.
+        let precedent = || self.prochain - self.periode();
+        let bascule = matches!(fait, Fait::Bascule { .. });
+        if bascule && self.entete.piles.is_some() && precedent() < self.tsc && self.hasard_des_piles.une_sur(10) {
+            self.tsc += 1;
+            self.empiler(p, Pile::noyau(self.tsc, tache, 0x8010_0000));
         }
     }
 
     /// Un événement sur le processeur `p`, `cycles` après le précédent.
     pub fn noter(&mut self, cycles: u64, p: usize, tache: u32, fait: Fait) {
-        self.tsc += cycles;
+        self.avancer(cycles);
         let n = self.reserver(p);
         self.remplir(p, n, tache, fait);
     }
@@ -126,14 +190,19 @@ impl Fabrique {
         d[..descripteur::MOTS_ENTETE].copy_from_slice(&self.entete.coder());
         let octets = |mots: &[u64]| mots.iter().flat_map(|m| m.to_le_bytes()).collect::<Vec<u8>>();
         let mut fichiers = HashMap::from([("noms.bin".to_string(), octets(&self.noms))]);
-        for (p, blocs) in self.blocs.iter().enumerate() {
-            let mut adresses = [0; 4];
+        let mut ranger = |sorte: &str, base: u64, p: usize, tete: u64, blocs: &[Vec<u64>]| {
+            let mut a = Anneau { tete, ..Anneau::default() };
             for (b, bloc) in blocs.iter().enumerate() {
-                adresses[b] = 0x1000_0000 + (((p * 4 + b) as u64) << 22);
-                fichiers.insert(format!("anneau-{p}-{b}.bin"), octets(bloc));
+                a.blocs[b] = base + (((p * 4 + b) as u64) << 22);
+                fichiers.insert(format!("{sorte}-{p}-{b}.bin"), octets(bloc));
             }
+            a
+        };
+        for p in 0..self.entete.processeurs {
+            let evenements = ranger("anneau", 0x1000_0000, p, self.tetes[p], &self.blocs[p]);
+            let piles = ranger("piles", 0x9000_0000, p, self.tetes_des_piles[p], &self.blocs_des_piles[p]);
             let m = descripteur::mot_de_tete(p);
-            d[m..m + descripteur::MOTS_PROCESSEUR].copy_from_slice(&Anneau { tete: self.tetes[p], blocs: adresses }.coder());
+            d[m..m + descripteur::MOTS_PROCESSEUR].copy_from_slice(&Processeur { evenements, piles }.coder());
         }
         fichiers.insert(DESCRIPTEUR.into(), octets(&d));
         fichiers
@@ -141,6 +210,25 @@ impl Fabrique {
 
     pub fn copie(&self) -> Copie {
         relire(&self.fichiers()).unwrap_or_else(|e| panic!("copie illisible : {e}"))
+    }
+}
+
+/// Ce que trouve l'échantillonneur sur un processeur qui exécute `tache`. Les
+/// `processeurs` premières tâches sont les inactives.
+fn echantillon(h: &mut Hasard, tsc: u64, tache: u32, processeurs: usize) -> Pile {
+    let inactive = tache as usize <= processeurs;
+    match h.sous(10) {
+        0..6 if inactive => Pile::repos(tsc, tache),
+        0..4 if !inactive => Pile::programme(tsc, tache),
+        9 if h.une_sur(5) => Pile::noyau(tsc, tache, 0x8010_0000 + h.sous(4096) as u32),
+        _ => {
+            let mut p = Pile::noyau(tsc, tache, 0x8010_0000 + h.sous(4096) as u32);
+            while h.sous(8) != 0 && p.appelant(0x8010_0000 + h.sous(4096) as u32) {}
+            if !h.une_sur(20) {
+                p.racine();
+            }
+            p
+        }
     }
 }
 
@@ -222,16 +310,16 @@ pub fn noyau_simule(f: &mut Fabrique, h: &mut Hasard, programmes: usize, pas: us
         // Parfois, une interruption tombe entre la réservation d'une place
         // et son écriture : l'événement, rangé avant elle, est daté d'après.
         let noter = |f: &mut Fabrique, h: &mut Hasard, fait| {
-            f.tsc += cycles;
+            f.avancer(cycles);
             let n = f.reserver(p);
             if h.une_sur(20) {
                 interruption(f, h, p, numero);
-                f.tsc += 3;
+                f.avancer(3);
             }
             f.remplir(p, n, numero, fait);
         };
         if h.une_sur(6) {
-            f.tsc += cycles;
+            f.avancer(cycles);
             interruption(f, h, p, numero);
             continue;
         }

@@ -3,7 +3,8 @@
 //! La copie se fait en deux temps, la machine arrêtée d'un bout à l'autre
 //! (`stop` au moniteur de QEMU) :
 //!   1. le descripteur, dont l'adresse est dans l'ELF du noyau ;
-//!   2. ce qu'il désigne : les blocs des anneaux et la table des noms.
+//!   2. ce qu'il désigne : les blocs des anneaux (événements et piles) et la
+//!      table des noms.
 //!      `regions` en fait la liste, une commande `pmemsave` chacune.
 //!
 //! Rien d'autre n'est copié. Prendre toute la mémoire serait plus simple (une
@@ -14,10 +15,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
-use trace::anneau::{Geometrie, OCTETS_PAR_BLOC};
-use trace::descripteur::{Anneau, Entete, Refus};
-use trace::evenement::{self, Evenement, Place};
+use trace::anneau::{Geometrie, OCTETS_PAR_BLOC, Place};
+use trace::descripteur::{Anneau, Entete, Processeur, Refus};
+use trace::evenement::{self, Evenement};
 use trace::noms::{self, Identite};
+use trace::pile::{self, Pile};
 
 /// Le fichier du descripteur, dans le dossier de la copie.
 pub const DESCRIPTEUR: &str = "descripteur.bin";
@@ -58,16 +60,15 @@ impl From<Refus> for Erreur {
     }
 }
 
-/// Ce qu'un anneau contenait.
-#[derive(Default)]
-pub struct AnneauLu {
+/// Ce qu'un anneau contenait : des événements, ou des piles.
+pub struct AnneauLu<T> {
     /// Dans l'ordre du temps.
-    pub evenements: Vec<Evenement>,
+    pub lus: Vec<T>,
     /// Combien ont été perdus, l'anneau étant plein.
     pub perdus: u64,
-    /// Combien d'événements étaient rangés avant un plus ancien qu'eux : une
-    /// interruption tombée entre la réservation d'une place et la lecture du
-    /// TSC. C'est normal, et remis dans l'ordre.
+    /// Combien étaient rangés avant un plus ancien qu'eux : une interruption
+    /// tombée entre la réservation d'une place et la lecture du TSC. C'est
+    /// normal, et remis dans l'ordre.
     pub reclasses: usize,
     /// Les places réservées dont l'écrivain n'a pas fini.
     pub inachevees: usize,
@@ -80,8 +81,10 @@ pub struct AnneauLu {
 /// Une trace relue.
 pub struct Copie {
     pub entete: Entete,
-    /// Un par processeur.
-    pub anneaux: Vec<AnneauLu>,
+    /// Les événements, un anneau par processeur.
+    pub anneaux: Vec<AnneauLu<Evenement>>,
+    /// Les piles, de même ; aucun anneau si l'on n'en prenait pas.
+    pub piles: Vec<AnneauLu<Pile>>,
     pub noms: HashMap<u32, Identite>,
 }
 
@@ -91,8 +94,12 @@ fn mots(octets: &[u8]) -> Vec<u64> {
     octets.as_chunks().0.iter().map(|m| u64::from_le_bytes(*m)).collect()
 }
 
-fn fichier_de_bloc(p: usize, b: usize) -> String {
-    format!("anneau-{p}-{b}.bin")
+/// Les deux sortes d'anneaux, par le début du nom de leurs fichiers.
+const EVENEMENTS: &str = "anneau";
+const PILES: &str = "piles";
+
+fn fichier_de_bloc(sorte: &str, p: usize, b: usize) -> String {
+    format!("{sorte}-{p}-{b}.bin")
 }
 
 /// Ce qu'il faut copier après le descripteur, que voici.
@@ -102,9 +109,12 @@ pub fn regions(descripteur: &[u8]) -> Result<Vec<Region>, Erreur> {
     let octets = (entete.places_de_noms * noms::MOTS * 8) as u64;
     let mut r = vec![Region { adresse: entete.noms, octets, fichier: NOMS.into() }];
     for p in 0..entete.processeurs {
-        let anneau = Anneau::lire(&m, &entete, p)?;
-        for (b, &adresse) in anneau.blocs[..entete.blocs].iter().enumerate() {
-            r.push(Region { adresse, octets: OCTETS_PAR_BLOC, fichier: fichier_de_bloc(p, b) });
+        let Processeur { evenements, piles } = Processeur::lire(&m, &entete, p)?;
+        let blocs_de_piles = entete.piles.map_or(0, |x| x.blocs);
+        for (sorte, anneau, blocs) in [(EVENEMENTS, evenements, entete.blocs), (PILES, piles, blocs_de_piles)] {
+            for (b, &adresse) in anneau.blocs[..blocs].iter().enumerate() {
+                r.push(Region { adresse, octets: OCTETS_PAR_BLOC, fichier: fichier_de_bloc(sorte, p, b) });
+            }
         }
     }
     Ok(r)
@@ -131,49 +141,67 @@ impl Copie {
         }
         let descripteur = mots(&descripteur);
         let entete = Entete::lire(&descripteur)?;
-        let geometrie = Geometrie::new(evenement::MOTS, entete.blocs, entete.plein)
-            .ok_or(Refus::Champ("blocs par anneau", entete.blocs as u64))?;
-        let mut anneaux = vec![];
+        let (mut anneaux, mut piles) = (vec![], vec![]);
         for p in 0..entete.processeurs {
-            let blocs: Vec<&[u64]> = (0..entete.blocs).map(|b| &fichiers[&fichier_de_bloc(p, b)][..]).collect();
-            anneaux.push(AnneauLu::lire(&geometrie, &blocs, Anneau::lire(&descripteur, &entete, p)?.tete));
+            let processeur = Processeur::lire(&descripteur, &entete, p)?;
+            let blocs = |sorte, combien| (0..combien).map(|b| &fichiers[&fichier_de_bloc(sorte, p, b)][..]).collect::<Vec<_>>();
+            let g = geometrie(evenement::MOTS, entete.blocs, &entete)?;
+            anneaux.push(AnneauLu::lire(&g, &blocs(EVENEMENTS, entete.blocs), &processeur.evenements, Evenement::lire, |e| e.tsc));
+            if let Some(x) = entete.piles {
+                let g = geometrie(pile::MOTS, x.blocs, &entete)?;
+                piles.push(AnneauLu::lire(&g, &blocs(PILES, x.blocs), &processeur.piles, Pile::lire, |p| p.tsc));
+            }
         }
         let noms = fichiers[NOMS].as_chunks().0.iter().filter_map(|m| Identite::lire(*m)).map(|i| (i.tache, i)).collect();
-        Ok(Copie { entete, anneaux, noms })
+        Ok(Copie { entete, anneaux, piles, noms })
     }
 
     /// Tous les événements, du plus ancien au plus récent, avec leur
     /// processeur. À TSC égal, l'ordre de chaque processeur est gardé.
     pub fn dans_l_ordre(&self) -> Vec<(usize, &Evenement)> {
         let mut tous: Vec<_> =
-            self.anneaux.iter().enumerate().flat_map(|(p, a)| a.evenements.iter().map(move |e| (p, e))).collect();
+            self.anneaux.iter().enumerate().flat_map(|(p, a)| a.lus.iter().map(move |e| (p, e))).collect();
         tous.sort_by_key(|(_, e)| e.tsc);
         tous
     }
 }
 
-impl AnneauLu {
-    fn lire(g: &Geometrie, blocs: &[&[u64]], tete: u64) -> AnneauLu {
-        let mut lu = AnneauLu { perdus: g.perdus(tete), ..AnneauLu::default() };
+fn geometrie(mots: usize, blocs: usize, entete: &Entete) -> Result<Geometrie, Refus> {
+    Geometrie::new(mots, blocs, entete.plein).ok_or(Refus::Champ("blocs par anneau", blocs as u64))
+}
+
+impl<T> AnneauLu<T> {
+    /// Relit un anneau à places de `N` mots, que `lire` décode, et dont
+    /// `tsc` rend la date.
+    fn lire<const N: usize>(
+        g: &Geometrie,
+        blocs: &[&[u64]],
+        anneau: &Anneau,
+        lire: fn([u64; N], u16) -> Place<T>,
+        tsc: fn(&T) -> u64,
+    ) -> AnneauLu<T> {
+        let tete = anneau.tete;
+        let mut lu =
+            AnneauLu { lus: vec![], perdus: g.perdus(tete), reclasses: 0, inachevees: 0, illisibles: vec![], sales: 0 };
         let place = |n: u64| {
             let e = g.place(n)?;
-            let mots: [u64; evenement::MOTS] = blocs[e.bloc][e.mot..e.mot + evenement::MOTS].try_into().ok()?;
+            let mots: [u64; N] = blocs[e.bloc][e.mot..e.mot + N].try_into().ok()?;
             Some((mots, e.tour))
         };
         for n in g.presents(tete) {
-            match place(n).map(|(mots, tour)| Evenement::lire(mots, tour)) {
-                Some(Place::Ecrite(e)) => lu.evenements.push(e),
+            match place(n).map(|(mots, tour)| lire(mots, tour)) {
+                Some(Place::Ecrite(e)) => lu.lus.push(e),
                 Some(Place::Inachevee) => lu.inachevees += 1,
                 Some(Place::Illisible) | None => lu.illisibles.push(n),
             }
         }
         // Au premier tour, tout ce qui suit la tête n'a jamais servi.
         for n in tete..g.capacite() {
-            lu.sales += place(n).is_some_and(|(mots, _)| mots != [0; evenement::MOTS]) as usize;
+            lu.sales += place(n).is_some_and(|(mots, _)| mots != [0; N]) as usize;
         }
-        lu.reclasses = lu.evenements.windows(2).filter(|w| w[1].tsc < w[0].tsc).count();
+        lu.reclasses = lu.lus.windows(2).filter(|w| tsc(&w[1]) < tsc(&w[0])).count();
         // Un tri stable : à TSC égal, l'ordre des réservations.
-        lu.evenements.sort_by_key(|e| e.tsc);
+        lu.lus.sort_by_key(tsc);
         lu
     }
 }

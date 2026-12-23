@@ -6,10 +6,7 @@
 //! noyau en marche se lit directement dans le fichier, par ses segments.
 
 use trace::descripteur::BuildId;
-
-/// La moitié haute de toute adresse du noyau, lié dans les deux derniers
-/// Gio (trace::evenement::Attente::lieu n'en garde que la moitié basse).
-const HAUT: u64 = 0xffff_ffff_0000_0000;
+use trace::pile::HAUT;
 
 const PT_LOAD: u32 = 1;
 const PT_NOTE: u32 = 4;

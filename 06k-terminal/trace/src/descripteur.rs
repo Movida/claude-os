@@ -8,18 +8,20 @@
 //!
 //! ```text
 //! mots 0 à 31                    l'en-tête
-//! mots 32 + 16 p, 16 mots        l'anneau du processeur p :
-//!     mot 0                        sa tête, que `xadd` avance
-//!     mots 1 à 7                   (libres)
-//!     mots 8 à 11                  l'adresse physique de chaque bloc
-//!     mots 12 à 15                 (libres)
+//! mots 32 + 16 p, 16 mots        les anneaux du processeur p :
+//!     mot 0                        la tête des événements, que `xadd` avance
+//!     mot 1                        la tête des piles, de même
+//!     mots 2 à 7                   (libres)
+//!     mots 8 à 11                  l'adresse physique de chaque bloc des
+//!                                  événements
+//!     mots 12 à 15                 celle de chaque bloc des piles
 //! ```
 //!
-//! La tête a sa ligne de cache (64 octets, 8 mots) : elle est écrite à
-//! chaque événement, et deux processeurs qui écriraient sur la même ligne se
-//! la reprendraient sans cesse. Le noyau aligne donc le descripteur sur 64
-//! octets. Les adresses, lues à chaque événement mais jamais changées, sont
-//! sur la suivante.
+//! Les têtes d'un processeur ont leur ligne de cache (64 octets, 8 mots) :
+//! elles sont écrites à chaque événement, et deux processeurs qui écriraient
+//! sur la même ligne se la reprendraient sans cesse. Le noyau aligne donc le
+//! descripteur sur 64 octets. Les adresses, lues à chaque événement mais
+//! jamais changées, sont sur la suivante.
 //!
 //! L'ORDRE, à l'allumage : les processeurs, l'en-tête, et la MAGIE en tout
 //! dernier (le mot 0). Sans elle, l'hôte dit « pas allumée » au lieu de lire
@@ -43,7 +45,7 @@ use core::fmt;
 pub const MAGIE: u64 = u64::from_le_bytes(*b"os-trace");
 /// À changer avec le format. L'hôte n'en lit qu'une, la sienne : le noyau et
 /// l'outil sortent du même commit, il n'y a pas d'ancienne trace à relire.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 /// Le plus grand nombre de processeurs que le descripteur sait décrire.
 pub const PROCESSEURS_MAX: usize = 64;
@@ -63,6 +65,9 @@ pub const MOT_ANCRE_VALABLE: usize = 14;
 /// Les ancres : celle de l'allumage, puis les deux récentes, deux mots
 /// chacune.
 const MOT_ANCRES: usize = 16;
+/// Les piles : les blocs de leurs anneaux (0 : on n'en prend pas), et leur
+/// fréquence.
+const MOT_PILES: usize = 22;
 
 /// Dans les mots d'un processeur, le premier des adresses de ses blocs
 /// d'événements.
@@ -76,7 +81,7 @@ pub const fn prochaine_ancre(valable: u64) -> (usize, u64) {
     (MOT_ANCRES + 2 * suivante as usize, suivante)
 }
 
-/// Le premier mot du processeur `p` : sa tête.
+/// Le premier mot du processeur `p` : la tête de ses événements.
 #[inline]
 pub const fn mot_de_tete(p: usize) -> usize {
     MOTS_ENTETE + p * MOTS_PROCESSEUR
@@ -88,6 +93,12 @@ pub const fn mot_de_tete(p: usize) -> usize {
 #[inline]
 pub const fn mot_de_bloc(p: usize, b: usize) -> usize {
     mot_de_tete(p) + MOT_BLOCS + b
+}
+
+/// La tête des piles du processeur `p`.
+#[inline]
+pub const fn mot_de_tete_des_piles(p: usize) -> usize {
+    mot_de_tete(p) + 1
 }
 
 /// L'empreinte que l'éditeur de liens met dans l'ELF (`--build-id`). Le
@@ -143,8 +154,10 @@ pub struct Entete {
     /// Les familles notées (`Famille::bit`).
     pub masque: u64,
     pub processeurs: usize,
-    /// Les blocs de chaque anneau.
+    /// Les blocs de chaque anneau d'événements.
     pub blocs: usize,
+    /// L'échantillonneur, s'il est allumé.
+    pub piles: Option<Piles>,
     /// La table des noms : son adresse physique, et ses places (une
     /// puissance de deux).
     pub noms: u64,
@@ -154,13 +167,32 @@ pub struct Entete {
     pub recente: Option<Ancre>,
 }
 
-/// L'anneau d'un processeur.
+/// Les réglages de l'échantillonneur.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Piles {
+    /// Les blocs de chaque anneau de piles.
+    pub blocs: usize,
+    /// Combien d'échantillons par seconde et par processeur on a DEMANDÉS.
+    /// L'hôte les compare à ceux qu'il trouve : une source qui en perd (un
+    /// hyperviseur, une machine chargée) se voit.
+    pub hz: u32,
+}
+
+/// Un anneau d'un processeur.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Anneau {
     /// Le nombre de places réservées depuis l'allumage.
     pub tete: u64,
-    /// L'adresse physique de chaque bloc ; 0 au-delà de `Entete::blocs`.
+    /// L'adresse physique de chaque bloc ; 0 au-delà de ceux qu'il a.
     pub blocs: [u64; BLOCS_MAX],
+}
+
+/// Les anneaux d'un processeur.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Processeur {
+    pub evenements: Anneau,
+    /// Vide si l'on ne prend pas de piles.
+    pub piles: Anneau,
 }
 
 /// Pourquoi l'hôte refuse un descripteur. Sans accents, comme tout ce que
@@ -218,6 +250,9 @@ impl Entete {
             [m[mot], m[mot + 1]] = [a.tsc, a.ns];
             m[MOT_ANCRE_VALABLE] = valable;
         }
+        if let Some(p) = self.piles {
+            [m[MOT_PILES], m[MOT_PILES + 1]] = [p.blocs as u64, p.hz as u64];
+        }
         m
     }
 
@@ -253,6 +288,11 @@ impl Entete {
         if !matches!(m[11], 1 | 2 | 4) {
             return Err(Refus::Champ("blocs par anneau", m[11]));
         }
+        let piles = match m[MOT_PILES] {
+            0 => None,
+            n @ (1 | 2 | 4) => Some(Piles { blocs: n as usize, hz: frequence(m[MOT_PILES + 1])? }),
+            n => return Err(Refus::Champ("blocs par anneau de piles", n)),
+        };
         adresse("adresse des noms", m[12])?;
         if !m[13].is_power_of_two() || m[13] > 1 << 20 {
             return Err(Refus::Champ("places de noms", m[13]));
@@ -272,6 +312,7 @@ impl Entete {
             masque: m[9],
             processeurs: m[10] as usize,
             blocs: m[11] as usize,
+            piles,
             noms: m[12],
             places_de_noms: m[13] as usize,
             allumage: ancre(0),
@@ -280,25 +321,38 @@ impl Entete {
     }
 }
 
-impl Anneau {
+impl Processeur {
     /// Les mots du processeur, à écrire à partir de `mot_de_tete(p)`.
     pub fn coder(&self) -> [u64; MOTS_PROCESSEUR] {
         let mut m = [0; MOTS_PROCESSEUR];
-        m[0] = self.tete;
-        m[MOT_BLOCS..MOT_BLOCS + BLOCS_MAX].copy_from_slice(&self.blocs);
+        [m[0], m[1]] = [self.evenements.tete, self.piles.tete];
+        m[MOT_BLOCS..12].copy_from_slice(&self.evenements.blocs);
+        m[12..].copy_from_slice(&self.piles.blocs);
         m
     }
 
-    /// L'anneau du processeur `p` d'un descripteur entier, dont `entete` est
-    /// l'en-tête.
-    pub fn lire(m: &[u64], entete: &Entete, p: usize) -> Result<Anneau, Refus> {
+    /// Les anneaux du processeur `p` d'un descripteur entier, dont `entete`
+    /// est l'en-tête.
+    pub fn lire(m: &[u64], entete: &Entete, p: usize) -> Result<Processeur, Refus> {
         let m = m.get(mot_de_tete(p)..mot_de_tete(p) + MOTS_PROCESSEUR).ok_or(Refus::Tronque(m.len()))?;
-        let mut blocs = [0; BLOCS_MAX];
-        for (i, b) in blocs.iter_mut().take(entete.blocs).enumerate() {
-            *b = adresse("adresse d'un bloc", m[MOT_BLOCS + i])?;
-        }
-        Ok(Anneau { tete: m[0], blocs })
+        let anneau = |tete: usize, adresses: usize, blocs: usize| {
+            let mut a = Anneau { tete: m[tete], ..Anneau::default() };
+            for (i, b) in a.blocs.iter_mut().take(blocs).enumerate() {
+                *b = adresse("adresse d'un bloc", m[adresses + i])?;
+            }
+            Ok(a)
+        };
+        Ok(Processeur {
+            evenements: anneau(0, MOT_BLOCS, entete.blocs)?,
+            piles: entete.piles.map_or(Ok(Anneau::default()), |piles| anneau(1, 12, piles.blocs))?,
+        })
     }
+}
+
+/// Une fréquence d'échantillonnage plausible : une microseconde entre deux
+/// ne laisserait déjà plus rien faire d'autre.
+fn frequence(hz: u64) -> Result<u32, Refus> {
+    if hz == 0 || hz > 1_000_000 { Err(Refus::Champ("frequence des piles", hz)) } else { Ok(hz as u32) }
 }
 
 /// Une adresse physique plausible : ni nulle, ni de travers, ni au-delà des

@@ -2,9 +2,9 @@
 //! l'autre le décode ; et tout ce qui n'a pas été écrit en entier, ou par
 //! nous, est reconnu comme tel.
 
-use trace::anneau::{Geometrie, OCTETS_PAR_BLOC, Plein};
-use trace::descripteur::{self, Ancre, Anneau, BuildId, Entete, Refus};
-use trace::evenement::{self, Attente, Depart, Dit, Evenement, Fait, Famille, MOT_FINAL, Place, Resultat, SansNoms};
+use trace::anneau::{Geometrie, MOT_FINAL, OCTETS_PAR_BLOC, Place, Plein};
+use trace::descripteur::{self, Ancre, Anneau, BuildId, Entete, Piles, Processeur, Refus};
+use trace::evenement::{self, Attente, Depart, Dit, Evenement, Fait, Famille, Resultat, SansNoms};
 use trace::noms::{self, Genre, Identite};
 
 /// xorshift : des essais au hasard, mais les mêmes à chaque lancement.
@@ -122,7 +122,7 @@ impl AnneauEcrit {
         (numero, true)
     }
 
-    fn lire(&self, numero: u64) -> Place {
+    fn lire(&self, numero: u64) -> Place<Evenement> {
         let p = self.geometrie.place(numero).unwrap();
         let mots = self.blocs[p.bloc][p.mot..p.mot + evenement::MOTS].try_into().unwrap();
         Evenement::lire(mots, p.tour)
@@ -281,6 +281,7 @@ fn entete() -> Entete {
         masque: Famille::MASQUE,
         processeurs: 4,
         blocs: 2,
+        piles: Some(Piles { blocs: 1, hz: 997 }),
         noms: 0x20_0000,
         places_de_noms: 4096,
         allumage: Ancre { tsc: 1000, ns: 500 },
@@ -288,14 +289,22 @@ fn entete() -> Entete {
     }
 }
 
+/// Des adresses et des têtes toutes différentes.
+fn anneaux_de(e: &Entete, p: usize) -> Processeur {
+    let anneau = |rang: usize, combien: usize| {
+        let mut blocs = [0; 4];
+        (0..combien).for_each(|b| blocs[b] = ((p * 8 + rang * 4 + b + 1) as u64) << 22);
+        Anneau { tete: (p * 1000 + rang) as u64, blocs }
+    };
+    Processeur { evenements: anneau(0, e.blocs), piles: e.piles.map_or(Anneau::default(), |x| anneau(1, x.blocs)) }
+}
+
 fn descripteur_de(e: &Entete) -> Vec<u64> {
     let mut m = vec![0; descripteur::MOTS];
     m[..descripteur::MOTS_ENTETE].copy_from_slice(&e.coder());
     for p in 0..e.processeurs {
-        let mut blocs = [0; 4];
-        (0..e.blocs).for_each(|b| blocs[b] = ((p * 4 + b + 1) as u64) << 22);
         let d = descripteur::mot_de_tete(p);
-        m[d..d + descripteur::MOTS_PROCESSEUR].copy_from_slice(&Anneau { tete: p as u64 * 1000, blocs }.coder());
+        m[d..d + descripteur::MOTS_PROCESSEUR].copy_from_slice(&anneaux_de(e, p).coder());
     }
     m
 }
@@ -304,23 +313,23 @@ fn descripteur_de(e: &Entete) -> Vec<u64> {
 fn le_descripteur_se_relit() {
     for e in [
         entete(),
+        Entete { piles: None, ..entete() },
         Entete { recente: None, tsc_khz: 0, tsc_constant: false, ..entete() },
-        Entete { plein: Plein::SArreter, tsc_accordes: false, processeurs: 64, blocs: 4, masque: 0, ..entete() },
+        Entete { plein: Plein::SArreter, tsc_accordes: false, processeurs: 64, blocs: 4, piles: Some(Piles { blocs: 4, hz: 1 }), masque: 0, ..entete() },
         Entete { build_id: BuildId::new(&[1; 32]).unwrap(), processeurs: 1, blocs: 1, places_de_noms: 1, ..entete() },
         // Les plus grandes valeurs permises.
-        Entete { places_de_noms: 1 << 20, ..entete() },
+        Entete { places_de_noms: 1 << 20, piles: Some(Piles { blocs: 1, hz: 1_000_000 }), ..entete() },
     ] {
         let m = descripteur_de(&e);
         assert_eq!(Entete::lire(&m), Ok(e));
         for p in 0..e.processeurs {
-            let a = Anneau::lire(&m, &e, p).unwrap();
-            assert_eq!((a.tete, a.blocs[0]), (p as u64 * 1000, (p as u64 * 4 + 1) << 22));
-            assert_eq!(a.blocs.iter().filter(|&&b| b != 0).count(), e.blocs);
+            assert_eq!(Processeur::lire(&m, &e, p), Ok(anneaux_de(&e, p)));
             // Là où le noyau fera ses `xadd`, et lira ses adresses.
-            assert_eq!(m[descripteur::mot_de_tete(p)], a.tete);
+            assert_eq!(m[descripteur::mot_de_tete(p)], p as u64 * 1000);
             for b in 0..e.blocs {
-                assert_eq!(m[descripteur::mot_de_bloc(p, b)], a.blocs[b]);
+                assert_eq!(m[descripteur::mot_de_bloc(p, b)], anneaux_de(&e, p).evenements.blocs[b]);
             }
+            assert_eq!(m[descripteur::mot_de_tete_des_piles(p)], if e.piles.is_some() { p as u64 * 1000 + 1 } else { 0 });
         }
     }
     assert_eq!(entete().build_id.to_string(), "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3");
@@ -349,6 +358,8 @@ fn un_descripteur_abime_dit_pourquoi() {
         (12, &[0, 0x20_0001, 1 << 52]),
         (13, &[0, 1000, 1 << 21]),
         (14, &[3, u64::MAX]),
+        (22, &[3, 8, u64::MAX]),
+        (23, &[0, 1_000_001, 1 << 32 | 997]),
     ] {
         for &v in valeurs {
             assert!(matches!(avec(mot, v), Err(Refus::Champ(_, lu)) if lu == v), "mot {mot} = {v:#x} : {:?}", avec(mot, v));
@@ -356,9 +367,12 @@ fn un_descripteur_abime_dit_pourquoi() {
     }
     let mut m = bon.clone();
     m[descripteur::mot_de_tete(2) + 9] = 0;
-    assert_eq!(Anneau::lire(&m, &entete(), 2), Err(Refus::Champ("adresse d'un bloc", 0)));
-    assert!(Anneau::lire(&m, &entete(), 1).is_ok());
-    assert!(matches!(Anneau::lire(&bon, &entete(), 64), Err(Refus::Tronque(_))));
+    assert_eq!(Processeur::lire(&m, &entete(), 2), Err(Refus::Champ("adresse d'un bloc", 0)));
+    assert!(Processeur::lire(&m, &entete(), 1).is_ok());
+    m[descripteur::mot_de_tete(1) + 12] = 1;
+    assert_eq!(Processeur::lire(&m, &entete(), 1), Err(Refus::Champ("adresse d'un bloc", 1)));
+    assert!(Processeur::lire(&m, &Entete { piles: None, ..entete() }, 1).is_ok(), "sans piles, on ne lit pas leurs adresses");
+    assert!(matches!(Processeur::lire(&bon, &entete(), 64), Err(Refus::Tronque(_))));
     assert_eq!(
         Refus::Champ("blocs par anneau", 3).to_string(),
         "descripteur abime : blocs par anneau = 0x3"

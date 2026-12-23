@@ -12,6 +12,7 @@
 //! chaque mot et ce qu'il veut dire :
 //!   - `evenement` : ce qu'on note (un appel système, une bascule...), en
 //!     quatre mots ;
+//!   - `pile` : la suite des appels, prise à intervalles réguliers ;
 //!   - `anneau` : où va le n-ième événement, et comment le lecteur reconnaît
 //!     une place inachevée ou recouverte ;
 //!   - `noms` : la table des noms de tâches ;
@@ -43,3 +44,4 @@ pub mod anneau;
 pub mod descripteur;
 pub mod evenement;
 pub mod noms;
+pub mod pile;

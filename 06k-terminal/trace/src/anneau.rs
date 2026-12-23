@@ -1,4 +1,4 @@
-//! L'anneau : où va le n-ième événement, et ce qu'il en reste.
+//! L'anneau : où va la n-ième écriture, et ce qu'il en reste.
 //!
 //! UN ANNEAU PAR PROCESSEUR. Un tampon commun demanderait un verrou, que les
 //! processeurs s'arracheraient à chaque événement, et qu'un NMI ne pourrait
@@ -14,9 +14,13 @@
 //!      même processeur, et aucun autre n'écrit ici. Elle rend le numéro de
 //!      notre place, même si une interruption en prend une juste après ;
 //!   3. `Geometrie::place` dit où elle est, et quel tour y inscrire ;
-//!   4. écrire les mots 0, 2 et 3, puis le mot 1, qui porte le tour. x86
-//!      garde l'ordre des écritures : qui lit le bon tour lit le bon
-//!      événement.
+//!   4. écrire tous les mots de la place sauf le mot 1, puis celui-là, le
+//!      MOT FINAL, qui porte le tour. x86 garde l'ordre des écritures : qui
+//!      lit le bon tour lit la bonne place.
+//!
+//! DEUX ANNEAUX par processeur suivent ce protocole : celui des événements
+//! (evenement.rs, des places de 4 mots) et celui des piles (pile.rs, 16
+//! mots), qu'écrit un NMI.
 //!
 //! LE TOUR, compté à partir de 1, dit au lecteur à qui il a affaire. À la
 //! place n, il attend le tour de n ; il y trouve celui d'avant si l'écrivain
@@ -29,7 +33,7 @@
 //!   - écraser les plus anciens, l'enregistreur de vol d'un avion : on garde
 //!     ce qui précède la panne ;
 //!   - s'arrêter, pour garder le début. La tête, elle, continue d'avancer.
-//! Dans les deux cas, la tête dit combien d'événements ont été perdus : une
+//! Dans les deux cas, la tête dit combien d'écritures ont été perdues : une
 //! trace qui a des trous l'annonce.
 
 use core::ops::Range;
@@ -41,6 +45,43 @@ pub const OCTETS_PAR_BLOC: u64 = 4 << 20;
 /// que `place` n'ait que des décalages à faire : une division coûterait
 /// autant que tout le reste de l'écriture.
 pub const BLOCS_MAX: usize = 4;
+
+/// Le mot qu'on écrit EN DERNIER : il porte le numéro du tour, et tant qu'il
+/// n'est pas celui qu'attend le lecteur, la place est inachevée.
+pub const MOT_FINAL: usize = 1;
+
+/// Le mot final d'une place : ce qu'elle contient (`quoi`, jamais nul), le
+/// tour, et la tâche.
+#[inline]
+pub const fn mot_final(quoi: u16, tour: u16, tache: u32) -> u64 {
+    quoi as u64 | (tour as u64) << 16 | (tache as u64) << 32
+}
+
+/// Ce que contient la place où l'on attendait un `T` du tour `tour`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place<T> {
+    /// Le `T` attendu.
+    Ecrite(T),
+    /// Réservée, mais son écrivain n'a pas fini : elle porte encore le tour
+    /// d'avant, ou zéro au premier.
+    Inachevee,
+    /// Ni l'un ni l'autre : un tour impossible, un contenu inconnu. La trace
+    /// est abîmée, ou vient d'un autre format.
+    Illisible,
+}
+
+impl<T> Place<T> {
+    /// Relit une place d'après son mot final, `mot`. `decoder` reçoit `quoi` et la
+    /// tâche, et rend `None` s'il n'y reconnaît rien.
+    pub fn lire(mot: u64, tour: u16, decoder: impl FnOnce(u16, u32) -> Option<T>) -> Place<T> {
+        let lu = (mot >> 16) as u16;
+        if lu != tour {
+            // Le tour d'avant : au premier tour, 0, celui d'une place vierge.
+            return if lu == tour.wrapping_sub(1) { Place::Inachevee } else { Place::Illisible };
+        }
+        decoder(mot as u16, (mot >> 32) as u32).map_or(Place::Illisible, Place::Ecrite)
+    }
+}
 
 /// Que faire quand l'anneau est plein.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,12 +131,12 @@ impl Geometrie {
         1 << (self.places + self.blocs)
     }
 
-    /// Où va l'événement `numero` (le nombre de réservations avant lui).
-    /// `None` : l'anneau est plein et garde le début ; il est perdu.
+    /// Où va l'écriture `numero` (le nombre de réservations avant elle).
+    /// `None` : l'anneau est plein et garde le début ; elle est perdue.
     ///
     /// Le tour tient sur 16 bits et peut revenir à zéro : le lecteur ne le
-    /// compare qu'au tour d'avant, et le mot final d'un événement écrit
-    /// n'est jamais nul (`evenement`, la sorte).
+    /// compare qu'au tour d'avant, et le mot final d'une place écrite n'est
+    /// jamais nul (`mot_final`).
     #[inline]
     pub const fn place(&self, numero: u64) -> Option<Endroit> {
         let tour = numero >> (self.places + self.blocs);
@@ -118,8 +159,8 @@ impl Geometrie {
         }
     }
 
-    /// Combien d'événements manquent : les plus anciens si l'on écrase, les
-    /// plus récents si l'on s'arrête.
+    /// Combien d'écritures manquent : les plus anciennes si l'on écrase, les
+    /// plus récentes si l'on s'arrête.
     pub const fn perdus(&self, tete: u64) -> u64 {
         tete.saturating_sub(self.capacite())
     }

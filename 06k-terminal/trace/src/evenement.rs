@@ -22,14 +22,11 @@
 //! jamais réutilisé ; pas le tid : toutes les tâches du noyau et toutes les
 //! inactives ont le tid 0. 0 : aucune (avant la première tâche).
 
+use crate::anneau::{Place, mot_final};
 use core::fmt;
 
 /// Le nombre de mots d'un événement.
 pub const MOTS: usize = 4;
-
-/// Le mot qu'on écrit EN DERNIER : il porte le numéro du tour, et tant qu'il
-/// n'est pas celui qu'attend le lecteur, la place est inachevée (anneau.rs).
-pub const MOT_FINAL: usize = 1;
 
 /// Pourquoi la tâche qui part rend le processeur.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -242,7 +239,7 @@ impl Attente {
 /// pile, et redemander sa variante à l'exécution.
 #[inline]
 pub const fn mots(tsc: u64, tache: u32, (sorte, a, b): (u16, u64, u64), tour: u16) -> [u64; MOTS] {
-    [tsc, sorte as u64 | (tour as u64) << 16 | (tache as u64) << 32, a, b]
+    [tsc, mot_final(sorte, tour, tache), a, b]
 }
 
 /// Un événement : quand, qui, quoi.
@@ -254,19 +251,6 @@ pub struct Evenement {
     pub fait: Fait,
 }
 
-/// Ce que contient la place où l'on attendait un événement du tour `tour`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Place {
-    /// L'événement attendu.
-    Ecrite(Evenement),
-    /// Réservée, mais son écrivain n'a pas fini : elle porte encore le tour
-    /// d'avant, ou zéro au premier.
-    Inachevee,
-    /// Ni l'un ni l'autre : un tour impossible, une sorte inconnue. La
-    /// trace est abîmée, ou vient d'un autre format.
-    Illisible,
-}
-
 impl Evenement {
     /// Les quatre mots de la place, pour le tour `tour` de l'anneau.
     #[inline]
@@ -275,17 +259,9 @@ impl Evenement {
     }
 
     /// Relit une place où l'on attend le tour `tour` (anneau.rs).
-    pub fn lire(mots: [u64; MOTS], tour: u16) -> Place {
+    pub fn lire(mots: [u64; MOTS], tour: u16) -> Place<Evenement> {
         let [tsc, qui, a, b] = mots;
-        let lu = (qui >> 16) as u16;
-        if lu != tour {
-            // Le tour d'avant : au premier tour, 0, celui d'une place vierge.
-            return if lu == tour.wrapping_sub(1) { Place::Inachevee } else { Place::Illisible };
-        }
-        match Fait::decoder(qui as u16, a, b) {
-            Some(fait) => Place::Ecrite(Evenement { tsc, tache: (qui >> 32) as u32, fait }),
-            None => Place::Illisible,
-        }
+        Place::lire(qui, tour, |sorte, tache| Some(Evenement { tsc, tache, fait: Fait::decoder(sorte, a, b)? }))
     }
 }
 

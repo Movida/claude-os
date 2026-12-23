@@ -4,9 +4,9 @@
 mod commun;
 
 use commun::{ALLUMAGE, Fabrique, Hasard, courte, noyau_simule, relire};
-use trace::anneau::Plein;
+use trace::anneau::{MOT_FINAL, Plein};
 use trace::descripteur::{self, Ancre};
-use trace::evenement::{Attente, Depart, Fait, Famille, MOT_FINAL};
+use trace::evenement::{Attente, Depart, Fait, Famille};
 use trace_hote::copie::{DESCRIPTEUR, Erreur, regions};
 use trace_hote::temps::Microsecondes;
 use trace_hote::verifier::{Bilan, NIVEAUX, verifier};
@@ -85,7 +85,7 @@ fn les_evenements_perdus_sont_annonces_pas_accuses() {
             assert!(b.controle(APPELS).vus > 1000, "{b}");
             for (p, a) in copie.anneaux.iter().enumerate() {
                 assert!(a.perdus > 10_000, "l'essai devait deborder");
-                assert_eq!(a.perdus + a.evenements.len() as u64, f.tetes[p]);
+                assert_eq!(a.perdus + a.lus.len() as u64, f.tetes[p]);
                 assert!(b.etat[p + 1].ends_with(&format!("{} PERDUS (les plus {lesquels})", a.perdus)), "{}", b.etat[p + 1]);
             }
         }
@@ -111,8 +111,8 @@ fn rien_de_perdu_tout_se_verifie() {
 fn chaque_mensonge_est_vu() {
     type Abimer = fn(&mut Fabrique);
     let essais: [(&str, Abimer, &[&str], &str); 21] = [
-        ("un tour impossible", |f| f.place(0, 1).unwrap().0[MOT_FINAL] ^= 7 << 16, &[PLACES], "l'evenement 1 est illisible"),
-        ("une sorte inconnue", |f| f.place(1, 9).unwrap().0[MOT_FINAL] |= 0xff, &[PLACES], "l'evenement 9 est illisible"),
+        ("un tour impossible", |f| f.place(0, 1).unwrap().0[MOT_FINAL] ^= 7 << 16, &[PLACES], "evenements : la place 1 est illisible"),
+        ("une sorte inconnue", |f| f.place(1, 9).unwrap().0[MOT_FINAL] |= 0xff, &[PLACES], "evenements : la place 9 est illisible"),
         ("trop de places inachevees", |f| f.tetes[0] += NIVEAUX as u64 + 1, &[PLACES], "4 places inachevees"),
         ("un anneau pas mis a zero", |f| f.place(1, 100_000).unwrap().0[3] = u64::from_le_bytes(*b"sk-ant-x"), &[PLACES], "mis a zero"),
         ("une tete en retard", |f| f.tetes[1] -= 1, &[PLACES], "mis a zero"),

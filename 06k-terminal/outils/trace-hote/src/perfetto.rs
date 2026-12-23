@@ -167,7 +167,7 @@ pub fn perfetto(copie: &Copie, noms: &Nommeur, etat: &[String], sortie: &mut dyn
     // tourne entre deux événements : pas de piste plutôt qu'une fausse.
     if copie.entete.masque & Famille::Bascules.bit() != 0 {
         for (p, a) in copie.anneaux.iter().enumerate() {
-            let Some(premier) = a.evenements.first() else { continue };
+            let Some(premier) = a.lus.first() else { continue };
             let (mut qui, mut depuis) = (premier.tache, premier.tsc);
             let tranche = |liste: &mut Liste, qui: u32, debut, fin, detail: &str| {
                 if noms.genre(qui) == Some(Genre::Inactive) {
@@ -175,7 +175,7 @@ pub fn perfetto(copie: &Copie, noms: &Nommeur, etat: &[String], sortie: &mut dyn
                 }
                 liste.intervalle(piste_du_processeur(p), &noms.nom_de_tache(qui), debut, Some(fin), detail)
             };
-            for e in &a.evenements {
+            for e in &a.lus {
                 if let Fait::Bascule { vers, depart } = e.fait {
                     let detail = match depart {
                         Depart::Prete => "preemptee, reste prete",
