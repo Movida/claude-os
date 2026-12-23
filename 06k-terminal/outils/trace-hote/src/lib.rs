@@ -5,7 +5,11 @@
 //!     relecture de cette copie ;
 //!   - `temps` : le TSC en nanosecondes ;
 //!   - `verifier` : la trace se tient-elle ? Des faits qui doivent être
-//!     vrais dans tout noyau, quoi qu'il ait fait.
+//!     vrais dans tout noyau, quoi qu'il ait fait ;
+//!   - `noms`, `symboles`, `elf` : des noms à la place des numéros et des
+//!     adresses ;
+//!   - `chronologie` : la trace en texte, les appels système un par un, puis
+//!     en tableau.
 //!
 //! Il lit des octets qui viennent d'une machine peut-être figée au pire
 //! moment : rien n'est cru avant d'être vérifié, et une trace abîmée donne
@@ -14,6 +18,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chronologie;
 pub mod copie;
+pub mod elf;
+pub mod noms;
+pub mod symboles;
 pub mod temps;
 pub mod verifier;

@@ -3,17 +3,32 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use trace_hote::chronologie::{chronologie, liste_des_appels, tableau};
 use trace_hote::copie::{self, Copie, DESCRIPTEUR};
-use trace_hote::verifier::verifier;
+use trace_hote::elf::Elf;
+use trace_hote::noms::{self, Nommeur};
+use trace_hote::symboles::Symboles;
+use trace_hote::temps::Horloge;
+use trace_hote::verifier::{etat, verifier};
 
 const USAGE: &str = "\
-usage : trace-hote COMMANDE DOSSIER
+usage : trace-hote COMMANDE DOSSIER [OPTIONS]
 
 DOSSIER est une copie de la trace, prise machine arretee (`stop`) par le
 moniteur de QEMU. D'abord DOSSIER/descripteur.bin, puis ce que dit `regions`.
 
-  regions     les commandes pmemsave a donner au moniteur pour copier le reste
-  verifier    la trace se tient-elle ? (code 1 si non)
+  regions      les commandes pmemsave a donner au moniteur pour copier le reste
+  verifier     la trace se tient-elle ? (code 1 si non)
+  chronologie  une ligne par evenement
+  appels       une ligne par appel systeme : resultat et duree
+  tableau      par appel systeme : nombre, total, mediane, 99e centile, maximum
+
+  --noyau ELF        le noyau de la trace (verifie par son build-id), et
+  --symboles FICHIER ses symboles, la sortie de `nm -C -S ELF` : pour nommer
+                     les verrous et les endroits du code
+  --appels FICHIER   les noms des appels systeme, une ligne `numero nom` chacun
+  --tache QUI        chronologie, appels, tableau : cette tache seulement, par
+                     son nom, son tid, ou #n, son numero dans la trace
 ";
 
 /// Pourquoi l'outil s'arrête : un message, et son code de sortie.
@@ -35,30 +50,105 @@ impl From<io::Error> for Arret {
     }
 }
 
+fn fichier(chemin: &Path) -> Result<Vec<u8>, Arret> {
+    std::fs::read(chemin).map_err(|e| Arret(format!("{} : {e}", chemin.display()), 2))
+}
+
+fn texte(chemin: &str) -> Result<String, Arret> {
+    String::from_utf8(fichier(Path::new(chemin))?).map_err(|_| Arret(format!("{chemin} : pas du texte"), 2))
+}
+
+/// Les options, telles qu'écrites.
+#[derive(Default, PartialEq)]
+struct Options<'a> {
+    noyau: Option<&'a str>,
+    symboles: Option<&'a str>,
+    appels: Option<&'a str>,
+    tache: Option<&'a str>,
+}
+
+impl<'a> Options<'a> {
+    fn lire(mut arguments: &'a [String]) -> Option<Options<'a>> {
+        let mut o = Options::default();
+        while let [nom, valeur, reste @ ..] = arguments {
+            let option = match nom.as_str() {
+                "--noyau" => &mut o.noyau,
+                "--symboles" => &mut o.symboles,
+                "--appels" => &mut o.appels,
+                "--tache" => &mut o.tache,
+                _ => return None,
+            };
+            *option = Some(valeur);
+            arguments = reste;
+        }
+        arguments.is_empty().then_some(o)
+    }
+
+    /// Les noms qu'elles donnent, une fois l'ELF reconnu comme celui de la
+    /// trace.
+    fn nommeur<'c>(&self, copie: &'c Copie) -> Result<Nommeur<'c>, Arret> {
+        let mut noms = Nommeur::new(copie);
+        if let Some(f) = self.appels {
+            noms.appels = noms::lire_appels(&texte(f)?).map_err(|e| Arret(format!("{f}, {e}"), 2))?;
+        }
+        noms.noyau = match (self.noyau, self.symboles) {
+            (None, None) => None,
+            (Some(elf), Some(symboles)) => {
+                let lu = Elf::lire(fichier(Path::new(elf))?).ok_or(Arret(format!("{elf} : pas un ELF x86_64"), 2))?;
+                let attendu = copie.entete.build_id;
+                match lu.build_id() {
+                    Some(b) if b == attendu => Some((lu, Symboles::lire(&texte(symboles)?))),
+                    Some(b) => return Err(Arret(format!("{elf} n'est pas le noyau de cette trace : build-id {b}, la trace dit {attendu}"), 2)),
+                    None => return Err(Arret(format!("{elf} : pas de build-id (`--build-id` a l'edition de liens)"), 2)),
+                }
+            }
+            _ => return Err(Arret("--noyau et --symboles vont ensemble".into(), 2)),
+        };
+        Ok(noms)
+    }
+}
+
 fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
-    let [commande, dossier] = arguments else {
-        return Err(Arret(USAGE.into(), 2));
+    let usage = || Arret(USAGE.into(), 2);
+    let [commande, dossier, options @ ..] = arguments else {
+        return Err(usage());
     };
+    let options = Options::lire(options).ok_or_else(usage)?;
+    // Une option que la commande ignorerait est une faute, pas un détail.
+    let sans_noms = matches!(commande.as_str(), "regions" | "verifier");
+    if sans_noms && options != Options::default() {
+        return Err(usage());
+    }
     let chemin = Path::new(dossier);
-    match commande.as_str() {
+    let commande = match commande.as_str() {
         "regions" => {
-            let fichier = chemin.join(DESCRIPTEUR);
-            let descripteur = std::fs::read(&fichier).map_err(|e| Arret(format!("{} : {e}", fichier.display()), 2))?;
+            let descripteur = fichier(&chemin.join(DESCRIPTEUR))?;
             if dossier.contains(['"', '\\', '\n']) {
                 return Err(Arret(format!("{dossier:?} : un nom que le moniteur de QEMU ne saurait pas lire"), 2));
             }
             for r in copie::regions(&descripteur)? {
                 writeln!(sortie, "pmemsave {:#x} {} \"{dossier}/{}\"", r.adresse, r.octets, r.fichier)?;
             }
-            Ok(0)
+            return Ok(0);
         }
         "verifier" => {
             let bilan = verifier(&Copie::charger(chemin)?);
             write!(sortie, "{bilan}")?;
-            Ok(if bilan.ok() { 0 } else { 1 })
+            return Ok(if bilan.ok() { 0 } else { 1 });
         }
-        _ => Err(Arret(USAGE.into(), 2)),
+        "chronologie" => chronologie,
+        "appels" => liste_des_appels,
+        "tableau" => tableau,
+        _ => return Err(usage()),
+    };
+    let copie = Copie::charger(chemin)?;
+    let noms = options.nommeur(&copie)?;
+    // En tête de chaque texte, ce que la trace contient et ce qui y manque.
+    for l in etat(&copie, &Horloge::new(&copie.entete)) {
+        writeln!(sortie, "# {l}")?;
     }
+    commande(&copie, &noms, options.tache, sortie)?;
+    Ok(0)
 }
 
 fn main() -> ExitCode {

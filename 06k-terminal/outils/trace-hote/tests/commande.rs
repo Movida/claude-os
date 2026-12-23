@@ -1,0 +1,115 @@
+//! La ligne de commande : ce qu'elle écrit, et ses codes de sortie, dont se
+//! serviront le Makefile et la CI.
+
+mod commun;
+
+use commun::courte;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use trace::evenement::Fait;
+
+/// Un dossier à cet essai, où ranger `fichiers`.
+fn dossier(nom: &str, fichiers: impl IntoIterator<Item = (String, Vec<u8>)>) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(nom);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (nom, octets) in fichiers {
+        std::fs::write(d.join(nom), octets).unwrap();
+    }
+    d
+}
+
+/// Lance l'outil dans `ou`. Rend le code, la sortie et l'erreur.
+fn lancer(ou: &Path, arguments: &[&str]) -> (i32, String, String) {
+    let s = Command::new(env!("CARGO_BIN_EXE_trace-hote")).current_dir(ou).args(arguments).output().unwrap();
+    (s.status.code().unwrap(), String::from_utf8(s.stdout).unwrap(), String::from_utf8(s.stderr).unwrap())
+}
+
+#[test]
+fn regions() {
+    let mut fichiers = courte().fichiers();
+    // À ce moment-là, le descripteur est seul.
+    fichiers.retain(|nom, _| nom == "descripteur.bin");
+    let d = dossier("regions", fichiers);
+    let (code, sortie, _) = lancer(&d, &["regions", "."]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        sortie,
+        "\
+pmemsave 0x400000 8192 \"./noms.bin\"
+pmemsave 0x10000000 4194304 \"./anneau-0-0.bin\"
+pmemsave 0x11000000 4194304 \"./anneau-1-0.bin\"
+"
+    );
+    // Le reste manque : illisible (2), pas « ne se tient pas » (1).
+    let (code, _, erreur) = lancer(&d, &["verifier", "."]);
+    assert_eq!(code, 2);
+    assert!(erreur.starts_with("trace-hote : noms.bin : "), "{erreur}");
+}
+
+#[test]
+fn les_codes_de_sortie() {
+    let mut f = courte();
+    let juste = dossier("juste", f.fichiers());
+    // La tâche 11, qui tourne sur le processeur 1, agit sur le 0.
+    f.noter(100, 0, 11, Fait::AppelEntree { numero: 0 });
+    let fausse = dossier("fausse", f.fichiers());
+    let (code, sortie, _) = lancer(&juste, &["verifier", "."]);
+    assert_eq!((code, sortie.contains("ECHEC")), (0, false), "{sortie}");
+    let (code, sortie, _) = lancer(&fausse, &["verifier", "."]);
+    assert_eq!((code, sortie.contains("ECHEC")), (1, true), "{sortie}");
+    // Les fautes de frappe, et les options qu'une commande ignorerait.
+    for arguments in [
+        &[][..],
+        &["verifier"],
+        &["autre", "."],
+        &["appels", ".", "--tache"],
+        &["appels", ".", "--autre", "x"],
+        &["verifier", ".", "--tache", "sh"],
+        &["regions", ".", "--appels", "x"],
+    ] {
+        let (code, sortie, erreur) = lancer(&juste, arguments);
+        assert_eq!((code, sortie.as_str()), (2, ""), "{arguments:?}");
+        assert!(erreur.starts_with("trace-hote : usage : "), "{erreur}");
+    }
+}
+
+#[test]
+fn les_noms_en_option() {
+    let d = dossier("noms", courte().fichiers());
+    let appels = concat!(env!("CARGO_MANIFEST_DIR"), "/appels-linux-x86_64.txt");
+    let (code, sortie, _) = lancer(&d, &["appels", ".", "--appels", appels, "--tache", "claude"]);
+    assert_eq!(code, 0);
+    let lignes: Vec<_> = sortie.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lignes, ["          1.500  claude/310               read = 5 <6.500>"]);
+    let (code, sortie, _) = lancer(&d, &["tableau", ".", "--appels", appels]);
+    assert!(code == 0 && sortie.lines().any(|l| l.starts_with("read ")), "{sortie}");
+
+    // Un ELF qui n'est pas le noyau de la trace donnerait des noms faux, avec
+    // aplomb : refusé.
+    let outil = env!("CARGO_BIN_EXE_trace-hote");
+    std::fs::write(d.join("symboles"), "").unwrap();
+    let (code, _, erreur) = lancer(&d, &["chronologie", ".", "--noyau", outil, "--symboles", "symboles"]);
+    assert_eq!(code, 2);
+    assert!(erreur.contains("build-id"), "{erreur}");
+    let (code, _, erreur) = lancer(&d, &["chronologie", ".", "--noyau", "symboles", "--symboles", "symboles"]);
+    assert_eq!((code, erreur.as_str()), (2, "trace-hote : symboles : pas un ELF x86_64\n"));
+    let (code, _, erreur) = lancer(&d, &["chronologie", ".", "--noyau", outil]);
+    assert_eq!((code, erreur.as_str()), (2, "trace-hote : --noyau et --symboles vont ensemble\n"));
+}
+
+/// `trace-hote chronologie ... | head -1` : pas un message d'erreur.
+#[test]
+fn un_lecteur_qui_s_en_va() {
+    use std::process::Stdio;
+    let mut f = courte();
+    for _ in 0..50_000 {
+        f.noter(10, 0, 1, Fait::Reveil { tache: 11, processeur: 0 });
+    }
+    let d = dossier("tube", f.fichiers());
+    let mut outil = Command::new(env!("CARGO_BIN_EXE_trace-hote"));
+    let mut outil = outil.current_dir(&d).args(["chronologie", "."]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    drop(outil.stdout.take());
+    let s = outil.wait_with_output().unwrap();
+    assert_eq!((s.status.code(), s.stderr.as_slice()), (Some(0), &b""[..]));
+}

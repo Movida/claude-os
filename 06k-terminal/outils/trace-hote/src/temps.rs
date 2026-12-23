@@ -71,6 +71,13 @@ impl Horloge {
 /// que mesurent nos événements tient entre la microseconde et la seconde.
 pub struct Microsecondes(pub i64);
 
+impl Microsecondes {
+    /// Une durée. Au-delà de 292 ans (un TSC abîmé), elle s'arrête là.
+    pub fn duree(ns: u64) -> Microsecondes {
+        Microsecondes(i64::try_from(ns).unwrap_or(i64::MAX))
+    }
+}
+
 impl fmt::Display for Microsecondes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.0.unsigned_abs();
