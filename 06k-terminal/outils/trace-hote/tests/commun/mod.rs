@@ -12,6 +12,8 @@
 
 #![allow(dead_code)]
 
+pub mod json;
+
 use std::collections::HashMap;
 use std::io;
 use trace::anneau::{Geometrie, OCTETS_PAR_BLOC, Plein};

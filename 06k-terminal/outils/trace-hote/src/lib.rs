@@ -9,7 +9,8 @@
 //!   - `noms`, `symboles`, `elf` : des noms à la place des numéros et des
 //!     adresses ;
 //!   - `chronologie` : la trace en texte, les appels système un par un, puis
-//!     en tableau.
+//!     en tableau ;
+//!   - `perfetto` : la trace pour une visionneuse.
 //!
 //! Il lit des octets qui viennent d'une machine peut-être figée au pire
 //! moment : rien n'est cru avant d'être vérifié, et une trace abîmée donne
@@ -22,6 +23,7 @@ pub mod chronologie;
 pub mod copie;
 pub mod elf;
 pub mod noms;
+pub mod perfetto;
 pub mod symboles;
 pub mod temps;
 pub mod verifier;

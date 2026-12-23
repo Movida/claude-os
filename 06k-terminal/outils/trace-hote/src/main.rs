@@ -7,6 +7,7 @@ use trace_hote::chronologie::{chronologie, liste_des_appels, tableau};
 use trace_hote::copie::{self, Copie, DESCRIPTEUR};
 use trace_hote::elf::Elf;
 use trace_hote::noms::{self, Nommeur};
+use trace_hote::perfetto::perfetto;
 use trace_hote::symboles::Symboles;
 use trace_hote::temps::Horloge;
 use trace_hote::verifier::{etat, verifier};
@@ -22,6 +23,7 @@ moniteur de QEMU. D'abord DOSSIER/descripteur.bin, puis ce que dit `regions`.
   chronologie  une ligne par evenement
   appels       une ligne par appel systeme : resultat et duree
   tableau      par appel systeme : nombre, total, mediane, 99e centile, maximum
+  perfetto     du JSON pour ui.perfetto.dev
 
   --noyau ELF        le noyau de la trace (verifie par son build-id), et
   --symboles FICHIER ses symboles, la sortie de `nm -C -S ELF` : pour nommer
@@ -116,7 +118,7 @@ fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
     let options = Options::lire(options).ok_or_else(usage)?;
     // Une option que la commande ignorerait est une faute, pas un détail.
     let sans_noms = matches!(commande.as_str(), "regions" | "verifier");
-    if sans_noms && options != Options::default() {
+    if sans_noms && options != Options::default() || commande == "perfetto" && options.tache.is_some() {
         return Err(usage());
     }
     let chemin = Path::new(dossier);
@@ -139,6 +141,12 @@ fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
         "chronologie" => chronologie,
         "appels" => liste_des_appels,
         "tableau" => tableau,
+        "perfetto" => {
+            let copie = Copie::charger(chemin)?;
+            let etat = etat(&copie, &Horloge::new(&copie.entete));
+            perfetto(&copie, &options.nommeur(&copie)?, &etat, sortie)?;
+            return Ok(0);
+        }
         _ => return Err(usage()),
     };
     let copie = Copie::charger(chemin)?;

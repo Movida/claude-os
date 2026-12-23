@@ -84,6 +84,8 @@ fn les_noms_en_option() {
     assert_eq!(lignes, ["          1.500  claude/310               read = 5 <6.500>"]);
     let (code, sortie, _) = lancer(&d, &["tableau", ".", "--appels", appels]);
     assert!(code == 0 && sortie.lines().any(|l| l.starts_with("read ")), "{sortie}");
+    let (code, sortie, _) = lancer(&d, &["perfetto", "."]);
+    assert!(code == 0 && sortie.starts_with('{') && sortie.contains("\"traceEvents\""), "{sortie:.200}");
 
     // Un ELF qui n'est pas le noyau de la trace donnerait des noms faux, avec
     // aplomb : refusé.
