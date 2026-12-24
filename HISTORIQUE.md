@@ -39,6 +39,7 @@ Plus tard :
 - [Tous les choix de conception](DECISIONS.md), étape par étape, une ligne chacun.
 - [La relecture globale](historique/relecture-globale.md) (2 novembre 2026) : le projet face à ses volontés de départ, pendant 6h.
 - [Les soldes](historique/soldes.md) (novembre 2026) : tout ce qui avait été mis de côté, réglé avant 6k ; puis [la refonte](plans/refonte/plan.md) (décembre 2026), qui a remis chaque correction dans son étape.
+- [La même image partout](historique/image.md) (décembre 2026) : pourquoi un commit donnait plusieurs images, et ce qui le vérifie maintenant.
 - [Les plans et les relectures](plans/LISEZMOI.md), écrits avant et après chaque étape.
 
 ## Ce qui reste à faire

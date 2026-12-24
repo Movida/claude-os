@@ -60,6 +60,18 @@ make run      # démarre dans QEMU
 
 Pour vérifier toutes les étapes d'un coup, comme la CI : `./verifier.sh`. Les tests sur la machine hôte y tournent sous un Linux figé, celui dont le noyau imite le comportement (6.18.33) : quand la machine a un autre noyau, dans une machine virtuelle sur son propre système de fichiers (`outils/linux-de-reference.sh` ; `sudo` sans mot de passe, et KVM pour aller vite).
 
+### Vérifier l'image soi-même
+
+Un commit donne la même image, octet pour octet, sur tout Linux x86_64 dont la glibc est au moins la 2.38. `empreintes/` dit ce qu'elle contient, étape par étape : l'empreinte du chargeur, du noyau, de chaque programme, puis de l'image entière.
+
+```sh
+make -C 06j-multiprocesseur
+outils/empreintes.sh 06j-multiprocesseur > /tmp/obtenue.txt
+outils/empreintes.sh --comparer empreintes/06j-multiprocesseur.txt /tmp/obtenue.txt    # rien : c'est la même
+```
+
+Cela prouve que cette source donne cette image, sans que l'image soit publiée : elle contient `claude`. Le message signé de chaque tag `etape-NN` finit par l'empreinte de son image. Cela ne prouve pas que ce qu'on télécharge est sain (Rust, les 24 paquets d'Ubuntu de `outils/chaine-c-20261024.sha256`, `claude`) : seulement que tout le monde a pris les mêmes octets. La CI construit chaque image deux fois, sur Ubuntu 24.04 et sur Debian 13 (`outils/deux-systemes.sh`, qui demande Docker).
+
 L'étape 6d télécharge le binaire officiel de Claude Code (paquet npm, empreinte SHA-256 vérifiée) dans `~/.cache/claude-os`. Ce binaire appartient à Anthropic : il n'est ni commité ni redistribué par ce dépôt.
 
 ## Comment le projet est écrit

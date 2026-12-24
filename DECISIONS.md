@@ -316,3 +316,9 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Munmap rend les pages en lecture, comme Linux
 - Le tas et le générateur gardent un seul verrou : la contention mesurée ne demande rien de plus
 - Une entrée de rappel sûre, qui se retire d'elle-même de sa file ; écartés : des pointeurs bruts chez chaque appelant
+
+## En cours
+
+- Une image se vérifie par la liste des empreintes de ses morceaux ; écartés : une seule empreinte, publier l'image
+- Les empreintes d'une étape s'écrivent à sa clôture ; écarté : à chaque commit, où tout rebase deviendrait un conflit
+- L'étape ouverte est construite deux fois, sur Ubuntu et sur Debian, avec des leurres pour les outils du système ; écarté : deux fois la même machine

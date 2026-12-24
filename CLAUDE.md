@@ -34,7 +34,7 @@ Le dépôt (github.com/Movida/claude-os) doit se lire étape par étape.
 
 ## À ne jamais oublier
 
-- Rien de la machine n'entre dans l'image : ni outil (`outils/chaine-c.sh`), ni chemin.
+- Rien de la machine n'entre dans l'image : ni outil (`outils/chaine-c.sh`), ni chemin, ni date. `empreintes/` a la liste de chaque étape, écrite à sa clôture ; `verifier.sh` la compare.
 - Linux 6.18.33 est notre référence : ses sources se lisent dans cette version (`stable/linux.git`, `?h=v6.18.33`), pas v6.18 : la série stable change des comportements.
 - Un test qui peut s'emballer se lance avec `ulimit -v` et `timeout`. Deux QEMU à la fois au plus, et rien ne se construit pendant qu'une vérification tourne.
 - Le binaire `claude` : jamais commité ni publié. Jamais de trace `strace` de `claude` gardée ou montrée (elle pourrait contenir un jeton).
