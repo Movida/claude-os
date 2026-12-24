@@ -2,7 +2,8 @@
 # démarrée dans QEMU sans écran ; on vérifie que serial.log contient bien
 # chaque ligne de son fichier attendu.txt. Une étape qui a des tests sur la
 # machine hôte ou des scénarios de panne les passe aussi (`make tests-hote`,
-# `make tests-qemu`, voir verifier.sh).
+# `make tests-qemu`, voir verifier.sh). Et chaque image est construite deux
+# fois, sur deux systèmes : les mêmes octets (outils/deux-systemes.sh).
 name: QEMU
 
 on: [push, pull_request]
@@ -110,3 +111,31 @@ jobs:
         if: failure()
         run: |
           grep -E ': ECHEC$|^ECHEC ' verifier.log | sort -s -t' ' -k1,1r | awk '!vu[$0]++' | sed 's/^/::error::/'
+  # Un travail à part : il finit bien avant l'autre, et dit « l'image dépend du
+  # système » même quand un test échoue. Rien n'en sort que son journal : un
+  # fichier joint à une action d'un dépôt public se télécharge, et l'image
+  # contient `claude`, qu'on ne redistribue pas.
+  deux-systemes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Installer nasm et gcc
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc libc6-dev
+      - name: Installer Rust
+        run: cd 03-noyau-rust/noyau && rustup toolchain install
+      # La chaîne C que l'autre travail garde ; absente du cache, make la
+      # télécharge.
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/claude-os/chaine-c-*
+          key: chaine-c-${{ hashFiles('outils/chaine-c-*.sha256') }}
+      - name: Construire chaque image sur deux systemes
+        run: |
+          set -o pipefail
+          outils/deux-systemes.sh 2>&1 | tee deux-systemes.log
+      - name: Dire les echecs dans les annotations
+        if: failure()
+        # Pas d'ECHEC : une commande est tombée d'elle-même (docker, apt-get,
+        # tar), et ses dernières lignes disent laquelle.
+        run: |
+          { grep '^ECHEC ' deux-systemes.log || tail -n 5 deux-systemes.log; } | sed 's/^/::error::/'
