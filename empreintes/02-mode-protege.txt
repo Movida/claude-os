@@ -1,0 +1,3 @@
+# 02-mode-protege
+# nasm de la machine
+0f5e08c7edf4e150979408ad8706e2491b02abd74f5947d3a789482a0ac66ebc  image

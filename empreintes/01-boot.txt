@@ -1,0 +1,3 @@
+# 01-boot
+# nasm de la machine
+139bb608d08158abc8bdada2d867309d4c0802c8465a58f38ffa02e43638823a  image

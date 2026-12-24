@@ -1,0 +1,6 @@
+# 03-noyau-rust
+# rustc 1.99.1 (58cf8f9c3 2026-10-13)
+# nasm de la machine
+d442ea66c3e8ea06d969bb0f24b52d29a66fb717a77cac1b72efcdd72f6f50c6  chargeur
+2ba74e99c7d95ac2c66458dfec225d87215bc45012ba7632d2051b233b7f6a3c  noyau
+f9e0dc24978b9499762be39ed051f53fb18641c803e0a26cc0cc291093f45e1c  image

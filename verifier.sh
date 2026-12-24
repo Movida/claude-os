@@ -14,6 +14,8 @@
 # lettre de sous-étape avant le nom (`06a-memoire/`) ; d'où le motif
 # [0-9][0-9]*-*/. L'ordre alphabétique est celui des étapes.
 echec=0
+# La dernière étape : la seule qui peut être encore ouverte.
+derniere=$(ls -d [0-9][0-9]*-*/ | tail -n 1)
 for etape in [0-9][0-9]*-*/; do
     etape=${etape%/}
     [ -f "$etape/attendu.txt" ] || continue
@@ -49,6 +51,24 @@ for etape in [0-9][0-9]*-*/; do
             echo "ECHEC  $etape : des sources de cette machine dans le noyau : ${ailleurs:-aucune trouvee, pas meme les siennes}"
             echec=1
         fi
+    fi
+    # L'image est celle que le dépôt annonce, morceau par morceau
+    # (outils/empreintes.sh). Le même commit la redonne partout : un écart
+    # vient d'un outil de cette machine entré dans la construction, ou d'une
+    # étape close qu'on a modifiée. Seule la dernière étape, encore ouverte,
+    # peut n'avoir pas sa liste (outils/deux-systemes.sh la construit deux
+    # fois) : une étape close sans elle ne serait plus contrôlée, sans que rien
+    # ne le dise.
+    if [ -f "empreintes/$etape.txt" ]; then
+        obtenue=$(mktemp)
+        if ! ecarts=$(outils/empreintes.sh "$etape" 2>&1 > "$obtenue" && outils/empreintes.sh --comparer "empreintes/$etape.txt" "$obtenue"); then
+            echo "ECHEC  $etape : l'image n'est pas celle d'empreintes/$etape.txt : $(echo "$ecarts" | tr '\n' ';')"
+            echec=1
+        fi
+        rm -f "$obtenue"
+    elif [ "$etape/" != "$derniere" ]; then
+        echo "ECHEC  $etape : une etape close, sans empreintes/$etape.txt"
+        echec=1
     fi
     rm -f "$etape/serial.log"
     # Le temps laissé au démarrage : 2 s, ou ce que dit l'étape (`make

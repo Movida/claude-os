@@ -1,0 +1,3 @@
+# 02-mode-long
+# nasm de la machine
+dac60e0d9e3257c046d0e77d0e8728f2577761c5495474617675be15e8a4444f  image
