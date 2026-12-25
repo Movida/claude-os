@@ -18,7 +18,7 @@
 //!
 //! « rsp + 48 » est LE HAUT DU CADRE : la valeur qu'aura RSP une fois la
 //! fonction revenue. L'adresse de retour est juste dessous, à rsp + 48 - 8.
-//! Dérouler une pile, c'est chercher la ligne de l'adresse où
+//! Dérouler une pile (derouleur.rs), c'est chercher la ligne de l'adresse où
 //! l'on est, lire ce mot, et recommencer chez l'appelant.
 //!
 //! C'est l'ORC de Linux (`arch/x86/include/asm/orc_types.h`,
