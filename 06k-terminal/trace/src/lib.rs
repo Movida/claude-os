@@ -19,11 +19,13 @@
 //!   - `descripteur` : le point de départ du lecteur, qui dit où est tout
 //!     le reste ;
 //!   - `reglages` : ce qu'on allume, lu dans un fichier (`/etc/trace`).
+//! Et, dans l'autre sens, ce que l'hôte prépare pour le noyau :
+//!   - `table` : la table des piles, que fabrique outils/table-des-piles.
 //! Elle ne touche à aucune mémoire. L'écriture (réserver une place par
-//! `xadd`, lire le TSC, l'`unsafe`) est dans le noyau ; la lecture d'une
-//! copie, dans outils/trace-hote. Elle ne connaît ni Linux, ni le nombre de
-//! processeurs de la machine, ni `claude` : un autre noyau la reprend en
-//! copiant le dossier.
+//! `xadd`, lire le TSC, l'`unsafe`) est dans le noyau, comme la lecture des
+//! piles ; celle d'une copie, dans outils/trace-hote. Elle ne connaît ni
+//! Linux, ni le nombre de processeurs de la machine, ni `claude` : un autre
+//! noyau la reprend en copiant le dossier.
 //!
 //! TOUT EST EN MOTS DE 64 BITS, petit-boutistes. Le noyau garde ses anneaux
 //! et son descripteur comme des tableaux d'`AtomicU64` : une écriture d'un
@@ -47,3 +49,4 @@ pub mod evenement;
 pub mod noms;
 pub mod pile;
 pub mod reglages;
+pub mod table;
