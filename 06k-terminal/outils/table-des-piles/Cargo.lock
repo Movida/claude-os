@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "table-des-piles"
 version = "0.1.0"
+dependencies = [
+ "trace",
+]
+
+[[package]]
+name = "trace"
+version = "0.1.0"

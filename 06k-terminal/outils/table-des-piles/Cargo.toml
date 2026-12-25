@@ -7,6 +7,9 @@ name = "table-des-piles"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+trace = { path = "../../trace" }
+
 # Les règles du noyau (../../clippy.toml) ne valent pas ici : un programme
 # de l'hôte a le droit d'allouer, et de s'arrêter s'il n'y a plus de mémoire.
 [lints.clippy]
