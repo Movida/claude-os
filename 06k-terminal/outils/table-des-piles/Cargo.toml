@@ -1,0 +1,13 @@
+# L'outil de l'hôte qui fabrique la table des piles du noyau (../../trace,
+# table.rs) à partir de son ELF : l'`objtool` de Linux, réduit à ce qui nous
+# sert. Un programme ordinaire, avec la bibliothèque standard de Rust et rien
+# d'autre : ni crate, ni `unsafe`, ni autre programme à lancer.
+[package]
+name = "table-des-piles"
+version = "0.1.0"
+edition = "2024"
+
+# Les règles du noyau (../../clippy.toml) ne valent pas ici : un programme
+# de l'hôte a le droit d'allouer, et de s'arrêter s'il n'y a plus de mémoire.
+[lints.clippy]
+all = { level = "allow", priority = -1 }

@@ -1,0 +1,7 @@
+# Même version de Rust que le noyau (../../noyau) et que le format
+# (../../trace), compilé dans les deux.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy"]
+targets = ["x86_64-unknown-none"]

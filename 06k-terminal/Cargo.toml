@@ -19,7 +19,7 @@
 [workspace]
 resolver = "3"
 members = ["crypto", "fichiers", "formats", "inet", "noyau", "roue", "trace", "wasm", "zones"]
-exclude = ["bonjour", "bonjour-tcp", "lecteur", "outils/trace-hote"]
+exclude = ["bonjour", "bonjour-tcp", "lecteur", "outils/trace-hote", "outils/table-des-piles"]
 
 # panic = "abort" : en cas de panique, pas de « déroulement » de la pile
 # (unwinding), qui demanderait une bibliothèque d'exécution qu'on n'a pas.
