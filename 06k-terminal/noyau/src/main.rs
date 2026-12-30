@@ -137,6 +137,11 @@ mod appel_systeme;
 #[allow(unsafe_code)]
 mod tache;
 
+// La trace : une place réservée par `xadd`, et des anneaux que l'hôte lit
+// dans la mémoire de la machine.
+#[allow(unsafe_code)]
+mod traceur;
+
 // Tout le reste : sans unsafe.
 mod appels_fichiers;
 mod appels_reseau;

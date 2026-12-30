@@ -613,6 +613,7 @@ fn gerer_un_vecteur(vecteur: usize, depuis_programme: bool, rip: u64) {
             // sa file des prêtes (tache::tic).
             if crate::processeur::courant().numero == 0 {
                 horloge::tic();
+                crate::traceur::tic();
             }
             // LOC : le timer de l'APIC (celui du PIT, sans APIC, compte comme
             // l'IRQ 0, irq.rs).

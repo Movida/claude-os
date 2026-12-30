@@ -75,6 +75,7 @@ use crate::partage::Arc;
 use crate::programmes::NomCourt;
 use crate::verrou::Verrou;
 use crate::vmalloc::Pile;
+use trace::noms::{Genre, Identite, TAILLE_NOM};
 use crate::{cpu, gdt, ordonnanceur, pagination, processeur, processus, signaux};
 
 global_asm!(
@@ -169,6 +170,10 @@ pub struct Tache {
     /// processus pour le fil principal. 0 pour une tâche du noyau (les
     /// programmes ne la voient pas).
     tid: u32,
+    /// Son numéro dans la trace (traceur.rs) : à elle seule, et jamais
+    /// réutilisé. Le tid ne suffit pas : toutes les tâches du noyau, et les
+    /// inactives, ont le tid 0.
+    trace: u32,
     /// La tâche inactive d'un processeur (celle qui prend le processeur
     /// quand aucune autre n'est prête) : elle n'entre jamais dans une file
     /// des prêtes ni dans la table des tâches, et n'attend personne. Elle ne
@@ -182,7 +187,8 @@ pub struct Tache {
     /// Ce qui attend, au démarrage, se fait dans init (main.rs).
     inactive: bool,
     /// Son nom, pour les messages : celui du programme (le `comm` de
-    /// Linux), ou celui de la tâche du noyau.
+    /// Linux), ou celui de la tâche du noyau. S'écrit par `renommer_tache`,
+    /// qui le dit aussi à la trace.
     nom: Verrou<NomCourt>,
     /// Le RSP rangé par `basculer` quand elle ne s'exécute pas. Lu et écrit
     /// seulement par `basculer_vers`, interruptions coupées, sur un seul
@@ -451,8 +457,18 @@ impl Tache {
     fn brute(tid: u32, inactive: bool, nom: NomCourt, pile: Option<Pile>, haut: u64, espace: u64,
              processus: Option<Arc<crate::processus::Entree>>, programme: Option<UnsafeCell<EtatProgramme>>,
              attendant: Option<Arc<Tache>>, sur_processeur: bool, affinite: u64) -> Tache {
+        // Les numéros de la trace partent de 1 : 0 y veut dire « aucune
+        // tâche ». Donnés même trace éteinte (une addition par tâche créée) :
+        // elle s'allume alors que des tâches existent déjà. Quatre milliards
+        // de tâches plus tard, ils recommencent, en sautant le 0.
+        static PROCHAIN: AtomicU32 = AtomicU32::new(1);
+        let trace = match PROCHAIN.fetch_add(1, Ordering::Relaxed) {
+            0 => PROCHAIN.fetch_add(1, Ordering::Relaxed),
+            n => n,
+        };
         Tache {
             tid,
+            trace,
             inactive,
             nom: Verrou::new(nom),
             contexte: UnsafeCell::new(0),
@@ -559,6 +575,31 @@ impl Tache {
 
     pub fn nom(&self) -> NomCourt {
         *self.nom.verrouiller()
+    }
+
+    /// Son numéro dans la trace.
+    #[inline]
+    pub fn numero_de_trace(&self) -> u32 {
+        self.trace
+    }
+
+    /// Dit son nom à la trace (traceur.rs). `nom` : la garde de son verrou,
+    /// tenu jusqu'à ce que la trace l'ait écrit. Sinon, deux changements de
+    /// nom en même temps pourraient finir dans un ordre ici, et dans l'autre
+    /// là-bas.
+    fn nommer_dans_la_trace(&self, nom: &crate::verrou::Garde<'_, NomCourt>) {
+        let genre = if self.inactive {
+            Genre::Inactive
+        } else if self.processus.is_some() {
+            Genre::Programme
+        } else {
+            Genre::Noyau
+        };
+        let mut octets = [0; TAILLE_NOM];
+        let court = nom.octets();
+        octets[..court.len()].copy_from_slice(court);
+        let pid = self.processus.as_ref().map_or(0, |p| p.pid());
+        crate::traceur::nommer(&Identite { tache: self.trace, tid: self.tid, pid, genre, nom: octets });
     }
 
     /// Ajoute `ns` nanosecondes à son temps de calcul (ordonnanceur.rs), et
@@ -959,6 +1000,18 @@ pub fn inactive_secondaire(numero: usize) -> Option<Arc<Tache>> {
 pub fn pour_chaque(mut f: impl FnMut(&Arc<Tache>)) {
     for t in TOUTES.verrouiller().iter() {
         f(t);
+    }
+}
+
+/// Dit à la trace, qui s'allume, le nom de toutes les tâches qui existent :
+/// celles de la table, et les inactives, qui n'y sont pas.
+pub fn nommer_toutes() {
+    pour_chaque(|t| t.nommer_dans_la_trace(&t.nom.verrouiller()));
+    for n in (0..processeur::MAX).filter(|n| processeur::masque_en_service() >> n & 1 != 0) {
+        // SAFETY: l'inactive d'un processeur en service existe, et ne meurt
+        // jamais.
+        let t = unsafe { &*processeur::zone(n).inactive.load(Ordering::Relaxed) };
+        t.nommer_dans_la_trace(&t.nom.verrouiller());
     }
 }
 
@@ -1531,6 +1584,9 @@ const RFLAGS_INITIAL: u64 = 1 << 9 | 1 << 1;
 fn demarrer(t: &Arc<Tache>) {
     // La place est réservée : il n'y a jamais plus de tâches que de piles.
     TOUTES.verrouiller().ajouter_dans_la_place(t.clone());
+    // Une fois dans la table, et pas avant : si la trace s'allume en ce
+    // moment, ou son parcours de la table la nomme, ou nous (traceur.rs).
+    t.nommer_dans_la_trace(&t.nom.verrouiller());
     crate::statistiques::compter_creation();
     ordonnanceur::rendre_prete(t.clone());
 }
@@ -1989,7 +2045,11 @@ pub fn renommer(nom: NomCourt) {
 /// Change le nom de `t` ; celui d'un fil principal est aussi gardé par son
 /// processus (/proc/<pid>/comm, après la fin de ce fil).
 fn renommer_tache(t: &Tache, nom: NomCourt) {
-    *t.nom.verrouiller() = nom;
+    {
+        let mut ancien = t.nom.verrouiller();
+        *ancien = nom;
+        t.nommer_dans_la_trace(&ancien);
+    }
     if let Some(p) = &t.processus
         && p.pid() == t.tid
     {

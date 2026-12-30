@@ -31,6 +31,7 @@ dependencies = [
  "formats",
  "inet",
  "roue",
+ "trace",
  "wasm",
  "zones",
 ]

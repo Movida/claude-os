@@ -1,0 +1,6 @@
+# La trace du noyau dans l'essai qui la verifie (make tests-trace). De
+# petits anneaux (131 072 evenements par processeur) : ils suffisent a la
+# charge, et se copient plus vite.
+familles appels
+blocs 1
+plein ecraser

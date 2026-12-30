@@ -27,6 +27,9 @@ crypto = { path = "../crypto" }
 # La roue des minuteurs de Linux (6h), notre propre bibliothèque, sans
 # unsafe, testée sur l'hôte contre un modèle naïf.
 roue = { path = "../roue" }
+# Le format de la trace (6k), notre propre bibliothèque, sans unsafe, testée
+# sur l'hôte. L'outil de l'hôte (../outils/trace-hote) lit avec la même.
+trace = { path = "../trace" }
 
 # Les scénarios de `make tests-qemu` : des versions du noyau qui
 # provoquent exprès une situation à tester (voir src/main.rs).

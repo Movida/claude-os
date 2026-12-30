@@ -24,12 +24,13 @@ use crate::descripteurs::Descripteurs;
 use crate::faillible::{self, VecFaillible};
 use crate::memoire::Acces;
 use crate::partage::Arc;
-use crate::{appels_fichiers, chargeur_elf, demarrage, pages, pile, processus, tache, vfs, wasi};
+use crate::{appels_fichiers, chargeur_elf, demarrage, pages, pile, processus, tache, traceur, vfs, wasi};
 use fichiers::Identite;
 use alloc::vec::Vec;
 use core::fmt;
 use fichiers::montages::Objet;
 use fichiers::tmpfs::Numero;
+use trace::reglages::Reglages;
 
 /// L'environnement des programmes : de quoi savoir où est le dossier
 /// personnel (/home/utilisateur, à l'utilisateur 1000, voir archive.txt),
@@ -43,6 +44,9 @@ const ENVIRONNEMENT: &[&[u8]] = &[b"HOME=/home/utilisateur", b"TERM=linux"];
 /// laisser un fichier géant remplir le tas du noyau.
 const DEMARRAGE: &[u8] = b"/etc/demarrage";
 const DEMARRAGE_MAX: u64 = 64 << 10;
+/// Les réglages de la trace (`trace::reglages`) ; absent : pas de trace.
+const TRACE: &[u8] = b"/etc/trace";
+const TRACE_MAX: u64 = 4 << 10;
 
 /// L'identité des programmes : l'utilisateur 1000 (pile.rs).
 const IDENTITE: Identite = Identite { uid: pile::UTILISATEUR as u32, gid: pile::GROUPE as u32 };
@@ -131,7 +135,11 @@ pub fn demarrer() {
                     bilan.dossiers, bilan.fichiers, bilan.liens_symboliques, bilan.liens_physiques,
                     if bilan.refusees > 0 { " (des entrees refusees)" } else { "" }, rendus >> 10);
     }
-    let texte = match lire_demarrage() {
+    // Avant de lancer quoi que ce soit : la trace voit tout, et ses anneaux
+    // sont pris avant que le lanceur ne compte la mémoire que rend chaque
+    // programme (ils ne sont jamais rendus).
+    allumer_la_trace();
+    let texte = match lire_reglages(DEMARRAGE, DEMARRAGE_MAX) {
         Ok(t) => t,
         // Linux, sans init, panique (« No working init found ») : ici, le
         // noyau le dit et continue (il n'a plus rien à faire, mais le
@@ -684,10 +692,33 @@ fn tampon_pour(ligne: &[u8]) -> Option<Vec<u8>> {
     faillible::remplie(formats::commande::taille_tampon(ligne), 0).ok()
 }
 
-/// Le contenu de /etc/demarrage, lu en root (comme `init` lit son
-/// `inittab`), dans un bloc du tas.
-fn lire_demarrage() -> Result<Vec<u8>, fichiers::Erreur> {
-    let (n, _, _trouve) = appels_fichiers::trouver_pour(Identite::ROOT, DEMARRAGE)?;
+/// Allume la trace du noyau (traceur.rs) si l'archive la demande, par un
+/// /etc/trace. Un réglage qu'on ne comprend pas la laisse éteinte, et le
+/// dit ; le démarrage continue.
+fn allumer_la_trace() {
+    let sans = |raison: &dyn fmt::Display| afficherln!("[noyau] Pas de trace : {}{}", Nom(TRACE), raison);
+    let texte = match lire_reglages(TRACE, TRACE_MAX) {
+        Ok(t) => t,
+        Err(fichiers::Erreur::ENOENT) => return,
+        Err(e) => return sans(&format_args!(" illisible (errno {}).", e.errno())),
+    };
+    let r = match Reglages::lire(&texte) {
+        Ok(r) => r,
+        Err(faute) => return sans(&format_args!(", {faute}.")),
+    };
+    match traceur::allumer(&r) {
+        Ok(()) => afficherln!(
+            "[noyau] Trace allumee : {r} ; descripteur a {:#x}.",
+            traceur::adresse_du_descripteur()
+        ),
+        Err(raison) => sans(&format_args!(" la demande, mais {raison}.")),
+    }
+}
+
+/// Le contenu d'un fichier de réglages du noyau (`chemin`, `max` octets au
+/// plus), lu en root (comme `init` lit son `inittab`), dans un bloc du tas.
+fn lire_reglages(chemin: &[u8], max: u64) -> Result<Vec<u8>, fichiers::Erreur> {
+    let (n, _, _trouve) = appels_fichiers::trouver_pour(Identite::ROOT, chemin)?;
     let (mode, taille) = vfs::avec(|fs, _| {
         let a = fs.attributs(n);
         (a.mode, a.taille)
@@ -697,7 +728,7 @@ fn lire_demarrage() -> Result<Vec<u8>, fichiers::Erreur> {
         Err(fichiers::Erreur::EISDIR)
     } else if mode & fichiers::S_IFMT != fichiers::S_IFREG {
         Err(fichiers::Erreur::EINVAL)
-    } else if taille > DEMARRAGE_MAX {
+    } else if taille > max {
         Err(fichiers::Erreur::EFBIG)
     } else {
         faillible::remplie(taille as usize, 0).map_err(fichiers::Erreur::from).map(|mut texte| {

@@ -87,6 +87,7 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 | `make dump` | l'image octet par octet |
 | `make trace` | les appels système de `claude --version`, lancé seul dans notre noyau, puis leurs noms seulement sous Linux, par `strace` |
 | `make mesure` | ce que coûtent un appel système, une faute de page et un aller-retour par tubes, compté en instructions (QEMU avec `-icount`) : le même nombre à chaque fois et sur toute machine (à 1 % près pour les tubes), là où un chronomètre varie de 10 % |
+| `make tests-trace` | la trace du noyau en pleine charge, copiée machine arrêtée, quatre fois par démarrage : elle doit se tenir, et ne rien contenir de la mémoire des programmes ; `DEMARRAGES=20` pour vingt démarrages |
 | `make verrous` | le démarrage d'un noyau qui mesure, pour chaque endroit qui prend un verrou, le temps le plus long passé interruptions coupées ; l'affiche après chaque programme, avec les endroits les plus attendus par un autre processeur |
 | `make verrous-claude-p` | les mêmes mesures pendant les deux lancements de `make claude-p` |
 | `make duree` | le nombre de secondes laissé au démarrage ; avec `make qemu-disque` et `make qemu-options`, ce que `verifier.sh` demande à l'étape |
@@ -99,6 +100,7 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 - `noyau/src/ordonnanceur.rs` et `tache.rs` : une file des prêtes par processeur, et la bascule ;
 - `noyau/src/espace_utilisateur.rs` et `vmalloc.rs` : le vidage des TLB, pour les programmes et pour le noyau ;
 - `linux/processeurs.c` : ce qu'un programme voit des processeurs, sous Linux comme chez nous ; `linux/fautes.c` : la mémoire disputée par des fils ;
+- `noyau/src/traceur.rs` : la trace, du côté du noyau ; `trace/` : son format, commun au noyau et à l'hôte ; `outils/trace-hote/` : ce qui la lit ; `outils/copier-trace` : ce qui la copie, par le moniteur de QEMU ;
 - `racine/etc/demarrage-nmi`, `demarrage-trace` et `demarrage-mesure` : ce que lancent ces images ; `linux/mesure.c` : les trois chemins que mesure la dernière ;
 - le reste vient de 6j et des étapes d'avant ;
 - `attendu.txt` : les lignes que le démarrage doit écrire, dans l'ordre.

@@ -1,0 +1,60 @@
+#!/bin/bash
+# Arrête une machine QEMU et copie la trace de son noyau (6k).
+#   outils/copier-trace MONITEUR NOYAU DOSSIER
+# MONITEUR : la socket du moniteur (-monitor unix:...,server,nowait) ;
+# NOYAU : l'ELF du noyau qui y tourne ; DOSSIER : où mettre la copie, qu'on
+# lit ensuite avec trace-hote. Il ne doit pas exister : une copie ne se mêle
+# pas à une autre, et rien n'est jamais effacé ici. La machine reste
+# arrêtée : à qui appelle de la relancer (`cont` au moniteur) ou de
+# l'éteindre.
+#
+# En deux temps, la machine arrêtée d'un bout à l'autre : le descripteur,
+# que l'ELF situe, puis ce qu'il désigne (`trace-hote regions`). Rien
+# d'autre : toute la mémoire emporterait celle des programmes.
+#
+# bash, pour `coproc` : le moniteur se lit et s'écrit par la même connexion.
+# Ses commandes s'exécutent dans l'ordre, chacune finie avant la suivante :
+# la réponse à `info status`, envoyé après elles, dit qu'elles sont toutes
+# passées. Écarté : attendre un délai fixe, trop court le jour où la machine
+# est chargée ; et le protocole QMP, du JSON pour la même chose.
+#
+# NM et TRACE_HOTE : ces deux outils, quand ils ne sont pas dans le PATH.
+set -euo pipefail
+[ $# = 3 ] || { echo "usage : outils/copier-trace MONITEUR NOYAU DOSSIER" >&2; exit 2; }
+moniteur=$1 noyau=$2
+
+echec() { echo "copier-trace : $*" >&2; exit 1; }
+
+mkdir -- "$3" || echec "$3 : il faut un dossier neuf"
+# Le moniteur écrit depuis le dossier où QEMU a été lancé, pas le nôtre.
+dossier=$(cd -- "$3" && pwd)
+
+# L'adresse et la taille du descripteur, en hexadécimal ; l'adresse
+# physique, en ôtant celle où le noyau est lié (linker.ld, BASE_NOYAU).
+read -r adresse taille < <("${NM:-nm}" -P "$noyau" | awk '$1 == "TRACE_DESCRIPTEUR" { print $3, $4 }') ||
+    echec "$noyau : pas de TRACE_DESCRIPTEUR"
+printf -v physique '%#x' $((0x$adresse - 0xffffffff80000000))
+
+coproc nc -U "$moniteur"
+lecteur=$COPROC_PID
+exec {recu}<&"${COPROC[0]}" {envoi}>&"${COPROC[1]}"
+trap 'kill "$lecteur" 2>/dev/null || true' EXIT
+
+# Envoie les commandes lues sur l'entrée standard, et attend qu'elles soient
+# finies.
+moniteur() {
+    { cat; echo "info status"; } >&"$envoi"
+    local ligne
+    while read -r -t 60 -u "$recu" ligne; do
+        case $ligne in
+            *"VM status: paused"*) return ;;
+            *"VM status:"*) echec "la machine n'est pas arretee : $ligne" ;;
+            Error*|*"could not"*) echec "le moniteur : $ligne" ;;
+        esac
+    done
+    echec "le moniteur ne repond pas"
+}
+
+echo "stop
+pmemsave $physique $((0x$taille)) \"$dossier/descripteur.bin\"" | moniteur
+"${TRACE_HOTE:-trace-hote}" regions "$dossier" | moniteur

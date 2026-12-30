@@ -56,6 +56,7 @@ use crate::gdt;
 use crate::interruptions::Cadre;
 use crate::linux;
 use crate::processeur::Processeur;
+use crate::traceur::{self, Fait};
 
 /// Le « vecteur » qu'on range dans le cadre d'un appel système, pour le
 /// distinguer d'une interruption (0 à 255) : aucun vrai vecteur ne le vaut.
@@ -281,8 +282,16 @@ pub fn initialiser() {
 /// `syscall` écrase rcx). Le résultat va dans rax : une valeur, ou -errno.
 #[unsafe(no_mangle)]
 extern "C" fn gerer_appel_systeme(cadre: &mut Cadre) {
+    // La trace note l'appel ici, autour de tout ce qu'il fait, comme le
+    // `sys_enter` et le `sys_exit` de Linux, dans son entrée aussi. Pas dans
+    // `linux::appel` : le numéro, à garder pour la sortie, y serait à sauver
+    // par une fonction qui n'a sinon rien à sauver, à chaque appel.
+    let numero = cadre.rax;
+    traceur::noter(Fait::AppelEntree { numero: numero as u32 });
     let arguments = [cadre.rdi, cadre.rsi, cadre.rdx, cadre.r10, cadre.r8, cadre.r9];
-    cadre.rax = linux::appel(cadre.rax, arguments, cadre) as u64;
+    let resultat = linux::appel(numero, arguments, cadre);
+    traceur::noter(Fait::AppelSortie { numero: numero as u32, resultat });
+    cadre.rax = resultat as u64;
     // Les sockets dont l'appel a fait le dernier `close` (le `task_work`
     // de Linux, reseau/socket.rs).
     crate::reseau::socket::fermer_les_differees();

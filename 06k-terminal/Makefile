@@ -71,6 +71,10 @@
 #   make mesure -> ce que coûtent, en instructions, un appel système, une
 #                  faute de page et un aller-retour par tubes : le même
 #                  nombre à chaque fois, sur toute machine (6k)
+#   make tests-trace -> la trace du noyau (noyau/src/traceur.rs), sur quatre
+#                  processeurs en pleine charge : copiée machine arrêtée,
+#                  elle doit se tenir, et ne rien garder de la mémoire des
+#                  programmes. Un démarrage ; DEMARRAGES=20 en fait vingt (6k)
 #   make verrous -> démarre un noyau qui mesure combien de temps chaque
 #                  endroit qui prend un verrou garde les interruptions
 #                  coupées, et l'affiche après chaque programme (6i)
@@ -381,6 +385,9 @@ boot.bin: programmes.cpio FORCE
 #     l'hôte aussi ;
 #   - mesure : gcc -static, ce que coûtent un appel système, une faute de
 #     page et un aller-retour par tubes (6k, make mesure) ; sur l'hôte aussi ;
+#   - marque : gcc -static, laisse une marque partout où un programme
+#     laisserait un secret : l'hôte la cherche dans la trace du noyau (6k,
+#     make tests-trace) ; sur l'hôte aussi ;
 #   - client-tcp : gcc -static, le client du serveur WebAssembly
 #     bonjour-tcp.wasm (deux lignes envoyées, rendues à l'envers) ; dans
 #     notre noyau seulement (son serveur est un programme WebAssembly) ;
@@ -604,6 +611,10 @@ $(LINUX)/autocode: linux/autocode.c $(LINUX)/.chaine
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
 $(LINUX)/mesure: linux/mesure.c $(LINUX)/.chaine
+	mkdir -p $(LINUX)
+	$(CC) -static $(CFLAGS_LINUX) $< -o $@
+
+$(LINUX)/marque: linux/marque.c $(LINUX)/.chaine
 	mkdir -p $(LINUX)
 	$(CC) -static $(CFLAGS_LINUX) $< -o $@
 
@@ -1187,7 +1198,11 @@ claude-bonjour:
 # L'archive et l'image de make claude-bonjour, dans PRIVE (que seul make
 # claude-bonjour prépare, puis vide) : celles de l'étape, dont
 # /etc/demarrage lance Claude avec le jeton, qu'elles portent en plus.
+# Jamais /etc/trace dans celle-là : la trace ne note rien de ce qu'un
+# programme a en mémoire, mais là où est le jeton, on ne compte pas sur une
+# seule règle.
 $(PRIVE)/claude-bonjour.cpio: programmes.cpio racine/etc/demarrage-claude-bonjour $(JETON)
+	@! grep -n "/etc/trace" archive.txt || { echo "make claude-bonjour : pas de trace la ou est le jeton, oter /etc/trace d'archive.txt"; exit 1; }
 	{ sed 's|racine/etc/demarrage |racine/etc/demarrage-claude-bonjour |' archive.txt; echo "file /usr/local/bin/claude $(CLAUDE) 755 0 0"; \
 	  echo "dir /etc/claude 500 1000 1000"; echo "file /etc/claude/jeton $(JETON) 400 1000 1000"; } | sh archive.sh $@ -
 
@@ -1322,7 +1337,7 @@ SHELL = /bin/bash
 
 tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(LINUX)/claude-version $(LINUX)/temps $(LINUX)/fichiers $(LINUX)/segments $(LINUX)/verrous $(LINUX)/pidfd $(LINUX)/dynamique $(LINUX)/libessai.so \
             $(LINUX)/signaux $(LINUX)/gestionnaires $(LINUX)/reprise $(LINUX)/suspendre $(LINUX)/attente $(LINUX)/tubes $(LINUX)/systeme $(LINUX)/processeurs $(LINUX)/evenements $(LINUX)/minuteurs $(LINUX)/proc $(LINUX)/ajout $(LINUX)/clone \
-            $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/effacer $(LINUX)/copies $(LINUX)/surveillance $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/mesure
+            $(LINUX)/fils $(LINUX)/courses $(LINUX)/fautes $(LINUX)/troncature $(LINUX)/redirections $(LINUX)/dossier $(LINUX)/effacer $(LINUX)/copies $(LINUX)/surveillance $(LINUX)/reseau $(LINUX)/dns $(LINUX)/snmp $(LINUX)/udp-segment $(LINUX)/aleatoire $(LINUX)/tcp $(LINUX)/unix $(LINUX)/options-socket $(LINUX)/syncookies $(LINUX)/proprietaire $(LINUX)/autocode $(LINUX)/mesure $(LINUX)/marque
 	cd formats && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd formats && CLAUDE_BINAIRE=$(CLAUDE) cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd zones && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
@@ -1402,6 +1417,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	timeout 60 ./$(LINUX)/proprietaire | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/autocode | tee /dev/stderr | grep -q "toutes les verifications : ok"
 	timeout 60 ./$(LINUX)/mesure | tee /dev/stderr | grep -q "mesure : aller-retour par tubes"
+	MARQUE='<JETON!>' ./$(LINUX)/marque '<JETON!>' | tee /dev/stderr | grep -q "marque : posee partout : ok"
 	if sudo -n true 2>/dev/null; then $(MAKE) tests-hote-root; else echo "tests-hote-root : pas de sudo, sautes"; fi
 	rm -rf /tmp/ajout; \
 	  ./$(LINUX)/ajout ecrire a 500 & a=$$!; ./$(LINUX)/ajout ecrire b 500 & b=$$!; \
@@ -1438,7 +1454,8 @@ $(WAST2JSON):
 	tar xzf $(SUITE)/wabt.tar.gz -C $(SUITE) wabt-$(WABT_VERSION)/bin/wast2json
 	touch $@
 
-# Les scénarios de `make tests-qemu` : chacun un noyau construit avec la
+# Les scénarios de `make tests-qemu` : la trace du noyau en pleine charge
+# (tests-trace, plus bas), puis ceux-ci, chacun un noyau construit avec la
 # fonctionnalité test-NOM (dans son propre dossier de compilation, pour ne
 # pas défaire celle du noyau normal), qui provoque exprès une situation à
 # vérifier, et dont on cherche la conclusion dans ce qu'il affiche :
@@ -1588,7 +1605,7 @@ test-bpb.bin: vide.bin
 	cp vide.bin $@
 	printf '%87s' '' | tr ' ' '\245' | dd of=$@ bs=1 seek=3 conv=notrunc status=none
 
-tests-qemu: boot.bin test-garde.bin test-gros.bin test-programmes.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin nmi.bin sans-reseau.bin carte.bin claude-p
+tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin nmi.bin sans-reseau.bin carte.bin claude-p
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
 	$(call attendre,$(QEMU_TEST_1) -smp 1 $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=vide.bin -serial file:test-smp1.log,test-smp1.log,"[noyau] 1 processeur en service : la MADT n'en liste pas d'autre.",:)
 	$(call attendre,$(QEMU_TEST_1) -smp 1 $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-bpb.bin -serial file:test-bpb.log,test-bpb.log,"[noyau] 1 processeur en service : la MADT n'en liste pas d'autre.",:)
@@ -1816,6 +1833,40 @@ mesure.cpio: archive.sh racine/etc/demarrage-mesure $(LINUX)/mesure
 petite_archive = { echo "dir /bin 755 0 0"; for p in $(1); do echo "file /bin/$$p $(LINUX)/$$p 755 0 0"; done; \
 	  echo "dir /etc 755 0 0"; echo "file /etc/demarrage $(2) 644 0 0"; $(3) } | sh archive.sh $@ -
 
+# La trace du noyau (noyau/src/traceur.rs, le format dans trace/), éprouvée
+# en pleine charge (outils/essai-trace dit comment). Le noyau est celui de
+# l'étape, à l'octet près : c'est l'archive qui allume la trace, par un
+# /etc/trace. Une archive à part, sans claude : ce qu'on y cherche est une
+# marque, et elle se déballe en un instant.
+#
+# Un démarrage dans tests-qemu ; vingt pour juger une modification de la
+# trace elle-même : ce qu'on craint est une course, qu'un seul passage a
+# toutes les chances de manquer.
+DEMARRAGES = 1
+TRACE_HOTE = outils/trace-hote/target/release/trace-hote
+tests-trace: essai-trace.bin
+	cd outils/trace-hote && cargo build --release
+	NM=$(NM) TRACE_HOTE=$(TRACE_HOTE) DUREE=$(DUREE) bash outils/essai-trace $(NOYAU_ELF) '<JETON!>' $(DEMARRAGES) \
+	  $(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -cpu Nehalem -m 512M -drive format=raw,file=essai-trace.bin,if=$(QEMU_DISQUE)
+
+essai-trace.bin: essai-trace.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),essai-trace.cpio,essai-trace)
+
+# /marques : 24 Mio de la marque, répétée. Le chargeur dépose l'archive en
+# mémoire, et le noyau la rend juste avant d'allumer la trace : c'est dans
+# cette mémoire-là que les anneaux sont pris. S'ils n'étaient pas mis à
+# zéro, la copie contiendrait la marque (vérifié en ôtant la mise à zéro).
+ESSAI_TRACE = verrous fils tubes courses attente suspendre clone marque
+essai-trace.cpio: archive.sh racine/etc/trace-essai racine/etc/demarrage-essai-trace essai-trace/marques $(addprefix $(LINUX)/,$(ESSAI_TRACE))
+	$(call petite_archive,$(ESSAI_TRACE),racine/etc/demarrage-essai-trace,echo "file /etc/trace racine/etc/trace-essai 644 0 0"; \
+	  echo "file /marques essai-trace/marques 644 0 0"; echo "dir /tmp 1777 0 0";)
+
+# Tout ce que l'essai écrit est dans ce dossier.
+essai-trace/marques: Makefile
+	mkdir -p essai-trace
+	awk 'BEGIN { for (i = 0; i < 3 * 1024 * 1024; i++) printf "<JETON!>" }' > $@
+
 # Les statistiques des verrous (6i) : le noyau construit avec la
 # fonctionnalité verrous (son propre dossier de compilation), l'archive
 # ordinaire ; après le démarrage, puis après chaque programme, les huit
@@ -1873,7 +1924,7 @@ test-%.bin: vide.cpio FORCE
 	$(call image,target/test-$*/x86_64-unknown-none/noyau/noyau,vide.cpio,test-$*)
 
 clean:
-	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio trace.cpio \
+	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin essai-trace*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio essai-trace.cpio trace.cpio \
 	  tests-demarrage.txt serial.log trace.log verrous.log \
 	  capture.log qemu.log ecran.png test-*.log test-*.pcap claude-p.log $(MON_TESTS)
 	rm -f $(PRIVE_FICHIERS)
@@ -1881,10 +1932,11 @@ clean:
 	rm -rf $(LINUX)
 	rm -rf $(GLIBC)
 	rm -rf $(SUITE)
+	rm -rf essai-trace
 	cd noyau && cargo clean
 	cd outils/trace-hote && cargo clean
 	cd bonjour && cargo clean
 	cd lecteur && cargo clean
 	cd bonjour-tcp && cargo clean
 
-.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump trace mesure verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE
+.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump trace mesure tests-trace verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE

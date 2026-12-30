@@ -1,0 +1,15 @@
+# La charge de l'essai de la trace (make tests-trace) : des fils, des tubes,
+# des signaux et des attentes, plusieurs programmes a la fois sur les quatre
+# processeurs. `marque` en dernier : la trace qu'on copie a la fin l'a vu
+# passer.
+/bin/verrous /tmp a &
+/bin/verrous /tmp b &
+/bin/fils &
+/bin/tubes
+wait
+/bin/courses &
+/bin/attente &
+/bin/suspendre &
+/bin/clone
+wait
+MARQUE='<JETON!>' /bin/marque '<JETON!>'

@@ -43,6 +43,17 @@ SECTIONS
         __fin_ex_table = .;
     }
 
+    /* L'empreinte du noyau (--build-id, .cargo/config.toml), que la trace
+       donne à l'hôte (src/traceur.rs). Dans sa propre section, et pas dans
+       .rodata : c'est sous ce nom que les outils la cherchent dans l'ELF.
+       KEEP : aucun code ne la désigne, le ménage des sections inutilisées
+       l'emporterait. */
+    .note.gnu.build-id : AT(ADDR(.note.gnu.build-id) - BASE_NOYAU) ALIGN(4) {
+        __build_id_debut = .;
+        KEEP(*(.note.gnu.build-id))
+        __build_id_fin = .;
+    }
+
     .data : AT(ADDR(.data) - BASE_NOYAU) ALIGN(4096) {
         __donnees_debut = .;
         *(.data .data.*)

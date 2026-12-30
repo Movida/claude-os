@@ -213,8 +213,20 @@ pub fn lire() -> u64 {
     (haut as u64) << 32 | bas as u64
 }
 
+/// Lit le TSC sans barrière : le processeur peut faire la lecture quelques
+/// instructions trop tôt. Assez pour dater un événement de la trace
+/// (traceur.rs), où LFENCE coûterait autant que tout le reste, en vidant le
+/// pipeline du code observé (le `rdtsc` de Linux, celui de `trace_clock_local`).
+#[inline]
+pub fn lire_sans_barriere() -> u64 {
+    let (bas, haut): (u32, u32);
+    // SAFETY: comme `lire`.
+    unsafe { asm!("rdtsc", out("eax") bas, out("edx") haut, options(nomem, nostack, preserves_flags)) };
+    (haut as u64) << 32 | bas as u64
+}
+
 /// Le TSC est-il constant, d'après le processeur (voir l'en-tête) ?
-fn constant() -> bool {
+pub fn constant() -> bool {
     use core::arch::x86_64::__cpuid;
     if __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & 1 << 8 != 0 {
         return true;
