@@ -1,0 +1,4 @@
+# Ce que coutent un appel systeme, une faute de page et un aller-retour par
+# tubes (make mesure), compte en instructions : la machine a un seul
+# processeur et tourne avec -icount, et ce programme-ci seul (linux/mesure.c).
+/bin/mesure
