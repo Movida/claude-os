@@ -28,6 +28,7 @@
 //! dans la version expérimentale (nightly) du compilateur, et elle cache ce
 //! qui se passe.
 
+use crate::traceur::{self, Fait};
 use crate::{clavier, faute_de_page, gdt, horloge, irq, linux, ordonnanceur, processus, tache};
 use crate::verrou::Verrou;
 use core::arch::{asm, global_asm};
@@ -520,6 +521,7 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
             // Interruptions coupées (la porte d'interruption) : la zone est
             // celle de ce processeur.
             let zone = crate::processeur::courant();
+            traceur::noter(Fait::InterruptionDebut { vecteur: vecteur as u8 });
             // Une interruption qui sort ce processeur de `hlt` finit son
             // repos (statistiques.rs ; le `tick_nohz_irq_enter` de Linux).
             crate::statistiques::sortir_du_repos();
@@ -537,8 +539,10 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
             }
             // Avant la préemption éventuelle (plus bas) : la tâche suivante
             // ne doit pas hériter du compte (Linux : `irq_exit`, avant
-            // `preempt_schedule_irq`).
+            // `preempt_schedule_irq`). La trace de même : la bascule vient
+            // après l'interruption, pas pendant.
             dans_une_interruption.fetch_sub(1, Ordering::Relaxed);
+            traceur::noter(Fait::InterruptionFin { vecteur: vecteur as u8 });
         }
         // Un NMI pendant qu'un autre processeur panique : il nous
         // l'envoie parce que nous ne répondions pas à son IPI d'arrêt
@@ -721,6 +725,7 @@ pub fn comme_un_softirq(sorte: crate::statistiques::Softirq, corps: &mut dyn FnM
         let zone = crate::processeur::courant();
         let premiere = zone.dans_une_interruption.fetch_add(1, Ordering::Relaxed) == 0;
         crate::statistiques::debut_de_softirq(sorte);
+        traceur::noter(Fait::SoftirqDebut { sorte: sorte as u8 });
         let sommet = zone.pile_irq.load(Ordering::Relaxed);
         let mut sur_la_pile = || {
             if interruptions {
@@ -734,6 +739,7 @@ pub fn comme_un_softirq(sorte: crate::statistiques::Softirq, corps: &mut dyn FnM
         } else {
             sur_la_pile();
         }
+        traceur::noter(Fait::SoftirqFin { sorte: sorte as u8 });
         crate::statistiques::fin_de_softirq();
         zone.dans_une_interruption.fetch_sub(1, Ordering::Relaxed);
         if interruptions {

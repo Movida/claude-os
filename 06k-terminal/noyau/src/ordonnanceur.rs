@@ -585,9 +585,13 @@ pub fn tic() {
     }
     if crate::horloge::tics() % TICS_EQUILIBRAGE == moi as u64 % TICS_EQUILIBRAGE {
         // Le travail du SCHED_SOFTIRQ de Linux (`run_rebalance_domains`),
-        // compté comme lui ; fait ici dans le tic même.
-        crate::statistiques::compter_softirq(crate::statistiques::Softirq::Sched);
+        // compté comme lui, et noté comme lui dans la trace ; fait ici dans
+        // le tic même.
+        let sorte = crate::statistiques::Softirq::Sched;
+        crate::statistiques::compter_softirq(sorte);
+        traceur::noter(Fait::SoftirqDebut { sorte: sorte as u8 });
         equilibrer(moi);
+        traceur::noter(Fait::SoftirqFin { sorte: sorte as u8 });
     }
 }
 

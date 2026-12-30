@@ -37,6 +37,7 @@ use crate::copie_utilisateur::{self, SMAP_ACTIF};
 use crate::espace_utilisateur::ADRESSE_MAX;
 use crate::interruptions::{Cadre, exception_fatale, lire_cr2};
 use crate::memoire::{Acces, Echec};
+use crate::traceur::{self, Fait};
 use crate::{cpu, linux, processus, tache};
 use core::sync::atomic::Ordering;
 
@@ -63,6 +64,7 @@ pub fn gerer(cadre: &mut Cadre) {
     if code & RESERVE != 0 {
         exception_fatale(cadre);
     }
+    traceur::noter(Fait::FauteDebut { adresse: cr2, cause: code as u32 });
     let acces = if code & INSTRUCTION != 0 {
         Acces::Execution
     } else if code & ECRITURE != 0 {
@@ -80,6 +82,7 @@ pub fn gerer(cadre: &mut Cadre) {
     } else {
         faute_du_noyau(cadre, cr2, acces);
     }
+    traceur::noter(Fait::FauteFin { adresse: cr2, cause: code as u32 });
 }
 
 /// Une faute du programme : servie, ou le programme sera arrêté au retour
