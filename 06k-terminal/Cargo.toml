@@ -36,3 +36,10 @@ inherits = "release"
 panic = "abort"
 opt-level = "s"     # Optimise pour la taille : moins de secteurs à lire au démarrage.
 debug = false
+# Tout le noyau en une seule unité de compilation (6k), et pas les seize de
+# cargo : rustc ne déplie bien une fonction que dans l'unité qu'il voit, et un
+# appel système y perdait 15 % de ses instructions. Pire pour qui mesure : le
+# découpage suit la taille des modules, donc une ligne ajoutée à un bout du
+# noyau changeait le code de l'autre bout. Linux compile son code Rust ainsi
+# (-Ccodegen-units=1). Le prix : douze secondes de compilation en plus.
+codegen-units = 1
