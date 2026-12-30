@@ -25,8 +25,10 @@
 //! Écarté pour l'instant : les clés statiques de Linux (`static_key`), qui
 //! remplacent le test par un `nop` réécrit en saut à l'allumage : plus rien à
 //! lire en mémoire, mais du code qui se modifie pendant que les autres
-//! processeurs l'exécutent. `make mesure` dira si le test coûte assez
-//! pour en venir là.
+//! processeurs l'exécutent. Le test ne coûte pas assez pour en venir là :
+//! tous les points posés, la trace éteinte ajoute 8 instructions à `getppid`,
+//! qui en fait 848, et moins de 1 % à une faute de page ou à un aller-retour
+//! par tubes (`make mesure`).
 //! Écarté aussi : une fonctionnalité de cargo, sans coût éteinte ; mais le
 //! noyau tracé ne serait plus celui qu'on livre, et l'on n'aurait jamais la
 //! trace de la panne qu'on vient de voir.
@@ -53,7 +55,7 @@ use trace::noms::{self, Identite};
 use trace::reglages::Reglages;
 use trace::evenement;
 
-pub use trace::evenement::{Depart, Fait, Famille};
+pub use trace::evenement::{Attente, Depart, Fait, Famille};
 
 /// Une valeur seule sur ses lignes de cache (64 octets).
 #[repr(align(64))]

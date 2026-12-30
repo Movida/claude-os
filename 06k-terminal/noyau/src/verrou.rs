@@ -73,6 +73,7 @@
 //! prend un (`statistiques`, plus bas) : le `lock_stat` de Linux, pour la
 //! part qui nous importe.
 
+use crate::traceur::{self, Attente, Fait};
 use crate::{cpu, processeur};
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -149,7 +150,7 @@ impl<T> Verrou<T> {
         let mon = self.prochain.fetch_add(1, Ordering::SeqCst);
         // Acquire : les écritures faites sous le verrou par le détenteur
         // précédent sont visibles une fois son `servi` (Release) lu.
-        let attente = if self.servi.load(Ordering::Acquire) == mon { None } else { Some(attendre(&self.servi, &self.proprietaire, mon)) };
+        let attente = if self.servi.load(Ordering::Acquire) == mon { None } else { Some(attendre(&self.servi, &self.proprietaire, mon, core::ptr::from_ref(self).addr() as u64)) };
         self.proprietaire.store(moi, Ordering::Relaxed);
         p.tenus.fetch_add(1, Ordering::Relaxed);
         #[cfg(not(feature = "verrous"))]
@@ -201,7 +202,8 @@ impl<T> Verrou<T> {
 /// deux lectures (le processeur relâche l'autre fil de son cœur, et ne
 /// spécule pas des dizaines de lectures d'avance). Rend la durée de
 /// l'attente en cycles du TSC (0 sans TSC fiable). Toutes les 1024
-/// lectures, le temps : dit à une seconde, fatal à trente.
+/// lectures, le temps : dit à une seconde, fatal à trente. `verrou` : son
+/// adresse, pour la trace.
 ///
 /// Hors ligne (`cold`, jamais dépliée), et sans rien savoir de la donnée :
 /// une seule copie dans le noyau. Dépliée dans `verrouiller`, elle le
@@ -212,7 +214,17 @@ impl<T> Verrou<T> {
 #[cold]
 #[inline(never)]
 #[track_caller]
-fn attendre(servi: &AtomicU16, proprietaire: &AtomicU32, mon: u16) -> u64 {
+fn attendre(servi: &AtomicU16, proprietaire: &AtomicU32, mon: u16, verrou: u64) -> u64 {
+    // La trace n'a que les attentes : une prise sans attendre ne passe pas
+    // ici et ne paie rien. Le même `Attente` aux deux bouts : le détenteur
+    // est celui qui nous a fait attendre, pas ceux qui ont eu leur tour
+    // entre-temps.
+    let attente = Attente {
+        verrou,
+        lieu: core::ptr::from_ref(core::panic::Location::caller()).addr() as u32,
+        detenteur: proprietaire.load(Ordering::Relaxed).checked_sub(1),
+    };
+    traceur::noter(Fait::VerrouDebut(attente));
     let debut = crate::tsc::lire();
     let mut tours: u32 = 0;
     let mut dit = false;
@@ -234,7 +246,9 @@ fn attendre(servi: &AtomicU16, proprietaire: &AtomicU32, mon: u16) -> u64 {
             }
         }
     }
-    crate::tsc::lire().wrapping_sub(debut)
+    let duree = crate::tsc::lire().wrapping_sub(debut);
+    traceur::noter(Fait::VerrouFin(attente));
+    duree
 }
 
 /// Tant qu'elle existe, on tient le verrou ; il se libère tout seul quand
