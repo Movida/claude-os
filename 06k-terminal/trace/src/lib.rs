@@ -17,7 +17,8 @@
 //!     une place inachevée ou recouverte ;
 //!   - `noms` : la table des noms de tâches ;
 //!   - `descripteur` : le point de départ du lecteur, qui dit où est tout
-//!     le reste.
+//!     le reste ;
+//!   - `reglages` : ce qu'on allume, lu dans un fichier (`/etc/trace`).
 //! Elle ne touche à aucune mémoire. L'écriture (réserver une place par
 //! `xadd`, lire le TSC, l'`unsafe`) est dans le noyau ; la lecture d'une
 //! copie, dans outils/trace-hote. Elle ne connaît ni Linux, ni le nombre de
@@ -45,3 +46,4 @@ pub mod descripteur;
 pub mod evenement;
 pub mod noms;
 pub mod pile;
+pub mod reglages;
