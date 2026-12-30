@@ -47,11 +47,16 @@
 
 use crate::{cpu, espace, horloge, pages, processeur, tache, temps, tsc};
 use crate::verrou::Verrou;
+use crate::console::urgence;
 use core::arch::asm;
+use core::fmt;
+use core::ops::Range;
+use core::panic::Location;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use trace::anneau::{Geometrie, MOT_FINAL, OCTETS_PAR_BLOC, Plein};
+use trace::anneau::{Endroit, Geometrie, MOT_FINAL, OCTETS_PAR_BLOC, Place, Plein};
 use trace::descripteur::{self, Ancre, BuildId, Entete};
-use trace::noms::{self, Identite};
+use trace::evenement::{Dit, Evenement, Noms};
+use trace::noms::{self, Genre, Identite};
 use trace::reglages::Reglages;
 use trace::evenement;
 
@@ -162,13 +167,7 @@ fn emettre(sorte: u16, a: u64, b: u64) {
     let mots = &TRACE_DESCRIPTEUR.0;
     let numero = reserver(&mots[descripteur::mot_de_tete(p)]);
     if let Some(e) = FORMES[FORME.load(Ordering::Relaxed)].place(numero) {
-        let bloc = espace::virtuelle(mots[descripteur::mot_de_bloc(p, e.bloc)].load(Ordering::Relaxed));
-        // SAFETY: le descripteur d'un processeur en service désigne des
-        // blocs de 4 Mio pris pour toujours par `allumer`, visibles depuis la
-        // barrière ; `place` rend un bloc de l'anneau et une place entière
-        // dans ce bloc, alignée. Des atomiques : l'hôte et la panique peuvent
-        // les lire pendant qu'on écrit.
-        let place = unsafe { &*(bloc as *const AtomicU64).add(e.mot).cast::<[AtomicU64; evenement::MOTS]>() };
+        let place = place(p, &e);
         // Le TSC après la réservation : l'ordre des places est alors celui du
         // temps.
         let tache = tache::courante().numero_de_trace();
@@ -184,6 +183,19 @@ fn emettre(sorte: u16, a: u64, b: u64) {
     if actives {
         cpu::activer_interruptions();
     }
+}
+
+/// La place `e` de l'anneau du processeur `p`. Seulement pour un numéro que
+/// sa tête a déjà donné : il n'y en a pas sans anneau.
+#[inline]
+fn place(p: usize, e: &Endroit) -> &'static [AtomicU64; evenement::MOTS] {
+    let bloc = espace::virtuelle(TRACE_DESCRIPTEUR.0[descripteur::mot_de_bloc(p, e.bloc)].load(Ordering::Relaxed));
+    // SAFETY: le descripteur d'un processeur en service désigne des blocs de
+    // 4 Mio pris pour toujours par `allumer`, et la tête n'avance qu'une fois
+    // le masque levé, après eux ; `Geometrie::place` rend un bloc de l'anneau
+    // et une place entière dans ce bloc, alignée. Des atomiques : l'hôte et la
+    // panique peuvent les lire pendant qu'on écrit.
+    unsafe { &*(bloc as *const AtomicU64).add(e.mot).cast() }
 }
 
 /// Réserve une place : rend le numéro que portait la tête, et l'avance.
@@ -333,9 +345,7 @@ pub fn nommer(i: &Identite) {
     }
     let [qui, reste @ ..] = i.coder();
     let _seul = SEUL.verrouiller();
-    // SAFETY: la table a `PLACES_DE_NOMS` places, prises pour toujours par
-    // `allumer` ; `noms::place` rend un rang plus petit.
-    let place = unsafe { &*(table as *const [AtomicU64; noms::MOTS]).add(noms::place(i.tache, PLACES_DE_NOMS)) };
+    let place = place_du_nom(table, i.tache);
     place[0].store(0, Ordering::Relaxed);
     for (mot, valeur) in place[1..].iter().zip(reste) {
         mot.store(valeur, Ordering::Release);
@@ -343,8 +353,164 @@ pub fn nommer(i: &Identite) {
     place[0].store(qui, Ordering::Release);
 }
 
+/// La place de la tâche `tache` dans la table des noms, à l'adresse `table`
+/// (`NOMS`, non nulle).
+fn place_du_nom(table: u64, tache: u32) -> &'static [AtomicU64; noms::MOTS] {
+    // SAFETY: la table a `PLACES_DE_NOMS` places, prises pour toujours par
+    // `allumer` ; `noms::place` rend un rang plus petit.
+    unsafe { &*(table as *const [AtomicU64; noms::MOTS]).add(noms::place(tache, PLACES_DE_NOMS)) }
+}
+
 /// L'adresse physique du descripteur, pour la ligne d'allumage : de quoi le
 /// copier à la main, sans l'ELF.
 pub fn adresse_du_descripteur() -> u64 {
     espace::physique_du_noyau(&raw const TRACE_DESCRIPTEUR as u64)
+}
+
+/// Ce que la panique montre de chaque processeur.
+const DERNIERS: u64 = 32;
+
+/// Le TSC à l'extinction ; 0 : rien à montrer (trace éteinte, ou déjà dite).
+static EXTINCTION: AtomicU64 = AtomicU64::new(0);
+
+/// Éteint la trace, au tout début d'une panique (console.rs) : les anneaux
+/// gardent ce qui l'a précédée, et pas l'arrêt des autres processeurs ni
+/// l'affichage du message, qui en écriraient bien plus que trente-deux.
+pub fn eteindre() {
+    if MASQUE.0.swap(0, Ordering::Relaxed) != 0 {
+        EXTINCTION.store(tsc::lire_sans_barriere().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Montre les derniers événements de chaque processeur, une seule fois :
+/// après le message d'une panique, les autres processeurs arrêtés.
+///
+/// MÊLÉS PAR LE TEMPS, comme le `ftrace_dump` de Linux, et non un
+/// processeur après l'autre : ce qu'on cherche entre deux processeurs est
+/// un ordre. `DERNIERS` de chacun, et pas les derniers de tous : un
+/// processeur bavard chasserait celui qui s'est tu, et c'est souvent lui
+/// qu'on cherche.
+///
+/// Sur COM1 seul : l'écran n'a que vingt-cinq lignes, et le message de la
+/// panique, plus utile, en sortirait.
+///
+/// SANS VERROU NI MÉMOIRE : celui qui panique tient peut-être n'importe
+/// lequel, et le tas peut être la cause. Les anneaux s'en passent : une
+/// place dit elle-même si elle est entière (`Place`). Si cette lecture
+/// plantait à son tour, le message de la panique serait déjà parti, et on ne
+/// la recommencerait pas.
+pub fn dire_la_fin() {
+    let fin = EXTINCTION.swap(0, Ordering::Relaxed);
+    if fin == 0 {
+        return;
+    }
+    let forme = &FORMES[FORME.load(Ordering::Relaxed)];
+    let khz = tsc::khz().unwrap_or_else(tsc::khz_du_processeur).max(1);
+    // Ce qui reste à montrer de chaque processeur : des numéros de places. Un
+    // processeur absent n'a jamais avancé sa tête : rien.
+    let mut arretes = 0;
+    let mut restes: [Range<u64>; descripteur::PROCESSEURS_MAX] = core::array::from_fn(|p| {
+        let tete = TRACE_DESCRIPTEUR.0[descripteur::mot_de_tete(p)].load(Ordering::Acquire);
+        arretes += (forme.plein() == Plein::SArreter && forme.perdus(tete) > 0) as u32;
+        let r = forme.presents(tete);
+        r.end.saturating_sub(DERNIERS).max(r.start)..r.end
+    });
+    urgence(format_args!("[trace] Les {DERNIERS} derniers evenements de chaque processeur (ns, la panique a 0 ; processeur ; tache : quoi) :\n"));
+    let (mut dits, mut illisibles) = (0, 0);
+    loop {
+        // Le plus ancien parmi le premier de chacun. Une place réservée et
+        // pas écrite (un NMI a arrêté son processeur au milieu) se passe.
+        let mut premier: Option<(usize, Evenement)> = None;
+        for (p, reste) in restes.iter_mut().enumerate() {
+            while let Some(numero) = reste.clone().next() {
+                if let Some(e) = relire(forme, p, numero) {
+                    if premier.is_none_or(|(_, avant)| e.tsc < avant.tsc) {
+                        premier = Some((p, e));
+                    }
+                    break;
+                }
+                reste.start += 1;
+                illisibles += 1;
+            }
+        }
+        let Some((p, e)) = premier else { break };
+        restes[p].start += 1;
+        dits += 1;
+        // Signé : un autre processeur a pu écrire un instant après nous.
+        let ns = (e.tsc.wrapping_sub(fin) as i64) as i128 * 1_000_000 / khz as i128;
+        urgence(format_args!("[trace] {ns:>13} {p:>3}  {} : {}\n", Qui(e.tache), Dit(&e.fait, &NomsDuNoyau)));
+    }
+    // Avec `plein s-arreter`, ces derniers événements peuvent dater de bien
+    // avant la panique : à dire.
+    if arretes > 0 {
+        urgence(format_args!("[trace] Attention : {arretes} anneaux, pleins, ne notaient plus rien.\n"));
+    }
+    // La dernière ligne compte : une trace coupée en route se voit.
+    urgence(format_args!("[trace] Fin : {dits} evenements, {illisibles} places illisibles.\n"));
+}
+
+/// L'événement `numero` du processeur `p` ; `None` : pas entier.
+fn relire(forme: &Geometrie, p: usize, numero: u64) -> Option<Evenement> {
+    let e = forme.place(numero)?;
+    let place = place(p, &e);
+    // Le mot final d'abord (Acquire) : s'il est du bon tour, les trois autres
+    // sont écrits.
+    let qui = place[MOT_FINAL].load(Ordering::Acquire);
+    let [tsc, _, a, b] = core::array::from_fn(|i| place[i].load(Ordering::Relaxed));
+    match Evenement::lire([tsc, qui, a, b], e.tour) {
+        Place::Ecrite(e) => Some(e),
+        Place::Inachevee | Place::Illisible => None,
+    }
+}
+
+/// Une tâche, nommée comme par l'hôte (`nom_de_tache`, outils/trace-hote) :
+/// `claude/312` pour un programme, `reseau#7` pour une tâche du noyau, `#7`
+/// si son nom n'est plus dans la table. Lue sans verrou : au pire, un nom à
+/// moitié changé. Échappé : un programme choisit le sien, et une séquence
+/// d'échappement agirait sur le terminal de qui lit COM1.
+struct Qui(u32);
+
+impl fmt::Display for Qui {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tache = self.0;
+        let table = NOMS.load(Ordering::Acquire);
+        let lue = (table != 0).then(|| place_du_nom(table, tache).each_ref().map(|m| m.load(Ordering::Acquire)));
+        match lue.and_then(Identite::lire).filter(|i| i.tache == tache) {
+            Some(i) if i.genre == Genre::Programme => write!(f, "{}/{}", i.octets_du_nom().escape_ascii(), i.tid),
+            Some(i) => write!(f, "{}#{tache}", i.octets_du_nom().escape_ascii()),
+            None => write!(f, "#{tache}"),
+        }
+    }
+}
+
+/// Les noms que le noyau connaît : ceux des tâches, et le fichier et la
+/// ligne d'une prise de verrou, qu'on ne retrouverait pas dans la liste des
+/// symboles (un `Location` n'en a pas). Un verrou statique, lui, en a un :
+/// son adresse suffit (`nm`).
+struct NomsDuNoyau;
+
+impl Noms for NomsDuNoyau {
+    fn tache(&self, tache: u32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", Qui(tache))
+    }
+
+    fn lieu(&self, lieu: u32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        unsafe extern "C" {
+            static __lecture_seule_debut: u8;
+            static __build_id_debut: u8;
+        }
+        // Le noyau est dans les deux derniers Gio : les 32 bits du haut sont
+        // tous à 1, une extension de signe les rend.
+        let adresse = lieu as i32 as usize;
+        let constantes = &raw const __lecture_seule_debut as usize..&raw const __build_id_debut as usize - size_of::<Location>();
+        if !constantes.contains(&adresse) || !adresse.is_multiple_of(align_of::<Location>()) {
+            return write!(f, "{lieu:#x}");
+        }
+        // SAFETY: seul `verrou::attendre` remplit ce champ, d'un
+        // `Location::caller()`, une constante du noyau, qui ne change ni ne
+        // disparaît ; l'événement est entier (`relire`). Les bornes, pour une
+        // mémoire abîmée : on lit au moins le noyau, et pas n'importe où.
+        let l = unsafe { &*(adresse as *const Location<'static>) };
+        write!(f, "{}:{}", l.file(), l.line())
+    }
 }

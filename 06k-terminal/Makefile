@@ -916,8 +916,15 @@ $(GLIBC)/.copiee: $(LINUX)/.chaine $(LINUX)/libessai.so FORCE
 # L'archive des programmes de test : sa description est fabriquée ici, une
 # ligne par programme (voir archive.sh), avec son /etc/demarrage
 # (tests-demarrage.txt), qui les lance l'un après l'autre.
+#
+# La trace y est allumée, comme dans les autres archives de make tests-qemu
+# qui lancent un programme : une panique qu'aucun essai n'attend dit alors ce
+# qui l'a précédée (traceur.rs), sans avoir à la reproduire. Éteinte dans
+# boot.bin et claude-p.bin, que tests-qemu démarre aussi : le noyau s'y juge
+# comme on le livre.
+ALLUMER_LA_TRACE = echo "file /etc/trace racine/etc/trace-essai 644 0 0";
 LECTEUR = lecteur/target/wasm32-unknown-unknown/release/lecteur.wasm
-tests.cpio: archive.sh tests-demarrage.txt $(addprefix $(LINUX)/tests/,$(TESTS_LINUX) $(TESTS_INTERP) $(TESTS_PARALLELES)) $(INTERPRETEURS) \
+tests.cpio: archive.sh tests-demarrage.txt racine/etc/trace-essai $(addprefix $(LINUX)/tests/,$(TESTS_LINUX) $(TESTS_INTERP) $(TESTS_PARALLELES)) $(INTERPRETEURS) \
             $(LINUX)/bonjour-asm $(LINUX)/fils $(LINUX)/courses $(LINUX)/gestionnaires $(LINUX)/passerelle $(GLIBC)/.copiee FORCE
 	cd lecteur && cargo build --release
 	{ echo "dir /bin 755 0 0"; \
@@ -930,6 +937,7 @@ tests.cpio: archive.sh tests-demarrage.txt $(addprefix $(LINUX)/tests/,$(TESTS_L
 	  echo "file /bin/passerelle $(LINUX)/passerelle 755 0 0"; \
 	  echo "dir /etc 755 0 0"; \
 	  echo "file /etc/demarrage tests-demarrage.txt 644 0 0"; \
+	  $(ALLUMER_LA_TRACE) \
 	  echo "file /etc/ld.so.conf racine/etc/ld.so.conf 644 0 0"; \
 	  echo "file /etc/ld.so.cache $(GLIBC)/racine/etc/ld.so.cache 644 0 0"; \
 	  echo "dir /tmp 1777 0 0"; \
@@ -1077,13 +1085,14 @@ claude-p.cpio: programmes.cpio racine/etc/demarrage-claude-p
 
 # L'archive de la machine sans carte (6g) : celle de l'étape sans claude,
 # dont /etc/demarrage ne lance que `passerelle sans-reseau`.
-sans-reseau.cpio: programmes.cpio racine/etc/demarrage-sans-reseau
-	sed 's|racine/etc/demarrage |racine/etc/demarrage-sans-reseau |' archive.txt | sh archive.sh $@ -
+sans-reseau.cpio: programmes.cpio racine/etc/demarrage-sans-reseau racine/etc/trace-essai
+	{ sed 's|racine/etc/demarrage |racine/etc/demarrage-sans-reseau |' archive.txt; $(ALLUMER_LA_TRACE) } | sh archive.sh $@ -
 
 # Le scénario du NMI (make tests-qemu) : `processeurs boucle`, seul
-# (racine/etc/demarrage-nmi).
-nmi.cpio: archive.sh racine/etc/demarrage-nmi $(LINUX)/processeurs
-	$(call petite_archive,processeurs,racine/etc/demarrage-nmi)
+# (racine/etc/demarrage-nmi). La panique y est voulue, et doit montrer la fin
+# de la trace.
+nmi.cpio: archive.sh racine/etc/demarrage-nmi racine/etc/trace-essai $(LINUX)/processeurs
+	$(call petite_archive,processeurs,racine/etc/demarrage-nmi,$(ALLUMER_LA_TRACE))
 
 nmi.bin: nmi.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau
@@ -1091,8 +1100,8 @@ nmi.bin: nmi.cpio FORCE
 
 # Le scénario de la carte (make tests-qemu, test-carte) : `reseau carte`,
 # seul (racine/etc/demarrage-carte).
-carte.cpio: archive.sh racine/etc/demarrage-carte $(LINUX)/reseau
-	$(call petite_archive,reseau,racine/etc/demarrage-carte)
+carte.cpio: archive.sh racine/etc/demarrage-carte racine/etc/trace-essai $(LINUX)/reseau
+	$(call petite_archive,reseau,racine/etc/demarrage-carte,$(ALLUMER_LA_TRACE))
 
 carte.bin: carte.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau
@@ -1561,7 +1570,10 @@ $(WAST2JSON):
 #     sur les processeurs 1 et 2, les deux autres inactifs : le NMI frappe
 #     l'anneau 3, l'entrée ou la sortie d'un appel système (le chemin
 #     paranoïaque, avec la base de GS du programme) et `hlt` ; un seul
-#     processeur dit l'exception et panique, les autres se taisent (6j) ;
+#     processeur dit l'exception et panique, les autres se taisent (6j).
+#     La trace est allumée : la panique montre les derniers événements de
+#     chaque processeur, jugés par outils/fin-de-trace.awk, et le NMI peut
+#     aussi tomber au milieu de l'écriture d'un événement (6k) ;
 #   - le processeur secondaire 1 qui tarde six secondes (test-retard, sous
 #     -cpu Nehalem pour mesurer son retard au TSC) : abandonné au bout de
 #     cinq, il trouve ABANDONNE et s'arrête sans un mot ; trois
@@ -1632,9 +1644,10 @@ tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bi
 	$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw,file=nmi.bin -serial file:test-nmi.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
 	ligne() { for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF -- "$$1" test-nmi.log 2>/dev/null && return 0; \
 	  kill -0 $$q 2>/dev/null || return 1; sleep 0.1; done; return 1; }; \
-	ligne "[linux] processeurs : 2 fils bouclent sur getpid" && echo "nmi" | nc -U -q1 $(MON_TESTS) >/dev/null && ligne "[noyau] PANIQUE"; r=$$?; \
+	ligne "[linux] processeurs : 2 fils bouclent sur getpid" && echo "nmi" | nc -U -q1 $(MON_TESTS) >/dev/null && ligne "[noyau] PANIQUE" && ligne "[trace] Fin"; r=$$?; \
 	kill $$q 2>/dev/null; wait $$q 2>/dev/null; grep -F "EXCEPTION 2 (NMI)" test-nmi.log; \
-	[ $$r -eq 0 ] && [ $$(grep -c "EXCEPTION 2 (NMI)" test-nmi.log) -eq 1 ] && [ $$(grep -c "PANIQUE" test-nmi.log) -eq 1 ]
+	[ $$r -eq 0 ] && [ $$(grep -c "EXCEPTION 2 (NMI)" test-nmi.log) -eq 1 ] && [ $$(grep -c "PANIQUE" test-nmi.log) -eq 1 ] && \
+	awk -f outils/fin-de-trace.awk test-nmi.log
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -machine pc$(,)acpi=off -drive format=raw$(,)file=vide.bin -serial file:test-sans-acpi.log,test-sans-acpi.log,"generateur laisse eteint.",:)
 	grep -F "PIC 8259 (pas de tables ACPI) remappe sur les vecteurs 32-47" test-sans-acpi.log
 	grep -F "MSI-X de 00:03.0 : pas d'APIC local : pas de MSI-X." test-sans-acpi.log
@@ -1859,7 +1872,7 @@ essai-trace.bin: essai-trace.cpio FORCE
 # zéro, la copie contiendrait la marque (vérifié en ôtant la mise à zéro).
 ESSAI_TRACE = verrous fils tubes courses attente suspendre clone marque
 essai-trace.cpio: archive.sh racine/etc/trace-essai racine/etc/demarrage-essai-trace essai-trace/marques $(addprefix $(LINUX)/,$(ESSAI_TRACE))
-	$(call petite_archive,$(ESSAI_TRACE),racine/etc/demarrage-essai-trace,echo "file /etc/trace racine/etc/trace-essai 644 0 0"; \
+	$(call petite_archive,$(ESSAI_TRACE),racine/etc/demarrage-essai-trace,$(ALLUMER_LA_TRACE) \
 	  echo "file /marques essai-trace/marques 644 0 0"; echo "dir /tmp 1777 0 0";)
 
 # Tout ce que l'essai écrit est dans ce dossier.

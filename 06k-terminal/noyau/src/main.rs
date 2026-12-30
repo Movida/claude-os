@@ -1924,5 +1924,8 @@ fn panique(info: &PanicInfo) -> ! {
     // (`preparer_panique`, un seul mot pour tous les processeurs).
     console::preparer_panique();
     afficherln!("[noyau] PANIQUE : {}", info);
+    // Après le message, et pas avant : c'est lui qui doit partir quoi qu'il
+    // arrive.
+    traceur::dire_la_fin();
     cpu::arreter()
 }

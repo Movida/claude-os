@@ -51,7 +51,7 @@ Les scénarios de `make tests-qemu` :
 - un noyau qui déborde de sa pile doit être arrêté par la page de garde, et le dire ;
 - un noyau gonflé au-delà de 1 Mio doit être lu en entier par le chargeur ;
 - une image dont la place du BPB est abîmée, comme le fait le BIOS de certains PC sur une clé USB, doit démarrer pareil ;
-- un seul processeur ; un secondaire qui tarde, et qu'on abandonne ; un TSC qui n'est pas accordé aux autres ; un NMI envoyé à tous pendant que `processeurs boucle` tourne ;
+- un seul processeur ; un secondaire qui tarde, et qu'on abandonne ; un TSC qui n'est pas accordé aux autres ; un NMI envoyé à tous pendant que `processeurs boucle` tourne, dont la panique doit montrer les derniers événements de la trace ;
 - sans tables ACPI, sans TSC constant (tout le démarrage à l'heure du HPET) ou sans HPET (le PM timer), le noyau doit s'en passer et le dire ;
 - la carte réseau : derrière un pont PCI, sans MSI-X (le noyau la laisse éteinte), avec deux entrées MSI-X seulement, absente ;
 - le réseau : sans serveur DHCP, le câble débranché puis rebranché, débranché avant le démarrage ;

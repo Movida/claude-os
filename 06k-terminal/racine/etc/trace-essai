@@ -1,6 +1,8 @@
-# La trace du noyau dans l'essai qui la verifie (make tests-trace). Les
-# plus petits anneaux (131 072 evenements par processeur) : la charge les
-# fait deborder, ce que l'essai veut voir, et ils se copient plus vite.
+# La trace du noyau dans les archives de make tests-qemu : si un essai
+# panique sans qu'on l'attende, le journal dit ce qui a precede. Les plus
+# petits anneaux (131 072 evenements par processeur, 16 Mio en tout) : ces
+# machines n'ont souvent que 128 Mio. make tests-trace verifie la trace
+# elle-meme, et sa charge les fait deborder, ce qu'il veut voir aussi.
 familles toutes
 blocs 1
 plein ecraser

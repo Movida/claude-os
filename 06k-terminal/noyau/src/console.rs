@@ -63,6 +63,7 @@ pub fn preparer_panique() {
     if PANIQUE_PAR.compare_exchange(0, moi, Ordering::AcqRel, Ordering::Acquire).is_err() && PANIQUE_PAR.load(Ordering::Relaxed) != moi {
         crate::smp::s_arreter();
     }
+    crate::traceur::eteindre();
     if ENTREES.fetch_add(1, Ordering::Relaxed) >= 2 {
         crate::cpu::arreter();
     }
