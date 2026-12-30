@@ -73,6 +73,7 @@ use crate::interruptions::Cadre;
 use crate::linux::{self, Signal};
 use crate::partage::Arc;
 use crate::programmes::NomCourt;
+use crate::traceur::Depart;
 use crate::verrou::Verrou;
 use crate::vmalloc::Pile;
 use trace::noms::{Genre, Identite, TAILLE_NOM};
@@ -797,6 +798,18 @@ impl Tache {
     /// posée entre-temps l'y garde.
     pub fn quitte_la_file(&self) -> bool {
         matches!(self.etat.load(Ordering::Relaxed), etat::DORT | etat::DORT_INTERRUPTIBLE | etat::MORTE)
+    }
+
+    /// Pourquoi elle rend le processeur, pour la trace. Sous le verrou de sa
+    /// file, à la bascule : sitôt le verrou rendu, un réveil peut changer son
+    /// état, et une tâche endormie aurait l'air préemptée.
+    pub fn depart(&self) -> Depart {
+        match self.etat.load(Ordering::Relaxed) {
+            etat::DORT => Depart::Dort,
+            etat::DORT_INTERRUPTIBLE => Depart::DortInterruptible,
+            etat::MORTE => Depart::Morte,
+            _ => Depart::Prete,
+        }
     }
 
     /// Son état vaut-il encore « en cours », c'est-à-dire que personne n'a

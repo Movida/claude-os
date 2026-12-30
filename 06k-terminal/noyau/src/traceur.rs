@@ -53,7 +53,7 @@ use trace::noms::{self, Identite};
 use trace::reglages::Reglages;
 use trace::evenement;
 
-pub use trace::evenement::Fait;
+pub use trace::evenement::{Depart, Fait, Famille};
 
 /// Une valeur seule sur ses lignes de cache (64 octets).
 #[repr(align(64))]
@@ -111,6 +111,13 @@ const fn forme(blocs: usize, plein: Plein) -> Geometrie {
     Geometrie::new(evenement::MOTS, blocs, plein).expect("pas une forme d'anneau")
 }
 
+/// Note-t-on cette famille ? Pour un point dont le fait demande un calcul,
+/// que la trace éteinte ne doit pas payer.
+#[inline(always)]
+pub fn allumee(famille: Famille) -> bool {
+    MASQUE.0.load(Ordering::Relaxed) & famille.bit() != 0
+}
+
 /// Note `fait`, si sa famille est allumée.
 ///
 /// Toujours dépliée sur place : la variante est alors une constante, et il
@@ -118,7 +125,7 @@ const fn forme(blocs: usize, plein: Plein) -> Geometrie {
 /// codé, dans trois registres : un `Fait` entier passerait par la pile.
 #[inline(always)]
 pub fn noter(fait: Fait) {
-    if MASQUE.0.load(Ordering::Relaxed) & fait.famille().bit() != 0 {
+    if allumee(fait.famille()) {
         let (sorte, a, b) = fait.coder();
         emettre(sorte, a, b);
     }

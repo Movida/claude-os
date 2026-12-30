@@ -145,6 +145,7 @@ use crate::faillible::VecFaillible;
 use crate::partage::Arc;
 use crate::processeur;
 use crate::tache::{self, Reveil, Tache};
+use crate::traceur::{self, Depart, Fait, Famille};
 use crate::verrou::{self, Verrou};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -487,6 +488,7 @@ pub fn reveiller(t: Arc<Tache>, pourquoi: Reveil) -> bool {
             // préemptée : rien à ajouter ; elle doit peut-être passer avant
             // la courante de ce processeur.
             if t.est_en_file() {
+                noter_le_reveil(&t, p);
                 if f.doit_ceder() {
                     faire_ceder(p, moi);
                 }
@@ -515,7 +517,7 @@ pub fn reveiller(t: Arc<Tache>, pourquoi: Reveil) -> bool {
                                                          t.nom(), t.processeur()));
                 }
             }
-            placer(t, false, moi);
+            placer(t, Arrivee::Reveillee, moi);
             return true;
         }
     })
@@ -525,7 +527,25 @@ pub fn reveiller(t: Arc<Tache>, pourquoi: Reveil) -> bool {
 /// du processeur le moins chargé (`choisir_processeur`). Elle n'est dans
 /// aucune file : rien à vérifier, aucun verrou à prendre d'abord.
 pub fn rendre_prete(t: Arc<Tache>) {
-    processeur::sans_preemption(|| placer(t, true, processeur::courant().numero as usize));
+    processeur::sans_preemption(|| placer(t, Arrivee::Neuve, processeur::courant().numero as usize));
+}
+
+/// D'où vient une tâche qu'on met dans une file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrivee {
+    Neuve,
+    Reveillee,
+    /// Elle était prête, dans la file d'un processeur que son masque lui
+    /// interdit maintenant.
+    Deplacee,
+}
+
+/// Le réveil de `t` pour la trace, dans la file de `processeur`, dont le
+/// verrou est tenu : la bascule où elle s'est endormie, notée sous le même
+/// verrou, est ainsi toujours avant, même vue d'un autre processeur.
+#[inline(always)]
+fn noter_le_reveil(t: &Tache, processeur: usize) {
+    traceur::noter(Fait::Reveil { tache: t.numero_de_trace(), processeur: processeur as u32 });
 }
 
 /// Met `t` dans la file du processeur que `choisir_processeur` désigne (le
@@ -534,10 +554,14 @@ pub fn rendre_prete(t: Arc<Tache>) {
 /// protégée : `check_preempt_wakeup_fair`), ce processeur cédera au
 /// prochain point de préemption (`faire_ceder`). Préemption coupée par
 /// l'appelant, qui dit son numéro (`moi`).
-fn placer(t: Arc<Tache>, neuve: bool, moi: usize) {
+fn placer(t: Arc<Tache>, arrivee: Arrivee, moi: usize) {
+    let neuve = arrivee == Arrivee::Neuve;
     let p = choisir_processeur(&t, neuve);
     let mut f = FILES[p].file.verrouiller();
     f.compter_courante();
+    if arrivee != Arrivee::Deplacee {
+        noter_le_reveil(&t, p);
+    }
     f.ajouter(t, neuve);
     if f.doit_ceder() {
         faire_ceder(p, moi);
@@ -738,7 +762,7 @@ pub fn ordonnancer(bascule: Bascule) {
     let zone = processeur::courant();
     zone.besoin_de_ceder.store(0, Ordering::Relaxed);
     let courante = tache::courante();
-    let suivante = {
+    let (suivante, volontaire) = {
         let mut f = FILES[zone.numero as usize].file.verrouiller();
         f.compter_courante();
         // Un sommeil : la courante quitte la file, sauf si un réveil l'a
@@ -763,14 +787,22 @@ pub fn ordonnancer(bascule: Bascule) {
             unsafe { &*tache::inactive() }.prend_le_processeur();
         }
         // La courante de la file, sous son verrou (voir `File::courante`).
-        f.courante.store(choisie.unwrap_or_else(tache::inactive).cast_mut(), Ordering::Relaxed);
+        let suivante = choisie.unwrap_or_else(tache::inactive);
+        f.courante.store(suivante.cast_mut(), Ordering::Relaxed);
         // Une bascule volontaire si la courante a quitté la file (elle
         // s'endort, ou elle meurt), forcée sinon (getrusage : `__schedule`).
         let volontaire = f.position(courante).is_none();
-        (choisie, volontaire)
+        // La bascule, pour la trace : encore sous le verrou, où l'état de la
+        // courante dit pourquoi elle part (`Tache::depart`), et avant tout
+        // réveil d'elle par un autre processeur.
+        if traceur::allumee(Famille::Bascules) && !core::ptr::eq(suivante, courante) {
+            let depart = if bascule == Bascule::Sommeil { courante.depart() } else { Depart::Prete };
+            // SAFETY: `suivante` est dans la file, que nous tenons, ou c'est
+            // l'inactive, qui ne meurt pas.
+            traceur::noter(Fait::Bascule { vers: unsafe { &*suivante }.numero_de_trace(), depart });
+        }
+        (suivante, volontaire)
     };
-    let (suivante, volontaire) = suivante;
-    let suivante = suivante.unwrap_or_else(tache::inactive);
     if !core::ptr::eq(suivante, courante) {
         // L'inactive qui cède (préemptée depuis `hlt` par une interruption
         // qui a réveillé une tâche) : le processeur n'est plus inactif, et
@@ -852,7 +884,7 @@ pub fn affinite_changee(t: &Tache) {
             let Some(i) = f.position(t) else { return };
             let e = f.retirer_entite(i);
             drop(f);
-            placer(e, false, moi);
+            placer(e, Arrivee::Deplacee, moi);
             return;
         }
     });
