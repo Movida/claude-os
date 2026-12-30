@@ -64,6 +64,10 @@
 #                  une fois claude terminé
 #   make gdb    -> QEMU figé au démarrage, en attente de GDB sur le port 1234
 #   make dump   -> affiche l'image octet par octet
+#   make tracer -> lance un programme, la trace du noyau allumée, la copie
+#                  et la rend lisible, dans releve/ : chaque événement,
+#                  chaque appel système et sa durée, et de quoi la voir dans
+#                  ui.perfetto.dev. claude --version, ou LANCER='/bin/tubes' (6k)
 #   make trace  -> démarre un noyau qui affiche chaque appel système des
 #                  programmes Linux (comme strace), puis montre ceux de
 #                  claude --version, et leurs noms sous Linux, sur l'hôte,
@@ -1781,6 +1785,78 @@ tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bi
 	  ! grep -n ECHEC $$journal || { echo "-cpu $$cpu : un ECHEC dans le journal"; exit 1; }; \
 	done
 
+# Tracer un programme (6k) : le lancer sur la machine de l'étape, la trace du
+# noyau allumée ; la copier quand tout est fini ; la rendre lisible, dans
+# releve/.
+#
+#   make tracer                                  claude --version
+#   make tracer LANCER='/bin/tubes'              une ligne de /etc/demarrage
+#   make tracer SCRIPT=racine/etc/demarrage      tout un fichier
+#   make tracer FAMILLES='bascules reveils'      ce qu'on note (/etc/trace :
+#               BLOCS=1 PLEIN=s-arreter          trace/src/reglages.rs)
+#
+# Le noyau est celui de l'étape, à l'octet près : on ne trace pas un autre
+# noyau que celui qu'on livre. Et son archive est la sienne, à deux fichiers
+# près, /etc/demarrage et /etc/trace : tout ce que l'étape sait lancer se
+# trace. Écarté : une archive du seul programme demandé, comme celles des
+# essais (petite_archive), lue quatre secondes plus vite ; il faudrait savoir
+# d'avance ses bibliothèques et ses fichiers.
+#
+# On attend la dernière ligne qu'écrit le noyau quand tout ce qu'il a lancé
+# est fini, ou, s'il panique, la dernière de sa panique : la trace dit alors
+# ce qui l'a précédée. Si aucune ne vient (un programme bloqué, un triple
+# défaut), la copie se fait au bout de DUREE secondes : -no-shutdown garde la
+# machine, arrêtée, là où QEMU s'en irait avec sa mémoire.
+SCRIPT = racine/etc/demarrage-trace
+LANCER =
+FAMILLES = toutes
+BLOCS = 4
+PLEIN = ecraser
+FIN_DU_TRACAGE = $$'[noyau] Piles d\'interruption\n[trace] Fin : '
+RENDRE = $(TRACE_HOTE) $(1) releve/copie --noyau $(NOYAU_ELF) --symboles releve/symboles --appels releve/appels-systeme
+tracer: tracer.bin releve/appels-systeme
+	cd outils/trace-hote && cargo build --release
+	$(NM) -C -S $(NOYAU_ELF) > releve/symboles
+	rm -rf releve/copie releve/moniteur releve/*.txt releve/perfetto.json
+	$(call attendre,$(QEMU_TEST) -no-shutdown -drive format=raw$(,)file=tracer.bin$(,)if=$(QEMU_DISQUE) $(QEMU_OPTIONS) \
+	  -serial file:releve/journal.log -monitor unix:releve/moniteur$(,)server$(,)nowait,releve/journal.log,$(FIN_DU_TRACAGE),\
+	  NM=$(NM) TRACE_HOTE=$(TRACE_HOTE) outils/copier-trace releve/moniteur $(NOYAU_ELF) releve/copie) \
+	  || echo "la fin n'est pas venue : releve/journal.log dit jusqu'ou le noyau est alle"
+	@! grep -F "[noyau] Pas de trace" releve/journal.log
+	for rendu in chronologie appels tableau; do $(call RENDRE,$$rendu) > releve/$$rendu.txt || exit 1; done
+	$(call RENDRE,perfetto) > releve/perfetto.json
+	@cat releve/tableau.txt
+	$(TRACE_HOTE) verifier releve/copie > releve/bilan.txt || { cat releve/bilan.txt; exit 1; }
+	@grep -F "[noyau] PANIQUE" releve/journal.log || true
+	@echo "dans releve/ : chronologie.txt, appels.txt, tableau.txt, perfetto.json (pour ui.perfetto.dev), bilan.txt, journal.log"
+
+tracer.bin: tracer.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau
+	$(call image,$(NOYAU_ELF),tracer.cpio,tracer)
+
+tracer.cpio: programmes.cpio releve/demarrage releve/trace
+	{ sed 's|racine/etc/demarrage |releve/demarrage |' archive.txt; echo "file /etc/trace releve/trace 644 0 0"; \
+	  echo "file /usr/local/bin/claude $(CLAUDE) 755 0 0"; } | sh archive.sh $@ -
+
+# LANCER passe par l'environnement : une ligne de /etc/demarrage a ses propres
+# guillemets, que le shell de la recette lirait à sa façon.
+export LANCER
+releve/demarrage: FORCE
+	@mkdir -p releve
+	if [ -n "$$LANCER" ]; then printf '%s\n' "$$LANCER"; else cat $(SCRIPT); fi > $@
+
+releve/trace: FORCE
+	@mkdir -p releve
+	printf 'familles %s\nblocs %s\nplein %s\n' '$(FAMILLES)' '$(BLOCS)' '$(PLEIN)' > $@
+
+# Les noms des appels système, tirés de l'en-tête de Linux que porte la chaîne
+# C (linux-libc-dev) : tous ceux de Linux, ceux que notre noyau n'a pas
+# compris. Écarté : la table de linux.rs, qui ne connaît que les nôtres, alors
+# qu'un appel refusé (ENOSYS) est justement celui qu'on cherche.
+releve/appels-systeme: $(LINUX)/.chaine
+	@mkdir -p releve
+	sed -n 's/^#define __NR_\([a-z0-9_]*\) \([0-9]*\)$$/\2 \1/p' $(CHAINE)/racine/usr/include/x86_64-linux-gnu/asm/unistd_64.h > $@
+
 # La trace des appels système : le noyau construit avec la fonctionnalité
 # trace (son propre dossier de compilation), sur la machine de l'étape, avec
 # l'archive de l'étape dont /etc/demarrage ne lance que claude --version
@@ -1937,7 +2013,7 @@ test-%.bin: vide.cpio FORCE
 	$(call image,target/test-$*/x86_64-unknown-none/noyau/noyau,vide.cpio,test-$*)
 
 clean:
-	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin essai-trace*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio essai-trace.cpio trace.cpio \
+	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin essai-trace*.bin tracer*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio essai-trace.cpio tracer.cpio trace.cpio \
 	  tests-demarrage.txt serial.log trace.log verrous.log \
 	  capture.log qemu.log ecran.png test-*.log test-*.pcap claude-p.log $(MON_TESTS)
 	rm -f $(PRIVE_FICHIERS)
@@ -1945,11 +2021,11 @@ clean:
 	rm -rf $(LINUX)
 	rm -rf $(GLIBC)
 	rm -rf $(SUITE)
-	rm -rf essai-trace
+	rm -rf essai-trace releve
 	cd noyau && cargo clean
 	cd outils/trace-hote && cargo clean
 	cd bonjour && cargo clean
 	cd lecteur && cargo clean
 	cd bonjour-tcp && cargo clean
 
-.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump trace mesure tests-trace verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE
+.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump tracer trace mesure tests-trace verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE

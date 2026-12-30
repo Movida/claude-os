@@ -19,6 +19,9 @@ mon-tests.sock
 # socket du moniteur, la copie de la mémoire.
 */essai-trace/
 
+# Ce qu'écrit make tracer (depuis 6k) : la copie de la trace, et ses rendus.
+*/releve/
+
 # Compilation du noyau Rust
 target/
 

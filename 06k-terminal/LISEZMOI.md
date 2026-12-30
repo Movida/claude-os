@@ -1,6 +1,6 @@
 # Étape 6k : le traçage du noyau, puis le terminal (en cours)
 
-L'étape s'ouvre sur un petit `ftrace` : voir ce que fait le noyau normal, sans en construire un autre. Le terminal (termios, `/dev/tty`) viendra ensuite. Pour l'instant, le dossier est la 6j ([`06j-multiprocesseur/`](../06j-multiprocesseur/LISEZMOI.md)), plus le programme qui dira ce que le traçage coûte (`make mesure`).
+L'étape s'ouvre sur un petit `ftrace` : voir ce que fait le noyau normal, sans en construire un autre (`make tracer`, voir « Tracer »). Le terminal (termios, `/dev/tty`) viendra ensuite. Pour l'instant, le dossier est la 6j ([`06j-multiprocesseur/`](../06j-multiprocesseur/LISEZMOI.md)), plus ce traçage, et le programme qui mesure ce qu'il coûte (`make mesure`).
 
 ## Ce qu'il faut
 
@@ -11,7 +11,7 @@ L'étape s'ouvre sur un petit `ftrace` : voir ce que fait le noyau normal, sans 
 - de la place : `claude` pèse 291 Mo, dans le cache et dans chaque image qui le contient ;
 - Internet, chaque fois : `make` télécharge aussi `claude` la première, et le démarrage lui-même cherche une adresse par le DNS (voir « À savoir ») ;
 - pour `make tests-hote` : un Linux x86_64, avec sa glibc partagée (paquet `libc6`) ;
-- `nc` (paquet `netcat-openbsd`) pour `make tests-qemu` et `make capture`, `strace` pour `make trace`, GDB pour `make gdb`.
+- `nc` (paquet `netcat-openbsd`) pour `make tests-qemu`, `make tracer` et `make capture`, `strace` pour `make trace`, GDB pour `make gdb`.
 
 ## Construire et démarrer
 
@@ -85,12 +85,49 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 | `make capture` | l'écran, en image, dans `ecran.png`, une fois `claude` terminé (demande `nc`) |
 | `make gdb` | QEMU figé au démarrage, en attente de GDB sur le port 1234 (dans GDB : `target remote :1234`) |
 | `make dump` | l'image octet par octet |
+| `make tracer` | un programme lancé la trace allumée, et ce qu'il a fait faire au noyau, dans `releve/` (voir « Tracer ») |
 | `make trace` | les appels système de `claude --version`, lancé seul dans notre noyau, puis leurs noms seulement sous Linux, par `strace` |
 | `make mesure` | ce que coûtent un appel système, une faute de page et un aller-retour par tubes, compté en instructions (QEMU avec `-icount`) : le même nombre à chaque fois et sur toute machine (à 1 % près pour les tubes), là où un chronomètre varie de 10 % |
 | `make tests-trace` | la trace du noyau en pleine charge, copiée machine arrêtée, quatre fois par démarrage : elle doit se tenir, et ne rien contenir de la mémoire des programmes ; `DEMARRAGES=20` pour vingt démarrages |
 | `make verrous` | le démarrage d'un noyau qui mesure, pour chaque endroit qui prend un verrou, le temps le plus long passé interruptions coupées ; l'affiche après chaque programme, avec les endroits les plus attendus par un autre processeur |
 | `make verrous-claude-p` | les mêmes mesures pendant les deux lancements de `make claude-p` |
 | `make duree` | le nombre de secondes laissé au démarrage ; avec `make qemu-disque` et `make qemu-options`, ce que `verifier.sh` demande à l'étape |
+
+### Tracer
+
+La trace note ce que fait le noyau, événement par événement : les appels système, les bascules d'une tâche à l'autre et les réveils, les interruptions, les softirqs, les fautes de page, les verrous qu'on attend. Chaque processeur écrit dans un anneau à lui, en mémoire ; l'hôte arrête QEMU et le copie. Le noyau est le même que d'habitude, à l'octet près : c'est un fichier de l'archive, `/etc/trace`, qui allume la trace.
+
+```sh
+make tracer                                      # claude --version
+make tracer LANCER='/bin/tubes'                  # un autre programme : une ligne de /etc/demarrage
+make tracer SCRIPT=racine/etc/demarrage          # tout un fichier de lignes
+make tracer LANCER='/bin/fils' FAMILLES='bascules reveils' BLOCS=1
+```
+
+Un essai demande une vingtaine de secondes, plus la durée du programme. Il laisse dans `releve/` :
+
+| Fichier | Ce qu'on y lit |
+|---|---|
+| `tableau.txt` (affiché aussi) | par appel système : combien de fois, le temps total, la médiane, le 99e centile, le maximum ; sommeil compris |
+| `appels.txt` | un appel par ligne, avec la tâche, le résultat et la durée : `strace -f -T`, sans les arguments |
+| `chronologie.txt` | un événement par ligne, tous processeurs mêlés, dans l'ordre du temps |
+| `perfetto.json` | la même chose en image, une piste par processeur et par tâche : à ouvrir dans [ui.perfetto.dev](https://ui.perfetto.dev), qui le lit dans le navigateur, sans l'envoyer |
+| `bilan.txt` | si la trace se tient (les tâches se suivent, les interruptions s'emboîtent…), et ce qui y manque |
+| `journal.log` | le port série |
+
+`FAMILLES` choisit ce qu'on note : `toutes`, ou une liste parmi `appels bascules reveils interruptions softirqs fautes verrous`. `BLOCS` donne la taille de chaque anneau, 1, 2 ou 4 blocs de 131 072 événements. Un anneau plein écrase ses plus anciens événements, ou s'arrête avec `PLEIN=s-arreter` ; dans les deux cas, les rendus disent combien sont perdus. `trace/src/reglages.rs` décrit le fichier `/etc/trace` que cela écrit.
+
+Si le noyau panique, la trace s'arrête là, et `make tracer` la rend de même : ce qui a précédé est à la fin de `chronologie.txt`. Si rien ne finit, il la copie au bout de `DUREE` secondes (210, ou `make tracer DUREE=30`).
+
+Pour relire la copie autrement, une seule tâche par exemple, `outils/trace-hote` seul dit ses commandes et ses options :
+
+```sh
+outils/trace-hote/target/release/trace-hote chronologie releve/copie --appels releve/appels-systeme --tache tubes
+```
+
+À la main, sur une autre machine : mettre `/etc/trace` dans son archive (même vide, il allume tout), donner à QEMU un moniteur (`-monitor unix:SOCKET,server,nowait`), puis `outils/copier-trace SOCKET NOYAU DOSSIER`.
+
+**Ce que la trace ne note jamais** : les arguments d'un appel, un chemin, un octet de la mémoire d'un programme. Un numéro d'appel, une durée et un résultat ne portent pas de secret ; `make tests-trace` vérifie qu'une marque laissée partout par un programme n'y est nulle part. Le seul texte qu'un programme y met est le nom de ses fils. Et `make claude-bonjour`, là où est le jeton, refuse une archive qui l'allumerait.
 
 ## Les fichiers
 
@@ -124,7 +161,7 @@ Les paquets que demande cette compilation sont dans `.github/workflows/qemu.yml`
 
 **Les règles du noyau** sont vérifiées avant chaque construction : aucune allocation qui panique (`noyau/clippy.toml`) et un commentaire `SAFETY:` devant chaque bloc `unsafe` (`noyau/Cargo.toml`). Une règle enfreinte arrête `make`. `unsafe` n'est permis qu'aux modules nommés dans `noyau/src/main.rs`.
 
-**Le binaire de `claude`** vient du paquet npm officiel, à une version figée. Il est téléchargé dans `~/.cache/claude-os`, et son SHA-256 est revérifié à chaque construction. Sa licence (« All rights reserved ») ne permet pas de le redistribuer : ni lui, ni les images qui le contiennent (`boot.bin`, `claude-p.bin`, `test-trace.bin`, `test-verrous.bin`, `test-verrous-claude-p.bin`) ne se commitent ni ne se publient.
+**Le binaire de `claude`** vient du paquet npm officiel, à une version figée. Il est téléchargé dans `~/.cache/claude-os`, et son SHA-256 est revérifié à chaque construction. Sa licence (« All rights reserved ») ne permet pas de le redistribuer : ni lui, ni les images qui le contiennent (`boot.bin`, `claude-p.bin`, `tracer.bin`, `test-trace.bin`, `test-verrous.bin`, `test-verrous-claude-p.bin`) ne se commitent ni ne se publient.
 
 **Jamais de trace de `claude` gardée ou montrée** : elle pourrait contenir un jeton. `make trace` le lance sur la machine sans environnement, dans un dossier personnel vide, et n'en garde que les noms des appels.
 
