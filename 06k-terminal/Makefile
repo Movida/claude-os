@@ -1080,19 +1080,19 @@ claude-p.cpio: programmes.cpio racine/etc/demarrage-claude-p
 sans-reseau.cpio: programmes.cpio racine/etc/demarrage-sans-reseau
 	sed 's|racine/etc/demarrage |racine/etc/demarrage-sans-reseau |' archive.txt | sh archive.sh $@ -
 
-# Le scénario du NMI (make tests-qemu) : l'archive de l'étape, dont
-# /etc/demarrage ne lance que `processeurs boucle` (racine/etc/demarrage-nmi).
-nmi.cpio: programmes.cpio racine/etc/demarrage-nmi
-	sed 's|racine/etc/demarrage |racine/etc/demarrage-nmi |' archive.txt | sh archive.sh $@ -
+# Le scénario du NMI (make tests-qemu) : `processeurs boucle`, seul
+# (racine/etc/demarrage-nmi).
+nmi.cpio: archive.sh racine/etc/demarrage-nmi $(LINUX)/processeurs
+	$(call petite_archive,processeurs,racine/etc/demarrage-nmi)
 
 nmi.bin: nmi.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau
 	$(call image,$(NOYAU_ELF),nmi.cpio,nmi)
 
-# Le scénario de la carte (make tests-qemu, test-carte) : l'archive de l'étape, dont
-# /etc/demarrage ne lance que `reseau carte` (racine/etc/demarrage-carte).
-carte.cpio: programmes.cpio racine/etc/demarrage-carte
-	sed 's|racine/etc/demarrage |racine/etc/demarrage-carte |' archive.txt | sh archive.sh $@ -
+# Le scénario de la carte (make tests-qemu, test-carte) : `reseau carte`,
+# seul (racine/etc/demarrage-carte).
+carte.cpio: archive.sh racine/etc/demarrage-carte $(LINUX)/reseau
+	$(call petite_archive,reseau,racine/etc/demarrage-carte)
 
 carte.bin: carte.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau
