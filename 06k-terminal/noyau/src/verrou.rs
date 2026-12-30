@@ -149,7 +149,7 @@ impl<T> Verrou<T> {
         let mon = self.prochain.fetch_add(1, Ordering::SeqCst);
         // Acquire : les écritures faites sous le verrou par le détenteur
         // précédent sont visibles une fois son `servi` (Release) lu.
-        let attente = if self.servi.load(Ordering::Acquire) == mon { None } else { Some(self.attendre(mon)) };
+        let attente = if self.servi.load(Ordering::Acquire) == mon { None } else { Some(attendre(&self.servi, &self.proprietaire, mon)) };
         self.proprietaire.store(moi, Ordering::Relaxed);
         p.tenus.fetch_add(1, Ordering::Relaxed);
         #[cfg(not(feature = "verrous"))]
@@ -160,37 +160,6 @@ impl<T> Verrou<T> {
             #[cfg(feature = "verrous")]
             debut: statistiques::Debut::maintenant(attente),
         }
-    }
-
-    /// Attend que `mon` soit servi : la boucle des spinlocks, `pause` entre
-    /// deux lectures (le processeur relâche l'autre fil de son cœur, et ne
-    /// spécule pas des dizaines de lectures d'avance). Rend la durée de
-    /// l'attente en cycles du TSC (0 sans TSC fiable). Toutes les 1024
-    /// lectures, le temps : dit à une seconde, fatal à trente.
-    #[track_caller]
-    fn attendre(&self, mon: u16) -> u64 {
-        let debut = crate::tsc::lire();
-        let mut tours: u32 = 0;
-        let mut dit = false;
-        while self.servi.load(Ordering::Acquire) != mon {
-            core::hint::spin_loop();
-            tours = tours.wrapping_add(1);
-            if tours % 1024 == 0 {
-                let ns = crate::tsc::en_nanosecondes(crate::tsc::lire().wrapping_sub(debut));
-                if ns > ATTENTE_FATALE {
-                    panic!("verrou attendu depuis {} s : perdu", ns / 1_000_000_000);
-                }
-                if ns > ATTENTE_DITE && !dit {
-                    dit = true;
-                    let lieu = core::panic::Location::caller();
-                    crate::console::urgence(format_args!(
-                        "[verrou] {}:{} : le processeur {} attend depuis plus d'une seconde (tenu par le processeur {})\n",
-                        lieu.file(), lieu.line(), processeur::numero(),
-                        self.proprietaire.load(Ordering::Relaxed).wrapping_sub(1)));
-                }
-            }
-        }
-        crate::tsc::lire().wrapping_sub(debut)
     }
 
     /// Ce processeur tient-il ce verrou ? Pour un `assert!` d'ordre des
@@ -226,6 +195,46 @@ impl<T> Verrou<T> {
         self.prochain.store(0, Ordering::Relaxed);
         self.servi.store(0, Ordering::Release);
     }
+}
+
+/// Attend que `mon` soit servi : la boucle des spinlocks, `pause` entre
+/// deux lectures (le processeur relâche l'autre fil de son cœur, et ne
+/// spécule pas des dizaines de lectures d'avance). Rend la durée de
+/// l'attente en cycles du TSC (0 sans TSC fiable). Toutes les 1024
+/// lectures, le temps : dit à une seconde, fatal à trente.
+///
+/// Hors ligne (`cold`, jamais dépliée), et sans rien savoir de la donnée :
+/// une seule copie dans le noyau. Dépliée dans `verrouiller`, elle le
+/// rendait trop gros pour être lui-même déplié, et c'est la prise sans
+/// attendre, de loin la plus fréquente, qui payait un appel et des registres
+/// à sauver. Le même partage que `queued_spin_lock` et
+/// `queued_spin_lock_slowpath` dans Linux.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn attendre(servi: &AtomicU16, proprietaire: &AtomicU32, mon: u16) -> u64 {
+    let debut = crate::tsc::lire();
+    let mut tours: u32 = 0;
+    let mut dit = false;
+    while servi.load(Ordering::Acquire) != mon {
+        core::hint::spin_loop();
+        tours = tours.wrapping_add(1);
+        if tours % 1024 == 0 {
+            let ns = crate::tsc::en_nanosecondes(crate::tsc::lire().wrapping_sub(debut));
+            if ns > ATTENTE_FATALE {
+                panic!("verrou attendu depuis {} s : perdu", ns / 1_000_000_000);
+            }
+            if ns > ATTENTE_DITE && !dit {
+                dit = true;
+                let lieu = core::panic::Location::caller();
+                crate::console::urgence(format_args!(
+                    "[verrou] {}:{} : le processeur {} attend depuis plus d'une seconde (tenu par le processeur {})\n",
+                    lieu.file(), lieu.line(), processeur::numero(),
+                    proprietaire.load(Ordering::Relaxed).wrapping_sub(1)));
+            }
+        }
+    }
+    crate::tsc::lire().wrapping_sub(debut)
 }
 
 /// Tant qu'elle existe, on tient le verrou ; il se libère tout seul quand
