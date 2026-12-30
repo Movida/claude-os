@@ -86,7 +86,7 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 | `make gdb` | QEMU figé au démarrage, en attente de GDB sur le port 1234 (dans GDB : `target remote :1234`) |
 | `make dump` | l'image octet par octet |
 | `make tracer` | un programme lancé la trace allumée, et ce qu'il a fait faire au noyau, dans `releve/` (voir « Tracer ») |
-| `make trace` | les appels système de `claude --version`, lancé seul dans notre noyau, puis leurs noms seulement sous Linux, par `strace` |
+| `make trace` | `make tracer` pour les appels système de `claude --version`, puis ce qui les distingue de ceux qu'il fait sous Linux, relevés sur la machine par `strace` (leurs noms seulement) |
 | `make mesure` | ce que coûtent un appel système, une faute de page et un aller-retour par tubes, compté en instructions (QEMU avec `-icount`) : le même nombre à chaque fois et sur toute machine (à 1 % près pour les tubes), là où un chronomètre varie de 10 % |
 | `make tests-trace` | la trace du noyau en pleine charge, copiée machine arrêtée, quatre fois par démarrage : elle doit se tenir, et ne rien contenir de la mémoire des programmes ; `DEMARRAGES=20` pour vingt démarrages |
 | `make verrous` | le démarrage d'un noyau qui mesure, pour chaque endroit qui prend un verrou, le temps le plus long passé interruptions coupées ; l'affiche après chaque programme, avec les endroits les plus attendus par un autre processeur |
@@ -161,9 +161,9 @@ Les paquets que demande cette compilation sont dans `.github/workflows/qemu.yml`
 
 **Les règles du noyau** sont vérifiées avant chaque construction : aucune allocation qui panique (`noyau/clippy.toml`) et un commentaire `SAFETY:` devant chaque bloc `unsafe` (`noyau/Cargo.toml`). Une règle enfreinte arrête `make`. `unsafe` n'est permis qu'aux modules nommés dans `noyau/src/main.rs`.
 
-**Le binaire de `claude`** vient du paquet npm officiel, à une version figée. Il est téléchargé dans `~/.cache/claude-os`, et son SHA-256 est revérifié à chaque construction. Sa licence (« All rights reserved ») ne permet pas de le redistribuer : ni lui, ni les images qui le contiennent (`boot.bin`, `claude-p.bin`, `tracer.bin`, `test-trace.bin`, `test-verrous.bin`, `test-verrous-claude-p.bin`) ne se commitent ni ne se publient.
+**Le binaire de `claude`** vient du paquet npm officiel, à une version figée. Il est téléchargé dans `~/.cache/claude-os`, et son SHA-256 est revérifié à chaque construction. Sa licence (« All rights reserved ») ne permet pas de le redistribuer : ni lui, ni les images qui le contiennent (`boot.bin`, `claude-p.bin`, `tracer.bin`, `test-verrous.bin`, `test-verrous-claude-p.bin`) ne se commitent ni ne se publient.
 
-**Jamais de trace de `claude` gardée ou montrée** : elle pourrait contenir un jeton. `make trace` le lance sur la machine sans environnement, dans un dossier personnel vide, et n'en garde que les noms des appels.
+**Jamais de trace `strace` de `claude` gardée ou montrée** : elle pourrait contenir un jeton. `make trace` le lance sur la machine sans environnement, dans un dossier personnel vide, et n'en garde que les noms des appels. La trace de notre noyau, elle, n'a jamais d'arguments (voir « Tracer »).
 
 **La glibc de l'image** ne vient pas de la machine : c'est celle de la chaîne C (voir « La même image partout »), contre laquelle nos programmes sont liés. Le Makefile la copie dans `glibc/` et y fabrique le `ld.so.cache` ; ce dossier n'est jamais commité.
 

@@ -50,9 +50,6 @@ test-tsc = []
 # l'abandonne au bout de cinq, sans lui envoyer d'INIT, et il doit trouver
 # ABANDONNE et s'arrêter sans un mot (smp.rs ; make tests-qemu).
 test-retard = []
-# Afficher chaque appel système des programmes Linux, à la façon de strace
-# (make trace).
-trace = []
 # Mesurer, pour chaque endroit qui prend un verrou, combien de temps il garde
 # les interruptions coupées, et l'afficher après chaque programme (make
 # verrous, 6i : le lock_stat de Linux ; voir src/verrou.rs).

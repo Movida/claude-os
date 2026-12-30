@@ -68,10 +68,9 @@
 #                  et la rend lisible, dans releve/ : chaque événement,
 #                  chaque appel système et sa durée, et de quoi la voir dans
 #                  ui.perfetto.dev. claude --version, ou LANCER='/bin/tubes' (6k)
-#   make trace  -> démarre un noyau qui affiche chaque appel système des
-#                  programmes Linux (comme strace), puis montre ceux de
-#                  claude --version, et leurs noms sous Linux, sur l'hôte,
-#                  avec strace, pour comparer
+#   make trace  -> make tracer pour les appels système de claude --version,
+#                  puis ce qui les distingue de ceux qu'il fait sous Linux,
+#                  sur l'hôte (strace, qui n'en donne ici que les noms)
 #   make mesure -> ce que coûtent, en instructions, un appel système, une
 #                  faute de page et un aller-retour par tubes : le même
 #                  nombre à chaque fois, sur toute machine (6k)
@@ -1857,41 +1856,42 @@ releve/appels-systeme: $(LINUX)/.chaine
 	@mkdir -p releve
 	sed -n 's/^#define __NR_\([a-z0-9_]*\) \([0-9]*\)$$/\2 \1/p' $(CHAINE)/racine/usr/include/x86_64-linux-gnu/asm/unistd_64.h > $@
 
-# La trace des appels système : le noyau construit avec la fonctionnalité
-# trace (son propre dossier de compilation), sur la machine de l'étape, avec
-# l'archive de l'étape dont /etc/demarrage ne lance que claude --version
-# (racine/etc/demarrage-trace : depuis 6j ; jouer tout le démarrage sous la
-# trace prenait six minutes). Celle de claude --version dans notre noyau
-# (elle n'affiche que des nombres : les registres de chaque appel), puis les
-# NOMS des appels du même claude sous Linux, sur l'hôte : jamais une trace
-# de claude qui pourrait contenir un jeton. Il est lancé sans
-# environnement (env -i), avec un HOME neuf et vide : il n'a rien à lire ;
-# la sortie de strace va dans un tuyau qui ne garde que le nom de chaque
-# appel (`-o /dev/fd/3`), jamais au terminal ; ce qu'écrit claude, à
-# /dev/null. Sous Linux, les horloges (clock_gettime...) passent par le
-# vDSO, sans appel système : notre trace en a de plus (pas de vDSO avant
-# 6n).
-trace: test-trace.bin $(CLAUDE)
-	$(call attendre,$(QEMU_TEST) -drive format=raw$(,)file=test-trace.bin$(,)if=$(QEMU_DISQUE) $(QEMU_OPTIONS) -serial file:trace.log,trace.log,"[noyau] claude : termine",:)
-	@echo "--- dans notre noyau ---"
-	@sed -n '/claude : programme/,/claude : termine/p' trace.log | grep -E '^\[(trace|linux)\]|claude :|Claude Code'
-	@echo "--- sous Linux, sur l'hote (strace : les noms des appels seulement) ---"
+# Les appels système de claude --version dans notre noyau, et ce qui les
+# distingue de ceux de Linux. Les nôtres viennent de make tracer. Jusqu'à 6j,
+# un noyau à part les écrivait sur le port série, avec leurs arguments ; à
+# plusieurs processeurs, une ligne se perdait dans celle d'un autre programme.
+# La trace du noyau n'a pas d'arguments, exprès : claude a un jeton.
+#
+# Sous Linux, sur l'hôte, strace n'en garde de même que les NOMS : claude est
+# lancé sans environnement (env -i), avec un HOME neuf et vide, il n'a rien à
+# lire ; ce qu'écrit strace va dans un tuyau (`-o /dev/fd/3`) qui ne laisse
+# passer que le fil et le nom de chaque appel, jamais au terminal ; ce qu'écrit
+# claude, à /dev/null.
+#
+# On compare la suite des noms du fil principal, le premier qu'on voit : des
+# autres, s'il y en avait, l'ordre changerait à chaque lancement. Il manque
+# exprès au diff :
+#   - l'execve de Linux, celui par lequel strace lance claude : ici, c'est le
+#     noyau qui le lance ;
+#   - nos lectures de l'heure : sous Linux, elles passent par le vDSO, sans
+#     appel système (pas de vDSO ici avant 6n). On dit combien il y en a.
+# Ce qui reste, en 6k, tient surtout à des fichiers que Linux a et que nous
+# n'avons pas : leur openat rend -2 (ENOENT) dans releve/appels.txt, et les
+# read et close qui suivraient manquent.
+HORLOGES = ^(clock_gettime|gettimeofday|time)$$
+trace: FAMILLES = appels
+trace: tracer
 	@command -v strace >/dev/null || { echo "strace manque (sudo apt install strace)"; exit 1; }
 	@vide=$$(mktemp -d); \
 	env -i HOME=$$vide strace -f -qq -o /dev/fd/3 $(CLAUDE) --version 3>&1 >/dev/null 2>&1 \
-	  | sed -nE 's/^([0-9]+ +)?([a-z0-9_]+)\(.*/\2/p'; code=$${PIPESTATUS[0]}; \
+	  | sed -nE 's/^([0-9]+) +([a-z0-9_]+)\(.*/\1 \2/p' > releve/linux.txt; code=$${PIPESTATUS[0]}; \
 	rm -rf $$vide; \
 	test $$code -eq 0 || { echo "strace ou claude : code $$code (ptrace refuse ?)"; exit 1; }
-
-test-trace.bin: trace.cpio FORCE
-	cd noyau && $(CARGO_NOYAU) build --profile noyau --features trace --target-dir ../target/test-trace 2>&1 | tee /dev/stderr | (! grep -q '^warning')
-	$(call image,target/test-trace/x86_64-unknown-none/noyau/noyau,trace.cpio,test-trace)
-
-# L'archive de la trace : celle de l'étape, dont /etc/demarrage ne lance
-# que claude --version (racine/etc/demarrage-trace).
-trace.cpio: programmes.cpio racine/etc/demarrage-trace
-	{ sed 's|racine/etc/demarrage |racine/etc/demarrage-trace |' archive.txt; echo "file /usr/local/bin/claude $(CLAUDE) 755 0 0"; } \
-	  | sh archive.sh $@ -
+	@echo "--- claude --version, le fil principal : de Linux (-) a notre noyau (+) ---"
+	@diff -U1 --label "sous Linux (releve/linux.txt)" --label "ici (releve/appels.txt)" \
+	  <(awk 'NR == 1 { fil = $$1; next } $$1 == fil { print $$2 }' releve/linux.txt) \
+	  <(awk '/^#/ { next } !fil { fil = $$2 } $$2 == fil && $$3 !~ /$(HORLOGES)/ { print $$3 }' releve/appels.txt) || test $$? -eq 1
+	@awk '!/^#/ && $$3 ~ /$(HORLOGES)/ { n++ } END { print "--- et l'\''heure, demandee " n + 0 " fois au noyau : sous Linux, le vDSO la lit sans lui ---" }' releve/appels.txt
 
 # Ce que coûte le noyau (6k), compté en instructions : -icount shift=0 fait
 # avancer l'horloge de la machine d'une nanoseconde par instruction, et
@@ -2013,8 +2013,8 @@ test-%.bin: vide.cpio FORCE
 	$(call image,target/test-$*/x86_64-unknown-none/noyau/noyau,vide.cpio,test-$*)
 
 clean:
-	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin essai-trace*.bin tracer*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio essai-trace.cpio tracer.cpio trace.cpio \
-	  tests-demarrage.txt serial.log trace.log verrous.log \
+	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin essai-trace*.bin tracer*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio essai-trace.cpio tracer.cpio \
+	  tests-demarrage.txt serial.log verrous.log \
 	  capture.log qemu.log ecran.png test-*.log test-*.pcap claude-p.log $(MON_TESTS)
 	rm -f $(PRIVE_FICHIERS)
 	rmdir $(PRIVE) 2>/dev/null || true

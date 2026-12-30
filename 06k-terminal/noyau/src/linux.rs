@@ -25,9 +25,8 @@
 //! sockets (6g), dans appels_reseau.rs.
 //!
 //! Le reste rend -ENOSYS (« appel non implémenté »), comme Linux pour un
-//! numéro qu'il ne connaît pas, et le noyau le signale. `make trace`
-//! construit un noyau qui affiche chaque appel à la façon de strace, pour
-//! comparer avec strace sur l'hôte.
+//! numéro qu'il ne connaît pas, et le noyau le signale. `make trace` montre
+//! ce qui distingue les appels de `claude --version` ici et sous Linux.
 //!
 //! Les numéros de fichier sont des `unsigned int` pour Linux : on n'en
 //! regarde que les 32 bits bas, comme lui.
@@ -275,7 +274,7 @@ fn groupe_de(qui: i32) -> i64 {
 /// Exécute l'appel système `numero` : un résultat, ou -errno. `cadre` :
 /// les registres du programme à l'appel (clone les copie pour le fil neuf).
 pub fn appel(numero: u64, a: [u64; 6], cadre: &mut Cadre) -> i64 {
-    let resultat = match numero {
+    match numero {
         CLONE => crate::fil::clone(a[0], a[1], a[2], a[3], a[4], cadre),
         CLONE3 => crate::fil::clone3(a[0], a[1], cadre),
         READ => f::read(a[0], a[1], a[2]),
@@ -479,234 +478,18 @@ pub fn appel(numero: u64, a: [u64; 6], cadre: &mut Cadre) -> i64 {
         // l'anneau 3 (tache.rs) : celle du fil (exit), ou de tout le groupe
         // (exit_group, ce qu'appelle l'exit de la glibc).
         EXIT => {
-            tracer(numero, a, None);
             tache::prevoir_sortie(((a[0] & 0xff) << 8) as i32);
-            return 0;
+            0
         }
         EXIT_GROUP => {
-            tracer(numero, a, None);
             tache::prevoir_sortie_du_groupe(((a[0] & 0xff) << 8) as i32);
-            return 0;
+            0
         }
         _ => {
             afficherln!("[noyau] appel systeme inconnu : {}", numero);
             -ENOSYS
         }
-    };
-    tracer(numero, a, Some(resultat));
-    resultat
-}
-
-/// Avec la fonctionnalité `trace` (make trace) : affiche l'appel, ses
-/// arguments et son résultat, comme strace. (`None` : l'appel ne revient
-/// pas.)
-fn tracer(numero: u64, a: [u64; 6], resultat: Option<i64>) {
-    if !cfg!(feature = "trace") {
-        return;
     }
-    let (nom, n) = match numero {
-        READ => ("read", 3),
-        WRITE => ("write", 3),
-        OPEN => ("open", 3),
-        OPENAT => ("openat", 4),
-        CREAT => ("creat", 2),
-        CLOSE => ("close", 1),
-        CLOSE_RANGE => ("close_range", 3),
-        STAT => ("stat", 2),
-        LSTAT => ("lstat", 2),
-        FSTAT => ("fstat", 2),
-        NEWFSTATAT => ("newfstatat", 4),
-        STATX => ("statx", 5),
-        LSEEK => ("lseek", 3),
-        PREAD64 => ("pread64", 4),
-        SENDFILE => ("sendfile", 4),
-        COPY_FILE_RANGE => ("copy_file_range", 6),
-        FADVISE64 => ("fadvise64", 4),
-        PWRITE64 => ("pwrite64", 4),
-        READV => ("readv", 3),
-        WRITEV => ("writev", 3),
-        PREADV => ("preadv", 5),
-        PWRITEV => ("pwritev", 5),
-        PREADV2 => ("preadv2", 6),
-        PWRITEV2 => ("pwritev2", 6),
-        ACCESS => ("access", 2),
-        FACCESSAT => ("faccessat", 3),
-        FACCESSAT2 => ("faccessat2", 4),
-        DUP => ("dup", 1),
-        DUP2 => ("dup2", 2),
-        DUP3 => ("dup3", 3),
-        FCNTL => ("fcntl", 3),
-        FLOCK => ("flock", 2),
-        IOCTL => ("ioctl", 3),
-        UNLINK => ("unlink", 1),
-        UNLINKAT => ("unlinkat", 3),
-        RMDIR => ("rmdir", 1),
-        BRK => ("brk", 1),
-        MMAP => ("mmap", 6),
-        MUNMAP => ("munmap", 2),
-        MPROTECT => ("mprotect", 3),
-        MADVISE => ("madvise", 3),
-        ARCH_PRCTL => ("arch_prctl", 2),
-        CLONE => ("clone", 5),
-        CLONE3 => ("clone3", 2),
-        SET_TID_ADDRESS => ("set_tid_address", 1),
-        SET_ROBUST_LIST => ("set_robust_list", 2),
-        RSEQ => ("rseq", 4),
-        PRLIMIT64 => ("prlimit64", 4),
-        FUTEX => ("futex", 6),
-        EVENTFD => ("eventfd", 1),
-        PIPE => ("pipe", 1),
-        PIPE2 => ("pipe2", 2),
-        EVENTFD2 => ("eventfd2", 2),
-        GETITIMER => ("getitimer", 2),
-        ALARM => ("alarm", 1),
-        SETITIMER => ("setitimer", 3),
-        TIMERFD_CREATE => ("timerfd_create", 2),
-        TIMER_CREATE => ("timer_create", 3),
-        TIMER_SETTIME => ("timer_settime", 4),
-        TIMER_GETTIME => ("timer_gettime", 2),
-        TIMER_GETOVERRUN => ("timer_getoverrun", 1),
-        TIMER_DELETE => ("timer_delete", 1),
-        TIMERFD_SETTIME => ("timerfd_settime", 4),
-        TIMERFD_GETTIME => ("timerfd_gettime", 2),
-        SIGNALFD => ("signalfd", 3),
-        SIGNALFD4 => ("signalfd4", 4),
-        PIDFD_OPEN => ("pidfd_open", 2),
-        PIDFD_SEND_SIGNAL => ("pidfd_send_signal", 4),
-        PIDFD_GETFD => ("pidfd_getfd", 3),
-        INOTIFY_INIT => ("inotify_init", 0),
-        INOTIFY_INIT1 => ("inotify_init1", 1),
-        INOTIFY_ADD_WATCH => ("inotify_add_watch", 3),
-        INOTIFY_RM_WATCH => ("inotify_rm_watch", 2),
-
-        EPOLL_CREATE => ("epoll_create", 1),
-        EPOLL_CREATE1 => ("epoll_create1", 1),
-        EPOLL_CTL => ("epoll_ctl", 4),
-        SOCKET => ("socket", 3),
-        SOCKETPAIR => ("socketpair", 4),
-        BIND => ("bind", 3),
-        CONNECT => ("connect", 3),
-        LISTEN => ("listen", 2),
-        ACCEPT => ("accept", 3),
-        ACCEPT4 => ("accept4", 4),
-        GETSOCKNAME => ("getsockname", 3),
-        GETPEERNAME => ("getpeername", 3),
-        SENDTO => ("sendto", 6),
-        RECVFROM => ("recvfrom", 6),
-        SENDMSG => ("sendmsg", 3),
-        RECVMSG => ("recvmsg", 3),
-        SENDMMSG => ("sendmmsg", 4),
-        RECVMMSG => ("recvmmsg", 5),
-        SHUTDOWN => ("shutdown", 2),
-        SETSOCKOPT => ("setsockopt", 5),
-        GETSOCKOPT => ("getsockopt", 5),
-        EPOLL_WAIT => ("epoll_wait", 4),
-        EPOLL_PWAIT => ("epoll_pwait", 6),
-        EPOLL_PWAIT2 => ("epoll_pwait2", 6),
-        POLL => ("poll", 3),
-        PPOLL => ("ppoll", 5),
-        SELECT => ("select", 5),
-        PSELECT6 => ("pselect6", 6),
-        UNAME => ("uname", 1),
-        SCHED_SETAFFINITY => ("sched_setaffinity", 3),
-        SCHED_GETAFFINITY => ("sched_getaffinity", 3),
-        GETCPU => ("getcpu", 3),
-        SCHED_YIELD => ("sched_yield", 0),
-        PRCTL => ("prctl", 5),
-        RT_SIGACTION => ("rt_sigaction", 4),
-        RT_SIGPROCMASK => ("rt_sigprocmask", 4),
-        RT_SIGPENDING => ("rt_sigpending", 2),
-        SIGALTSTACK => ("sigaltstack", 2),
-        RT_SIGRETURN => ("rt_sigreturn", 0),
-        RT_SIGSUSPEND => ("rt_sigsuspend", 2),
-        PAUSE => ("pause", 0),
-        RESTART_SYSCALL => ("restart_syscall", 0),
-        KILL => ("kill", 2),
-        TKILL => ("tkill", 2),
-        TGKILL => ("tgkill", 3),
-        RT_SIGTIMEDWAIT => ("rt_sigtimedwait", 4),
-        RT_SIGQUEUEINFO => ("rt_sigqueueinfo", 3),
-        RT_TGSIGQUEUEINFO => ("rt_tgsigqueueinfo", 4),
-        READLINKAT => ("readlinkat", 4),
-        READLINK => ("readlink", 3),
-        MKDIR => ("mkdir", 2),
-        MKDIRAT => ("mkdirat", 3),
-        MKNOD => ("mknod", 3),
-        MKNODAT => ("mknodat", 4),
-        SYMLINK => ("symlink", 2),
-        SYMLINKAT => ("symlinkat", 3),
-        LINK => ("link", 2),
-        LINKAT => ("linkat", 5),
-        RENAME => ("rename", 2),
-        RENAMEAT => ("renameat", 4),
-        RENAMEAT2 => ("renameat2", 5),
-        GETDENTS64 => ("getdents64", 3),
-        GETCWD => ("getcwd", 2),
-        CHDIR => ("chdir", 1),
-        FCHDIR => ("fchdir", 1),
-        TRUNCATE => ("truncate", 2),
-        FTRUNCATE => ("ftruncate", 2),
-        FSYNC => ("fsync", 1),
-        FDATASYNC => ("fdatasync", 1),
-        SYNCFS => ("syncfs", 1),
-        SYNC => ("sync", 0),
-        UMASK => ("umask", 1),
-        CHMOD => ("chmod", 2),
-        FCHMOD => ("fchmod", 2),
-        FCHMODAT => ("fchmodat", 3),
-        FCHMODAT2 => ("fchmodat2", 4),
-        CHOWN => ("chown", 3),
-        LCHOWN => ("lchown", 3),
-        FCHOWN => ("fchown", 3),
-        FCHOWNAT => ("fchownat", 5),
-        UTIMENSAT => ("utimensat", 4),
-        GETRANDOM => ("getrandom", 3),
-        SYSINFO => ("sysinfo", 1),
-        GETRUSAGE => ("getrusage", 2),
-        GETPID => ("getpid", 0),
-        GETTID => ("gettid", 0),
-        GETPPID => ("getppid", 0),
-        GETPGRP => ("getpgrp", 0),
-        GETPGID => ("getpgid", 1),
-        GETSID => ("getsid", 1),
-        GETUID => ("getuid", 0),
-        GETEUID => ("geteuid", 0),
-        GETGID => ("getgid", 0),
-        GETEGID => ("getegid", 0),
-        GETGROUPS => ("getgroups", 2),
-        CLOCK_GETTIME => ("clock_gettime", 2),
-        CLOCK_GETRES => ("clock_getres", 2),
-        NANOSLEEP => ("nanosleep", 2),
-        CLOCK_NANOSLEEP => ("clock_nanosleep", 4),
-        GETTIMEOFDAY => ("gettimeofday", 2),
-        TIME => ("time", 1),
-        EXIT => ("exit", 1),
-        EXIT_GROUP => ("exit_group", 1),
-        _ => ("?", 6),
-    };
-    // Une ligne en UN message : avec plusieurs processeurs (6j), deux
-    // appels tracés en même temps mêlaient leurs morceaux (un `afficher!`
-    // par argument) ; un message entier passe sous le verrou des écritures.
-    struct Arguments<'a>(&'a [u64]);
-    impl core::fmt::Display for Arguments<'_> {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            for (i, x) in self.0.iter().enumerate() {
-                write!(f, "{}{:#x}", if i > 0 { ", " } else { "" }, x)?;
-            }
-            Ok(())
-        }
-    }
-    struct Resultat(Option<i64>);
-    impl core::fmt::Display for Resultat {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            match self.0 {
-                None => write!(f, "?"),
-                Some(r) if r < 0 => write!(f, "-1 (errno {})", -r),
-                Some(r) => write!(f, "{:#x}", r),
-            }
-        }
-    }
-    afficherln!("[trace] {}({}) = {}", nom, Arguments(&a[..n]), Resultat(resultat));
 }
 
 /// getgroups(taille, liste) : les groupes supplémentaires du processus
