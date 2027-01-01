@@ -216,11 +216,6 @@ interruption_commune:
           vers l'anneau 0 (un cadre du noyau abîmé, une erreur du noyau), la
           base active est celle du noyau, et l'exception est fatale comme
           toute autre venue du noyau (Linux suppose l'anneau 3, nous
-          vérifions, pour que l'arrêt soit propre). Le CS du cadre que
-          dépilait iretq, au RSP fautif, le confirme : vers l'anneau 3 ;
-          vers l'anneau 0 (un cadre du noyau abîmé, une erreur du noyau), la
-          base active est celle du noyau, et l'exception est fatale comme
-          toute autre venue du noyau (Linux suppose l'anneau 3, nous
           vérifions, pour que l'arrêt soit propre).
        3. Venue de l'anneau 0, sur un vecteur à pile IST (le NMI, #DB, #MC,
           la double faute) : il a pu tomber entre `syscall` et son `swapgs`,
