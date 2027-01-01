@@ -1,13 +1,16 @@
 //! La ligne de commande de l'outil de l'hôte (voir lib.rs).
 
+use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use trace::descripteur::BuildId;
 use trace_hote::chronologie::{chronologie, liste_des_appels, tableau};
 use trace_hote::copie::{self, Copie, DESCRIPTEUR};
 use trace_hote::elf::Elf;
 use trace_hote::flamme::{MARQUES_MAX, Marque, flamme, sous_titres};
 use trace_hote::noms::{self, Nommeur};
+use trace_hote::panique;
 use trace_hote::perfetto::perfetto;
 use trace_hote::profil::Profil;
 use trace_hote::symboles::Symboles;
@@ -16,6 +19,7 @@ use trace_hote::verifier::{etat, verifier};
 
 const USAGE: &str = "\
 usage : trace-hote COMMANDE DOSSIER [OPTIONS]
+        trace-hote panique JOURNAL --noyau ELF --symboles FICHIER
 
 DOSSIER est une copie de la trace, prise machine arretee (`stop`) par le
 moniteur de QEMU. D'abord DOSSIER/descripteur.bin, puis ce que dit `regions`.
@@ -29,6 +33,10 @@ moniteur de QEMU. D'abord DOSSIER/descripteur.bin, puis ce que dit `regions`.
   plie         les piles, `tache;fonction;...;fonction nombre` : pour grep,
                diff, speedscope.app
   flamme       les piles en un dessin (SVG) ; plie et flamme demandent --noyau
+
+JOURNAL est ce que la machine a ecrit sur son port serie.
+
+  panique      la suite des appels de chaque panique, avec les noms
 
   --noyau ELF        le noyau de la trace (verifie par son build-id), et
   --symboles FICHIER ses symboles, la sortie de `nm -C -S ELF` : pour nommer
@@ -109,20 +117,44 @@ impl<'a> Options<'a> {
         if let Some(f) = self.appels {
             noms.appels = noms::lire_appels(&texte(f)?).map_err(|e| Arret(format!("{f}, {e}"), 2))?;
         }
-        noms.noyau = match (self.noyau, self.symboles) {
-            (None, None) => None,
-            (Some(elf), Some(symboles)) => {
-                let lu = Elf::lire(fichier(Path::new(elf))?).ok_or(Arret(format!("{elf} : pas un ELF x86_64"), 2))?;
-                let attendu = copie.entete.build_id;
-                match lu.build_id() {
-                    Some(b) if b == attendu => Some((lu, Symboles::lire(&texte(symboles)?))),
-                    Some(b) => return Err(Arret(format!("{elf} n'est pas le noyau de cette trace : build-id {b}, la trace dit {attendu}"), 2)),
-                    None => return Err(Arret(format!("{elf} : pas de build-id (`--build-id` a l'edition de liens)"), 2)),
-                }
-            }
+        let attendu = copie.entete.build_id;
+        noms.noyau = self.noyau(|b| *b == attendu, "cette trace", &attendu)?;
+        Ok(noms)
+    }
+
+    /// L'ELF et ses symboles, s'ils sont donnés, et si `reconnu` retrouve
+    /// son build-id. Sinon, l'erreur dit celui de `quoi`.
+    fn noyau(&self, reconnu: impl Fn(&BuildId) -> bool, quoi: &str, attendu: &dyn Display) -> Result<Option<(Elf, Symboles)>, Arret> {
+        let (elf, symboles) = match (self.noyau, self.symboles) {
+            (None, None) => return Ok(None),
+            (Some(elf), Some(symboles)) => (elf, symboles),
             _ => return Err(Arret("--noyau et --symboles vont ensemble".into(), 2)),
         };
-        Ok(noms)
+        let lu = Elf::lire(fichier(Path::new(elf))?).ok_or(Arret(format!("{elf} : pas un ELF x86_64"), 2))?;
+        match lu.build_id() {
+            Some(b) if reconnu(&b) => Ok(Some((lu, Symboles::lire(&texte(symboles)?)))),
+            Some(b) => Err(Arret(format!("{elf} n'est pas le noyau de {quoi} : build-id {b}, attendu {attendu}"), 2)),
+            None => Err(Arret(format!("{elf} : pas de build-id (`--build-id` a l'edition de liens)"), 2)),
+        }
+    }
+
+    /// Les suites d'appels d'un journal, avec les noms qu'elles donnent.
+    fn paniques(&self, journal: &str, sortie: &mut dyn Write) -> Result<u8, Arret> {
+        // Un programme écrit ce qu'il veut sur le port série.
+        let suites = panique::lire(&String::from_utf8_lossy(&fichier(Path::new(journal))?));
+        if suites.is_empty() {
+            return Err(Arret(format!("{journal} : aucune suite d'appels"), 2));
+        }
+        for s in &suites {
+            // Le noyau n'en dit que le début.
+            let reconnu = |b: &BuildId| !s.noyau.is_empty() && b.to_string().starts_with(&s.noyau);
+            let noyau = self.noyau(reconnu, "cette panique", &s.noyau)?;
+            let Some((_, symboles)) = noyau else {
+                return Err(Arret("panique demande --noyau et --symboles".into(), 2));
+            };
+            panique::nommer(s, &symboles, sortie)?;
+        }
+        Ok(0)
     }
 
     /// Le profil qu'elles demandent.
@@ -147,10 +179,14 @@ fn lancer(arguments: &[String], sortie: &mut dyn Write) -> Result<u8, Arret> {
     let inutile = match commande.as_str() {
         "regions" | "verifier" => options != Options::default(),
         "flamme" => false,
+        "panique" => options != Options { noyau: options.noyau, symboles: options.symboles, ..Options::default() },
         autre => options.titre.is_some() || !options.marques.is_empty() || autre == "perfetto" && options.tache.is_some(),
     };
     if inutile {
         return Err(usage());
+    }
+    if commande == "panique" {
+        return options.paniques(dossier, sortie);
     }
     let chemin = Path::new(dossier);
     let commande = match commande.as_str() {

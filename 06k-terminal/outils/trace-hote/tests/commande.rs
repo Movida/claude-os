@@ -134,6 +134,43 @@ fn le_profil() {
     assert_eq!(code, 2, "quatre marques");
 }
 
+/// D'un journal à des noms, avec le noyau qui a paniqué et aucun autre.
+#[test]
+fn une_panique() {
+    let journal = "\
+[noyau] PANIQUE : essai
+[appels] Noyau c1a0de0504030201, du dernier appel au premier :
+[appels]  80100010
+[appels] Fin : 1 adresse, jusqu'a la racine.
+";
+    let id = [0xc1, 0xa0, 0xde, 5, 4, 3, 2, 1, 9, 9];
+    let symboles = "ffffffff80100000 0000000000000100 T entree_syscall\n";
+    let d = dossier("panique", [
+        // \xff : un programme écrit ce qu'il veut.
+        ("serial.log".into(), [b"\xff\n", journal.as_bytes()].concat()),
+        ("vide.log".into(), b"[noyau] Bonjour\n".to_vec()),
+        ("sans-noyau.log".into(), b"[appels] Noyau , du\n".to_vec()),
+        ("noyau".into(), elf(&id)),
+        ("autre".into(), elf(&[7; 10])),
+        ("symboles".into(), symboles.into()),
+    ]);
+    let noms = ["--noyau", "noyau", "--symboles", "symboles"];
+    let (code, sortie, erreur) = lancer(&d, &[&["panique", "serial.log"], &noms[..]].concat());
+    assert_eq!((code, erreur.as_str()), (0, ""));
+    assert!(sortie.contains("\n  0xffffffff80100010  entree_syscall+0x10\nfin : 1 adresse"), "{sortie}");
+
+    let (code, _, erreur) = lancer(&d, &["panique", "serial.log", "--noyau", "autre", "--symboles", "symboles"]);
+    assert_eq!((code, erreur.contains("n'est pas le noyau de cette panique")), (2, true), "{erreur}");
+    let (code, _, erreur) = lancer(&d, &[&["panique", "sans-noyau.log"], &noms[..]].concat());
+    assert_eq!((code, erreur.contains("n'est pas le noyau de cette panique")), (2, true), "{erreur}");
+    let (code, _, erreur) = lancer(&d, &[&["panique", "vide.log"], &noms[..]].concat());
+    assert_eq!((code, erreur.as_str()), (2, "trace-hote : vide.log : aucune suite d'appels\n"));
+    let (code, _, erreur) = lancer(&d, &["panique", "serial.log"]);
+    assert_eq!((code, erreur.as_str()), (2, "trace-hote : panique demande --noyau et --symboles\n"));
+    let (code, _, erreur) = lancer(&d, &[&["panique", "serial.log", "--tache", "x"], &noms[..]].concat());
+    assert_eq!((code, erreur.contains("usage : ")), (2, true), "{erreur}");
+}
+
 /// `trace-hote chronologie ... | head -1` : pas un message d'erreur.
 #[test]
 fn un_lecteur_qui_s_en_va() {

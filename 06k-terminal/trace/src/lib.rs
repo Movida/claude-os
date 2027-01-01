@@ -21,7 +21,8 @@
 //!   - `reglages` : ce qu'on allume, lu dans un fichier (`/etc/trace`).
 //! Et, dans l'autre sens, ce que l'hôte prépare pour le noyau :
 //!   - `table` : la table des piles, que fabrique outils/table-des-piles ;
-//!   - `derouleur` : la suite des appels, déroulée par cette table.
+//!   - `derouleur` : la suite des appels, déroulée par cette table ;
+//!   - `suite` : la même, en texte, pour une panique.
 //! Elle ne touche à aucune mémoire. L'écriture (réserver une place par
 //! `xadd`, lire le TSC, l'`unsafe`) est dans le noyau, comme la lecture des
 //! piles ; celle d'une copie, dans outils/trace-hote. Elle ne connaît ni
@@ -51,4 +52,5 @@ pub mod evenement;
 pub mod noms;
 pub mod pile;
 pub mod reglages;
+pub mod suite;
 pub mod table;
