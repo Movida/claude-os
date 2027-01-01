@@ -5,7 +5,8 @@
 //! ce que seul le noyau sait faire : trouver sa table, lire ses piles sans
 //! jamais faire de faute, et prendre ses propres registres.
 //!
-//! La panique s'en sert pour dire d'où elle vient (`dire_les_appels`).
+//! La panique s'en sert pour dire d'où elle vient (`dire_les_appels`), et
+//! essai_piles.rs l'éprouve (`make tests-qemu`).
 
 use crate::pagination;
 use core::arch::asm;
@@ -45,7 +46,7 @@ fn mots() -> &'static [u64] {
 
 /// La table. Avant `initialiser`, elle se vérifie à chaque fois : une panique
 /// au tout début en a le temps, et n'en demande qu'une.
-fn table() -> Result<Table<'static>, Erreur> {
+pub fn table() -> Result<Table<'static>, Erreur> {
     if TABLE.prete.load(Ordering::Acquire) {
         // SAFETY: `prete` : `initialiser` a fini de l'écrire, et n'y touche
         // plus.
@@ -79,7 +80,7 @@ pub fn initialiser() -> Result<(usize, bool), Erreur> {
 /// instruction, comme le veut `Derouleur::ici`. `inline(always)` : ceux
 /// d'une fonction déjà revenue ne vaudraient plus rien.
 #[inline(always)]
-fn ici() -> Registres {
+pub fn ici() -> Registres {
     let (rip, rsp, rbp);
     // SAFETY: ne fait que lire trois registres.
     unsafe {
@@ -101,17 +102,17 @@ fn ici() -> Registres {
 /// `get_stack_info` de Linux. Il part de la tâche courante ; or le temps
 /// d'une bascule, la tâche courante et RSP ne sont plus d'accord, et une
 /// panique peut venir de là.
-struct Lecteur {
+pub struct Lecteur {
     /// La dernière page reconnue.
     page: Option<u64>,
 }
 
 impl Lecteur {
-    const fn new() -> Lecteur {
+    pub const fn new() -> Lecteur {
         Lecteur { page: None }
     }
 
-    fn lire(&mut self, adresse: u64) -> Option<u64> {
+    pub fn lire(&mut self, adresse: u64) -> Option<u64> {
         // Un mot aligné tient dans une page.
         if !adresse.is_multiple_of(8) {
             return None;

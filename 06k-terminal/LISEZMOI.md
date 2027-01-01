@@ -56,7 +56,8 @@ Les scénarios de `make tests-qemu` :
 - la carte réseau : derrière un pont PCI, sans MSI-X (le noyau la laisse éteinte), avec deux entrées MSI-X seulement, absente ;
 - le réseau : sans serveur DHCP, le câble débranché puis rebranché, débranché avant le démarrage ;
 - la limite des erreurs ICMP, et ce qui entre et sort par la carte (les sommes d'UDP, IGMP, les réponses de TCP sans socket, face à une machine que joue l'hôte), lus dans l'enregistrement de QEMU ;
-- une archive de programmes de test (`linux/tests/`) : des fautes, des signaux, des programmes en parallèle, des lignes que le lanceur doit refuser ; le noyau continue après chacun, puis éteint QEMU. Trois fois, avec les processeurs `qemu64`, `max` et `EPYC` (un AMD). Les lignes attendues : `tests-attendu.txt`, et `tests-attendu-qemu64.txt`, `tests-attendu-max.txt` ou `tests-attendu-EPYC.txt`.
+- une archive de programmes de test (`linux/tests/`) : des fautes, des signaux, des programmes en parallèle, des lignes que le lanceur doit refuser ; le noyau continue après chacun, puis éteint QEMU. Trois fois, avec les processeurs `qemu64`, `max` et `EPYC` (un AMD). Les lignes attendues : `tests-attendu.txt`, et `tests-attendu-qemu64.txt`, `tests-attendu-max.txt` ou `tests-attendu-EPYC.txt` ;
+- la même archive, sous un noyau à pointeurs de cadre et une pluie de NMI : les suites d'appels qu'il déroule par la table des piles doivent toutes être entières, et être celles que donnent ces pointeurs.
 
 Les bibliothèques du réseau ont des essais au hasard, à graine fixe, qu'on peut allonger. Dans `inet/` :
 

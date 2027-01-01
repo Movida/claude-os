@@ -306,8 +306,9 @@ interruption_commune:
        (`sync_regs`, entry_64.S), on recopie tout le cadre (22 valeurs) en
        haut de la pile noyau de la tâche (TSS.rsp[0], dans la zone du
        processeur), libre puisque la tâche était dans l'anneau 3, et on
-       continue de là. Le NMI, la double faute et #MC arrêtent le noyau :
-       ils restent sur leur pile. */
+       continue de là. La double faute et #MC arrêtent le noyau ; un NMI
+       aussi, ou il revient aussitôt (gerer_nmi). Ils restent sur leur
+       pile. */
     cmp qword ptr [rsp + {vecteur}], 1
     jne 2f
     test byte ptr [rsp + {cs}], 3
@@ -332,9 +333,9 @@ interruption_commune:
     /* La sortie du chemin 3 : la base du programme rendue, puisqu'on
        l'avait trouvée active (le `paranoid_exit` de Linux). CS est de
        l'anneau 0 dans ce cas : retour_interruption n'y touchera plus.
-       Exécutée seulement pour un NMI ignoré (console.rs : celui qui frappe
-       le processeur qui panique) : un #DB de l'anneau 0, une double faute,
-       un #MC arrêtent le noyau sans revenir ici. */
+       Exécutée seulement pour un NMI qui revient (gerer_nmi) : un #DB de
+       l'anneau 0, une double faute, un #MC arrêtent le noyau sans revenir
+       ici. */
     test ebx, ebx
     jz retour_interruption
     swapgs
@@ -433,6 +434,10 @@ extern "C" fn reparer_iret(faute: *mut Cadre) -> *mut Cadre {
     // SAFETY: le haut de la pile noyau de la tâche courante ; tout ce qu'il y
     // avait est dans `nouveau` et `cible`, des copies.
     unsafe { destination.write(nouveau) };
+    // Le cadre de la faute vient d'être recouvert : le pire moment pour
+    // dérouler la pile, qu'un NMI ne trouverait presque jamais.
+    #[cfg(feature = "test-piles")]
+    crate::essai_piles::eprouver(crate::essai_piles::Ou::Noyau);
     destination
 }
 
@@ -552,9 +557,10 @@ pub fn dans_une_interruption() -> bool {
 ///     programme ne doivent pas arrêter le noyau ;
 ///   - venue du noyau, c'est une erreur du noyau : on s'arrête (sauf int3,
 ///     le test du démarrage) ;
-///   - le NMI, la double faute et la vérification machine ne sont la faute
-///     de personne en particulier (une panne matérielle, ou le noyau dans
-///     un état incohérent) : on s'arrête, d'où qu'ils viennent.
+///   - la double faute et la vérification machine ne sont la faute de
+///     personne en particulier (une panne matérielle, ou le noyau dans un
+///     état incohérent) : on s'arrête, d'où qu'elles viennent. Le NMI
+///     aussi, sauf celui qu'on attend (`gerer_nmi`).
 /// Linux fait ce même tri (user_mode(regs) dans arch/x86/kernel/traps.c).
 ///
 /// Le programme ne meurt pas ici, mais à la sortie vers l'anneau 3, à la
@@ -563,6 +569,9 @@ pub fn dans_une_interruption() -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn gerer_interruption(cadre: &mut Cadre) {
     let vecteur = cadre.vecteur as usize;
+    if vecteur == 2 {
+        return gerer_nmi(cadre);
+    }
     let depuis_programme = cadre.cs & 3 == 3;
     // Pour #DB, DR6 dit pourquoi : lu et remis à son état de repos EN
     // PREMIER, avant tout ce qui peut céder le processeur (Linux le lit en
@@ -572,11 +581,6 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
     // entre-temps, prendre son propre #DB et effacer DR6, et le si_code du
     // SIGTRAP serait faux.
     let dr6 = if vecteur == 1 { lire_et_effacer_dr6() } else { 0 };
-    // Le NMI se compte (/proc/stat, le `__nmi_count` de Linux), même s'il
-    // arrête le noyau.
-    if vecteur == 2 {
-        crate::statistiques::compter(crate::statistiques::Evenement::Nmi);
-    }
     match vecteur {
         32.. => {
             // Interruptions coupées (la porte d'interruption) : la zone est
@@ -605,19 +609,7 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
             dans_une_interruption.fetch_sub(1, Ordering::Relaxed);
             traceur::noter(Fait::InterruptionFin { vecteur: vecteur as u8 });
         }
-        // Un NMI pendant qu'un autre processeur panique : il nous
-        // l'envoie parce que nous ne répondions pas à son IPI d'arrêt
-        // (interruptions coupées) ; on s'arrête sans rien dire (smp.rs).
-        2 if crate::smp::arret_demande() => {
-            // Sauf si c'est NOUS qui paniquons (le NMI du moniteur de QEMU
-            // va à tous les processeurs, le nôtre compris) : on l'ignore,
-            // et le message continue ; la sortie du chemin paranoïaque
-            // rend la base de GS qu'il avait trouvée.
-            if !crate::console::je_panique() {
-                crate::smp::s_arreter();
-            }
-        }
-        2 | 8 | 18 => exception_fatale(cadre),
+        8 | 18 => exception_fatale(cadre),
         // La faute de page, d'où qu'elle vienne : le plus souvent servie
         // (la pagination à la demande), sinon le programme sera arrêté, ou
         // la copie du noyau rend EFAULT (faute_de_page.rs).
@@ -666,6 +658,39 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
     }
 }
 
+/// Un NMI, l'interruption que rien ne masque. S'il revient, c'est droit là
+/// d'où il vient, sans RIEN de la sortie ordinaire, même venu d'un programme :
+/// il est sur sa pile de l'IST, et le suivant la réécrira. Céder le
+/// processeur ou livrer un signal d'ici laisserait à une tâche endormie une
+/// pile qu'un autre NMI écrase. (Linux, venu d'un programme, passe d'abord sur
+/// la pile de la tâche, et saute de même la sortie ordinaire :
+/// `asm_exc_nmi`.) Rien ne s'y perd : il n'a lui-même donné de travail à
+/// personne, et ce qu'un autre processeur demande au nôtre vient avec sa propre
+/// interruption.
+fn gerer_nmi(cadre: &Cadre) {
+    // Il se compte (/proc/stat, le `__nmi_count` de Linux), même s'il arrête le
+    // noyau.
+    crate::statistiques::compter(crate::statistiques::Evenement::Nmi);
+    // Un autre processeur panique, et nous l'envoie parce que nous ne
+    // répondions pas à son IPI d'arrêt (interruptions coupées) : on s'arrête
+    // sans rien dire (smp.rs). Sauf si c'est NOUS qui paniquons (celui du
+    // moniteur de QEMU va à tous les processeurs, le nôtre compris) : on
+    // l'ignore, et le message continue.
+    if crate::smp::arret_demande() {
+        if !crate::console::je_panique() {
+            crate::smp::s_arreter();
+        }
+        return;
+    }
+    // L'épreuve du dérouleur : les NMI que l'hôte envoie n'arrêtent pas ce
+    // noyau-là, ils déroulent sa pile.
+    #[cfg(feature = "test-piles")]
+    crate::essai_piles::nmi(cadre);
+    // Personne ne l'attendait : une panne.
+    #[cfg(not(feature = "test-piles"))]
+    exception_fatale(cadre);
+}
+
 /// Ce que fait une interruption des vecteurs 32 et au-delà, sur la pile
 /// d'interruption du processeur (`gerer_interruption`) : rien qui dorme ni
 /// qui cède le processeur (la préemption attend le retour sur la pile de
@@ -673,6 +698,10 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
 fn gerer_un_vecteur(vecteur: usize, depuis_programme: bool, rip: u64) {
     irq::gerer(vecteur as u8, |source| match source {
         irq::Source::TimerApic | irq::Source::Isa(horloge::IRQ) => {
+            // D'ici, et non de `gerer_interruption` : par la pile
+            // d'interruption.
+            #[cfg(feature = "test-piles")]
+            crate::essai_piles::eprouver(crate::essai_piles::Ou::coupe(depuis_programme, rip));
             // Le temps n'est compté que par le processeur 0 (le
             // `tick_do_timer_cpu` de Linux) ; chaque processeur fait tourner
             // sa file des prêtes (tache::tic).

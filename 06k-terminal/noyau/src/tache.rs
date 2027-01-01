@@ -197,6 +197,13 @@ unsafe extern "C" {
     static etat_fpu_initial: EtatFpu;
 }
 
+/// Cette adresse est-elle dans `basculer` (essai_piles.rs) ? Elle finit où
+/// commence `premier_depart`, le suivant dans le même bloc d'assembleur.
+#[cfg(feature = "test-piles")]
+pub fn dans_la_bascule(rip: u64) -> bool {
+    (basculer as *const () as u64..premier_depart as *const () as u64).contains(&rip)
+}
+
 /// L'état x87 et SSE initial d'un programme, au format de FXSAVE.
 #[repr(C, align(16))]
 pub struct EtatFpu([u8; 512]);

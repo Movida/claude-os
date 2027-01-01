@@ -42,6 +42,10 @@ test-gros = []
 # Exécuter l'archive des programmes de test (fautifs, refusés...), puis
 # éteindre QEMU (isa-debug-exit).
 test-programmes = []
+# Les mêmes programmes, dans un noyau à pointeurs de cadre : à chaque tic et à
+# chaque NMI, la suite des appels que donne la table des piles doit être celle
+# qu'ils donnent (src/essai_piles.rs).
+test-piles = ["test-programmes"]
 # Faire comme si le TSC du premier processeur secondaire n'était pas accordé
 # avec celui du premier, sans TSC_ADJUST : le TSC est déclassé en marche,
 # l'heure revient au tic sans sauter (smp.rs, tsc.rs ; make tests-qemu).

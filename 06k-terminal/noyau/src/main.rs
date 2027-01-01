@@ -141,6 +141,9 @@ mod tache;
 // dans la mémoire de la machine. Et la suite des appels, lue dans les piles.
 #[allow(unsafe_code)]
 mod derouler;
+#[cfg(feature = "test-piles")]
+#[allow(unsafe_code)]
+mod essai_piles;
 #[allow(unsafe_code)]
 mod traceur;
 
@@ -652,6 +655,8 @@ fn init() {
     if cpu::bogue_sysret_ss() {
         afficherln!("[noyau] Processeur AMD : SS recharge a {} bascules, pour sysretq.", cpu::ss_recharges());
     }
+    #[cfg(feature = "test-piles")]
+    essai_piles::conclure();
     // Le scénario des programmes de test de `make tests-qemu` : une
     // fois l'archive exécutée, éteindre QEMU par son périphérique
     // isa-debug-exit (présent seulement si on le demande à QEMU, à ce

@@ -1507,6 +1507,15 @@ $(WAST2JSON):
 #     dans le journal (depuis 6e : « memoire rendue » de plusieurs groupes de
 #     programmes en parallèle s'écrit pareil, un ECHEC serait caché par un
 #     ok ; cible dit ECHEC si le signal ne l'a pas réveillée).
+#   - test-piles : les mêmes programmes, sous un noyau à pointeurs de cadre
+#     (noyau/src/essai_piles.rs) : à chaque tic, et à chaque NMI, que le
+#     moniteur de QEMU envoie ici sans arrêt, il déroule sa pile par la table
+#     des piles, et compare chaque pas à ces pointeurs. Toutes les suites
+#     doivent trouver leur fin, et être les mêmes : une centaine de milliers,
+#     dont vingt mille prises dans le noyau. Les NMI ne partent qu'une fois
+#     les processeurs en service : avant, l'un d'eux peut n'avoir pas encore
+#     d'IDT, et la machine redémarrerait. -cpu max, pour passer par le plus de
+#     chemins. 31 s mesurées (6k) ;
 #   - sans tables ACPI (-machine pc,acpi=off), le noyau ordinaire sur
 #     l'archive vide (vide.bin) : il doit revenir au 8259 et au PIT, le
 #     dire, et le clavier doit être prêt (depuis 6e) ; sans HPET ni PM
@@ -1634,7 +1643,7 @@ test-bpb.bin: vide.bin
 	cp vide.bin $@
 	printf '%87s' '' | tr ' ' '\245' | dd of=$@ bs=1 seek=3 conv=notrunc status=none
 
-tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin nmi.bin sans-reseau.bin carte.bin claude-p
+tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bin test-piles.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin nmi.bin sans-reseau.bin carte.bin claude-p
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"[appels] Fin : ",:)
 	grep -F "debordement de la pile noyau d'une tache" test-garde.log
 	$(call PANIQUE,target/test-garde/x86_64-unknown-none/noyau/noyau,test-garde.log) | tee /dev/stderr | \
@@ -1802,6 +1811,16 @@ tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bi
 	  ! grep -n groupe-refuse $$journal || { echo "-cpu $$cpu : une ligne d'un groupe refuse a ete lancee"; exit 1; }; \
 	  ! grep -n ECHEC $$journal || { echo "-cpu $$cpu : un ECHEC dans le journal"; exit 1; }; \
 	done
+	rm -f test-piles.log $(MON_TESTS); \
+	timeout 90 $(QEMU_TEST) $(QEMU_RESEAU) -cpu max -device isa-debug-exit,iobase=0xf4,iosize=0x04 -drive format=raw,file=test-piles.bin \
+	  -serial file:test-piles.log -monitor unix:$(MON_TESTS),server,nowait & q=$$!; \
+	for i in $$(seq $$(( $(DUREE) * 10 ))); do grep -qF "processeurs en service" test-piles.log 2>/dev/null && break; \
+	  kill -0 $$q 2>/dev/null || break; sleep 0.1; done; \
+	while echo nmi; do sleep 0.002; done 2>/dev/null | nc -U $(MON_TESTS) >/dev/null; \
+	wait $$q; code=$$?; grep -F "[noyau] Derouleur" test-piles.log; \
+	[ $$code -eq 1 ] || { echo "test-piles : QEMU n'a pas ete eteint par le noyau (code $$code)"; exit 1; }; \
+	grep -qF "[noyau] Derouleur, contre les pointeurs de cadre : 0 inachevees, 0 differentes : ok." test-piles.log && \
+	! grep -n ECHEC test-piles.log
 
 # Nommer les appels d'une panique (6k) : elle n'en montre que les adresses, et
 # de quel noyau (trace/src/suite.rs).
@@ -2028,6 +2047,15 @@ test-verrous-claude-p.bin: claude-p.cpio FORCE
 test-programmes.bin: tests.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau --features test-programmes --target-dir ../target/test-programmes 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	$(call image,target/test-programmes/x86_64-unknown-none/noyau/noyau,tests.cpio,test-programmes)
+
+# Le noyau de l'épreuve du dérouleur (noyau/src/essai_piles.rs) : les mêmes
+# programmes, des pointeurs de cadre en plus (l'option s'ajoute à celles de
+# config.toml), et une table des piles déduite des seules instructions : tirée
+# de .eh_frame, elle dirait de suivre ces pointeurs, et il n'y aurait plus
+# rien à comparer.
+test-piles.bin: tests.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) --config "target.x86_64-unknown-none.rustflags=['-C','force-frame-pointers=yes']" build --profile noyau --features test-piles --target-dir ../target/test-piles 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	$(call image,target/test-piles/x86_64-unknown-none/noyau/noyau,tests.cpio,test-piles,--tout-deduire)
 
 # Le noyau ordinaire sur l'archive vide : pour les scénarios qui ne
 # regardent que le démarrage (sans tables ACPI : le repli sur le 8259).
