@@ -70,8 +70,13 @@ const MOT_ANCRES: usize = 16;
 const MOT_PILES: usize = 22;
 
 /// Dans les mots d'un processeur, le premier des adresses de ses blocs
-/// d'événements.
+/// d'événements, et le premier de celles de ses blocs de piles.
 const MOT_BLOCS: usize = 8;
+const MOT_BLOCS_DES_PILES: usize = 12;
+
+/// Le plus de piles par seconde qu'on puisse demander : à une microseconde
+/// l'une de l'autre, il ne resterait déjà plus rien à observer.
+pub const HZ_MAX: u32 = 1_000_000;
 
 /// Où écrire la prochaine ancre récente (deux mots, le TSC puis les
 /// nanosecondes), et ce qu'il faut mettre ensuite dans `MOT_ANCRE_VALABLE`,
@@ -99,6 +104,12 @@ pub const fn mot_de_bloc(p: usize, b: usize) -> usize {
 #[inline]
 pub const fn mot_de_tete_des_piles(p: usize) -> usize {
     mot_de_tete(p) + 1
+}
+
+/// Où est l'adresse physique du bloc `b` des piles du processeur `p`.
+#[inline]
+pub const fn mot_de_bloc_des_piles(p: usize, b: usize) -> usize {
+    mot_de_tete(p) + MOT_BLOCS_DES_PILES + b
 }
 
 /// L'empreinte que l'éditeur de liens met dans l'ELF (`--build-id`). Le
@@ -326,8 +337,8 @@ impl Processeur {
     pub fn coder(&self) -> [u64; MOTS_PROCESSEUR] {
         let mut m = [0; MOTS_PROCESSEUR];
         [m[0], m[1]] = [self.evenements.tete, self.piles.tete];
-        m[MOT_BLOCS..12].copy_from_slice(&self.evenements.blocs);
-        m[12..].copy_from_slice(&self.piles.blocs);
+        m[MOT_BLOCS..MOT_BLOCS_DES_PILES].copy_from_slice(&self.evenements.blocs);
+        m[MOT_BLOCS_DES_PILES..].copy_from_slice(&self.piles.blocs);
         m
     }
 
@@ -344,15 +355,14 @@ impl Processeur {
         };
         Ok(Processeur {
             evenements: anneau(0, MOT_BLOCS, entete.blocs)?,
-            piles: entete.piles.map_or(Ok(Anneau::default()), |piles| anneau(1, 12, piles.blocs))?,
+            piles: entete.piles.map_or(Ok(Anneau::default()), |piles| anneau(1, MOT_BLOCS_DES_PILES, piles.blocs))?,
         })
     }
 }
 
-/// Une fréquence d'échantillonnage plausible : une microseconde entre deux
-/// ne laisserait déjà plus rien faire d'autre.
+/// Une fréquence d'échantillonnage possible.
 fn frequence(hz: u64) -> Result<u32, Refus> {
-    if hz == 0 || hz > 1_000_000 { Err(Refus::Champ("frequence des piles", hz)) } else { Ok(hz as u32) }
+    if hz == 0 || hz > HZ_MAX as u64 { Err(Refus::Champ("frequence des piles", hz)) } else { Ok(hz as u32) }
 }
 
 /// Une adresse physique plausible : ni nulle, ni de travers, ni au-delà des

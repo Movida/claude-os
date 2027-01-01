@@ -330,6 +330,9 @@ fn le_descripteur_se_relit() {
                 assert_eq!(m[descripteur::mot_de_bloc(p, b)], anneaux_de(&e, p).evenements.blocs[b]);
             }
             assert_eq!(m[descripteur::mot_de_tete_des_piles(p)], if e.piles.is_some() { p as u64 * 1000 + 1 } else { 0 });
+            for b in 0..e.piles.map_or(0, |piles| piles.blocs) {
+                assert_eq!(m[descripteur::mot_de_bloc_des_piles(p, b)], anneaux_de(&e, p).piles.blocs[b]);
+            }
         }
     }
     assert_eq!(entete().build_id.to_string(), "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3");

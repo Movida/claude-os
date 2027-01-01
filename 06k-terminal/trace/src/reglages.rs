@@ -5,10 +5,18 @@
 //! familles appels bascules     les familles d'événements, ou `toutes`
 //! blocs 2                      les blocs de 4 Mio de chaque anneau : 1, 2 ou 4
 //! plein s-arreter              un anneau plein : `ecraser` ou `s-arreter`
+//! piles 997                    la pile de chaque processeur, 997 fois par seconde
 //! ```
 //!
-//! Un réglage absent garde son défaut : un fichier vide allume tout. C'est
-//! le fichier lui-même qui demande la trace ; sans lui, pas de trace.
+//! Un réglage absent garde son défaut : un fichier vide allume tous les
+//! événements. C'est le fichier lui-même qui demande la trace ; sans lui, pas
+//! de trace.
+//!
+//! LES PILES SE DEMANDENT, elles ne sont dans aucun défaut. Un événement est
+//! noté par le code qui passe là ; une pile est prise de force, par une
+//! interruption non masquable. Tant que le noyau en attend, il ne peut plus
+//! prendre celle qui viendrait d'ailleurs (le bouton d'une machine figée, le
+//! moniteur de QEMU) pour ce qu'elle est : un ordre d'arrêt.
 //!
 //! REFUSER PLUTÔT QUE DEVINER. Un mot inconnu, un réglage répété, une valeur
 //! de trop : la ligne est refusée avec son numéro, et rien n'est réglé. Une
@@ -25,6 +33,7 @@
 //! sur l'hôte, et un autre noyau qui reprend la trace la règle pareil.
 
 use crate::anneau::{BLOCS_MAX, Plein};
+use crate::descripteur::HZ_MAX;
 use crate::evenement::Famille;
 use core::fmt;
 
@@ -32,16 +41,21 @@ use core::fmt;
 pub struct Reglages {
     /// Les familles à noter (`Famille::bit`) ; au moins une.
     pub masque: u64,
-    /// Les blocs de chaque anneau : 1, 2 ou 4.
+    /// Les blocs de chaque anneau, d'événements comme de piles : 1, 2 ou 4.
     pub blocs: usize,
     pub plein: Plein,
+    /// Les piles à prendre, par seconde et par processeur. Une source
+    /// d'interruptions n'en permet pas autant qu'on veut : au noyau de
+    /// refuser ce que la sienne ne sait pas faire.
+    pub piles: Option<u32>,
 }
 
 impl Default for Reglages {
-    /// Tout, le plus longtemps possible, et la fin plutôt que le début : ce
-    /// qu'on veut d'une trace allumée sans savoir encore ce qu'on cherche.
+    /// Tous les événements, le plus longtemps possible, et la fin plutôt que
+    /// le début : ce qu'on veut d'une trace allumée sans savoir encore ce
+    /// qu'on cherche.
     fn default() -> Reglages {
-        Reglages { masque: Famille::MASQUE, blocs: BLOCS_MAX, plein: Plein::Ecraser }
+        Reglages { masque: Famille::MASQUE, blocs: BLOCS_MAX, plein: Plein::Ecraser, piles: None }
     }
 }
 
@@ -51,6 +65,7 @@ pub enum Reglage {
     Familles,
     Blocs,
     Plein,
+    Piles,
 }
 
 /// Une ligne refusée. `ligne` commence à 1.
@@ -71,13 +86,14 @@ pub enum Raison<'a> {
 }
 
 impl Reglage {
-    const TOUS: [Reglage; 3] = [Reglage::Familles, Reglage::Blocs, Reglage::Plein];
+    const TOUS: [Reglage; 4] = [Reglage::Familles, Reglage::Blocs, Reglage::Plein, Reglage::Piles];
 
     const fn nom(self) -> &'static str {
         match self {
             Reglage::Familles => "familles",
             Reglage::Blocs => "blocs",
             Reglage::Plein => "plein",
+            Reglage::Piles => "piles",
         }
     }
 }
@@ -144,6 +160,11 @@ impl Reglages {
                     .find(|&p| nom_de_plein(p) == valeur)
                     .ok_or(refus(Some(valeur)))?;
             }
+            Reglage::Piles => {
+                // `parse` accepterait « +997 ».
+                let hz = valeur.bytes().all(|o| o.is_ascii_digit()).then(|| valeur.parse().ok()).flatten();
+                self.piles = Some(hz.filter(|hz| (1..=HZ_MAX).contains(hz)).ok_or(refus(Some(valeur)))?);
+            }
         }
         match mots.next() {
             None => Ok(()),
@@ -156,7 +177,8 @@ impl Reglages {
 /// le noyau dit en allumant.
 impl fmt::Display for Reglages {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "familles {}, blocs {}, plein {}", Familles(self.masque), self.blocs, nom_de_plein(self.plein))
+        write!(f, "familles {}, blocs {}, plein {}", Familles(self.masque), self.blocs, nom_de_plein(self.plein))?;
+        self.piles.iter().try_for_each(|hz| write!(f, ", piles {hz}"))
     }
 }
 
@@ -210,6 +232,7 @@ impl fmt::Display for Faute<'_> {
                     }
                     Reglage::Blocs => f.write_str("1, 2 ou 4")?,
                     Reglage::Plein => write!(f, "{ECRASER} ou {SARRETER}")?,
+                    Reglage::Piles => write!(f, "combien par seconde, de 1 a {HZ_MAX}")?,
                 }
                 f.write_str(")")
             }
