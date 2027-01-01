@@ -247,6 +247,19 @@ const PIT_CANAL2: u16 = 0x42;
 const PIT_COMMANDE: u16 = 0x43;
 const PORTE: u16 = 0x61;
 
+/// Les deux pannes que le même port signale (le bit 6, une carte du bus ISA ;
+/// le bit 7, la mémoire ou le bus PCI) : la carte mère envoie alors un NMI, et
+/// le bit reste mis jusqu'à ce qu'on l'acquitte. C'est ainsi que Linux sépare
+/// ces NMI-là des autres (`default_do_nmi`, NMI_REASON_MASK).
+const PANNES: u8 = 0xC0;
+
+/// La carte mère signale-t-elle une panne ? Depuis un NMI : lire ce port n'en
+/// change rien, et ne gêne pas qui y écrit.
+pub fn panne_signalee() -> bool {
+    // SAFETY: registre documenté de la carte mère, sans effet à la lecture.
+    unsafe { port::lire(PORTE) & PANNES != 0 }
+}
+
 /// Prépare le canal 2 du PIT pour compter `ms` millisecondes (54 au plus :
 /// un décompte de 16 bits à 1,19 MHz) : la porte ouverte sans le
 /// haut-parleur, le mode 0 (« compte à rebours, puis la sortie monte »),

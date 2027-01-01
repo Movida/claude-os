@@ -5,7 +5,8 @@
 //! ce que seul le noyau sait faire : trouver sa table, lire ses piles sans
 //! jamais faire de faute, et prendre ses propres registres.
 //!
-//! La panique s'en sert pour dire d'où elle vient (`dire_les_appels`), et
+//! La panique s'en sert pour dire d'où elle vient (`dire_les_appels`),
+//! l'échantillonneur pour dire où passe le temps (echantillonneur.rs), et
 //! essai_piles.rs l'éprouve (`make tests-qemu`).
 
 use crate::pagination;

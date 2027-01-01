@@ -50,6 +50,10 @@ const REDIRECTION: u32 = 0x10;
 const MASQUEE: u64 = 1 << 16;
 const NIVEAU: u64 = 1 << 15;
 const ACTIVE_BASSE: u64 = 1 << 13;
+/// Le mode de livraison « NMI » (100b, bits 8 à 10) : le vecteur ne compte
+/// plus, et la ligne doit être par front. Et la destination « tous ».
+const EN_NMI: u64 = 0b100 << 8;
+const A_TOUS: u64 = 0xFF << 56;
 
 /// Un IO-APIC en service : l'adresse virtuelle de ses registres, son premier
 /// GSI, son nombre d'entrées.
@@ -148,6 +152,15 @@ pub fn demasquer(irq: u8) -> bool {
     let etat = ETAT.verrouiller();
     let Some(&Some((k, n, entree))) = etat.isa.get(irq as usize) else { return false };
     etat.ioapics[k].ecrire_entree(n, entree);
+    true
+}
+
+/// Livre l'IRQ ISA `irq` en NMI, à tous les processeurs (echantillonneur.rs).
+/// false : elle n'arrive sur aucune entrée.
+pub fn livrer_en_nmi(irq: u8) -> bool {
+    let etat = ETAT.verrouiller();
+    let Some(&Some((k, n, entree))) = etat.isa.get(irq as usize) else { return false };
+    etat.ioapics[k].ecrire_entree(n, entree & ACTIVE_BASSE | EN_NMI | A_TOUS);
     true
 }
 

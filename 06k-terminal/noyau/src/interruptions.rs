@@ -677,6 +677,10 @@ fn gerer_nmi(cadre: &Cadre) {
         }
         return;
     }
+    // Il vient prendre une pile.
+    if crate::echantillonneur::nmi(cadre) {
+        return;
+    }
     // L'épreuve du dérouleur : les NMI que l'hôte envoie n'arrêtent pas ce
     // noyau-là, ils déroulent sa pile.
     #[cfg(feature = "test-piles")]
@@ -924,6 +928,9 @@ pub fn exception_fatale(cadre: &Cadre) -> ! {
     afficherln!("[noyau] EXCEPTION {} ({}), code d'erreur {:#x}",
                 vecteur, NOMS.get(vecteur).unwrap_or(&"?"), cadre.code_erreur);
     afficherln!("        RIP={:#x} RSP={:#x} RFLAGS={:#x} CS={:#x}", cadre.rip, cadre.rsp, cadre.rflags, cadre.cs);
+    if vecteur == 2 && crate::tsc::panne_signalee() {
+        afficherln!("        la carte mere signale une panne (port 0x61)");
+    }
     if vecteur == 14 || vecteur == 8 {
         // Pour une faute de page, CR2 contient l'adresse fautive. Une double
         // faute née d'une faute de page la laisse aussi : c'est le cas d'une

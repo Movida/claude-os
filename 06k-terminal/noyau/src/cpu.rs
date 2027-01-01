@@ -12,7 +12,7 @@
 //! (local_irq_save...) : un accès à une donnée protégée ne doit pas glisser
 //! hors de la zone où les interruptions sont coupées.
 
-use core::arch::asm;
+use core::arch::{asm, global_asm};
 
 /// Coupe les interruptions et dit si elles étaient actives, pour pouvoir
 /// rétablir exactement l'état d'avant (local_irq_save de Linux). On ne lit
@@ -48,9 +48,45 @@ pub fn activer_interruptions() {
 /// le CPU dormirait alors avec du travail en attente. L'appelant coupe les
 /// interruptions, vérifie s'il a quelque chose à faire, et sinon appelle
 /// cette fonction : c'est la boucle d'attente de Linux (safe_halt).
+///
+/// Un NMI, lui, peut tomber là (echantillonneur.rs), et son `iretq` laisse
+/// alors passer une interruption avant `hlt`. C'est sans danger pour les deux
+/// appelants : celle qui rend une tâche prête cède le processeur en
+/// sortant, avant `hlt` (`ordonnanceur::preempter`), et `attendre_ms` ne perd
+/// qu'un tic. Une attente qui n'aurait ni l'un ni l'autre serait fausse.
 pub fn attendre_interruption() {
+    unsafe extern "C" {
+        fn sti_hlt();
+    }
     // SAFETY: comme activer_interruptions ; hlt ne fait qu'attendre.
-    unsafe { asm!("sti", "hlt", options(nostack)) };
+    unsafe { sti_hlt() };
+}
+
+// Une fonction à elle, et non un `asm!` que le compilateur déplierait où il
+// veut : l'adresse qui suit `hlt` est alors unique, et dit qu'un processeur
+// attendait (`dans_hlt`).
+global_asm!(
+    r#"
+    .section .text
+    .global sti_hlt
+sti_hlt:
+    .cfi_startproc
+    sti
+    hlt
+    .global apres_hlt
+apres_hlt:
+    ret
+    .cfi_endproc
+    "#
+);
+
+/// L'interruption qui a coupé `rip` a-t-elle tiré le processeur du `hlt`
+/// d'`attendre_interruption` ? Elle trouve RIP sur l'instruction d'après.
+pub fn dans_hlt(rip: u64) -> bool {
+    unsafe extern "C" {
+        static apres_hlt: u8;
+    }
+    rip == &raw const apres_hlt as u64
 }
 
 /// Arrête le processeur pour de bon : interruptions coupées, puis `hlt`.

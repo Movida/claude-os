@@ -57,7 +57,8 @@
 //! prêtes, celles des autres à tirer, `hlt` sinon) : il prend des tâches
 //! comme le premier. Il reçoit ses tics et les INTERRUPTIONS ENTRE
 //! PROCESSEURS (apic.rs : les trois vecteurs) ; les périphériques, eux, ne
-//! parlent qu'au premier.
+//! parlent qu'au premier (sauf le PIT, quand il donne l'instant des piles :
+//! echantillonneur.rs).
 //!
 //! APPELER UNE FONCTION AILLEURS (`appeler`, le `smp_call_function_many`
 //! de Linux, avec attente) : une demande par processeur APPELANT, dans sa
@@ -107,7 +108,7 @@ use crate::gdt::PilesIst;
 use crate::verrou::Verrou;
 use crate::vmalloc::Pile;
 use crate::{acpi, apic, appel_systeme, cpu, gdt, horloge, interruptions, pagination, processeur, sse, tache, trampoline, tsc, verrou};
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 /// Les mots de la poignée de main (`Processeur::demarrage`).
 pub mod etape {
@@ -158,6 +159,16 @@ const ATTENTE_SECONDAIRE_NS: u64 = 5_000_000_000;
 /// Et une étape de la vérification du TSC : 1 s (la mesure dure 2 ms).
 const ATTENTE_MESURE_NS: u64 = 1_000_000_000;
 
+/// Le nombre de processeurs que liste la MADT.
+static LISTES: AtomicUsize = AtomicUsize::new(1);
+
+/// Tous les processeurs de la machine sont-ils en service ? Sinon, il y en a
+/// un qui s'est arrêté en route, et que rien ne doit réveiller
+/// (echantillonneur.rs). Une fois les secondaires démarrés.
+pub fn tous_en_service() -> bool {
+    processeur::nombre() == LISTES.load(Ordering::Relaxed)
+}
+
 /// Démarre les processeurs secondaires que liste la MADT, un à un. Dans la
 /// tâche init, épinglée sur le premier processeur (main.rs), interruptions
 /// actives, l'APIC en service, les registres de contrôle à leur valeur
@@ -184,6 +195,7 @@ pub fn demarrer_secondaires() {
             }
         }
     });
+    LISTES.store(listes, Ordering::Relaxed);
     for numero in 1..=n {
         processeur::declarer_possible(numero);
     }

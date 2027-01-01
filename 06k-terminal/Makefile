@@ -449,7 +449,7 @@ $(LINUX)/.chaine: FORCE
 	@empreinte=$$(sh ../outils/chaine-c.sh $(CHAINE_C)) || exit 1; \
 	test "$$(cat $@ 2>/dev/null)" = "$$empreinte" || echo "$$empreinte" > $@
 
-tests.cpio programmes.cpio vide.cpio: | $(LINUX)/.chaine
+tests.cpio programmes.cpio vide.cpio vide-piles.cpio: | $(LINUX)/.chaine
 
 $(LINUX)/bonjour-asm.o: linux/bonjour.asm $(LINUX)/.chaine
 	mkdir -p $(LINUX)
@@ -1607,7 +1607,9 @@ $(WAST2JSON):
 #     de ses tests (« Piles d'interruption », sa dernière ligne), qui
 #     doivent tous passer avec un trou dans les numéros des processeurs :
 #     arrêté plus tôt, ce que le noyau écrit avant que QEMU ne s'arrête
-#     serait vu ou non selon l'instant ;
+#     serait vu ou non selon l'instant. L'archive demande des piles, et le
+#     noyau les refuse : leur NMI réveillerait ce processeur, que plus rien
+#     n'attend (6k) ;
 #   - le TSC du premier secondaire tenu pour non accordé (test-tsc, le
 #     noyau construit avec cette fonctionnalité, sous -cpu Nehalem : il
 #     faut un TSC fiable pour le déclasser) : le TSC est déclassé en
@@ -1667,6 +1669,7 @@ tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bi
 	$(call attendre,$(QEMU_TEST) -cpu Nehalem $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-retard.bin -serial file:test-retard.log,test-retard.log,"[noyau] Piles d'interruption",:)
 	grep -F "[noyau] Processeur 1 (APIC 1) ne repond pas : abandonne." test-retard.log
 	grep -F "[noyau] 3 processeurs en service." test-retard.log
+	grep -F "[noyau] Pas de trace : /etc/trace la demande, mais les piles reveilleraient un processeur qui n'est pas en service." test-retard.log
 	! grep -F "Processeur 1 (APIC 1) en service" test-retard.log
 	! grep -E "ECHEC|PANIQUE" test-retard.log
 	rm -f test-nmi.log $(MON_TESTS); \
@@ -2000,8 +2003,8 @@ essai-trace.bin: essai-trace.cpio FORCE
 # cette mémoire-là que les anneaux sont pris. S'ils n'étaient pas mis à
 # zéro, la copie contiendrait la marque (vérifié en ôtant la mise à zéro).
 ESSAI_TRACE = verrous fils tubes courses attente suspendre clone marque
-essai-trace.cpio: archive.sh racine/etc/trace-essai racine/etc/demarrage-essai-trace essai-trace/marques $(addprefix $(LINUX)/,$(ESSAI_TRACE))
-	$(call petite_archive,$(ESSAI_TRACE),racine/etc/demarrage-essai-trace,$(ALLUMER_LA_TRACE) \
+essai-trace.cpio: archive.sh racine/etc/trace-essai-piles racine/etc/demarrage-essai-trace essai-trace/marques $(addprefix $(LINUX)/,$(ESSAI_TRACE))
+	$(call petite_archive,$(ESSAI_TRACE),racine/etc/demarrage-essai-trace,echo "file /etc/trace racine/etc/trace-essai-piles 644 0 0"; \
 	  echo "file /marques essai-trace/marques 644 0 0"; echo "dir /tmp 1777 0 0";)
 
 # Tout ce que l'essai écrit est dans ce dossier.
@@ -2070,12 +2073,20 @@ vide.bin: vide.cpio FORCE
 vide.cpio: archive.sh
 	printf 'dir /etc 755 0 0\nfile /etc/demarrage /dev/null 644 0 0\n' | sh archive.sh $@ -
 
+# La même, qui demande des piles (/etc/trace).
+vide-piles.cpio: archive.sh racine/etc/trace-essai-piles
+	printf 'dir /etc 755 0 0\nfile /etc/demarrage /dev/null 644 0 0\nfile /etc/trace racine/etc/trace-essai-piles 644 0 0\n' | sh archive.sh $@ -
+
+test-retard.bin: vide-piles.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau --features test-retard --target-dir ../target/test-retard 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	$(call image,target/test-retard/x86_64-unknown-none/noyau/noyau,vide-piles.cpio,test-retard)
+
 test-%.bin: vide.cpio FORCE
 	cd noyau && $(CARGO_NOYAU) build --profile noyau --features test-$* --target-dir ../target/test-$* 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	$(call image,target/test-$*/x86_64-unknown-none/noyau/noyau,vide.cpio,test-$*)
 
 clean:
-	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin essai-trace*.bin tracer*.bin programmes*.cpio tests.cpio vide.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio essai-trace.cpio tracer.cpio \
+	rm -f boot*.bin vide*.bin test-*.bin claude-p*.bin sans-reseau*.bin nmi*.bin carte*.bin mesure*.bin essai-trace*.bin tracer*.bin programmes*.cpio tests.cpio vide*.cpio claude-p.cpio sans-reseau.cpio nmi.cpio carte.cpio mesure.cpio essai-trace.cpio tracer.cpio \
 	  tests-demarrage.txt serial.log verrous.log \
 	  capture.log qemu.log ecran.png test-*.log test-*.pcap claude-p.log $(MON_TESTS)
 	rm -f $(PRIVE_FICHIERS)

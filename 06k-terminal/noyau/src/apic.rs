@@ -32,6 +32,7 @@
 //! (l'IO-APIC, les MSI-X des cartes) visent explicitement l'APIC du
 //! PREMIER processeur (`id_du_premier`), pas « l'APIC de ce processeur » :
 //! la répartition des interruptions entre processeurs n'est pas de 6j.
+//! (Une exception depuis 6k : le PIT, en NMI à tous, echantillonneur.rs.)
 //!
 //! LES INTERRUPTIONS ENTRE PROCESSEURS (IPI, 6j) : un processeur écrit dans
 //! l'ICR de SON APIC le numéro d'APIC d'un autre et un vecteur ; l'autre

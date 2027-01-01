@@ -141,8 +141,8 @@ mod tache;
 // dans la mémoire de la machine. Et la suite des appels, lue dans les piles.
 #[allow(unsafe_code)]
 mod derouler;
+mod echantillonneur;
 #[cfg(feature = "test-piles")]
-#[allow(unsafe_code)]
 mod essai_piles;
 #[allow(unsafe_code)]
 mod traceur;

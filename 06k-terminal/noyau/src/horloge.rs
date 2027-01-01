@@ -139,17 +139,36 @@ pub fn initialiser(apic: bool) -> Source {
         DENOMINATEUR.store(hz, Ordering::Relaxed);
         DECOMPTE_APIC.store(decompte as u32, Ordering::Relaxed);
         crate::apic::demarrer_timer(decompte as u32);
-        // Le PIT arrêté, comme le `pit_shutdown` de Linux : le canal 0 en
-        // mode 0 (un seul compte à rebours, sans recharge), décompte nul.
         // Son IRQ n'a jamais été démasquée.
-        // SAFETY: registres documentés du PIT.
-        unsafe {
-            port::ecrire(PIT_COMMANDE, 0x30);
-            port::ecrire(PIT_CANAL0, 0);
-            port::ecrire(PIT_CANAL0, 0);
-        }
+        arreter_pit();
         return Source::Apic { hz, etalon };
     }
+    battre(DIVISEUR);
+    crate::irq::demasquer(IRQ);
+    Source::Pit
+}
+
+/// Le PIT ne fait pas l'horloge : il peut servir à autre chose
+/// (echantillonneur.rs).
+pub fn pit_libre() -> bool {
+    decompte_apic() != 0
+}
+
+/// Arrête le PIT, comme le `pit_shutdown` de Linux : le canal 0 en mode 0 (un
+/// seul compte à rebours, sans recharge), décompte nul. Sa ligne monte une
+/// dernière fois, 55 ms plus tard. Sans verrou : une panique s'en sert.
+pub fn arreter_pit() {
+    // SAFETY: registres documentés du PIT.
+    unsafe {
+        port::ecrire(PIT_COMMANDE, 0x30);
+        port::ecrire(PIT_CANAL0, 0);
+        port::ecrire(PIT_CANAL0, 0);
+    }
+}
+
+/// Fait battre la ligne du PIT : une impulsion tous les `diviseur` coups de
+/// son quartz.
+pub fn battre(diviseur: u16) {
     // SAFETY: registres documentés du PIT (commande, puis canal 0).
     unsafe {
         // Octet de commande 0x34 = 00 11 010 0 :
@@ -160,11 +179,9 @@ pub fn initialiser(apic: bool) -> Source {
         //         (le mode périodique de Linux, i8253.c) ;
         //   0   : comptage binaire (et pas en décimal codé binaire).
         port::ecrire(PIT_COMMANDE, 0x34);
-        port::ecrire(PIT_CANAL0, DIVISEUR as u8);
-        port::ecrire(PIT_CANAL0, (DIVISEUR >> 8) as u8);
+        port::ecrire(PIT_CANAL0, diviseur as u8);
+        port::ecrire(PIT_CANAL0, (diviseur >> 8) as u8);
     }
-    crate::irq::demasquer(IRQ);
-    Source::Pit
 }
 
 /// Démarre le timer de l'APIC d'un processeur secondaire, avec le décompte

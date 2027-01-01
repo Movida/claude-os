@@ -51,13 +51,11 @@ pub enum Ou {
 impl Ou {
     /// D'après l'endroit coupé.
     pub fn coupe(depuis_programme: bool, rip: u64) -> Ou {
-        if depuis_programme {
-            return Ou::Programme;
+        match depuis_programme {
+            true => Ou::Programme,
+            false if crate::cpu::dans_hlt(rip) => Ou::Repos,
+            false => Ou::Noyau,
         }
-        // Le repos : l'instruction d'avant est `hlt` (un octet, 0xf4).
-        // SAFETY: l'octet qui précède une instruction du noyau : dans son
-        // code, projeté en lecture, et qui ne commence pas par elle.
-        if unsafe { (rip as *const u8).sub(1).read_volatile() } == 0xf4 { Ou::Repos } else { Ou::Noyau }
     }
 }
 

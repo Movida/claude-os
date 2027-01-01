@@ -45,7 +45,7 @@
 //! prend, puisque ses pages ont servi avant ; et `noter` ne reçoit qu'un
 //! `Fait`, dont les champs sont des nombres que le noyau a choisis.
 
-use crate::{cpu, espace, horloge, pages, processeur, tache, temps, tsc};
+use crate::{cpu, echantillonneur, espace, horloge, pages, processeur, tache, temps, tsc};
 use crate::verrou::Verrou;
 use crate::console::urgence;
 use core::arch::asm;
@@ -53,10 +53,11 @@ use core::fmt;
 use core::ops::Range;
 use core::panic::Location;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use trace::anneau::{Endroit, Geometrie, MOT_FINAL, OCTETS_PAR_BLOC, Place, Plein};
-use trace::descripteur::{self, Ancre, BuildId, Entete};
+use trace::anneau::{Geometrie, MOT_FINAL, OCTETS_PAR_BLOC, Place, Plein};
+use trace::descripteur::{self, Ancre, BuildId, Entete, Piles};
 use trace::evenement::{Dit, Evenement, Noms};
 use trace::noms::{self, Genre, Identite};
+use trace::pile::{self, Pile};
 use trace::reglages::Reglages;
 use trace::evenement;
 
@@ -99,23 +100,28 @@ const _: () = assert!(4096 << ORDRE_NOMS == PLACES_DE_NOMS * noms::MOTS * 8);
 /// L'adresse de la table des noms ; 0 : pas de table, trace éteinte.
 static NOMS: AtomicU64 = AtomicU64::new(0);
 
-/// Les formes que peut avoir un anneau, et le rang de celle qu'on a prise.
+/// Les formes que peut avoir un anneau, d'événements ou de piles, et le rang
+/// de celle qu'on a prise : le même pour les deux, qui ont autant de blocs.
 ///
 /// Une table de constantes plutôt qu'une `Geometrie` qu'on garderait à
 /// l'allumage : il n'y a que six cas, et un rang tient dans un atomique. La
 /// valeur elle-même demanderait un `UnsafeCell`, et sa preuve.
-static FORMES: [Geometrie; 6] = [
-    forme(1, Plein::Ecraser),
-    forme(1, Plein::SArreter),
-    forme(2, Plein::Ecraser),
-    forme(2, Plein::SArreter),
-    forme(4, Plein::Ecraser),
-    forme(4, Plein::SArreter),
-];
+static FORMES: [Geometrie; 6] = formes(evenement::MOTS);
+static FORMES_DES_PILES: [Geometrie; 6] = formes(pile::MOTS);
 static FORME: AtomicUsize = AtomicUsize::new(0);
 
-const fn forme(blocs: usize, plein: Plein) -> Geometrie {
-    Geometrie::new(evenement::MOTS, blocs, plein).expect("pas une forme d'anneau")
+const fn formes(mots: usize) -> [Geometrie; 6] {
+    const fn forme(mots: usize, blocs: usize, plein: Plein) -> Geometrie {
+        Geometrie::new(mots, blocs, plein).expect("pas une forme d'anneau")
+    }
+    [
+        forme(mots, 1, Plein::Ecraser),
+        forme(mots, 1, Plein::SArreter),
+        forme(mots, 2, Plein::Ecraser),
+        forme(mots, 2, Plein::SArreter),
+        forme(mots, 4, Plein::Ecraser),
+        forme(mots, 4, Plein::SArreter),
+    ]
 }
 
 /// Note-t-on cette famille ? Pour un point dont le fait demande un calcul,
@@ -167,7 +173,7 @@ fn emettre(sorte: u16, a: u64, b: u64) {
     let mots = &TRACE_DESCRIPTEUR.0;
     let numero = reserver(&mots[descripteur::mot_de_tete(p)]);
     if let Some(e) = FORMES[FORME.load(Ordering::Relaxed)].place(numero) {
-        let place = place(p, &e);
+        let place: &[_; evenement::MOTS] = place(descripteur::mot_de_bloc(p, e.bloc), e.mot);
         // Le TSC après la réservation : l'ordre des places est alors celui du
         // temps.
         let tache = tache::courante().numero_de_trace();
@@ -185,17 +191,38 @@ fn emettre(sorte: u16, a: u64, b: u64) {
     }
 }
 
-/// La place `e` de l'anneau du processeur `p`. Seulement pour un numéro que
-/// sa tête a déjà donné : il n'y en a pas sans anneau.
+/// Écrit la pile que vient de prendre un NMI (echantillonneur.rs), par le
+/// même protocole, dans l'anneau des piles de ce processeur : lui seul y
+/// écrit, et il n'est coupé par personne. Rien une fois la trace éteinte.
+pub fn noter_pile(pile: &Pile) {
+    if MASQUE.0.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let p = processeur::numero() as usize;
+    let numero = reserver(&TRACE_DESCRIPTEUR.0[descripteur::mot_de_tete_des_piles(p)]);
+    if let Some(e) = FORMES_DES_PILES[FORME.load(Ordering::Relaxed)].place(numero) {
+        let place: &[_; pile::MOTS] = place(descripteur::mot_de_bloc_des_piles(p, e.bloc), e.mot);
+        let mots = pile.coder(e.tour);
+        for (i, mot) in mots.iter().enumerate().filter(|&(i, _)| i != MOT_FINAL) {
+            place[i].store(*mot, Ordering::Relaxed);
+        }
+        place[MOT_FINAL].store(mots[MOT_FINAL], Ordering::Release);
+    }
+}
+
+/// La place de `N` mots qui commence au mot `mot` d'un bloc : celui dont
+/// l'adresse est au mot `bloc` du descripteur. Seulement d'après
+/// `Geometrie::place`, et pour un numéro que la tête de l'anneau a déjà
+/// donné : il n'y en a pas sans anneau.
 #[inline]
-fn place(p: usize, e: &Endroit) -> &'static [AtomicU64; evenement::MOTS] {
-    let bloc = espace::virtuelle(TRACE_DESCRIPTEUR.0[descripteur::mot_de_bloc(p, e.bloc)].load(Ordering::Relaxed));
+fn place<const N: usize>(bloc: usize, mot: usize) -> &'static [AtomicU64; N] {
+    let bloc = espace::virtuelle(TRACE_DESCRIPTEUR.0[bloc].load(Ordering::Relaxed));
     // SAFETY: le descripteur d'un processeur en service désigne des blocs de
     // 4 Mio pris pour toujours par `allumer`, et la tête n'avance qu'une fois
     // le masque levé, après eux ; `Geometrie::place` rend un bloc de l'anneau
     // et une place entière dans ce bloc, alignée. Des atomiques : l'hôte et la
     // panique peuvent les lire pendant qu'on écrit.
-    unsafe { &*(bloc as *const AtomicU64).add(e.mot).cast() }
+    unsafe { &*(bloc as *const AtomicU64).add(mot).cast() }
 }
 
 /// Réserve une place : rend le numéro que portait la tête, et l'avance.
@@ -218,7 +245,7 @@ fn reserver(tete: &AtomicU64) -> u64 {
 /// raison d'un refus ; rien n'est alors ni pris, ni noté.
 ///
 /// L'ordre : les anneaux, l'en-tête, la magie (l'hôte peut lire), les noms,
-/// puis le masque (les points écrivent).
+/// le masque (les points écrivent), puis l'échantillonneur.
 pub fn allumer(r: &Reglages) -> Result<(), &'static str> {
     let mots = &TRACE_DESCRIPTEUR.0;
     assert!(mots[0].load(Ordering::Relaxed) == 0, "la trace s'allume une seule fois");
@@ -226,11 +253,19 @@ pub fn allumer(r: &Reglages) -> Result<(), &'static str> {
     let forme = Geometrie::new(evenement::MOTS, r.blocs, r.plein)
         .and_then(|g| FORMES.iter().position(|f| *f == g))
         .ok_or("cette forme d'anneau n'existe pas")?;
+    let echantillonneur = r.piles.map(echantillonneur::preparer).transpose()?;
     // Le plus grand numéro en service, plus un, et non leur nombre : un
     // secondaire qui n'a pas répondu laisse un trou. L'anneau de ce trou
     // restera vide.
     let processeurs = (u64::BITS - processeur::masque_en_service().leading_zeros()) as usize;
-    let blocs = || (0..processeurs).flat_map(|p| (0..r.blocs).map(move |b| descripteur::mot_de_bloc(p, b)));
+    // Les mots du descripteur qui attendent l'adresse d'un bloc.
+    let anneaux: &[fn(usize, usize) -> usize] = match r.piles {
+        None => &[descripteur::mot_de_bloc],
+        Some(_) => &[descripteur::mot_de_bloc, descripteur::mot_de_bloc_des_piles],
+    };
+    let blocs = || {
+        (0..processeurs).flat_map(|p| anneaux.iter().flat_map(move |mot| (0..r.blocs).map(move |b| mot(p, b))))
+    };
     let pris = prendre(ORDRE_NOMS).filter(|&noms| {
         let complet = blocs().all(|mot| prendre(ORDRE_BLOC).inspect(|&bloc| mots[mot].store(bloc, Ordering::Relaxed)).is_some());
         if !complet {
@@ -254,7 +289,7 @@ pub fn allumer(r: &Reglages) -> Result<(), &'static str> {
         masque: r.masque,
         processeurs,
         blocs: r.blocs,
-        piles: None,
+        piles: r.piles.map(|hz| Piles { blocs: r.blocs, hz }),
         noms,
         places_de_noms: PLACES_DE_NOMS,
         allumage: ancre(),
@@ -269,6 +304,9 @@ pub fn allumer(r: &Reglages) -> Result<(), &'static str> {
     NOMS.store(espace::virtuelle(noms), Ordering::Release);
     tache::nommer_toutes();
     MASQUE.0.store(r.masque, Ordering::Release);
+    if let Some(e) = echantillonneur {
+        e.allumer();
+    }
     Ok(())
 }
 
@@ -377,6 +415,7 @@ static EXTINCTION: AtomicU64 = AtomicU64::new(0);
 /// gardent ce qui l'a précédée, et pas l'arrêt des autres processeurs ni
 /// l'affichage du message, qui en écriraient bien plus que trente-deux.
 pub fn eteindre() {
+    echantillonneur::eteindre();
     if MASQUE.0.swap(0, Ordering::Relaxed) != 0 {
         EXTINCTION.store(tsc::lire_sans_barriere().max(1), Ordering::Relaxed);
     }
@@ -452,7 +491,7 @@ pub fn dire_la_fin() {
 /// L'événement `numero` du processeur `p` ; `None` : pas entier.
 fn relire(forme: &Geometrie, p: usize, numero: u64) -> Option<Evenement> {
     let e = forme.place(numero)?;
-    let place = place(p, &e);
+    let place: &[_; evenement::MOTS] = place(descripteur::mot_de_bloc(p, e.bloc), e.mot);
     // Le mot final d'abord (Acquire) : s'il est du bon tour, les trois autres
     // sont écrits.
     let qui = place[MOT_FINAL].load(Ordering::Acquire);

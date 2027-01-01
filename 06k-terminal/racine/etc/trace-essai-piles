@@ -1,0 +1,9 @@
+# La trace des essais de l'echantillonneur (make tests-qemu) : les memes
+# anneaux que dans les autres archives (trace-essai), et la pile de chaque
+# processeur 997 fois par seconde.
+# Pas dans les autres : un NMI n'y arrete plus le noyau, et l'un de leurs
+# essais en envoie un pour cela.
+familles toutes
+blocs 1
+plein ecraser
+piles 997

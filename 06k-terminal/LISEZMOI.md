@@ -51,7 +51,7 @@ Les scénarios de `make tests-qemu` :
 - un noyau qui déborde de sa pile doit être arrêté par la page de garde, et dire par quels appels il en est venu là ;
 - un noyau gonflé au-delà de 1 Mio doit être lu en entier par le chargeur ;
 - une image dont la place du BPB est abîmée, comme le fait le BIOS de certains PC sur une clé USB, doit démarrer pareil ;
-- un seul processeur ; un secondaire qui tarde, et qu'on abandonne ; un TSC qui n'est pas accordé aux autres ; un NMI envoyé à tous pendant que `processeurs boucle` tourne, dont la panique doit montrer la suite des appels et les derniers événements de la trace ;
+- un seul processeur ; un secondaire qui tarde, qu'on abandonne, et que l'échantillonneur refuse alors de réveiller ; un TSC qui n'est pas accordé aux autres ; un NMI envoyé à tous pendant que `processeurs boucle` tourne, dont la panique doit montrer la suite des appels et les derniers événements de la trace ;
 - sans tables ACPI, sans TSC constant (tout le démarrage à l'heure du HPET) ou sans HPET (le PM timer), le noyau doit s'en passer et le dire ;
 - la carte réseau : derrière un pont PCI, sans MSI-X (le noyau la laisse éteinte), avec deux entrées MSI-X seulement, absente ;
 - le réseau : sans serveur DHCP, le câble débranché puis rebranché, débranché avant le démarrage ;
@@ -117,6 +117,8 @@ Chaque nombre est une adresse du code, sans ses huit premiers chiffres, toujours
 
 `make panique JOURNAL=... ELF=...` pour un autre journal, ou un autre noyau ; `make tracer` le fait de lui-même. Le journal peut être ce qu'on a recopié de l'écran d'une machine sans port série. Si le noyau a changé depuis, son empreinte aussi, et la commande refuse plutôt que de donner des noms faux.
 
+Un NMI que le noyau n'attend pas (le bouton d'un serveur figé, le moniteur de QEMU) est une panique aussi, et c'est souvent pour cela qu'on l'envoie. Sauf quand `/etc/trace` demande des piles : le noyau ne distingue plus celui-là des siens.
+
 D'où viennent ces adresses : la table des piles, que `outils/table-des-piles` tire du noyau à chaque construction, dit pour chaque instruction où est l'adresse de retour. Si une construction s'arrête sur `table-des-piles : ... pas de table`, c'est qu'un morceau d'assembleur ne dit pas, ou dit mal, où est son cadre : le message donne l'endroit, et `noyau/src/interruptions.rs` montre comment l'écrire (les directives `.cfi_`).
 
 ### Tracer
@@ -165,6 +167,7 @@ outils/trace-hote/target/release/trace-hote chronologie releve/copie --appels re
 - `linux/processeurs.c` : ce qu'un programme voit des processeurs, sous Linux comme chez nous ; `linux/fautes.c` : la mémoire disputée par des fils ;
 - `noyau/src/traceur.rs` : la trace, du côté du noyau ; `trace/` : son format, commun au noyau et à l'hôte ; `outils/trace-hote/` : ce qui la lit ; `outils/copier-trace` : ce qui la copie, par le moniteur de QEMU ;
 - `outils/table-des-piles/` : la table des piles, tirée de l'ELF du noyau ; `trace/src/derouleur.rs` : comment on la suit ; `noyau/src/derouler.rs` : la suite des appels d'une panique ;
+- `noyau/src/echantillonneur.rs` : le NMI qui prend la pile de chaque processeur ;
 - `racine/etc/demarrage-nmi`, `demarrage-trace` et `demarrage-mesure` : ce que lancent ces images ; `linux/mesure.c` : les trois chemins que mesure la dernière ;
 - le reste vient de 6j et des étapes d'avant ;
 - `attendu.txt` : les lignes que le démarrage doit écrire, dans l'ordre.
