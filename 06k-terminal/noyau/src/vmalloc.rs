@@ -331,11 +331,15 @@ impl Drop for Pile {
     }
 }
 
+/// `adresse` est-elle dans la zone des piles, gardes comprises ?
+pub fn dans_les_piles(adresse: u64) -> bool {
+    (DEBUT..DEBUT + PILES.load(Ordering::Relaxed) as u64 * CASE).contains(&adresse)
+}
+
 /// Si `adresse` est dans la garde d'une pile de la zone : laquelle (pour le
 /// message d'un débordement, voir pagination::garde_touchee).
 pub fn garde_touchee(adresse: u64) -> Option<GardePile> {
-    let piles = PILES.load(Ordering::Relaxed) as u64;
-    if !(adresse >= DEBUT && adresse < DEBUT + piles * CASE && (adresse - DEBUT) % CASE < PAGE) {
+    if !dans_les_piles(adresse) || (adresse - DEBUT) % CASE >= PAGE {
         return None;
     }
     let case = (adresse - DEBUT) / CASE + 1;

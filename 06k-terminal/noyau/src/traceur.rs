@@ -284,7 +284,7 @@ fn prendre(ordre: u32) -> Option<u64> {
 }
 
 /// L'empreinte que l'éditeur de liens a mise dans le noyau (linker.ld).
-fn build_id() -> Option<BuildId> {
+pub fn build_id() -> Option<BuildId> {
     unsafe extern "C" {
         static __build_id_debut: u8;
         static __build_id_fin: u8;

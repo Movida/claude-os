@@ -6,6 +6,7 @@
 [64 bits] Mode long actif ! Le processeur execute du code … bits.
 [noyau] Bonjour depuis le noyau Rust !
 [noyau] Mode long 64 bits, noyau a 0xffffffff80100000 (charge a 0x100000).
+[noyau] Table des piles : … lignes ; d'ici a la racine : ok.
 [noyau] Processeur 0 : GDT, TSS et IDT en place, sa zone dans GS ; syscall pret (swapgs) ; 1 processeur en service.
 [noyau] Exception 3 (point d'arret (int3)) a RIP=…, on continue.
 [noyau] Retour apres int3 : les exceptions sont gerees.

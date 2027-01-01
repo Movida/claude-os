@@ -138,7 +138,9 @@ mod appel_systeme;
 mod tache;
 
 // La trace : une place réservée par `xadd`, et des anneaux que l'hôte lit
-// dans la mémoire de la machine.
+// dans la mémoire de la machine. Et la suite des appels, lue dans les piles.
+#[allow(unsafe_code)]
+mod derouler;
 #[allow(unsafe_code)]
 mod traceur;
 
@@ -325,6 +327,12 @@ extern "C" fn noyau_main(infos: u64) -> ! {
     afficherln!("[noyau] Bonjour depuis le noyau Rust !");
     let debut = &raw const _start as u64;
     afficherln!("[noyau] Mode long 64 bits, noyau a {:#x} (charge a {:#x}).", debut, espace::physique_du_noyau(debut));
+    // Dès maintenant : ce qui suit peut paniquer, et dira d'où.
+    match derouler::initialiser() {
+        Ok((lignes, racine)) => afficherln!("[noyau] Table des piles : {} lignes ; d'ici a la racine : {}.",
+                                            lignes, if racine { "ok" } else { "ECHEC" }),
+        Err(e) => afficherln!("[noyau] Table des piles : {} : ECHEC.", e),
+    }
     #[cfg(feature = "test-gros")]
     verifier_gros();
 
@@ -1927,9 +1935,10 @@ fn panique(info: &PanicInfo) -> ! {
     // Qui panique, qui se tait, et la panique dans la panique : console.rs
     // (`preparer_panique`, un seul mot pour tous les processeurs).
     console::preparer_panique();
-    afficherln!("[noyau] PANIQUE : {}", info);
+    afficherln!("{}[noyau] PANIQUE : {}", derouler::fin_de_ligne_coupee(), info);
     // Après le message, et pas avant : c'est lui qui doit partir quoi qu'il
-    // arrive.
+    // arrive. Puis ce qui tient à l'écran, et la trace, sur COM1 seul.
+    derouler::dire_les_appels();
     traceur::dire_la_fin();
     cpu::arreter()
 }

@@ -78,7 +78,7 @@ const NON_EXECUTABLE: u64 = 1 << 63;
 /// Les bits d'une entrée qui donnent l'adresse physique du niveau suivant.
 pub const ADRESSE: u64 = 0x000F_FFFF_FFFF_F000;
 
-const PAGE: u64 = 4096;
+pub const PAGE: u64 = 4096;
 
 /// La première adresse de la moitié haute : les entrées 256 à 511 de la
 /// PML4. Tout ce qui est en dessous est aux programmes.
@@ -129,6 +129,40 @@ pub fn garde_touchee(adresse: u64) -> Option<Garde> {
         return Some(Garde::Pile(p));
     }
     gardes().into_iter().find(|&(g, _)| (g..g + PAGE).contains(&adresse)).map(|(_, nom)| Garde::Statique(nom))
+}
+
+/// La page `page` est-elle celle d'une pile du noyau, et projetée : peut-on y
+/// lire sans risquer une faute (derouler.rs) ? Ni verrou ni `&mut` : la
+/// réponse peut être demandée pendant que celui qu'on a interrompu modifie
+/// ces tables.
+pub fn est_une_pile(page: u64) -> bool {
+    // Les piles statiques, d'un bloc dans la .bss, toujours projetées.
+    if (&raw const __garde as u64..&raw const __bss_fin as u64).contains(&page) {
+        return garde_touchee(page).is_none();
+    }
+    // Celles des tâches : une case libre n'a pas de pages, une garde non plus.
+    crate::vmalloc::dans_les_piles(page) && est_projetee(page)
+}
+
+/// La page de 4 Kio `virtuelle` est-elle projetée dans les tables du noyau ?
+fn est_projetee(virtuelle: u64) -> bool {
+    let mut t = pml4_noyau();
+    if t == 0 {
+        return false;
+    }
+    for niveau in (0..=3).rev() {
+        // SAFETY: `t` est une de nos tables, projetée (la PML4, puis ce que
+        // désignent des entrées présentes) : celles de la zone des piles,
+        // faites au démarrage, ne sont jamais rendues (vmalloc.rs).
+        // Volatile : lue peut-être pendant qu'un autre l'écrit, entière,
+        // comme le fait le processeur lui-même.
+        let e = unsafe { (espace::virtuelle(t) as *const u64).add(index(virtuelle, niveau)).read_volatile() };
+        if e & PRESENTE == 0 {
+            return false;
+        }
+        t = e & ADRESSE;
+    }
+    true
 }
 
 /// Ce qu'une page de garde touchée gardait : une pile de la zone de vmalloc

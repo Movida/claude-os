@@ -71,6 +71,9 @@
 #   make trace  -> make tracer pour les appels système de claude --version,
 #                  puis ce qui les distingue de ceux qu'il fait sous Linux,
 #                  sur l'hôte (strace, qui n'en donne ici que les noms)
+#   make panique -> la suite des appels d'une panique, que serial.log donne en
+#                  adresses, avec les noms ; JOURNAL=, ELF= pour un autre
+#                  journal, un autre noyau (6k)
 #   make mesure -> ce que coûtent, en instructions, un appel système, une
 #                  faute de page et un aller-retour par tubes : le même
 #                  nombre à chaque fois, sur toute machine (6k)
@@ -1586,7 +1589,8 @@ $(WAST2JSON):
 #     processeur dit l'exception et panique, les autres se taisent (6j).
 #     La trace est allumée : la panique montre les derniers événements de
 #     chaque processeur, jugés par outils/fin-de-trace.awk, et le NMI peut
-#     aussi tomber au milieu de l'écriture d'un événement (6k) ;
+#     aussi tomber au milieu de l'écriture d'un événement (6k). La suite
+#     des appels, elle, doit être entière où qu'il tombe ;
 #   - le processeur secondaire 1 qui tarde six secondes (test-retard, sous
 #     -cpu Nehalem pour mesurer son retard au TSC) : abandonné au bout de
 #     cinq, il trouve ABANDONNE et s'arrête sans un mot ; trois
@@ -1631,7 +1635,10 @@ test-bpb.bin: vide.bin
 	printf '%87s' '' | tr ' ' '\245' | dd of=$@ bs=1 seek=3 conv=notrunc status=none
 
 tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin nmi.bin sans-reseau.bin carte.bin claude-p
-	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"debordement de la pile noyau d'une tache",:)
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"[appels] Fin : ",:)
+	grep -F "debordement de la pile noyau d'une tache" test-garde.log
+	$(call PANIQUE,target/test-garde/x86_64-unknown-none/noyau/noyau,test-garde.log) | tee /dev/stderr | \
+	  awk -v attendus="noyau::interruptions::exception_fatale interruption_commune *noyau::deborder noyau::deborder tache_noyau depart_noyau" -f outils/suite-des-appels.awk
 	$(call attendre,$(QEMU_TEST_1) -smp 1 $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=vide.bin -serial file:test-smp1.log,test-smp1.log,"[noyau] 1 processeur en service : la MADT n'en liste pas d'autre.",:)
 	$(call attendre,$(QEMU_TEST_1) -smp 1 $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-bpb.bin -serial file:test-bpb.log,test-bpb.log,"[noyau] 1 processeur en service : la MADT n'en liste pas d'autre.",:)
 	$(call attendre,$(QEMU_TEST) -cpu Nehalem $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-tsc.bin -serial file:test-tsc.log,test-tsc.log,"[noyau] Heure (UTC)",:)
@@ -1661,6 +1668,8 @@ tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bi
 	kill $$q 2>/dev/null; wait $$q 2>/dev/null; grep -F "EXCEPTION 2 (NMI)" test-nmi.log; \
 	[ $$r -eq 0 ] && [ $$(grep -c "EXCEPTION 2 (NMI)" test-nmi.log) -eq 1 ] && [ $$(grep -c "PANIQUE" test-nmi.log) -eq 1 ] && \
 	awk -f outils/fin-de-trace.awk test-nmi.log
+	$(call PANIQUE,$(NOYAU_ELF),test-nmi.log) | tee /dev/stderr | \
+	  awk -v attendus="noyau::interruptions::exception_fatale interruption_commune" -f outils/suite-des-appels.awk
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -machine pc$(,)acpi=off -drive format=raw$(,)file=vide.bin -serial file:test-sans-acpi.log,test-sans-acpi.log,"generateur laisse eteint.",:)
 	grep -F "PIC 8259 (pas de tables ACPI) remappe sur les vecteurs 32-47" test-sans-acpi.log
 	grep -F "MSI-X de 00:03.0 : pas d'APIC local : pas de MSI-X." test-sans-acpi.log
@@ -1794,6 +1803,21 @@ tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bi
 	  ! grep -n ECHEC $$journal || { echo "-cpu $$cpu : un ECHEC dans le journal"; exit 1; }; \
 	done
 
+# Nommer les appels d'une panique (6k) : elle n'en montre que les adresses, et
+# de quel noyau (trace/src/suite.rs).
+#
+#   make panique                                 le dernier make test
+#   make panique JOURNAL=test-garde.log ELF=target/test-garde/x86_64-unknown-none/noyau/noyau
+#
+# JOURNAL peut aussi être ce qu'on a recopié d'un écran. Un noyau reconstruit
+# depuis n'est plus celui du journal : l'outil le voit, et le dit.
+JOURNAL = serial.log
+ELF = $(NOYAU_ELF)
+PANIQUE = $(TRACE_HOTE) panique $(2) --noyau $(1) --symboles <($(NM) -C -S $(1))
+panique:
+	cd outils/trace-hote && cargo build --release
+	$(call PANIQUE,$(ELF),$(JOURNAL))
+
 # Tracer un programme (6k) : le lancer sur la machine de l'étape, la trace du
 # noyau allumée ; la copier quand tout est fini ; la rendre lisible, dans
 # releve/.
@@ -1836,7 +1860,7 @@ tracer: tracer.bin releve/appels-systeme
 	$(call RENDRE,perfetto) > releve/perfetto.json
 	@cat releve/tableau.txt
 	$(TRACE_HOTE) verifier releve/copie > releve/bilan.txt || { cat releve/bilan.txt; exit 1; }
-	@grep -F "[noyau] PANIQUE" releve/journal.log || true
+	@if grep -F "[noyau] PANIQUE" releve/journal.log; then $(call PANIQUE,$(NOYAU_ELF),releve/journal.log); fi
 	@echo "dans releve/ : chronologie.txt, appels.txt, tableau.txt, perfetto.json (pour ui.perfetto.dev), bilan.txt, journal.log"
 
 tracer.bin: tracer.cpio FORCE
@@ -2039,4 +2063,4 @@ clean:
 	cd lecteur && cargo clean
 	cd bonjour-tcp && cargo clean
 
-.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump tracer trace mesure tests-trace verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE
+.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump panique tracer trace mesure tests-trace verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE

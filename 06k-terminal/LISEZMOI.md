@@ -1,6 +1,6 @@
 # Étape 6k : le traçage du noyau, puis le terminal (en cours)
 
-L'étape s'ouvre sur un petit `ftrace` : voir ce que fait le noyau normal, sans en construire un autre (`make tracer`, voir « Tracer »). Le terminal (termios, `/dev/tty`) viendra ensuite. Pour l'instant, le dossier est la 6j ([`06j-multiprocesseur/`](../06j-multiprocesseur/LISEZMOI.md)), plus ce traçage, et le programme qui mesure ce qu'il coûte (`make mesure`).
+L'étape s'ouvre sur un petit `ftrace` : voir ce que fait le noyau normal, sans en construire un autre (`make tracer`, voir « Tracer »). Et une panique dit par quels appels elle est arrivée là (voir « Lire une panique »). Le terminal (termios, `/dev/tty`) viendra ensuite. Pour l'instant, le dossier est la 6j ([`06j-multiprocesseur/`](../06j-multiprocesseur/LISEZMOI.md)), plus ce traçage, et le programme qui mesure ce qu'il coûte (`make mesure`).
 
 ## Ce qu'il faut
 
@@ -48,10 +48,10 @@ LC_ALL=C awk -v etape=06k-terminal -f ../verifier-ordre.awk serial.log attendu.t
 
 Les scénarios de `make tests-qemu` :
 
-- un noyau qui déborde de sa pile doit être arrêté par la page de garde, et le dire ;
+- un noyau qui déborde de sa pile doit être arrêté par la page de garde, et dire par quels appels il en est venu là ;
 - un noyau gonflé au-delà de 1 Mio doit être lu en entier par le chargeur ;
 - une image dont la place du BPB est abîmée, comme le fait le BIOS de certains PC sur une clé USB, doit démarrer pareil ;
-- un seul processeur ; un secondaire qui tarde, et qu'on abandonne ; un TSC qui n'est pas accordé aux autres ; un NMI envoyé à tous pendant que `processeurs boucle` tourne, dont la panique doit montrer les derniers événements de la trace ;
+- un seul processeur ; un secondaire qui tarde, et qu'on abandonne ; un TSC qui n'est pas accordé aux autres ; un NMI envoyé à tous pendant que `processeurs boucle` tourne, dont la panique doit montrer la suite des appels et les derniers événements de la trace ;
 - sans tables ACPI, sans TSC constant (tout le démarrage à l'heure du HPET) ou sans HPET (le PM timer), le noyau doit s'en passer et le dire ;
 - la carte réseau : derrière un pont PCI, sans MSI-X (le noyau la laisse éteinte), avec deux entrées MSI-X seulement, absente ;
 - le réseau : sans serveur DHCP, le câble débranché puis rebranché, débranché avant le démarrage ;
@@ -85,6 +85,7 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 | `make capture` | l'écran, en image, dans `ecran.png`, une fois `claude` terminé (demande `nc`) |
 | `make gdb` | QEMU figé au démarrage, en attente de GDB sur le port 1234 (dans GDB : `target remote :1234`) |
 | `make dump` | l'image octet par octet |
+| `make panique` | la suite des appels d'une panique, avec les noms (voir « Lire une panique ») |
 | `make tracer` | un programme lancé la trace allumée, et ce qu'il a fait faire au noyau, dans `releve/` (voir « Tracer ») |
 | `make trace` | `make tracer` pour les appels système de `claude --version`, puis ce qui les distingue de ceux qu'il fait sous Linux, relevés sur la machine par `strace` (leurs noms seulement) |
 | `make mesure` | ce que coûtent un appel système, une faute de page et un aller-retour par tubes, compté en instructions (QEMU avec `-icount`) : le même nombre à chaque fois et sur toute machine (à 1 % près pour les tubes), là où un chronomètre varie de 10 % |
@@ -92,6 +93,30 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 | `make verrous` | le démarrage d'un noyau qui mesure, pour chaque endroit qui prend un verrou, le temps le plus long passé interruptions coupées ; l'affiche après chaque programme, avec les endroits les plus attendus par un autre processeur |
 | `make verrous-claude-p` | les mêmes mesures pendant les deux lancements de `make claude-p` |
 | `make duree` | le nombre de secondes laissé au démarrage ; avec `make qemu-disque` et `make qemu-options`, ce que `verifier.sh` demande à l'étape |
+
+### Lire une panique
+
+Une panique dit d'où elle vient : la suite des appels, du dernier au premier, à l'écran et sur le port série.
+
+```
+[noyau] PANIQUE : panicked at noyau/src/interruptions.rs:914:5:
+exception 8 non geree
+[appels] Noyau 9cfd2e80475f7f66, du dernier appel au premier :
+[appels]  801d6869  8013501c  8023ddab  801935b4  80202a91  80102291 *8013f903
+[appels]  8013f936  8013f936  8020052e  8020a18e  801023bd
+[appels] Fin : 12 adresses, jusqu'a la racine.
+```
+
+Chaque nombre est une adresse du code, sans ses huit premiers chiffres, toujours `ffffffff`. Une étoile : cette instruction-là a été coupée, par une exception ou par une interruption. `make panique` y met les noms, d'après `serial.log` et le noyau qui vient d'être construit :
+
+```
+* 0xffffffff8013f903  noyau::deborder+0x15
+  0xffffffff8013f936  noyau::deborder+0x48
+```
+
+`make panique JOURNAL=... ELF=...` pour un autre journal, ou un autre noyau ; `make tracer` le fait de lui-même. Le journal peut être ce qu'on a recopié de l'écran d'une machine sans port série. Si le noyau a changé depuis, son empreinte aussi, et la commande refuse plutôt que de donner des noms faux.
+
+D'où viennent ces adresses : la table des piles, que `outils/table-des-piles` tire du noyau à chaque construction, dit pour chaque instruction où est l'adresse de retour. Si une construction s'arrête sur `table-des-piles : ... pas de table`, c'est qu'un morceau d'assembleur ne dit pas, ou dit mal, où est son cadre : le message donne l'endroit, et `noyau/src/interruptions.rs` montre comment l'écrire (les directives `.cfi_`).
 
 ### Tracer
 
@@ -138,6 +163,7 @@ outils/trace-hote/target/release/trace-hote chronologie releve/copie --appels re
 - `noyau/src/espace_utilisateur.rs` et `vmalloc.rs` : le vidage des TLB, pour les programmes et pour le noyau ;
 - `linux/processeurs.c` : ce qu'un programme voit des processeurs, sous Linux comme chez nous ; `linux/fautes.c` : la mémoire disputée par des fils ;
 - `noyau/src/traceur.rs` : la trace, du côté du noyau ; `trace/` : son format, commun au noyau et à l'hôte ; `outils/trace-hote/` : ce qui la lit ; `outils/copier-trace` : ce qui la copie, par le moniteur de QEMU ;
+- `outils/table-des-piles/` : la table des piles, tirée de l'ELF du noyau ; `trace/src/derouleur.rs` : comment on la suit ; `noyau/src/derouler.rs` : la suite des appels d'une panique ;
 - `racine/etc/demarrage-nmi`, `demarrage-trace` et `demarrage-mesure` : ce que lancent ces images ; `linux/mesure.c` : les trois chemins que mesure la dernière ;
 - le reste vient de 6j et des étapes d'avant ;
 - `attendu.txt` : les lignes que le démarrage doit écrire, dans l'ordre.
