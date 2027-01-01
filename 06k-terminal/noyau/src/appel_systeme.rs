@@ -98,6 +98,10 @@ global_asm!(
     .global entree_syscall
     .align 16
 entree_syscall:
+    /* Personne ne l'a appelee : la suite des appels du noyau finit ici, et
+       la description de la pile (interruptions.rs) n'a rien de plus a dire. */
+    .cfi_startproc
+    .cfi_undefined rip
     /* La base de GS du noyau (la zone du processeur) : un swapgs SANS
        condition, donc sans lfence (voir l'en-tête : la faille est celle
        d'un swapgs conditionnel, et l'entrée de Linux n'en met pas ici non
@@ -209,6 +213,7 @@ entree_syscall:
     mov rsp, [rsp + 40]
     swapgs
     sysretq
+    .cfi_endproc
 
     /* L'entrée des `syscall` venus du mode compatibilité (programmes
        32 bits) : impossible, le code 32 bits utilisateur de la GDT est
@@ -218,8 +223,11 @@ entree_syscall:
     .global entree_syscall_compat
     .align 16
 entree_syscall_compat:
+    .cfi_startproc
+    .cfi_undefined rip
     mov eax, -38
     sysret
+    .cfi_endproc
     "#,
     donnees_utilisateur = const gdt::DONNEES_UTILISATEUR,
     code_utilisateur = const gdt::CODE_UTILISATEUR,

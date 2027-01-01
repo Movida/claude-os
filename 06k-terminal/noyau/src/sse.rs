@@ -114,12 +114,14 @@ global_asm!(
     /* xrstor_protege(zone (rdi), composants : eax (esi) et edx (edx)) */
     .global xrstor_protege
 xrstor_protege:
+    .cfi_startproc
     mov eax, esi
 1:  xrstor64 [rdi]
     xor eax, eax
     ret
 2:  mov eax, 1
     ret
+    .cfi_endproc
     .pushsection __ex_table, "a"
     .balign 8
     .quad 1b, 2b
@@ -128,11 +130,13 @@ xrstor_protege:
     /* fxrstor_protege(zone (rdi)) */
     .global fxrstor_protege
 fxrstor_protege:
+    .cfi_startproc
 3:  fxrstor64 [rdi]
     xor eax, eax
     ret
 4:  mov eax, 1
     ret
+    .cfi_endproc
     .pushsection __ex_table, "a"
     .balign 8
     .quad 3b, 4b

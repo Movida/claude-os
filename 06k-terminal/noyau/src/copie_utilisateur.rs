@@ -79,6 +79,7 @@ global_asm!(
        nombre d'octets NON copiés (0 : tout est copié). */
     .global copie_brute
 copie_brute:
+    .cfi_startproc
     mov rcx, rdx
     cmp byte ptr [rip + SMAP_ACTIF], 0
     je 1f
@@ -90,6 +91,7 @@ copie_brute:
     clac
 4:  mov rax, rcx
     ret
+    .cfi_endproc
 
     /* L'entrée de la table d'exceptions : une faute sur `rep movsb` (2)
        reprend à 3, avec dans RCX ce qui restait à copier. */
@@ -105,6 +107,7 @@ copie_brute:
        11 reprend à 13). */
     .global cmpxchg_brut
 cmpxchg_brut:
+    .cfi_startproc
     mov eax, esi
     cmp byte ptr [rip + SMAP_ACTIF], 0
     je 10f
@@ -117,6 +120,7 @@ cmpxchg_brut:
 14: ret
 13: mov rax, 1 << 32
     jmp 12b
+    .cfi_endproc
     .pushsection __ex_table, "a"
     .balign 8
     .quad 11b, 13b
@@ -127,11 +131,13 @@ cmpxchg_brut:
        vérifier, au démarrage, que SMAP protège vraiment. */
     .global lire_octet_direct
 lire_octet_direct:
+    .cfi_startproc
     xor eax, eax
 5:  mov al, [rdi]
     ret
 6:  mov rax, -1
     ret
+    .cfi_endproc
     .pushsection __ex_table, "a"
     .balign 8
     .quad 5b, 6b

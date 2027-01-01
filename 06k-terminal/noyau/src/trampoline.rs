@@ -191,8 +191,11 @@ trampoline_64:
     mov ecx, 0xC0000101
     wrmsr
     mov edi, dword ptr [{code} + {numero}]
+    /* Pas d'ici : cette page n'est pas dans le code du noyau, et la suite
+       des appels de tout ce que fera ce processeur s'y perdrait. */
     mov rax, qword ptr [{code} + {depart}]
-    call rax
+    movabs rcx, offset entree_secondaire
+    jmp rcx
 1:  cli
     hlt
     jmp 1b
@@ -211,6 +214,16 @@ trampoline_64:
     .org {cr4}
     .skip {taille} - {cr4}
 trampoline_fin:
+
+    /* La racine de la pile d'un processeur secondaire (interruptions.rs dit
+       a qui sert .cfi_...). La fonction dans RAX ne revient pas. */
+    .section .text
+entree_secondaire:
+    .cfi_startproc
+    .cfi_undefined rip
+    call rax
+    ud2
+    .cfi_endproc
     "#,
     code = const CODE,
     gdt = const DEC_GDT,

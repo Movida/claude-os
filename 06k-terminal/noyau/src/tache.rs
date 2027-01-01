@@ -89,35 +89,67 @@ global_asm!(
        `__switch_to_asm` passe à `schedule_tail` chez Linux. */
     .global basculer
 basculer:
+    .cfi_startproc
     push rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_rel_offset rbp, 0
     push rbx
+    .cfi_adjust_cfa_offset 8
     push r12
+    .cfi_adjust_cfa_offset 8
     push r13
+    .cfi_adjust_cfa_offset 8
     push r14
+    .cfi_adjust_cfa_offset 8
     push r15
+    .cfi_adjust_cfa_offset 8
     mov [rdi], rsp
     mov rsp, [rsi]
+    /* Le meme cadre, sur la pile de l'autre tache : ses six registres et
+       son adresse de retour (interruptions.rs dit a qui sert .cfi_...). */
+    .cfi_def_cfa rsp, 56
     pop r15
+    .cfi_adjust_cfa_offset -8
     pop r14
+    .cfi_adjust_cfa_offset -8
     pop r13
+    .cfi_adjust_cfa_offset -8
     pop r12
+    .cfi_adjust_cfa_offset -8
     pop rbx
+    .cfi_adjust_cfa_offset -8
     pop rbp
+    .cfi_adjust_cfa_offset -8
+    .cfi_restore rbp
     mov rax, rdx
     ret
+    .cfi_endproc
 
     /* Le premier départ d'un fil de programme : la fin de bascule (les
        sélecteurs, les bases de FS et de GS et l'état x87/SSE sont déjà
        ceux de sa tâche, rétablis par basculer_vers). Puis `debut_de_fil`,
        la sortie ordinaire vers l'anneau 3 (le `ret_from_fork` de Linux),
        et le retour d'interruption : iretq vers le cadre préparé par
-       executer() ou par clone. */
+       executer() ou par clone.
+
+       LE `nop` DU DÉPART, ici et dans depart_noyau : `basculer` y
+       « revient », et personne ne l'a appelée. Or qui déroule une pile
+       cherche une adresse de retour un octet plus bas, pour tomber dans le
+       `call` et pas dans ce qui le suit (trace/src/derouleur.rs). Il
+       tomberait ici sur la fin de `basculer`, dont la pile n'a rien à voir.
+       `preparer` donne donc l'adresse d'après le `nop`, comme si c'était lui
+       le `call`. La glibc met le même devant le retour d'un signal
+       (`__restore_rt`), pour la même raison. */
     .global premier_depart
 premier_depart:
+    .cfi_startproc
+    .cfi_undefined rip
+    nop
     mov rdi, rax
     call fin_de_bascule
     call debut_de_fil
     jmp retour_interruption
+    .cfi_endproc
 
     /* Le premier départ d'une tâche du noyau : la fin de bascule, puis sa
        fonction, dont l'adresse est dans r12 (rétabli par basculer). Elle
@@ -128,12 +160,16 @@ premier_depart:
        faute. */
     .global depart_noyau
 depart_noyau:
+    .cfi_startproc
+    .cfi_undefined rip
+    nop
     mov rdi, rax
     call fin_de_bascule
     sti
     mov rdi, r12
     call tache_noyau
     ud2
+    .cfi_endproc
 
     /* L'état x87 et SSE d'un programme qui démarre, au format de fxsave
        (512 octets, alignés sur 16) : mot de contrôle x87 0x037F (toutes
@@ -566,7 +602,8 @@ impl Tache {
                 (sommet as *mut Cadre).write(c);
             }
             sommet -= 8;
-            (sommet as *mut u64).write(depart as *const () as u64);
+            // Un octet de plus : après le `nop` du départ (premier_depart).
+            (sommet as *mut u64).write(depart as *const () as u64 + 1);
             sommet -= 6 * 8;
             core::ptr::write_bytes(sommet as *mut u64, 0, 6);
             ((sommet + 3 * 8) as *mut u64).write(r12);

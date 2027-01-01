@@ -241,6 +241,9 @@ mod entree {
     .section .text.debut, "ax"
     .global _start
 _start:
+    /* Personne ne l'a appelee (interruptions.rs dit a qui sert .cfi_...). */
+    .cfi_startproc
+    .cfi_undefined rip
     mov r15, rdi
 
     lea rdi, [rip + __bss_debut]
@@ -292,6 +295,7 @@ haut:
 2:  cli
     hlt
     jmp 2b
+    .cfi_endproc
 
     .section .bss.demarrage, "aw", @nobits
     .p2align 12

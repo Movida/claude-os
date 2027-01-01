@@ -32,6 +32,7 @@ use crate::traceur::{self, Fait};
 use crate::{clavier, faute_de_page, gdt, horloge, irq, linux, ordonnanceur, processus, tache};
 use crate::verrou::Verrou;
 use core::arch::{asm, global_asm};
+use core::ffi::c_void;
 use core::mem::size_of;
 use core::sync::atomic::Ordering;
 
@@ -104,21 +105,59 @@ const NB_TALONS: usize = 256;
 // idtentry de Linux. (L'entrée de `syscall`, elle, efface AC par son
 // masque FMASK.) Le test d'un octet ne touche que les drapeaux, que le
 // processeur a déjà sauvés dans le cadre.
+//
+// LES DIRECTIVES .cfi_... disent où est le cadre après chaque instruction qui
+// touche à la pile. Elles ne produisent pas une instruction : elles vont dans
+// `.eh_frame`, d'où l'outil outils/table-des-piles tire la table qui sert à
+// dérouler les piles (trace/src/table.rs). Il les confronte aux
+// instructions, et une directive fausse ou oubliée arrête la construction.
+// Ce que le processeur a empilé (CADRE_INTERRUPTION) : SS, RSP, RFLAGS, CS et
+// RIP, cinq mots sous l'endroit où il a commencé ; c'est par ces deux places,
+// celles de RIP et de RSP, que l'outil reconnaît une interruption.
+//
+// Linux a renoncé à ces directives en 2015 : souvent fausses, et rien ne les
+// vérifiait ; son outil, objtool, déduit tout des instructions, avec des
+// macros à lui (UNWIND_HINT) là où elles ne suffisent pas. Les nôtres sont
+// vérifiées, et gdb les lit aussi.
 global_asm!(
     r#"
+    /* \empile : ce qu'il y a deja entre RSP et le haut du cadre. */
+    .macro CADRE_INTERRUPTION empile
+    .cfi_startproc simple
+    .cfi_def_cfa rsp, \empile
+    .cfi_offset rip, -40
+    .cfi_offset rsp, -16
+    .endm
+
+    .macro EMPILER quoi
+    push \quoi
+    .cfi_adjust_cfa_offset 8
+    .endm
+
+    .macro DEPILER quoi
+    pop \quoi
+    .cfi_adjust_cfa_offset -8
+    .endm
+
     .macro TALON num
     .align 16
 talon_\num:
+    .if \num == 8 || (\num >= 10 && \num <= 14) || \num == 17 || \num == 21 || \num == 29 || \num == 30
+        CADRE_INTERRUPTION 48
+    .else
+        CADRE_INTERRUPTION 40
+    .endif
     cmp byte ptr [rip + SMAP_ACTIF], 0
     je 1f
     clac
 1:
     .if \num == 8 || (\num >= 10 && \num <= 14) || \num == 17 || \num == 21 || \num == 29 || \num == 30
     .else
-        push 0
+        EMPILER 0
     .endif
-    push \num
+    EMPILER \num
     jmp interruption_commune
+    .cfi_endproc
     .endm
 
     .macro ADRESSE num
@@ -134,21 +173,23 @@ talon_\num:
     .endr
 
 interruption_commune:
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push rbp
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
+    CADRE_INTERRUPTION 56
+    EMPILER rax
+    EMPILER rbx
+    EMPILER rcx
+    EMPILER rdx
+    EMPILER rsi
+    EMPILER rdi
+    EMPILER rbp
+    .cfi_rel_offset rbp, 0
+    EMPILER r8
+    EMPILER r9
+    EMPILER r10
+    EMPILER r11
+    EMPILER r12
+    EMPILER r13
+    EMPILER r14
+    EMPILER r15
     cld
     /* LA BASE DE GS (6j, voir appel_systeme.rs et processeur.rs). Le
        noyau trouve la zone de son processeur par GS ; à l'entrée, il faut
@@ -219,8 +260,17 @@ interruption_commune:
     swapgs
     lfence
     mov rdi, rsp
+    /* reparer_iret ecrit le nouveau cadre par-dessus celui de la faute : le
+       temps de l'appel, il n'y a plus de cadre a suivre. C'est une racine,
+       et ce n'est pas mentir : iretq quittait le noyau, dont la pile etait
+       deja vide. (Trouve par un NMI tombe la : une adresse de retour lue
+       dans un cadre a moitie recouvert.) */
+    .cfi_undefined rip
     call reparer_iret
     mov rsp, rax
+    /* Le nouveau cadre : 22 mots, entier. */
+    .cfi_def_cfa rsp, 22 * 8
+    .cfi_offset rip, -40
     jmp 3f
 7:
     cmp rax, 1
@@ -269,6 +319,9 @@ interruption_commune:
     mov ecx, 22
     rep movsq
     mov rsp, rdx
+    /* Une autre pile, le meme cadre. Le redire, c'est dire a l'outil qu'on y
+       a pense. */
+    .cfi_def_cfa rsp, 22 * 8
 2:
     /* Le CPU a aligné la pile sur 16 octets avant d'empiler son cadre ;
        5 + 2 + 15 = 22 valeurs de 8 octets : elle l'est toujours, comme
@@ -298,25 +351,28 @@ retour_interruption:
     jz 5f
     swapgs
 5:
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rbp
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
+    DEPILER r15
+    DEPILER r14
+    DEPILER r13
+    DEPILER r12
+    DEPILER r11
+    DEPILER r10
+    DEPILER r9
+    DEPILER r8
+    DEPILER rbp
+    .cfi_restore rbp
+    DEPILER rdi
+    DEPILER rsi
+    DEPILER rdx
+    DEPILER rcx
+    DEPILER rbx
+    DEPILER rax
     add rsp, 16         /* Retire le numéro et le code d'erreur. */
+    .cfi_adjust_cfa_offset -16
     .global iret_retour
 iret_retour:
     iretq
+    .cfi_endproc
 
     /* La table des adresses des talons, lue par initialiser(). */
     .section .rodata
@@ -329,6 +385,11 @@ adresses_talons:
         .set i, i + 1
     .endr
     .noaltmacro
+    .purgem CADRE_INTERRUPTION
+    .purgem EMPILER
+    .purgem DEPILER
+    .purgem TALON
+    .purgem ADRESSE
     "#,
     vecteur = const core::mem::offset_of!(Cadre, vecteur),
     cs = const core::mem::offset_of!(Cadre, cs),
@@ -664,34 +725,59 @@ fn gerer_un_vecteur(vecteur: usize, depuis_programme: bool, rip: u64) {
 /// l'entrée : seuls les vecteurs des périphériques changent de pile, et la
 /// préemption, à la sortie, doit se faire de retour sur la pile de la tâche
 /// (une bascule de tâche depuis la pile d'interruption la laisserait à
-/// une tâche endormie). L'ancien RSP est gardé dans R12, que la fonction
-/// appelée préserve (l'ABI) ; le sommet est aligné sur 16 octets (une
-/// page), comme l'ABI le veut avant un `call`.
+/// une tâche endormie). Le changement de pile est dans une fonction en
+/// assembleur, `appeler_sur_une_pile` ci-dessous, et non dans un `asm!` : le
+/// compilateur n'en saurait rien, et sa description de la pile (.cfi_...)
+/// serait fausse le temps de l'appel.
 fn sur_la_pile_d_interruption(sommet: u64, corps: &mut dyn FnMut()) {
-    extern "C" fn appeler(corps: *mut &mut dyn FnMut()) {
-        // SAFETY: `corps` désigne la référence ci-dessous, vivante pendant
-        // tout l'appel.
-        unsafe { (*corps)() }
-    }
     let mut corps = corps;
     // SAFETY: `sommet` est le sommet d'une pile de 16 Kio projetée, à ce
-    // processeur seul, et inutilisée (le compte des interruptions en cours
-    // était nul : `gerer_interruption`) ; RSP est rétabli avant la fin du
-    // bloc ; le noyau n'a pas de zone rouge (la cible x86_64-unknown-none),
-    // rien sous RSP n'est donc écrasé par le `call`.
-    unsafe {
-        asm!(
-            "mov r12, rsp",
-            "mov rsp, {sommet}",
-            "call {appeler}",
-            "mov rsp, r12",
-            sommet = in(reg) sommet,
-            appeler = sym appeler,
-            in("rdi") &mut corps as *mut &mut dyn FnMut(),
-            out("r12") _,
-            clobber_abi("C"),
-        );
-    }
+    // processeur et que personne d'autre n'emploie (le compteur qui la garde
+    // était nul : `gerer_interruption`) ; `corps` vit jusqu'au retour, et la
+    // pile d'où l'on vient est alors rendue telle quelle ; le noyau n'a pas
+    // de zone rouge (la cible x86_64-unknown-none), rien sous RSP n'est donc
+    // écrasé par le `call`.
+    unsafe { appeler_sur_une_pile((&raw mut corps).cast(), sommet) }
+}
+
+/// Ce que `appeler_sur_une_pile` appelle, une fois sur l'autre pile.
+/// `corps` : un `*mut &mut dyn FnMut()`, que le C ne sait pas dire.
+extern "C" fn executer_le_corps(corps: *mut c_void) {
+    // SAFETY: la référence de `sur_la_pile_d_interruption`, qui attend notre
+    // retour : elle vit, et personne d'autre ne s'en sert.
+    unsafe { (*corps.cast::<&mut dyn FnMut()>())() }
+}
+
+// L'ancien RSP est gardé dans RBP : avec RSP, le seul registre que suive la
+// table des piles, et une fonction appelée le préserve (l'ABI). Le sommet est
+// aligné sur 16 octets (une page), comme l'ABI le veut avant un `call`.
+global_asm!(
+    r#"
+    .section .text
+    /* appeler_sur_une_pile(corps (rdi), sommet (rsi)) */
+    .global appeler_sur_une_pile
+appeler_sur_une_pile:
+    .cfi_startproc
+    push rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset rbp, -16
+    mov rbp, rsp
+    .cfi_def_cfa_register rbp
+    mov rsp, rsi
+    call {executer}
+    mov rsp, rbp
+    .cfi_def_cfa rsp, 16
+    pop rbp
+    .cfi_restore rbp
+    .cfi_def_cfa_offset 8
+    ret
+    .cfi_endproc
+    "#,
+    executer = sym executer_le_corps,
+);
+
+unsafe extern "C" {
+    fn appeler_sur_une_pile(corps: *mut c_void, sommet: u64);
 }
 
 /// Exécute `corps` comme le softirq de Linux qu'exécute `local_bh_enable`

@@ -208,6 +208,7 @@ core::arch::global_asm!(
     /* rdmsr_protege(msr (edi), valeur (rsi)) -> 0, ou 1 si refusé */
     .global rdmsr_protege
 rdmsr_protege:
+    .cfi_startproc
     mov ecx, edi
 1:  rdmsr
     shl rdx, 32
@@ -217,6 +218,7 @@ rdmsr_protege:
     ret
 2:  mov eax, 1
     ret
+    .cfi_endproc
     .pushsection __ex_table, "a"
     .balign 8
     .quad 1b, 2b
@@ -225,6 +227,7 @@ rdmsr_protege:
     /* wrmsr_protege(msr (edi), valeur (rsi)) -> 0, ou 1 si refusé */
     .global wrmsr_protege
 wrmsr_protege:
+    .cfi_startproc
     mov ecx, edi
     mov eax, esi
     mov rdx, rsi
@@ -234,6 +237,7 @@ wrmsr_protege:
     ret
 4:  mov eax, 1
     ret
+    .cfi_endproc
     .pushsection __ex_table, "a"
     .balign 8
     .quad 3b, 4b
