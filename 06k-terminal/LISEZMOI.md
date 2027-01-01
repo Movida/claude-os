@@ -1,6 +1,6 @@
 # Étape 6k : le traçage du noyau, puis le terminal (en cours)
 
-L'étape s'ouvre sur un petit `ftrace` : voir ce que fait le noyau normal, sans en construire un autre (`make tracer`, voir « Tracer »). Et une panique dit par quels appels elle est arrivée là (voir « Lire une panique »). Le terminal (termios, `/dev/tty`) viendra ensuite. Pour l'instant, le dossier est la 6j ([`06j-multiprocesseur/`](../06j-multiprocesseur/LISEZMOI.md)), plus ce traçage, et le programme qui mesure ce qu'il coûte (`make mesure`).
+L'étape s'ouvre sur un petit `ftrace` : voir ce que fait le noyau normal, sans en construire un autre (`make tracer`, voir « Tracer »). Et une panique dit par quels appels elle est arrivée là (voir « Lire une panique »). Le terminal (termios, `/dev/tty`) viendra ensuite. Pour l'instant, le dossier est la 6j ([`06j-multiprocesseur/`](../06j-multiprocesseur/LISEZMOI.md)), plus ce traçage, et le programme qui mesure ce qu'il coûte (`make mesure`). Le récit est dans [`historique/06k.md`](../historique/06k.md), le plan dans [`plans/06k-terminal/`](../plans/06k-terminal/plan-tracage.md).
 
 ## Ce qu'il faut
 
