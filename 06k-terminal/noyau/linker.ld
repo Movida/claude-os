@@ -54,6 +54,21 @@ SECTIONS
         __build_id_fin = .;
     }
 
+    /* La table des piles (../trace/src/table.rs) : une place vide, que
+       remplit outils/table-des-piles une fois le noyau lié, donc une fois
+       toutes les adresses connues. Sa taille est fixe : rien ne se déplace,
+       et il n'y a pas de seconde édition de liens (Linux en fait jusqu'à
+       trois pour kallsyms). Si la table n'y tient plus, l'outil le dit et la
+       construction s'arrête. Le QUAD, parce qu'une section où rien n'est
+       écrit n'aurait pas d'octets dans le fichier. Avant .data : le noyau ne
+       fait que la lire, comme .rodata. */
+    .table_des_piles : AT(ADDR(.table_des_piles) - BASE_NOYAU) ALIGN(8) {
+        __table_des_piles_debut = .;
+        QUAD(0)
+        . = __table_des_piles_debut + 320K;
+        __table_des_piles_fin = .;
+    }
+
     .data : AT(ADDR(.data) - BASE_NOYAU) ALIGN(4096) {
         __donnees_debut = .;
         *(.data .data.*)
@@ -117,9 +132,12 @@ SECTIONS
         __bss_fin = .;
     }
 
-    /* Tables de déroulement de pile et commentaires du compilateur : inutiles
-       avec panic = "abort". */
+    /* Ce que le compilateur et l'assembleur disent de la pile : ce dont
+       outils/table-des-piles tire la table. Derrière la .bss : elle ne va pas
+       dans l'image, le Makefile l'ôte une fois la table faite. */
+    .eh_frame : { KEEP(*(.eh_frame)) }
+
     /DISCARD/ : {
-        *(.eh_frame .eh_frame_hdr .comment)
+        *(.eh_frame_hdr .comment)
     }
 }

@@ -14,4 +14,9 @@ target = "x86_64-unknown-none"
 # dans son descripteur, et l'outil de l'hôte refuse de nommer ses adresses
 # avec l'ELF d'un autre noyau. L'empreinte ne dépend que du contenu : la même
 # source donne toujours la même image.
-rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--build-id"]
+#
+# force-unwind-tables : que `rustc` écrive dans .eh_frame où est le cadre à
+# chaque instruction, ce qu'il ne fait plus de lui-même avec panic = "abort".
+# C'est la matière première de la table des piles (../outils/table-des-piles).
+# Le code du noyau n'en change pas d'une instruction (comparé sur les 315 000).
+rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--build-id", "-C", "force-unwind-tables=yes"]

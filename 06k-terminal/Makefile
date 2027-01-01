@@ -209,16 +209,23 @@ NASM     = $(CHAINE)/bin/nasm
 OBJCOPY  = $(CHAINE)/bin/objcopy
 NM       = $(CHAINE)/bin/nm
 NOYAU_ELF = target/x86_64-unknown-none/noyau/noyau
+TABLE_DES_PILES = outils/table-des-piles/target/release/table-des-piles
 # Le programme WebAssembly de l'archive (bonjour/, compilé par rustc pour
 # la cible wasm32-unknown-unknown).
 BONJOUR = bonjour/target/wasm32-unknown-unknown/release/bonjour.wasm
 
 # Assemble une image disque : $(call image,ELF du noyau,archive,NOM) écrit
-# NOM.bin, en passant par NOM-noyau.bin et NOM-chargeur.bin ; l'archive y
-# est recopiée directement, au bout.
+# NOM.bin, en passant par NOM-piles.bin, NOM-noyau.bin et NOM-chargeur.bin ;
+# l'archive y est recopiée directement, au bout. Un quatrième argument,
+# facultatif, passe une option à table-des-piles.
+#   - table-des-piles tire de l'ELF la table qui sert à dérouler les piles
+#     (trace/src/table.rs), et refuse de l'écrire s'il reste un endroit du
+#     code dont il ne soit pas sûr ;
 #   - objcopy -O binary retire les en-têtes ELF du noyau et ne garde que
 #     les octets à recopier en mémoire, à partir de 1 Mio ; truncate
-#     complète au secteur ;
+#     complète au secteur. Au passage, il met la table dans la place que
+#     linker.ld lui garde, et laisse .eh_frame, d'où elle vient : l'ELF,
+#     lui, ne change pas, et gdb y lit toujours ces descriptions ;
 #   - le chargeur doit savoir combien de secteurs lire (NOYAU_SECTEURS),
 #     où s'arrête le noyau en mémoire une fois sa .bss et ses piles
 #     comptées (NOYAU_MEMOIRE, l'adresse du symbole __bss_fin de
@@ -230,7 +237,9 @@ BONJOUR = bonjour/target/wasm32-unknown-unknown/release/bonjour.wasm
 #     sur l'image elle-même : pas de copie intermédiaire (300 Mo de plus
 #     par image, depuis que l'archive porte claude).
 define image
-	$(OBJCOPY) -O binary $(1) $(3)-noyau.bin
+	cd outils/table-des-piles && cargo build --release
+	$(TABLE_DES_PILES) $(1) --sortie $(3)-piles.bin $(4)
+	$(OBJCOPY) -O binary --update-section .table_des_piles=$(3)-piles.bin --remove-section .eh_frame $(1) $(3)-noyau.bin
 	truncate -s %512 $(3)-noyau.bin
 	fin=$$($(NM) -P $(1) | awk '$$1 == "__bss_fin" { print $$3 }'); \
 	test -n "$$fin" || { echo "__bss_fin introuvable dans $(1)"; exit 1; }; \
@@ -1184,7 +1193,7 @@ claude-p: claude-p.bin
 # sans le détail des chargements ; réussi si Claude finit par 0.
 JETON = $(HOME)/.config/claude-os/jeton
 PRIVE = $(HOME)/.config/claude-os/image
-PRIVE_FICHIERS = $(addprefix $(PRIVE)/,claude-bonjour.cpio claude-bonjour-noyau.bin claude-bonjour-chargeur.bin claude-bonjour.bin serie.log)
+PRIVE_FICHIERS = $(addprefix $(PRIVE)/,claude-bonjour.cpio claude-bonjour-piles.bin claude-bonjour-noyau.bin claude-bonjour-chargeur.bin claude-bonjour.bin serie.log)
 DUREE_CLAUDE_BONJOUR = $(DUREE_CLAUDE_P)
 
 jeton:
@@ -1365,6 +1374,7 @@ tests-hote: $(SUITE)/.convertie $(CLAUDE) $(PROGRAMMES_HOTE) $(LINUX)/memoire $(
 	cd trace && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd trace && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd outils/trace-hote && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	cd outils/table-des-piles && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd wasm && cargo build --target x86_64-unknown-none 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd wasm && cargo test --release 2>&1 | tee /dev/stderr | (! grep -q '^warning')
 	cd wasm && cargo test --release -q -- --nocapture suite_officielle 2>/dev/null | grep -v '^running\|^test \|^$$'
@@ -2024,6 +2034,7 @@ clean:
 	rm -rf essai-trace releve
 	cd noyau && cargo clean
 	cd outils/trace-hote && cargo clean
+	cd outils/table-des-piles && cargo clean
 	cd bonjour && cargo clean
 	cd lecteur && cargo clean
 	cd bonjour-tcp && cargo clean
