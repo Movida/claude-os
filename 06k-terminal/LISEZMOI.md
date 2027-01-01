@@ -89,10 +89,11 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 | `make dump` | l'image octet par octet |
 | `make panique` | la suite des appels d'une panique, avec les noms (voir « Lire une panique ») |
 | `make tracer` | un programme lancé la trace allumée, et ce qu'il a fait faire au noyau, dans `releve/` (voir « Tracer ») |
+| `make flamme` | où passe le temps du noyau pendant un programme, en une image, `releve/flamme.svg` (voir « Où passe le temps ») |
 | `make trace` | `make tracer` pour les appels système de `claude --version`, puis ce qui les distingue de ceux qu'il fait sous Linux, relevés sur la machine par `strace` (leurs noms seulement) |
 | `make mesure` | ce que coûtent un appel système, une faute de page et un aller-retour par tubes, compté en instructions (QEMU avec `-icount`) : le même nombre à chaque fois et sur toute machine (à 1 % près pour les tubes), là où un chronomètre varie de 10 % |
 | `make tests-trace` | la trace du noyau en pleine charge, copiée machine arrêtée, quatre fois par démarrage : elle doit se tenir, et ne rien contenir de la mémoire des programmes ; `DEMARRAGES=20` pour vingt démarrages |
-| `make tests-profil` | l'échantillonneur, jugé par une charge dont on connaît d'avance le profil : juste à cinq points près ; et la même charge pesée par le tic de l'horloge, qui doit se tromper ; puis une panique voulue, l'échantillonneur battant encore |
+| `make tests-profil` | l'échantillonneur de `make flamme`, jugé par une charge dont on connaît d'avance le profil : juste à cinq points près ; et la même charge pesée par le tic de l'horloge, qui doit se tromper ; puis une panique voulue, l'échantillonneur battant encore |
 | `make verrous` | le démarrage d'un noyau qui mesure, pour chaque endroit qui prend un verrou, le temps le plus long passé interruptions coupées ; l'affiche après chaque programme, avec les endroits les plus attendus par un autre processeur |
 | `make verrous-claude-p` | les mêmes mesures pendant les deux lancements de `make claude-p` |
 | `make duree` | le nombre de secondes laissé au démarrage ; avec `make qemu-disque` et `make qemu-options`, ce que `verifier.sh` demande à l'étape |
@@ -119,7 +120,7 @@ Chaque nombre est une adresse du code, sans ses huit premiers chiffres, toujours
 
 `make panique JOURNAL=... ELF=...` pour un autre journal, ou un autre noyau ; `make tracer` le fait de lui-même. Le journal peut être ce qu'on a recopié de l'écran d'une machine sans port série. Si le noyau a changé depuis, son empreinte aussi, et la commande refuse plutôt que de donner des noms faux.
 
-Un NMI que le noyau n'attend pas (le bouton d'un serveur figé, le moniteur de QEMU) est une panique aussi, et c'est souvent pour cela qu'on l'envoie. Sauf quand `/etc/trace` demande des piles : le noyau ne distingue plus celui-là des siens.
+Un NMI que le noyau n'attend pas (le bouton d'un serveur figé, le moniteur de QEMU) est une panique aussi, et c'est souvent pour cela qu'on l'envoie. Sauf quand `/etc/trace` demande des piles, comme le fait `make flamme` : le noyau ne distingue plus celui-là des siens.
 
 D'où viennent ces adresses : la table des piles, que `outils/table-des-piles` tire du noyau à chaque construction, dit pour chaque instruction où est l'adresse de retour. Si une construction s'arrête sur `table-des-piles : ... pas de table`, c'est qu'un morceau d'assembleur ne dit pas, ou dit mal, où est son cadre : le message donne l'endroit, et `noyau/src/interruptions.rs` montre comment l'écrire (les directives `.cfi_`).
 
@@ -158,6 +159,24 @@ outils/trace-hote/target/release/trace-hote chronologie releve/copie --appels re
 À la main, sur une autre machine : mettre `/etc/trace` dans son archive (même vide, il allume tout), donner à QEMU un moniteur (`-monitor unix:SOCKET,server,nowait`), puis `outils/copier-trace SOCKET NOYAU DOSSIER`.
 
 **Ce que la trace ne note jamais** : les arguments d'un appel, un chemin, un octet de la mémoire d'un programme. Un numéro d'appel, une durée et un résultat ne portent pas de secret ; `make tests-trace` vérifie qu'une marque laissée partout par un programme n'y est nulle part. Le seul texte qu'un programme y met est le nom de ses fils. Et `make claude-bonjour`, là où est le jeton, refuse une archive qui l'allumerait.
+
+### Où passe le temps
+
+```sh
+make flamme                                      # claude --version
+make flamme LANCER='/bin/tubes'                  # un autre programme, comme make tracer
+```
+
+499 fois par seconde, chaque processeur note ce qu'il est en train de faire, et la suite des appels qui l'y a mené. `releve/flamme.svg`, à ouvrir dans un navigateur, empile ces suites : la tâche en bas, puis chaque fonction sur celle qui l'appelle.
+
+- **La largeur d'une case est une part du temps.** On cherche les cases larges qui n'ont rien au-dessus d'elles : le temps passe là. La souris donne le nom entier et le compte.
+- De gauche à droite, c'est l'ordre de l'alphabet, pas celui du temps.
+- Le repos n'est pas dessiné. Ce qu'un programme fait chez lui n'est qu'une case, « programme (anneau 3) ».
+- Une case `talon_14` sans rien au-dessus : le processeur livrait une faute de page. Il ne se laisse pas couper pendant ce temps, et le NMI tombe juste après, sur la première instruction du noyau. Il en va de même des autres `talon_`.
+
+`releve/plie.txt` est le même profil en texte, une suite d'appels par ligne et son compte : pour `grep`, pour `diff` entre deux noyaux, ou pour [speedscope.app](https://www.speedscope.app). `PILES=1999` prend plus de piles, pour un programme très court (de 19 à 10 000 par seconde) ; `MARQUES='--marquer vfs=vfs::'` colore des fonctions, et donne leur part.
+
+Ces parts sont-elles justes ? Rien, dans une image, ne le dirait : `make tests-profil` le vérifie, sur une charge dont on connaît la réponse. Les durées, elles, sont allongées : sous QEMU, prendre les piles ralentit d'un dixième un processeur occupé. Pour mesurer un temps, `make tracer` ou `make mesure`.
 
 ## Les fichiers
 

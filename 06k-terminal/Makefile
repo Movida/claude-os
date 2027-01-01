@@ -68,6 +68,8 @@
 #                  et la rend lisible, dans releve/ : chaque événement,
 #                  chaque appel système et sa durée, et de quoi la voir dans
 #                  ui.perfetto.dev. claude --version, ou LANCER='/bin/tubes' (6k)
+#   make flamme -> make tracer, et où passe le temps du noyau : un flamegraph,
+#                  releve/flamme.svg (6k)
 #   make trace  -> make tracer pour les appels système de claude --version,
 #                  puis ce qui les distingue de ceux qu'il fait sous Linux,
 #                  sur l'hôte (strace, qui n'en donne ici que les noms)
@@ -81,7 +83,7 @@
 #                  processeurs en pleine charge : copiée machine arrêtée,
 #                  elle doit se tenir, et ne rien garder de la mémoire des
 #                  programmes. Un démarrage ; DEMARRAGES=20 en fait vingt (6k)
-#   make tests-profil -> l'échantillonneur de la trace, jugé par une charge
+#   make tests-profil -> l'échantillonneur de make flamme, jugé par une charge
 #                  dont on connaît d'avance le profil (6k)
 #   make verrous -> démarre un noyau qui mesure combien de temps chaque
 #                  endroit qui prend un verrou garde les interruptions
@@ -1852,6 +1854,7 @@ panique:
 #   make tracer SCRIPT=racine/etc/demarrage      tout un fichier
 #   make tracer FAMILLES='bascules reveils'      ce qu'on note (/etc/trace :
 #               BLOCS=1 PLEIN=s-arreter          trace/src/reglages.rs)
+#               PILES=499                        ce que fait make flamme
 #
 # Le noyau est celui de l'étape, à l'octet près : on ne trace pas un autre
 # noyau que celui qu'on livre. Et son archive est la sienne, à deux fichiers
@@ -1870,12 +1873,13 @@ LANCER =
 FAMILLES = toutes
 BLOCS = 4
 PLEIN = ecraser
+PILES =
 FIN_DU_TRACAGE = $$'[noyau] Piles d\'interruption\n[trace] Fin : '
 RENDRE = $(TRACE_HOTE) $(1) releve/copie --noyau $(NOYAU_ELF) --symboles releve/symboles --appels releve/appels-systeme
 tracer: tracer.bin releve/appels-systeme
 	cd outils/trace-hote && cargo build --release
 	$(NM) -C -S $(NOYAU_ELF) > releve/symboles
-	rm -rf releve/copie releve/moniteur releve/*.txt releve/perfetto.json
+	rm -rf releve/copie releve/moniteur releve/*.txt releve/perfetto.json releve/flamme.svg
 	$(call attendre,$(QEMU_TEST) -no-shutdown -drive format=raw$(,)file=tracer.bin$(,)if=$(QEMU_DISQUE) $(QEMU_OPTIONS) \
 	  -serial file:releve/journal.log -monitor unix:releve/moniteur$(,)server$(,)nowait,releve/journal.log,$(FIN_DU_TRACAGE),\
 	  NM=$(NM) TRACE_HOTE=$(TRACE_HOTE) outils/copier-trace releve/moniteur $(NOYAU_ELF) releve/copie) \
@@ -1905,7 +1909,30 @@ releve/demarrage: FORCE
 
 releve/trace: FORCE
 	@mkdir -p releve
-	printf 'familles %s\nblocs %s\nplein %s\n' '$(FAMILLES)' '$(BLOCS)' '$(PLEIN)' > $@
+	printf 'familles %s\nblocs %s\nplein %s\n%s\n' '$(FAMILLES)' '$(BLOCS)' '$(PLEIN)' '$(PILES:%=piles %)' > $@
+
+# Où passe le temps du noyau (6k) : make tracer, avec en plus la pile de chaque
+# processeur, 499 fois par seconde (noyau/src/echantillonneur.rs), rendue en un
+# flamegraph. releve/flamme.svg s'ouvre dans un navigateur ; releve/plie.txt est
+# le même profil en texte, une suite d'appels par ligne : pour grep, pour diff
+# entre deux noyaux, ou pour speedscope.app.
+#
+#   make flamme                                  claude --version
+#   make flamme LANCER='/bin/tubes'              comme make tracer
+#   make flamme PILES=1999                       un programme très court
+#   make flamme MARQUES='--marquer vfs=vfs::'    les fonctions à colorer, trois
+#                                                motifs au plus, et leur part
+#
+# Des événements, on ne garde que les bascules : il y en a peu, et la trace
+# vérifie par elles que chaque pile est bien celle de la tâche en cours. Et 499
+# piles plutôt que 997 : sous QEMU, c'est leur nombre qui ralentit la machine.
+MARQUES = --marquer "ecran VGA=noyau::vga::" --marquer "attente d'un verrou=noyau::verrou::attendre"
+flamme: PILES = 499
+flamme: FAMILLES = bascules
+flamme: tracer
+	$(call RENDRE,plie) > releve/plie.txt
+	$(call RENDRE,flamme) --titre "Ou passe le temps du noyau : $$(grep -m1 '^[^#]' releve/demarrage)" $(MARQUES) > releve/flamme.svg
+	@echo "et releve/flamme.svg, releve/plie.txt"
 
 # Les noms des appels système, tirés de l'en-tête de Linux que porte la chaîne
 # C (linux-libc-dev) : tous ceux de Linux, ceux que notre noyau n'a pas
@@ -2129,4 +2156,4 @@ clean:
 	cd lecteur && cargo clean
 	cd bonjour-tcp && cargo clean
 
-.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump panique tracer trace mesure tests-trace tests-profil verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE
+.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump panique tracer flamme trace mesure tests-trace tests-profil verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE

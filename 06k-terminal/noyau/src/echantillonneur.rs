@@ -1,6 +1,6 @@
 //! L'échantillonneur : ce que fait chaque processeur, des centaines de fois
-//! par seconde, et la suite des appels qui l'y a mené : de quoi faire un
-//! profil, et le flamegraph qui le dessine.
+//! par seconde, et la suite des appels qui l'y a mené. C'est de là que vient
+//! le flamegraph (`make flamme`).
 //!
 //! POURQUOI PAS LE TIC, qui interrompt déjà chaque processeur mille fois par
 //! seconde ? Parce qu'il est masquable. S'il arrive pendant que les
