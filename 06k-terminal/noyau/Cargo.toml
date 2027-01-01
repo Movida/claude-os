@@ -46,6 +46,9 @@ test-programmes = []
 # chaque NMI, la suite des appels que donne la table des piles doit être celle
 # qu'ils donnent (src/essai_piles.rs).
 test-piles = ["test-programmes"]
+# Une charge dont on connaît d'avance le profil, pesée par l'échantillonneur
+# puis par le tic (src/essai_profil.rs ; make tests-profil).
+test-profil = []
 # Faire comme si le TSC du premier processeur secondaire n'était pas accordé
 # avec celui du premier, sans TSC_ADJUST : le TSC est déclassé en marche,
 # l'heure revient au tic sans sauter (smp.rs, tsc.rs ; make tests-qemu).

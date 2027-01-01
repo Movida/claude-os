@@ -144,6 +144,8 @@ mod derouler;
 mod echantillonneur;
 #[cfg(feature = "test-piles")]
 mod essai_piles;
+#[cfg(feature = "test-profil")]
+mod essai_profil;
 #[allow(unsafe_code)]
 mod traceur;
 

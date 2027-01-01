@@ -578,6 +578,8 @@ extern "C" fn gerer_interruption(cadre: &mut Cadre) {
     let dr6 = if vecteur == 1 { lire_et_effacer_dr6() } else { 0 };
     match vecteur {
         32.. => {
+            #[cfg(feature = "test-profil")]
+            crate::essai_profil::interruption(vecteur as u8, cadre);
             // Interruptions coupées (la porte d'interruption) : la zone est
             // celle de ce processeur.
             let zone = crate::processeur::courant();

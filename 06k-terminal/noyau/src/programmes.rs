@@ -139,6 +139,8 @@ pub fn demarrer() {
     // sont pris avant que le lanceur ne compte la mémoire que rend chaque
     // programme (ils ne sont jamais rendus).
     allumer_la_trace();
+    #[cfg(feature = "test-profil")]
+    crate::essai_profil::lancer();
     let texte = match lire_reglages(DEMARRAGE, DEMARRAGE_MAX) {
         Ok(t) => t,
         // Linux, sans init, panique (« No working init found ») : ici, le

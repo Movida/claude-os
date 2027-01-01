@@ -48,6 +48,7 @@ LC_ALL=C awk -v etape=06k-terminal -f ../verifier-ordre.awk serial.log attendu.t
 
 Les scénarios de `make tests-qemu` :
 
+- la trace du noyau en pleine charge, et l'échantillonneur devant une charge connue (`make tests-trace` et `make tests-profil`, plus bas) ;
 - un noyau qui déborde de sa pile doit être arrêté par la page de garde, et dire par quels appels il en est venu là ;
 - un noyau gonflé au-delà de 1 Mio doit être lu en entier par le chargeur ;
 - une image dont la place du BPB est abîmée, comme le fait le BIOS de certains PC sur une clé USB, doit démarrer pareil ;
@@ -91,6 +92,7 @@ Le script télécharge ce noyau une fois, dans `~/.cache/claude-os` ; il demande
 | `make trace` | `make tracer` pour les appels système de `claude --version`, puis ce qui les distingue de ceux qu'il fait sous Linux, relevés sur la machine par `strace` (leurs noms seulement) |
 | `make mesure` | ce que coûtent un appel système, une faute de page et un aller-retour par tubes, compté en instructions (QEMU avec `-icount`) : le même nombre à chaque fois et sur toute machine (à 1 % près pour les tubes), là où un chronomètre varie de 10 % |
 | `make tests-trace` | la trace du noyau en pleine charge, copiée machine arrêtée, quatre fois par démarrage : elle doit se tenir, et ne rien contenir de la mémoire des programmes ; `DEMARRAGES=20` pour vingt démarrages |
+| `make tests-profil` | l'échantillonneur, jugé par une charge dont on connaît d'avance le profil : juste à cinq points près ; et la même charge pesée par le tic de l'horloge, qui doit se tromper ; puis une panique voulue, l'échantillonneur battant encore |
 | `make verrous` | le démarrage d'un noyau qui mesure, pour chaque endroit qui prend un verrou, le temps le plus long passé interruptions coupées ; l'affiche après chaque programme, avec les endroits les plus attendus par un autre processeur |
 | `make verrous-claude-p` | les mêmes mesures pendant les deux lancements de `make claude-p` |
 | `make duree` | le nombre de secondes laissé au démarrage ; avec `make qemu-disque` et `make qemu-options`, ce que `verifier.sh` demande à l'étape |
@@ -167,7 +169,7 @@ outils/trace-hote/target/release/trace-hote chronologie releve/copie --appels re
 - `linux/processeurs.c` : ce qu'un programme voit des processeurs, sous Linux comme chez nous ; `linux/fautes.c` : la mémoire disputée par des fils ;
 - `noyau/src/traceur.rs` : la trace, du côté du noyau ; `trace/` : son format, commun au noyau et à l'hôte ; `outils/trace-hote/` : ce qui la lit ; `outils/copier-trace` : ce qui la copie, par le moniteur de QEMU ;
 - `outils/table-des-piles/` : la table des piles, tirée de l'ELF du noyau ; `trace/src/derouleur.rs` : comment on la suit ; `noyau/src/derouler.rs` : la suite des appels d'une panique ;
-- `noyau/src/echantillonneur.rs` : le NMI qui prend la pile de chaque processeur ;
+- `noyau/src/echantillonneur.rs` : le NMI qui prend la pile de chaque processeur ; `noyau/src/essai_profil.rs` : la charge connue qui le juge ;
 - `racine/etc/demarrage-nmi`, `demarrage-trace` et `demarrage-mesure` : ce que lancent ces images ; `linux/mesure.c` : les trois chemins que mesure la dernière ;
 - le reste vient de 6j et des étapes d'avant ;
 - `attendu.txt` : les lignes que le démarrage doit écrire, dans l'ordre.

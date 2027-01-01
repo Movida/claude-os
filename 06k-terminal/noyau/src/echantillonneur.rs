@@ -6,7 +6,9 @@
 //! seconde ? Parce qu'il est masquable. S'il arrive pendant que les
 //! interruptions sont coupées, il attend, et tombe sur l'instruction qui les
 //! rétablit : tout ce que le noyau fait sous un verrou serait mis au compte
-//! du rendu de ce verrou. Ce profil-là n'est pas flou, il est net, et faux.
+//! du rendu de ce verrou. Ce profil-là n'est pas flou, il est net, et faux ;
+//! `make tests-qemu` mesure une charge connue des deux façons
+//! (essai_profil.rs).
 //!
 //! Il faut donc une interruption NON MASQUABLE. Linux la demande aux
 //! compteurs de performance du processeur, que notre QEMU n'imite pas. Mais
@@ -32,8 +34,8 @@
 //! 12 % de travail en moins à 499 par seconde, 18 % à 997, et 7 % s'il est le
 //! seul à recevoir le NMI (mesuré en coupant et en rallumant le PIT dans le
 //! même démarrage). Sans doute parce que ses processeurs, réveillés tous
-//! ensemble, se disputent son verrou. Les durées en sont
-//! allongées ; les parts, non.
+//! ensemble, se disputent son verrou. Les parts n'en sont pas faussées
+//! (l'épreuve de la charge connue le montre, à 997) ; les durées, si.
 //!
 //! LES RÈGLES D'UN NMI. Il a pu couper n'importe quoi, un verrou à moitié
 //! pris comme une bascule au milieu :
@@ -140,12 +142,17 @@ pub fn nmi(cadre: &Cadre) -> bool {
     if processeur::numero() == 0 && tsc::panne_signalee() {
         return false;
     }
+    // La charge connue, pesée par le tic : le même chemin, une autre source.
+    #[cfg(feature = "test-profil")]
+    if crate::essai_profil::par_le_tic() {
+        return true;
+    }
     prendre(cadre);
     true
 }
 
 /// Prend la pile que `cadre` a coupée.
-fn prendre(cadre: &Cadre) {
+pub fn prendre(cadre: &Cadre) {
     let (tsc, tache) = (tsc::lire_sans_barriere(), tache::courante().numero_de_trace());
     let pile = if cadre.cs & 3 != 0 {
         Pile::programme(tsc, tache)

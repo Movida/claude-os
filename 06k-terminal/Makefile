@@ -81,6 +81,8 @@
 #                  processeurs en pleine charge : copiée machine arrêtée,
 #                  elle doit se tenir, et ne rien garder de la mémoire des
 #                  programmes. Un démarrage ; DEMARRAGES=20 en fait vingt (6k)
+#   make tests-profil -> l'échantillonneur de la trace, jugé par une charge
+#                  dont on connaît d'avance le profil (6k)
 #   make verrous -> démarre un noyau qui mesure combien de temps chaque
 #                  endroit qui prend un verrou garde les interruptions
 #                  coupées, et l'affiche après chaque programme (6i)
@@ -1479,11 +1481,12 @@ $(WAST2JSON):
 	tar xzf $(SUITE)/wabt.tar.gz -C $(SUITE) wabt-$(WABT_VERSION)/bin/wast2json
 	touch $@
 
-# Les scénarios de `make tests-qemu` : la trace du noyau en pleine charge
-# (tests-trace, plus bas), puis ceux-ci, chacun un noyau construit avec la
-# fonctionnalité test-NOM (dans son propre dossier de compilation, pour ne
-# pas défaire celle du noyau normal), qui provoque exprès une situation à
-# vérifier, et dont on cherche la conclusion dans ce qu'il affiche :
+# Les scénarios de `make tests-qemu` : la trace du noyau en pleine charge et
+# son échantillonneur (tests-trace et tests-profil, plus bas), puis ceux-ci,
+# chacun un noyau construit avec la fonctionnalité test-NOM (dans son propre
+# dossier de compilation, pour ne pas défaire celle du noyau normal), qui
+# provoque exprès une situation à vérifier, et dont on cherche la conclusion
+# dans ce qu'il affiche :
 #   - test-garde : déborder de la pile d'une tâche du noyau, que sa page
 #     de garde (vmalloc) doit arrêter net, et le dire ;
 #   - test-gros : un noyau de plus de 1 Mio, que le chargeur doit lire en
@@ -1645,7 +1648,7 @@ test-bpb.bin: vide.bin
 	cp vide.bin $@
 	printf '%87s' '' | tr ' ' '\245' | dd of=$@ bs=1 seek=3 conv=notrunc status=none
 
-tests-qemu: tests-trace boot.bin test-garde.bin test-gros.bin test-programmes.bin test-piles.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin nmi.bin sans-reseau.bin carte.bin claude-p
+tests-qemu: tests-trace tests-profil boot.bin test-garde.bin test-gros.bin test-programmes.bin test-piles.bin test-tsc.bin test-retard.bin vide.bin test-bpb.bin nmi.bin sans-reseau.bin carte.bin claude-p
 	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -drive format=raw$(,)file=test-garde.bin -serial file:test-garde.log,test-garde.log,"[appels] Fin : ",:)
 	grep -F "debordement de la pile noyau d'une tache" test-garde.log
 	$(call PANIQUE,target/test-garde/x86_64-unknown-none/noyau/noyau,test-garde.log) | tee /dev/stderr | \
@@ -2012,6 +2015,30 @@ essai-trace/marques: Makefile
 	mkdir -p essai-trace
 	awk 'BEGIN { for (i = 0; i < 3 * 1024 * 1024; i++) printf "<JETON!>" }' > $@
 
+# L'échantillonneur, éprouvé par une charge dont on connaît le profil (6k,
+# noyau/src/essai_profil.rs) : pesée par lui, elle doit être rendue à cinq
+# points près ; pesée par le tic, elle doit être fausse, et de la façon
+# annoncée. Puis le noyau panique exprès, le PIT battant encore : une seule
+# fois, sans qu'un NMI s'en mêle, et sa trace se copie comme une autre. La
+# copie et son profil restent dans essai-trace/charge.
+NOYAU_PROFIL = target/test-profil/x86_64-unknown-none/noyau/noyau
+PESEE = $(TRACE_HOTE) plie essai-trace/charge --tache $(1) --noyau $(NOYAU_PROFIL) --symboles <($(NM) -C -S $(NOYAU_PROFIL))
+tests-profil: test-profil.bin
+	cd outils/trace-hote && cargo build --release
+	rm -rf essai-trace/charge $(MON_TESTS); mkdir -p essai-trace
+	$(call attendre,$(QEMU_TEST) $(QEMU_RESEAU) $(QEMU_ALEA) -cpu Nehalem -drive format=raw$(,)file=test-profil.bin \
+	  -serial file:test-profil.log -monitor unix:$(MON_TESTS)$(,)server$(,)nowait,test-profil.log,"[trace] Fin",\
+	  NM=$(NM) TRACE_HOTE=$(TRACE_HOTE) outils/copier-trace $(MON_TESTS) $(NOYAU_PROFIL) essai-trace/charge)
+	[ $$(grep -c "PANIQUE" test-profil.log) -eq 1 ] && grep -F "panique voulue" test-profil.log && ! grep "EXCEPTION" test-profil.log
+	$(call PANIQUE,$(NOYAU_PROFIL),test-profil.log) | awk -v attendus="tache_noyau depart_noyau" -f outils/suite-des-appels.awk
+	$(TRACE_HOTE) verifier essai-trace/charge
+	$(call PESEE,par-nmi) | awk -v source="par NMI" -v attendu=juste -f outils/charge-connue.awk
+	$(call PESEE,par-tic) | awk -v source="par le tic" -v attendu=faux -f outils/charge-connue.awk
+
+test-profil.bin: vide-piles.cpio FORCE
+	cd noyau && $(CARGO_NOYAU) build --profile noyau --features test-profil --target-dir ../target/test-profil 2>&1 | tee /dev/stderr | (! grep -q '^warning')
+	$(call image,$(NOYAU_PROFIL),vide-piles.cpio,test-profil)
+
 # Les statistiques des verrous (6i) : le noyau construit avec la
 # fonctionnalité verrous (son propre dossier de compilation), l'archive
 # ordinaire ; après le démarrage, puis après chaque programme, les huit
@@ -2102,4 +2129,4 @@ clean:
 	cd lecteur && cargo clean
 	cd bonjour-tcp && cargo clean
 
-.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump panique tracer trace mesure tests-trace verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE
+.PHONY: run texte test duree qemu-disque qemu-options debug capture gdb dump panique tracer trace mesure tests-trace tests-profil verrous verrous-claude-p tests-hote tests-hote-root tests-qemu claude-p jeton claude-bonjour suite clean FORCE
