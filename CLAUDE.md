@@ -51,11 +51,13 @@ qemu-system-x86_64 -drive format=raw,file=boot.bin -display none \
 
 Puis lire `serial.log`. Pour une capture de l'écran, envoyer `screendump ecran.ppm` sur la socket du moniteur QEMU.
 
+Une question sur ce que fait le noyau se pose d'abord à sa trace, sans le modifier, dans `06k-terminal/` : `make tracer` (les événements, avec les durées), `make flamme` (où passe le temps), `make panique` (les noms d'une suite d'appels). Chaque question ainsi résolue se note dans `historique/06k.md` (E7), jusqu'au 1er février 2027.
+
 ## Feuille de route
 
-Fait : 1 à 6j (`HISTORIQUE.md`). La suite :
+Fait : 1 à 6j, et le traçage du noyau, le premier chantier de 6k (`HISTORIQUE.md`). La suite :
 
-- 6k. Le port série devient un vrai terminal (termios, `/dev/tty`)
+- 6k. Un fuzzer d'appels système, comparé à Linux ; puis le port série devient un vrai terminal (termios, `/dev/tty`)
 - 6l. `fork`, `execve`, un shell : l'outil Bash de Claude Code
 - 6m. virtio-blk et un système de fichiers persistant (avec une couche VFS : des opérations par système de fichiers, que demandera ext2)
 - 6n. Durcissement : KPTI, PCID, pages globales, ASLR, vDSO

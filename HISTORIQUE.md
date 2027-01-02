@@ -20,7 +20,10 @@ L'index du projet : ce qui est fait, ce qui vient, et où le lire. Chaque étape
    - 6h. TCP, sockets, générateur aléatoire (ChaCha20) (fait) → [le récit](historique/06h.md), [`06h-tcp/`](06h-tcp/LISEZMOI.md), [le plan](plans/06h-tcp/)
    - 6i. `claude -p "bonjour"` : la première réponse de Claude ; le verrou du processus devient un verrou qui dort (le `mmap_lock` de Linux) (fait) → [le récit](historique/06i.md), [`06i-claude-p/`](06i-claude-p/LISEZMOI.md), [le plan](plans/06i-claude-p/)
    - 6j. Le multiprocesseur : les processeurs secondaires (INIT-SIPI-SIPI), une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur, les verrous qui dorment qui tournent d'abord sur leur détenteur, `munmap` en lecture, la contention mesurée pendant `claude -p` (fait) → [le récit](historique/06j.md), [`06j-multiprocesseur/`](06j-multiprocesseur/LISEZMOI.md), [le plan](plans/06j-multiprocesseur/)
-   - 6k. Le port série devient un vrai terminal (termios, `/dev/tty`)
+   - 6k. En plusieurs chantiers, fusionnés l'un après l'autre → [le récit](historique/06k.md), [`06k-terminal/`](06k-terminal/LISEZMOI.md), [le plan du traçage](plans/06k-terminal/plan-tracage.md) :
+     - le traçage du noyau : ce qu'il a fait (`make tracer`), d'où vient une panique, où passe son temps (`make flamme`) (fait, tag `etape-06k-trace`) ;
+     - un fuzzer d'appels système : les mêmes programmes tirés au hasard, ici et sous Linux, et les différences triées ;
+     - le port série devient un vrai terminal (termios, `/dev/tty`)
    - 6l. `fork`, `execve`, un shell : l'outil Bash de Claude Code
    - 6m. virtio-blk et un système de fichiers persistant (avec une couche VFS : des opérations par système de fichiers, que demandera ext2)
    - 6n. Durcissement : KPTI, PCID, pages globales, ASLR, vDSO
@@ -50,6 +53,8 @@ Plus tard :
 
 - **L'essai Fable 5.1** (`historique/06j.md`) : garder Fable 5.1 pour la suite, ou revenir à Opus 5.5. La recommandation des soldes : refaire l'essai sur 6k, avec le contexte standard, pour comparer à armes égales (6h et 6i manquent aussi au journal de pilotage).
 
+- **La trace sert-elle ?** Le 1er février 2027, compter les vraies questions qu'elle a résolues sans qu'on touche au noyau (`historique/06k.md`, E7). Trois, et deux lots de plus se font, après un tag ; sinon, non.
+
 ## Prochaine étape
 
-La sous-étape 6k : le port série devient un vrai terminal (termios, `/dev/tty`) : un pilote à interruptions et une file d'attente pour la console (la dette de 6k), les signaux du terminal (SIGINT, SIGTSTP et SIGCONT, le contrôle des tâches), ce que Claude Code demande à son terminal (`ioctl` TCGETS et TCSETS, TIOCGWINSZ, le mode brut). Son plan sera écrit et relu au début de son fil, avec ce que 6j a appris (`plans/06a-memoire/plan.md` pour le découpage).
+Le fuzzer d'appels système, déjà écrit à part, rejoint le dépôt. Puis le terminal de 6k : le port série devient un vrai terminal (termios, `/dev/tty`) : un pilote à interruptions et une file d'attente pour la console (la dette de 6k), les signaux du terminal (SIGINT, SIGTSTP et SIGCONT, le contrôle des tâches), ce que Claude Code demande à son terminal (`ioctl` TCGETS et TCSETS, TIOCGWINSZ, le mode brut). Son plan sera écrit et relu au début de son fil, avec ce que 6j a appris (`plans/06a-memoire/plan.md` pour le découpage).

@@ -1,0 +1,84 @@
+#!/bin/bash
+# La trace du noyau, vérifiée dans QEMU (6k, make tests-trace).
+#   outils/essai-trace NOYAU MARQUE DEMARRAGES COMMANDE...
+# COMMANDE démarre QEMU sur l'image de l'essai, dont l'archive allume la
+# trace (racine/etc/trace-essai-piles) et lance une charge sur les quatre
+# processeurs (racine/etc/demarrage-essai-trace). On l'arrête quatre fois :
+# trois au hasard, en pleine charge (elle dure cinq à six secondes), puis
+# quand le dernier programme a fini. Chaque fois, la trace est copiée, et on
+# vérifie :
+#   - qu'elle se tient (`trace-hote verifier` : ce que doit respecter toute
+#     trace, quoi que le noyau ait fait) ;
+#   - que MARQUE, que le programme `marque` laisse partout où passerait un
+#     jeton, n'y est nulle part, sauf la table des noms, où il se nomme par
+#     elle ;
+#   - à la fin, qu'un anneau au moins a fait le tour, et le dit : sans quoi
+#     l'essai ne dirait rien des anneaux pleins ;
+#   - que chaque processeur a pris mille piles au moins, sur les cinq mille
+#     attendues : le NMI doit les atteindre tous, et rien, dans un profil, ne
+#     dirait qu'il en manque un ;
+#   - et que 98 % au moins des piles prises dans le noyau remontent jusqu'à
+#     leur racine : mille au moins, elles aussi.
+# Au hasard, parce que c'est au milieu d'une écriture que la trace peut être
+# prise en défaut, et que personne ne sait d'avance où regarder : l'instant
+# est dit, et la copie fautive gardée (dans essai-trace/copie).
+set -euo pipefail
+[ $# -ge 4 ] || { echo "usage : outils/essai-trace NOYAU MARQUE DEMARRAGES COMMANDE..." >&2; exit 2; }
+noyau=$1 marque=$2 demarrages=$3
+shift 3
+journal=essai-trace/journal.log moniteur=essai-trace/moniteur
+outils=$(dirname "$0")
+
+# La marque, et ses sept rotations : répétée en mémoire, un mot de huit
+# octets qui en viendrait commencerait à n'importe laquelle de ses lettres.
+motifs=()
+for ((i = 0; i < ${#marque}; i++)); do motifs+=(-e "${marque:i}${marque:0:i}"); done
+
+qemu=
+finir() { [ -z "$qemu" ] || { kill "$qemu" 2>/dev/null || true; wait "$qemu" 2>/dev/null || true; qemu=; }; }
+trap finir EXIT
+echec() { echo "la trace du noyau : ECHEC : $*"; exit 1; }
+
+ligne() {
+    for ((i = 0; i < ${DUREE:-60} * 10; i++)); do
+        grep -qF -- "$1" "$journal" 2>/dev/null && return
+        kill -0 "$qemu" 2>/dev/null || echec "QEMU s'est arrete avant « $1 »"
+        sleep 0.1
+    done
+    echec "« $1 » n'est pas venu"
+}
+
+# Copie et vérifie. $1 : l'instant, pour les messages.
+verifier() {
+    rm -rf essai-trace/copie
+    "$outils/copier-trace" "$moniteur" "$noyau" essai-trace/copie || echec "$1 : pas de copie"
+    "$TRACE_HOTE" verifier essai-trace/copie >essai-trace/copie/bilan || { cat essai-trace/copie/bilan; echec "$1 (la copie est dans essai-trace/copie)"; }
+    ! grep -laF "${motifs[@]}" essai-trace/copie/{descripteur,anneau-*,piles-*}.bin ||
+        echec "$1 : la marque d'un programme est dans la trace (la copie est dans essai-trace/copie)"
+}
+
+for ((n = 1; n <= demarrages; n++)); do
+    rm -f essai-trace/journal.log essai-trace/moniteur
+    "$@" -serial "file:$journal" -monitor "unix:$moniteur,server,nowait" &
+    qemu=$!
+    ligne "[noyau] Lancement"
+    for coup in 1 2 3; do
+        printf -v attente '0.%03d' $((RANDOM % 1000))
+        sleep "$attente"
+        verifier "demarrage $n, arret $coup, $attente s apres le precedent"
+        echo cont | nc -U -q1 "$moniteur" >/dev/null
+    done
+    ligne "[noyau] marque : termine, code de sortie 0"
+    verifier "demarrage $n, a la fin"
+    grep -Eq '^piles : .* [0-9]{4,} dans le noyau, dont (100\.0|9[89]\.[0-9]) % entieres' essai-trace/copie/bilan ||
+        { cat essai-trace/copie/bilan; echec "trop peu de piles du noyau, ou trop d'incompletes"; }
+    sans=$(grep '^processeur ' essai-trace/copie/bilan | grep -Ev '; [0-9]{4,} piles') || true
+    [ -z "$sans" ] || echec "l'echantillonneur n'atteint pas chaque processeur : $sans"
+    grep -q PERDUS essai-trace/copie/bilan || echec "aucun anneau n'a deborde : la charge n'essaie plus le tour"
+    grep -qaF -- "$marque" essai-trace/copie/noms.bin || echec "la marque n'est pas dans la table des noms, ou elle devait etre"
+    finir
+    ! grep -E "ECHEC|PANIQUE" "$journal" || echec "le noyau, demarrage $n ($journal)"
+    echo "la trace du noyau, demarrage $n sur $demarrages : quatre copies se tiennent, la marque absente des evenements : ok"
+done
+cat essai-trace/copie/bilan
+rm -rf essai-trace/copie

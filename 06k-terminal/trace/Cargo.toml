@@ -1,0 +1,12 @@
+# Le format de la trace du noyau : les événements, les piles, le descripteur
+# que l'hôte lit dans la mémoire de la machine. Comme ../formats, une
+# bibliothèque sans bibliothèque standard (no_std), sans dépendance et sans
+# `unsafe` : compilée dans le noyau, qui écrit, et dans
+# ../outils/trace-hote, qui lit. Un seul code pour les deux côtés : ils ne
+# peuvent pas diverger. Elle n'a pas besoin d'`alloc`.
+[package]
+name = "trace"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]

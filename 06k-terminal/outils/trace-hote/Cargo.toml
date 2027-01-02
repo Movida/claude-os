@@ -1,0 +1,14 @@
+# L'outil de l'hôte : lit une copie de la trace du noyau (../../trace, le
+# format) prise dans la mémoire de la machine virtuelle, vérifie qu'elle se
+# tient, et la montre. Un programme ordinaire, avec la bibliothèque standard
+# de Rust et rien d'autre : ni crate, ni `unsafe`.
+#
+# Une bibliothèque et un programme : les tests (tests/) appellent la
+# première, src/main.rs n'est que la ligne de commande.
+[package]
+name = "trace-hote"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+trace = { path = "../../trace" }

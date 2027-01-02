@@ -1,0 +1,4 @@
+# Ce que lancent make tracer, sauf si on lui demande autre chose, et make
+# trace : claude --version, seul. Comme dans /etc/demarrage : sans argument
+# de plus ni variable, il n'a rien à lire.
+/usr/local/bin/claude --version

@@ -317,8 +317,57 @@ Fabriqué par `outils/decisions.sh` à partir des lignes « Choix : » des messa
 - Le tas et le générateur gardent un seul verrou : la contention mesurée ne demande rien de plus
 - Une entrée de rappel sûre, qui se retire d'elle-même de sa file ; écartés : des pointeurs bruts chez chaque appelant
 
-## En cours
+## Étape 06k ([le récit](historique/06k.md))
 
 - Une image se vérifie par la liste des empreintes de ses morceaux ; écartés : une seule empreinte, publier l'image
 - Les empreintes d'une étape s'écrivent à sa clôture ; écarté : à chaque commit, où tout rebase deviendrait un conflit
 - L'étape ouverte est construite deux fois, sur Ubuntu et sur Debian, avec des leurres pour les outils du système ; écarté : deux fois la même machine
+- Un surcoût se compte en instructions (QEMU -icount), les mêmes à chaque fois, à 1 % près au pire ; écarté : le chronomètre, qui varie de 10 % d'un démarrage à l'autre
+- Le noyau se compile en une seule unité (`codegen-units = 1`) ; écarté : les seize de cargo, plus rapides à compiler, mais dont le découpage coûte 15 % à un appel système et fausse toute mesure
+- La trace a des places de taille fixe, le mot du tour écrit en dernier ; écarté : les événements de taille variable de Linux (ring_buffer.c)
+- Un anneau de trace fait 1, 2 ou 4 blocs de 4 Mio, pour qu'une place se trouve par des décalages ; écarté : 3 blocs, qui demanderaient une division
+- L'ancre de temps récente a deux places et un mot qui dit laquelle est bonne (seqcount_latch) ; écarté : une seule place, fausse si la machine s'arrête entre ses deux mots
+- Le vérificateur de trace ne juge un état que quand il le connaît, sur l'intervalle où tous les anneaux sont complets ; écarté : tolérer toute fin sans début, qui ne prouverait plus rien
+- L'hôte trie les événements par TSC ; écarté : l'ordre des places, qu'une interruption tombée avant la lecture du TSC inverse
+- `nm -C` décode les symboles du noyau pour l'outil de trace ; écarté : lire la table des symboles nous-mêmes, le décodage des noms de Rust étant une grammaire entière
+- Les noms de fonctions perdent leurs paramètres génériques, un profil additionnant leurs copies ; écarté : les garder, une ligne par type
+- La trace s'exporte en JSON de Chrome pour Perfetto ; écarté : son format protobuf, dont il faudrait écrire l'encodeur
+- La piste d'une tâche porte son numéro dans la trace ; écarté : son tid, que le noyau redonne après sa mort
+- Une pile relevée est incomplète tant que le dérouleur n'a pas annoncé la racine ; écarté : la marquer en cas d'abandon, un oubli donnerait une pile fausse
+- Les piles ont leur propre anneau ; écarté : celui des événements, qu'un NMI peut couper et qui les recouvrirait vite
+- Une pile garde des adresses « à chercher », le dérouleur ayant ôté 1 à une adresse de retour ; écarté : l'adresse que `call` empile, parfois déjà dans la fonction suivante
+- Les fonctions d'une pile inachevée pendent sous « [pile incomplete] » ; écartés : la jeter, qui fausserait les parts, et la ranger sans rien dire
+- Le repos est compté à part du profil ; écarté : le dessiner, il écraserait le reste
+- Les fils du même nom sont groupés dans un profil ; écarté : un groupe par fil, que --tache isole
+- Une fonction mise en ligne compte pour celle qui l'a reçue ; écarté : lire les tables DWARF, un lecteur plus gros que l'outil
+- Le flamegraph est un SVG écrit par notre outil, sans script ; écarté : flamegraph.pl, qui demande Perl et apporte son JavaScript
+- La couleur du flamegraph répond à une question posée en ligne de commande, trois teintes au plus ; écarté : les tirer au hasard, comme l'original
+- Le flamegraph est en police à chasse fixe, pour savoir quel nom tient ; écarté : la police du lecteur, dont on ne connaît pas les largeurs
+- /etc/trace, un réglage par ligne, la première faute refuse le fichier ; écarté : des clés=valeurs, ou ignorer ce qu'on ne comprend pas
+- Un anneau de trace par processeur, une place réservée par `xadd` sans `lock`, interruptions coupées ; écarté : un tampon commun sous un verrou, qui changerait ce qu'on observe
+- La trace s'allume par `/etc/trace`, dans le noyau qu'on livre ; écarté : une fonctionnalité de cargo, un autre noyau que celui qui est tombé en panne
+- La trace sort par `pmemsave`, machine arrêtée ; écarté : COM1, qui déforme et ralentit
+- Bascules et réveils notés sous le verrou de la file, dans l'ordre des faits ; écarté : après l'avoir rendu, un réveil pouvant alors précéder le sommeil qu'il finit
+- L'attente d'un verrou est une fonction à part, froide et unique ; écarté : la laisser dépliée dans chaque prise, qui paierait alors les points de trace de l'attente sans attendre
+- La trace note les seules attentes de verrou, avec le lieu et le détenteur à l'arrivée ; écarté : noter chaque prise, des dizaines par appel système, qui rempliraient l'anneau
+- Une petite archive par essai qui ne lance qu'un programme ; écarté : donner plus de mémoire à QEMU, qui repousse le débordement au lieu de l'ôter
+- Une panique montre les 32 derniers événements de chaque processeur, mêlés par le temps, sur le port série ; écarté : à l'écran, d'où ils chasseraient le message de la panique
+- `make tracer` trace n'importe quel programme de l'archive, dans le noyau et l'image de l'étape ; écarté : une petite archive par programme, dont il faudrait deviner les bibliothèques
+- `make trace` montre par un `diff` ce qui distingue les appels de `claude --version` ici et sous Linux ; écarté : le noyau à part qui les écrivait sur le port série, où une ligne se perdait dans celle d'un autre
+- Une table d'une ligne par changement de pile, comme l'ORC de Linux ; écarté : des pointeurs de cadre, 7 à 9 % d'instructions de plus à chaque appel système
+- Une ligne de la table des piles dans un mot, trouvée par dichotomie ; écarté : l'index par blocs d'ORC, et un dictionnaire des règles, un quart de place en moins pour un accès de plus
+- Le dérouleur ne touche à aucune mémoire, il demande chaque mot à une fonction qui peut refuser ; écarté : lire la pile lui-même, et ne plus pouvoir se tester sur l'hôte
+- Le dérouleur s'arrête, et dit pourquoi, là où la table ne couvre plus une adresse ; écarté : fouiller la pile à la recherche d'adresses plausibles, les lignes « ? » de Linux
+- Notre propre lecteur d'instructions, qui refuse celles qu'il ne connaît pas ; écarté : lire le texte d'objdump, dont rien ne promet le dialecte
+- La table des piles vient de deux sources qui se vérifient, `.eh_frame` et les instructions ; écarté : une seule, aucune ne couvrant tout le noyau
+- Un désaccord, ou une instruction que rien n'explique, arrête la construction ; écarté : une table avec une règle fausse, et un profil faux que personne ne verrait
+- Les fonctions qui ne reviennent pas sont trouvées dans le code ; écarté : leur liste tenue à la main, comme celle de Linux
+- L'assembleur du noyau dit où est son cadre par des directives `.cfi_`, que la construction vérifie ; écarté : des macros à nous comme `UNWIND_HINT`, que gdb ne lit pas, et des pointeurs de cadre, un registre et deux instructions par fonction
+- La table des piles dans une section à elle, de taille fixe, remplie par `objcopy` après l'édition de liens ; écarté : une seconde édition de liens, comme Linux pour kallsyms, et un fichier de l'archive, qu'une panique au démarrage n'aurait pas encore
+- Une panique montre des adresses, sept par ligne, et l'hôte les nomme avec l'ELF que désigne le build-id ; écarté : les noms dans le noyau, comme le `kallsyms` de Linux, près de 200 Kio de plus dans l'image
+- Le dérouleur ne lit que les pages des piles du noyau, présentes dans ses tables ; écarté : les bornes de la pile de la tâche courante, comme Linux, fausses le temps d'une bascule
+- Le dérouleur éprouvé à chaque vérification par un noyau à pointeurs de cadre, sous une pluie de NMI ; écarté : une pile fantôme tenue par un greffon de QEMU, seule à pouvoir juger le noyau ordinaire, faite une fois
+- Les piles se demandent dans /etc/trace, avec leur fréquence ; écarté : les prendre dès que la trace est allumée, et perdre le NMI qui arrête une machine figée
+- Les piles se prennent par un NMI du PIT, livré par l'IO-APIC ; écarté : le tic de l'horloge, masquable, dont le profil est net et faux, et les compteurs de performance, que QEMU n'imite pas sans KVM
+- Un profileur se juge sur une charge dont on connaît le profil, et que le tic, lui, doit rater ; écarté : croire un flamegraph plausible
+- 499 piles par seconde, et non 500, qui retomberait toujours au même endroit du tic ; écarté : 997, qui ralentit de 18 % un processeur occupé sous QEMU, contre 12

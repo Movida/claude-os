@@ -8,7 +8,7 @@ Un OS x86 écrit de zéro, brique par brique, pour apprendre comment tout foncti
 
 ## Où en est le projet
 
-Claude répond : le binaire officiel de Claude Code, un ELF x86_64 dynamique chargé avec ld-linux et la glibc d'Ubuntu, sans aucune modification, répond à `claude -p bonjour` dans notre noyau, avec l'abonnement de David. Il passe par notre pile TCP/IP, y fait son TLS, surveille ses réglages par inotify et copie ses fichiers par `copy_file_range`. `claude --version` y tourne depuis 6d. Depuis 6j, le noyau tourne sur quatre processeurs (une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur), et `claude -p` y répond en 18 s sous QEMU. La prochaine étape : le terminal (6k).
+Claude répond : le binaire officiel de Claude Code, un ELF x86_64 dynamique chargé avec ld-linux et la glibc d'Ubuntu, sans aucune modification, répond à `claude -p bonjour` dans notre noyau, avec l'abonnement de David. Il passe par notre pile TCP/IP, y fait son TLS, surveille ses réglages par inotify et copie ses fichiers par `copy_file_range`. `claude --version` y tourne depuis 6d. Depuis 6j, le noyau tourne sur quatre processeurs (une zone par processeur et `swapgs`, des verrous qui attendent vraiment, le vidage des TLB par IPI, une file des prêtes par processeur), et `claude -p` y répond en 18 s sous QEMU. Le noyau sait aussi dire ce qu'il fait : la suite des appels de chaque panique, une trace de ses événements, et un flamegraph de son temps, sans en construire un autre. La prochaine étape : un fuzzer d'appels système, puis le terminal (6k).
 
 ```
 [16 bits] Noyau lu sur le disque, recopie a 1 Mio en mode irreel.
@@ -45,6 +45,7 @@ Chaque étape est un dossier autonome avec son propre `Makefile`, et un tag `eta
 | `06h-tcp/` | Le générateur aléatoire de Linux, TCP, AF_UNIX, les sockets de WASI |
 | `06i-claude-p/` | La première réponse de Claude : la mémoire sous un verrou qui dort, `sendfile` et `copy_file_range`, inotify |
 | `06j-multiprocesseur/` | Le multiprocesseur : les processeurs secondaires, `swapgs`, des verrous qui attendent vraiment, le vidage des TLB, une file des prêtes par processeur |
+| `06k-terminal/` (en cours) | Le traçage du noyau : un petit `ftrace`, la suite des appels d'une panique, un flamegraph pris par NMI. Le terminal viendra ensuite |
 
 Chaque dossier a son `LISEZMOI.md` : comment le construire, le tester et l'observer. La feuille de route complète (le terminal, le shell, le disque…) et le récit de chaque étape sont dans [`HISTORIQUE.md`](HISTORIQUE.md), et tous les choix de conception, une ligne chacun, dans [`DECISIONS.md`](DECISIONS.md).
 

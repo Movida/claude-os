@@ -15,6 +15,13 @@ ecran.png
 ecran.ppm
 mon-tests.sock
 
+# Ce qu'écrit l'essai de la trace du noyau (depuis 6k) : le journal, la
+# socket du moniteur, la copie de la mémoire.
+*/essai-trace/
+
+# Ce qu'écrit make tracer (depuis 6k) : la copie de la trace, et ses rendus.
+*/releve/
+
 # Compilation du noyau Rust
 target/
 
